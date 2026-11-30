@@ -1,15 +1,46 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyTranscriptPath, defaultAgyHome, defaultCodexHome, listOpenClaudeSessionIds, readAgyHistory, readCodexIndex, scanCodexRollouts } from './agent-files.mjs';
+import {
+  agyTranscriptPath,
+  defaultAgyHome,
+  defaultCodexHome,
+  defaultDshHome,
+  listOpenClaudeSessionIds,
+  readAgyConversationMeta,
+  readAgyHistory,
+  readCodexIndex,
+  scanCodexRollouts,
+} from './agent-files.mjs';
+import { readZstdText } from './dsh.mjs';
 import { parseJsonLines, readFileSlice } from './jsonl.mjs';
 import { pick } from './match.mjs';
 import { alive } from './procs.mjs';
 
-// Past conversations of Claude Code and Codex that a new tmux session can resume.
-// Each item: { agent, id, title, cwd, updatedAt, lastPrompt }.
+// Past conversations of Claude Code, Codex, AGY, and DSH that a new tmux session can resume.
+// Each item: { agent, id, title, cwd, updatedAt, lastPrompt, steps? }.
 
 const HOME = os.homedir();
+const dshMetaCache = new Map();
+
+function parseFileUri(uri) {
+  const raw = String(uri || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('file://')) {
+    try {
+      return decodeURIComponent(new URL(raw).pathname);
+    } catch {
+      return decodeURIComponent(raw.slice(7));
+    }
+  }
+  return raw;
+}
+
+function parseIsoMs(val) {
+  if (!val) return 0;
+  const ms = Date.parse(String(val));
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
 
 function claudeConversation(file, st) {
   const head = parseJsonLines(readFileSlice(file, 0, Math.min(st.size, 48 * 1024)));
@@ -31,6 +62,7 @@ function claudeConversation(file, st) {
 }
 
 function claudeConversations(limit) {
+  if (limit <= 0) return [];
   const root = path.join(HOME, '.claude', 'projects');
   const files = [];
   try {
@@ -68,6 +100,7 @@ function claudeConversations(limit) {
 }
 
 function codexConversations(limit) {
+  if (limit <= 0) return [];
   const root = defaultCodexHome();
   let latest;
   try {
@@ -94,8 +127,35 @@ function codexConversations(limit) {
 }
 
 function agyConversations(limit) {
+  if (limit <= 0) return [];
   const root = defaultAgyHome();
   const byId = new Map();
+
+  // 1. Official Antigravity metadata cache provides summarized titles, previews, and step counts.
+  const meta = readAgyConversationMeta(root);
+  for (const [id, entry] of Object.entries(meta)) {
+    if (!id || !entry || typeof entry !== 'object' || entry.is_internal) continue;
+    const summary = entry.summary && typeof entry.summary === 'object' ? entry.summary : null;
+    if (!summary || summary.Internal) continue;
+    const title = String(summary.Title || '').trim();
+    const preview = String(summary.Preview || '').trim();
+    const steps = Number(summary.NumSteps) || 0;
+    if (!title && !preview && steps <= 0) continue;
+    const cwd = parseFileUri(Array.isArray(summary.WorkspaceURIs) ? summary.WorkspaceURIs[0] : '');
+    const updatedAt = Math.max(parseIsoMs(summary.UpdatedAt), parseIsoMs(entry.last_modified_time));
+    byId.set(id, {
+      agent: 'agy',
+      id,
+      title: title || preview || '(未命名)',
+      hasMetaTitle: Boolean(title),
+      cwd,
+      updatedAt,
+      lastPrompt: preview,
+      steps,
+    });
+  }
+
+  // 2. Merge live history.jsonl entries (covers brand-new conversations before metadata cache flushes).
   for (const row of readAgyHistory(root)) {
     const id = row.conversationId;
     if (!id || !row.workspace) continue;
@@ -103,35 +163,195 @@ function agyConversations(limit) {
     const prev = byId.get(id);
     const updatedAt = Number(row.timestamp) || 0;
     const isSlash = display.startsWith('/');
-    const title = (!isSlash && display) ? display : (prev?.title || display || '(未命名)');
-    if (!prev || updatedAt >= prev.updatedAt) {
-      byId.set(id, { agent: 'agy', id, title, cwd: row.workspace, updatedAt, lastPrompt: !isSlash ? display : (prev?.lastPrompt || '') });
+    if (!prev) {
+      const title = (!isSlash && display) ? display : (display || '(未命名)');
+      byId.set(id, {
+        agent: 'agy',
+        id,
+        title,
+        hasMetaTitle: false,
+        cwd: row.workspace,
+        updatedAt,
+        lastPrompt: !isSlash ? display : '',
+        steps: 0,
+      });
+    } else {
+      const nextUpdated = Math.max(prev.updatedAt, updatedAt);
+      const nextTitle = prev.hasMetaTitle
+        ? prev.title
+        : ((!isSlash && display && updatedAt >= prev.updatedAt) ? display : prev.title);
+      const nextPrompt = (!isSlash && display && updatedAt >= prev.updatedAt) ? display : prev.lastPrompt;
+      byId.set(id, {
+        ...prev,
+        title: nextTitle || '(未命名)',
+        cwd: prev.cwd || row.workspace,
+        updatedAt: nextUpdated,
+        lastPrompt: nextPrompt,
+      });
     }
   }
+
   const out = [];
   for (const conv of [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt)) {
     if (out.length >= limit) break;
+    if (!conv.cwd) continue;
     if (!agyTranscriptPath(conv.id, root)) continue;
-    out.push(conv);
+    const { hasMetaTitle: _drop, ...clean } = conv;
+    out.push(clean);
   }
   return out;
 }
 
+function parseDshSessionFile(file, st) {
+  const cached = dshMetaCache.get(file);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.conv;
+  const raw = readZstdText(file);
+  if (!raw) return null;
+  let id = '';
+  let cwd = '';
+  let aiTitle = '';
+  let firstPrompt = '';
+  let lastPrompt = '';
+  let turns = 0;
+  for (const d of parseJsonLines(raw)) {
+    if (d.type === 'session') {
+      if (d.id) id = String(d.id);
+      if (d.cwd) cwd = String(d.cwd);
+    } else if (d.type === 'session/title' && d.data?.title) {
+      const t = String(d.data.title).trim();
+      if (t) aiTitle = t;
+    } else if (d.type === 'user/message' && d.data?.source?.kind === 'user') {
+      const content = d.data.content;
+      const text = (Array.isArray(content)
+        ? content.filter((b) => b?.type === 'text' && b.text).map((b) => b.text).join(' ')
+        : String(content || '')
+      ).replace(/\s+/g, ' ').trim();
+      if (text) {
+        if (!firstPrompt) firstPrompt = text;
+        lastPrompt = text;
+        turns += 1;
+      }
+    }
+  }
+  const conv = (id && cwd && (aiTitle || firstPrompt))
+    ? { agent: 'dsh', id, title: aiTitle || firstPrompt, cwd, updatedAt: st.mtimeMs, lastPrompt: lastPrompt || firstPrompt, steps: turns }
+    : null;
+  if (dshMetaCache.size > 500) dshMetaCache.clear();
+  dshMetaCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, conv });
+  return conv;
+}
+
+function dshConversations(limit) {
+  if (limit <= 0) return [];
+  const root = path.join(defaultDshHome(), 'sessions');
+  const files = [];
+  try {
+    for (const slug of fs.readdirSync(root)) {
+      const slugDir = path.join(root, slug);
+      let entries;
+      try {
+        entries = fs.readdirSync(slugDir);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const file = path.join(slugDir, entry, 'session.v4.jsonl.zstd');
+        try {
+          const st = fs.statSync(file);
+          if (st.size > 0) files.push({ file, st });
+        } catch {
+          // missing or removed
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+  files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+  const out = [];
+  for (const { file, st } of files) {
+    if (out.length >= limit) break;
+    const conv = parseDshSessionFile(file, st);
+    if (conv) out.push(conv);
+  }
+  return out;
+}
+
+const COLLECTORS = {
+  claude: claudeConversations,
+  codex: codexConversations,
+  agy: agyConversations,
+  dsh: dshConversations,
+};
+
 // Newest first. Each agent has its own quota, so a busy Claude history does not hide Codex or agy.
 // A conversation whose directory is gone cannot be resumed and is left out.
-export function recentConversations({ claude = 10, codex = 5, agy = 5 } = {}) {
-  const quotas = { claude, codex, agy };
-  return [...claudeConversations(claude + 5), ...codexConversations(codex + 5), ...agyConversations(agy + 5)]
-    .filter((c) => fs.existsSync(c.cwd))
+export function recentConversations({ claude = 10, codex = 5, agy = 5, dsh = 0 } = {}) {
+  const quotas = { claude, codex, agy, dsh };
+  const combined = [];
+  for (const [agent, collect] of Object.entries(COLLECTORS)) {
+    const q = Number(quotas[agent] || 0);
+    if (q > 0) combined.push(...collect(q + 5));
+  }
+  return combined
+    .filter((c) => c.cwd && fs.existsSync(c.cwd))
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .filter((c, i, all) => all.slice(0, i).filter((o) => o.agent === c.agent).length < (quotas[c.agent] ?? 5));
 }
 
+// Paginated & filterable conversation archive for WebMUX (+ DEPLOY dialog).
+export function listConversations({ agent = '', limit = 50, offset = 0, q = '' } = {}) {
+  const normalizedAgent = String(agent || '').trim().toLowerCase();
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const needle = String(q || '').trim().toLowerCase();
+
+  let pool = [];
+  if (normalizedAgent && normalizedAgent !== 'all') {
+    const collect = COLLECTORS[normalizedAgent];
+    if (!collect) {
+      return { agent: normalizedAgent, total: 0, offset: safeOffset, limit: safeLimit, hasMore: false, conversations: [] };
+    }
+    const maxScan = normalizedAgent === 'dsh' ? 150 : 400;
+    pool = collect(maxScan);
+  } else {
+    pool = [
+      ...agyConversations(100),
+      ...codexConversations(150),
+      ...claudeConversations(100),
+      ...dshConversations(80),
+    ];
+  }
+
+  let items = pool
+    .filter((c) => c.cwd && fs.existsSync(c.cwd))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  if (needle) {
+    items = items.filter((c) => {
+      const hay = `${c.title || ''} ${c.lastPrompt || ''} ${c.cwd || ''} ${c.id || ''}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+
+  return {
+    agent: normalizedAgent || 'all',
+    total: items.length,
+    offset: safeOffset,
+    limit: safeLimit,
+    hasMore: safeOffset + safeLimit < items.length,
+    conversations: items.slice(safeOffset, safeOffset + safeLimit),
+  };
+}
+
 // By id (or the start of one), or loosely by title. Returns { match, candidates }.
-export function lookupConversation(ref, { agent, list = recentConversations({ claude: 60, codex: 30, agy: 30 }) } = {}) {
+export function lookupConversation(ref, { agent, list } = {}) {
   const wanted = String(ref || '').trim();
-  const pool = list.filter((c) => !agent || c.agent === agent);
-  if (/^[0-9a-f-]{6,}$/i.test(wanted)) {
+  const resolvedList = list ?? (agent && COLLECTORS[agent]
+    ? recentConversations({ claude: 0, codex: 0, agy: 0, dsh: 0, [agent]: agent === 'dsh' ? 200 : 500 })
+    : recentConversations({ claude: 200, codex: 300, agy: 200, dsh: 150 }));
+  const pool = resolvedList.filter((c) => !agent || c.agent === agent);
+  if (/^(?:session-)?[0-9a-f-]{6,}$/i.test(wanted)) {
     const byId = pool.filter((c) => c.id.toLowerCase().startsWith(wanted.toLowerCase()));
     if (byId.length === 1) return { match: byId[0], candidates: [] };
     if (byId.length > 1) return { match: null, candidates: byId };

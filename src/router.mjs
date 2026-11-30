@@ -1,5 +1,5 @@
 import * as cards from './cards.mjs';
-import { lookupConversation, recentConversations } from './history.mjs';
+import { listConversations, lookupConversation, recentConversations } from './history.mjs';
 import { handleBotMenu, handleCardAction } from './router/actions.mjs';
 import { parseCommand, runCommand, saveResources } from './router/commands.mjs';
 import { createControlApi } from './router/control-api.mjs';
@@ -14,7 +14,7 @@ const TICK_MS = 3000;
 
 // Decides where each chat message and card click goes, and turns session events into cards.
 export class Router {
-  constructor({ feishu, registry, concierge = null, store, cfg, tmux = realTmux, history = { recentConversations, lookupConversation }, ops = null, gpu = null }) {
+  constructor({ feishu, registry, concierge = null, store, cfg, tmux = realTmux, history = { recentConversations, lookupConversation, listConversations }, ops = null, gpu = null }) {
     Object.assign(this, { feishu, registry, concierge, store, cfg, tmux, history, ops, gpu });
     this.liveCards = new LiveCardManager(this);
     this.live = this.liveCards.entries;

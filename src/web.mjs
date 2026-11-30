@@ -429,6 +429,20 @@ export function startWebServer({
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/history') {
+        const agent = url.searchParams.get('agent') || '';
+        const limitParam = url.searchParams.get('limit');
+        const offsetParam = url.searchParams.get('offset');
+        const q = url.searchParams.get('q');
+        if (agent || limitParam != null || offsetParam != null || q != null) {
+          const result = await router.api.history({
+            agent,
+            limit: Number(limitParam || 50),
+            offset: Number(offsetParam || 0),
+            q: q || '',
+          });
+          sendJson(res, 200, Array.isArray(result) ? { conversations: result, total: result.length, hasMore: false, offset: 0, limit: result.length, agent: agent || 'all' } : result);
+          return;
+        }
         sendJson(res, 200, { conversations: await router.api.history() });
         return;
       }

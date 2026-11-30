@@ -66,7 +66,30 @@ export function createControlApi(router) {
       await router.detach();
       return { attached: null };
     },
-    history: async () => router.history.recentConversations(),
+    history: async (opts) => {
+      if (opts && (opts.agent || opts.limit || opts.offset || opts.q != null)) {
+        if (router.history.listConversations) return router.history.listConversations(opts);
+        const all = router.history.recentConversations();
+        const ag = String(opts.agent || '').trim().toLowerCase();
+        const needle = String(opts.q || '').trim().toLowerCase();
+        const filtered = all.filter((c) => {
+          if (ag && ag !== 'all' && c.agent !== ag) return false;
+          if (!needle) return true;
+          return `${c.title || ''} ${c.lastPrompt || ''} ${c.cwd || ''} ${c.id || ''}`.toLowerCase().includes(needle);
+        });
+        const offset = Math.max(0, Number(opts.offset) || 0);
+        const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+        return {
+          agent: ag || 'all',
+          total: filtered.length,
+          offset,
+          limit,
+          hasMore: offset + limit < filtered.length,
+          conversations: filtered.slice(offset, offset + limit),
+        };
+      }
+      return router.history.recentConversations();
+    },
     form: async () => ({ messageId: await router.post(router.newSessionForm()) }),
     new: async ({ name, agent, cwd, prompt, resume, yolo = true, attach = true }) => {
       const session = await router.createSession({ name, agent, cwd, prompt, resume, yolo });

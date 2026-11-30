@@ -720,3 +720,131 @@ test('WebMUX candidate message queue lines up sent prompts, supports reorder/edi
     await web.close();
   }
 });
+
+test('GET /api/history supports per-agent filtering, pagination, search, and preserves legacy mode', async () => {
+  const conversations = [
+    { agent: 'agy', id: '11111111-1111-1111-1111-111111111111', title: 'Hand Fusion Pipeline', cwd: '/home/ubuntu/hand_fusion', updatedAt: 5000, lastPrompt: 'fix kalman', steps: 42 },
+    { agent: 'agy', id: '22222222-2222-2222-2222-222222222222', title: 'WebMUX Cleanup', cwd: '/home/ubuntu/fmux', updatedAt: 4000, lastPrompt: 'deploy modal', steps: 18 },
+    { agent: 'agy', id: '33333333-3333-3333-3333-333333333333', title: 'GPU Audit', cwd: '/home/ubuntu', updatedAt: 3000, lastPrompt: 'check 5090', steps: 9 },
+    { agent: 'codex', id: '44444444-4444-4444-4444-444444444444', title: 'Codex Refactor', cwd: '/home/ubuntu/fmux', updatedAt: 4500, lastPrompt: '' },
+    { agent: 'dsh', id: 'session-55555555-5555-5555-5555-555555555555', title: '火山引擎密钥排查', cwd: '/home/ubuntu', updatedAt: 3500, lastPrompt: '排查 AK/SK', steps: 3 },
+  ];
+  const h = harness({ sessions: [] });
+  h.router.history = {
+    recentConversations: () => conversations,
+  };
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'hist-tok' };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer hist-tok' };
+  try {
+    // Legacy call without params
+    const legacy = await (await fetch(`${base}/api/history`, { headers })).json();
+    assert.equal(legacy.conversations.length, 5);
+
+    // Per-agent + pagination
+    const page1 = await (await fetch(`${base}/api/history?agent=agy&limit=2&offset=0`, { headers })).json();
+    assert.equal(page1.agent, 'agy');
+    assert.equal(page1.total, 3);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.conversations.length, 2);
+    assert.equal(page1.conversations[0].title, 'Hand Fusion Pipeline');
+
+    const page2 = await (await fetch(`${base}/api/history?agent=agy&limit=2&offset=2`, { headers })).json();
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.conversations.length, 1);
+    assert.equal(page2.conversations[0].title, 'GPU Audit');
+
+    // Search query across title / lastPrompt / cwd
+    const searched = await (await fetch(`${base}/api/history?agent=agy&q=kalman`, { headers })).json();
+    assert.equal(searched.total, 1);
+    assert.equal(searched.conversations[0].id, '11111111-1111-1111-1111-111111111111');
+
+    // DSH agent filter
+    const dshRes = await (await fetch(`${base}/api/history?agent=dsh&limit=10`, { headers })).json();
+    assert.equal(dshRes.total, 1);
+    assert.equal(dshRes.conversations[0].agent, 'dsh');
+  } finally {
+    await web.close();
+  }
+});
+
+test('listConversations & lookupConversation merge AGY metadata cache and parse DSH zstd sessions', async () => {
+  const zlib = await import('node:zlib');
+  const { listConversations, lookupConversation } = await import('../src/history.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-hist-'));
+  const workDir = path.join(tmp, 'proj');
+  const agyHome = path.join(tmp, 'agy-home');
+  const dshHome = path.join(tmp, 'dsh-home');
+  const prevAgy = process.env.AGY_HOME;
+  const prevDsh = process.env.DSH_HOME;
+  try {
+    fs.mkdirSync(workDir, { recursive: true });
+    // AGY fixture: metadata cache with rich Title + internal entry to skip + transcript
+    const agyId = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const internalId = 'bbbbbbbb-1111-2222-3333-444444444444';
+    fs.mkdirSync(path.join(agyHome, 'cache'), { recursive: true });
+    fs.mkdirSync(path.join(agyHome, 'brain', agyId, '.system_generated', 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(agyHome, 'brain', agyId, '.system_generated', 'logs', 'transcript.jsonl'), '{}\n');
+    fs.mkdirSync(path.join(agyHome, 'brain', internalId, '.system_generated', 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(agyHome, 'brain', internalId, '.system_generated', 'logs', 'transcript.jsonl'), '{}\n');
+    fs.writeFileSync(path.join(agyHome, 'cache', 'conversation_metadata.json'), JSON.stringify({
+      conversations: {
+        [agyId]: {
+          is_internal: false,
+          last_modified_time: '2026-11-30T10:00:00Z',
+          summary: {
+            ID: agyId,
+            Title: 'Official AGY Summary Title',
+            Preview: '帮我检查一下训练曲线',
+            NumSteps: 88,
+            UpdatedAt: '2026-11-30T10:00:00Z',
+            WorkspaceURIs: [`file://${workDir}`],
+          },
+        },
+        [internalId]: {
+          is_internal: true,
+          summary: { ID: internalId, Title: 'Hidden Internal', NumSteps: 5, WorkspaceURIs: [`file://${workDir}`] },
+        },
+      },
+    }));
+
+    // DSH fixture: zstd-compressed session.v4.jsonl.zstd with session/title and user/message
+    const dshId = 'session-cccccccc-1111-2222-3333-444444444444';
+    const dshSessDir = path.join(dshHome, 'sessions', '--tmp-proj--', dshId);
+    fs.mkdirSync(dshSessDir, { recursive: true });
+    const dshJsonl = [
+      JSON.stringify({ type: 'session', version: 4, id: dshId, cwd: workDir }),
+      JSON.stringify({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '排查显存泄漏问题' }] } }),
+      JSON.stringify({ type: 'session/title', data: { title: '显存泄漏深度排查' } }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(dshSessDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(dshJsonl)));
+
+    process.env.AGY_HOME = agyHome;
+    process.env.DSH_HOME = dshHome;
+
+    const agyRes = listConversations({ agent: 'agy', limit: 20 });
+    assert.equal(agyRes.total, 1);
+    assert.equal(agyRes.conversations[0].id, agyId);
+    assert.equal(agyRes.conversations[0].title, 'Official AGY Summary Title');
+    assert.equal(agyRes.conversations[0].steps, 88);
+    assert.equal(agyRes.conversations[0].cwd, workDir);
+
+    const dshRes = listConversations({ agent: 'dsh', limit: 20 });
+    assert.equal(dshRes.total, 1);
+    assert.equal(dshRes.conversations[0].id, dshId);
+    assert.equal(dshRes.conversations[0].title, '显存泄漏深度排查');
+    assert.equal(dshRes.conversations[0].lastPrompt, '排查显存泄漏问题');
+    assert.equal(dshRes.conversations[0].steps, 1);
+
+    // Lookup by prefixed session- ID works
+    const found = lookupConversation(dshId, { agent: 'dsh' });
+    assert.equal(found.match?.id, dshId);
+    assert.equal(found.match?.agent, 'dsh');
+  } finally {
+    if (prevAgy === undefined) delete process.env.AGY_HOME; else process.env.AGY_HOME = prevAgy;
+    if (prevDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDsh;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

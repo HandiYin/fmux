@@ -279,23 +279,53 @@
 </section>
 
 <!-- Modal: Deploy New Session (Always tmux + full yolo permissions) -->
-<dialog id="newDialog">
+<dialog id="newDialog" class="deploy-dialog">
   <div class="modal-stripe"></div>
   <form id="newForm" class="modal-body">
     <div style="font-family:var(--mono);font-size:10px;letter-spacing:0.2em;color:var(--cyan);margin-bottom:4px">PRTS // DEPLOY TMUX UNIT (FULL PERMISSION / YOLO)</div>
-    <h3 style="margin:0 0 14px;font-size:17px">部署 / 恢复全权限 Agent 会话</h3>
-    <label class="field">RESUME ARCHIVE
-      <select id="fResume"><option value="new">NEW SESSION // 新建对话</option><option value="last">CONTINUE LAST // 继续目录最近对话</option></select>
+    <h3 style="margin:0 0 12px;font-size:17px">部署 / 恢复全权限 Agent 会话</h3>
+
+    <input type="hidden" id="fAgent" value="agy" />
+    <input type="hidden" id="fResume" value="new" />
+
+    <div class="deploy-section">
+      <div class="deploy-step-label">01 // AGENT ENGINE</div>
+      <div id="deployAgentBar" class="deploy-agent-bar"></div>
+    </div>
+
+    <div class="deploy-section" id="deployModeSection">
+      <div class="deploy-step-head">
+        <span class="deploy-step-label">02 // LAUNCH MODE &amp; ARCHIVE</span>
+        <span id="deployArchiveCount" class="deploy-archive-count"></span>
+      </div>
+      <div id="deployModeBar" class="deploy-mode-bar">
+        <button type="button" class="deploy-mode-btn active" data-mode="new">NEW // 新建对话</button>
+        <button type="button" class="deploy-mode-btn" data-mode="last">LAST // 继续目录最近</button>
+        <button type="button" class="deploy-mode-btn" data-mode="resume">ARCHIVE // 历史恢复</button>
+      </div>
+
+      <div id="deployArchiveWrap" class="deploy-archive-wrap">
+        <div class="deploy-search-row">
+          <input id="deploySearch" type="search" placeholder="搜索历史对话标题 / 预览 / 目录 / ID..." autocomplete="off" />
+          <button type="button" class="btn ghost xs" id="deployHistoryRefresh" title="刷新历史列表">↻</button>
+        </div>
+        <div id="deploySelectedBanner" class="deploy-selected-banner" style="display:none"></div>
+        <div id="deployArchiveList" class="deploy-archive-list"></div>
+      </div>
+    </div>
+
+    <label class="field">
+      <span class="deploy-field-head">WORKING DIRECTORY <span id="fCwdHint" class="deploy-cwd-hint"></span></span>
+      <input id="fCwd" value="~" />
     </label>
-    <label class="field">AGENT CLASS (TMUX + YOLO DEFAULT)
-      <select id="fAgent"></select>
-    </label>
-    <label class="field">WORKING DIRECTORY<input id="fCwd" value="~" /></label>
-    <label class="field">CALLSIGN (OPTIONAL)<input id="fName" placeholder="留空自动分配代号" /></label>
-    <label class="field">INITIAL DIRECTIVE (OPTIONAL)<input id="fPrompt" placeholder="可选的首条指令" /></label>
+    <div class="field-row">
+      <label class="field">CALLSIGN (OPTIONAL)<input id="fName" placeholder="留空自动分配代号" /></label>
+      <label class="field">INITIAL DIRECTIVE (OPTIONAL)<input id="fPrompt" placeholder="可选的首条指令" /></label>
+    </div>
+
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
       <button type="button" class="btn ghost" onclick="document.getElementById('newDialog').close()">CANCEL</button>
-      <button type="submit" class="btn solid">DEPLOY &amp; LINK</button>
+      <button type="submit" class="btn solid" id="deploySubmitBtn">DEPLOY &amp; LINK</button>
     </div>
   </form>
 </dialog>

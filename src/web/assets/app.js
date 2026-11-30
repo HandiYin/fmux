@@ -1927,29 +1927,319 @@ $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('input').value && !$('stopBtn').disabled) { e.preventDefault(); stopSession(); }
 });
 
-$('newBtn').onclick = async () => {
-  const agentList = state.agents.length ? state.agents : ['agy', 'dsh', 'claude', 'codex', 'pi', 'shell'];
-  $('fAgent').innerHTML = agentList.map((a) => `<option value="${esc(a)}">${esc((KIND_LABEL[a] || a).toUpperCase())}</option>`).join('');
-  try {
-    const { conversations } = await api('/api/history');
-    $('fResume').innerHTML = '<option value="new">NEW SESSION // 新建全权限会话</option><option value="last">CONTINUE LAST // 继续目录最近对话</option>'
-      + conversations.map((c) => `<option value="${esc(c.agent)}:${esc(c.id)}">${esc(c.agent.toUpperCase())} · ${esc(c.title.slice(0, 38))}</option>`).join('');
-  } catch {}
-  $('newDialog').showModal();
+const DEPLOY_HISTORY_AGENTS = new Set(['agy', 'codex', 'claude', 'dsh']);
+const DEPLOY_CONTINUE_AGENTS = new Set(['agy', 'codex', 'claude', 'dsh', 'pi']);
+const DEPLOY_PAGE_SIZE = 50;
+
+const deployState = {
+  agent: 'agy',
+  mode: 'new', // 'new' | 'last' | 'resume'
+  selected: null, // conversation object
+  items: [],
+  total: 0,
+  hasMore: false,
+  loading: false,
+  q: '',
+  reqSeq: 0,
+  customCwd: '~',
+  searchTimer: null,
 };
+
+function shortDeployPath(p) {
+  const s = String(p || '');
+  return s.replace(/^\/home\/[^/]+/, '~').replace(/^\/Users\/[^/]+/, '~') || '~';
+}
+
+function fmtDeployTime(ms) {
+  const ts = Number(ms) || 0;
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h前`;
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}d前`;
+  const d = new Date(ts);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function syncDeployControls() {
+  const { agent, mode, selected, total } = deployState;
+  const hasHistory = DEPLOY_HISTORY_AGENTS.has(agent);
+  const hasContinue = DEPLOY_CONTINUE_AGENTS.has(agent);
+
+  $('fAgent').value = agent;
+  $('fResume').value = mode === 'resume' && selected
+    ? `${selected.agent}:${selected.id}`
+    : (mode === 'last' && hasContinue ? 'last' : 'new');
+
+  $('deployAgentBar').querySelectorAll('.deploy-agent-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.agent === agent);
+  });
+
+  $('deployModeSection').style.display = (hasHistory || hasContinue) ? '' : 'none';
+  $('deployArchiveWrap').style.display = hasHistory ? '' : 'none';
+
+  $('deployModeBar').querySelectorAll('.deploy-mode-btn').forEach((btn) => {
+    const m = btn.dataset.mode;
+    if (m === 'last') btn.style.display = hasContinue ? '' : 'none';
+    if (m === 'resume') {
+      btn.style.display = hasHistory ? '' : 'none';
+      btn.textContent = total > 0 ? `ARCHIVE // 历史恢复 (${total})` : 'ARCHIVE // 历史恢复';
+    }
+    btn.classList.toggle('active', m === mode);
+  });
+
+  const banner = $('deploySelectedBanner');
+  if (mode === 'resume' && selected) {
+    banner.style.display = '';
+    banner.innerHTML = `<span class="deploy-selected-text">RESUME // <strong>${esc(selected.title)}</strong> · ${esc(shortDeployPath(selected.cwd))}</span>`
+      + '<button type="button" class="btn ghost xs" id="deployClearSel">取消选择</button>';
+    const clr = $('deployClearSel');
+    if (clr) clr.onclick = () => {
+      deployState.selected = null;
+      deployState.mode = 'new';
+      $('fCwd').value = deployState.customCwd || '~';
+      syncDeployControls();
+      renderDeployArchiveList();
+    };
+    $('fCwd').value = selected.cwd || '~';
+    $('fCwd').readOnly = true;
+    $('fCwdHint').textContent = '由所选历史自动锁定';
+  } else {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+    if ($('fCwd').readOnly) $('fCwd').value = deployState.customCwd || '~';
+    $('fCwd').readOnly = false;
+    $('fCwdHint').textContent = mode === 'last' ? '将恢复此目录最近对话' : '';
+  }
+
+  const submitBtn = $('deploySubmitBtn');
+  if (mode === 'resume') {
+    submitBtn.disabled = !selected;
+    submitBtn.textContent = selected ? 'RESUME ARCHIVE & LINK' : '请先选择历史对话';
+  } else if (mode === 'last') {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'CONTINUE LAST & LINK';
+  } else {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'DEPLOY & LINK';
+  }
+}
+
+function renderDeployArchiveList() {
+  const listEl = $('deployArchiveList');
+  const countEl = $('deployArchiveCount');
+  const { agent, items, total, hasMore, loading, selected, q } = deployState;
+
+  if (!DEPLOY_HISTORY_AGENTS.has(agent)) {
+    countEl.textContent = '';
+    listEl.innerHTML = '';
+    return;
+  }
+
+  if (loading && !items.length) {
+    countEl.textContent = 'LOADING...';
+    listEl.innerHTML = `<div class="deploy-archive-empty">正在读取 ${(KIND_LABEL[agent] || agent).toUpperCase()} 历史对话...</div>`;
+    return;
+  }
+
+  countEl.textContent = q
+    ? `匹配 ${items.length} / ${total} 条`
+    : `已显示 ${items.length} / 共 ${total} 条`;
+
+  if (!items.length) {
+    listEl.innerHTML = `<div class="deploy-archive-empty">${q ? '没有匹配的历史对话' : `暂无可恢复的 ${(KIND_LABEL[agent] || agent).toUpperCase()} 历史对话`}</div>`;
+    return;
+  }
+
+  const selId = selected && selected.agent === agent ? selected.id : '';
+  const rowsHtml = items.map((c, idx) => {
+    const isSel = selId === c.id;
+    const title = String(c.title || '(未命名)').trim();
+    const preview = String(c.lastPrompt || '').replace(/\s+/g, ' ').trim();
+    const showPreview = preview && preview !== title && !title.startsWith(preview.slice(0, 24));
+    const stepUnit = c.agent === 'dsh' ? '轮' : 'steps';
+    const stepBadge = c.steps > 0 ? `<span class="deploy-item-steps">${c.steps} ${stepUnit}</span>` : '';
+    const ago = fmtDeployTime(c.updatedAt);
+    return `<button type="button" class="deploy-archive-item${isSel ? ' selected' : ''}" data-idx="${idx}" title="${esc(title)}\n${esc(c.cwd || '')}">`
+      + `<div class="deploy-item-top"><span class="deploy-item-title">${esc(title)}</span><span class="deploy-item-right">${stepBadge}<span>${esc(ago)}</span></span></div>`
+      + (showPreview ? `<div class="deploy-item-preview">${esc(preview.slice(0, 110))}</div>` : '')
+      + `<div class="deploy-item-meta"><span class="deploy-item-cwd">${esc(shortDeployPath(c.cwd))}</span><span class="deploy-item-id">${esc(c.id.slice(0, 10))}</span></div>`
+      + '</button>';
+  }).join('');
+
+  const remaining = Math.max(0, total - items.length);
+  const moreHtml = hasMore
+    ? `<button type="button" class="deploy-load-more" id="deployLoadMore" ${loading ? 'disabled' : ''}>${loading ? 'LOADING...' : `LOAD MORE (+${Math.min(DEPLOY_PAGE_SIZE, remaining)} · 剩余 ${remaining} 条)`}</button>`
+    : '';
+
+  listEl.innerHTML = rowsHtml + moreHtml;
+
+  listEl.querySelectorAll('.deploy-archive-item').forEach((btn) => {
+    btn.onclick = () => {
+      const item = deployState.items[Number(btn.dataset.idx)];
+      if (!item) return;
+      if (deployState.selected?.id === item.id && deployState.mode === 'resume') {
+        deployState.selected = null;
+        deployState.mode = 'new';
+      } else {
+        if (!$('fCwd').readOnly) deployState.customCwd = $('fCwd').value.trim() || '~';
+        deployState.selected = item;
+        deployState.mode = 'resume';
+      }
+      syncDeployControls();
+      renderDeployArchiveList();
+    };
+  });
+
+  const moreBtn = $('deployLoadMore');
+  if (moreBtn) moreBtn.onclick = () => loadDeployHistory({ append: true });
+}
+
+async function loadDeployHistory({ append = false } = {}) {
+  const { agent, q } = deployState;
+  if (!DEPLOY_HISTORY_AGENTS.has(agent)) {
+    deployState.items = [];
+    deployState.total = 0;
+    deployState.hasMore = false;
+    deployState.loading = false;
+    syncDeployControls();
+    renderDeployArchiveList();
+    return;
+  }
+  const offset = append ? deployState.items.length : 0;
+  const seq = ++deployState.reqSeq;
+  deployState.loading = true;
+  if (!append) deployState.items = [];
+  renderDeployArchiveList();
+  try {
+    const params = new URLSearchParams({
+      agent,
+      limit: String(DEPLOY_PAGE_SIZE),
+      offset: String(offset),
+    });
+    if (q) params.set('q', q);
+    const data = await api(`/api/history?${params.toString()}`);
+    if (seq !== deployState.reqSeq) return;
+    const list = Array.isArray(data.conversations) ? data.conversations : [];
+    deployState.items = append ? [...deployState.items, ...list] : list;
+    deployState.total = typeof data.total === 'number' ? data.total : deployState.items.length;
+    deployState.hasMore = Boolean(data.hasMore);
+  } catch (err) {
+    if (seq !== deployState.reqSeq) return;
+    if (!append) {
+      deployState.items = [];
+      deployState.total = 0;
+      deployState.hasMore = false;
+    }
+    $('deployArchiveList').innerHTML = `<div class="deploy-archive-empty">加载历史失败：${esc(err.message)}</div>`;
+    deployState.loading = false;
+    syncDeployControls();
+    return;
+  }
+  deployState.loading = false;
+  syncDeployControls();
+  renderDeployArchiveList();
+}
+
+function selectDeployAgent(agent) {
+  deployState.agent = agent;
+  try { localStorage.setItem('fmux_deploy_agent', agent); } catch {}
+  deployState.mode = 'new';
+  deployState.selected = null;
+  deployState.items = [];
+  deployState.total = 0;
+  deployState.hasMore = false;
+  deployState.q = '';
+  $('deploySearch').value = '';
+  syncDeployControls();
+  loadDeployHistory({ append: false });
+}
+
+$('deployModeBar').querySelectorAll('.deploy-mode-btn').forEach((btn) => {
+  btn.onclick = () => {
+    const m = btn.dataset.mode;
+    if (m === 'last' && !DEPLOY_CONTINUE_AGENTS.has(deployState.agent)) return;
+    if (m === 'resume' && !DEPLOY_HISTORY_AGENTS.has(deployState.agent)) return;
+    deployState.mode = m;
+    if (m !== 'resume') deployState.selected = null;
+    syncDeployControls();
+    renderDeployArchiveList();
+    if (m === 'resume') $('deploySearch').focus();
+  };
+});
+
+$('deploySearch').addEventListener('input', () => {
+  const val = $('deploySearch').value.trim();
+  clearTimeout(deployState.searchTimer);
+  deployState.searchTimer = setTimeout(() => {
+    deployState.q = val;
+    loadDeployHistory({ append: false });
+  }, 180);
+});
+
+$('deployHistoryRefresh').onclick = () => loadDeployHistory({ append: false });
+
+$('fCwd').addEventListener('input', () => {
+  if (!$('fCwd').readOnly) deployState.customCwd = $('fCwd').value.trim() || '~';
+});
+
+$('newBtn').onclick = () => {
+  const agentList = state.agents.length ? state.agents : ['agy', 'codex', 'claude', 'dsh', 'pi', 'shell'];
+  let initialAgent = 'agy';
+  try {
+    const saved = localStorage.getItem('fmux_deploy_agent');
+    if (saved && agentList.includes(saved)) initialAgent = saved;
+    else if (!agentList.includes(initialAgent)) initialAgent = agentList[0];
+  } catch {
+    if (!agentList.includes(initialAgent)) initialAgent = agentList[0];
+  }
+
+  $('deployAgentBar').innerHTML = agentList
+    .map((a) => `<button type="button" class="deploy-agent-btn" data-agent="${esc(a)}">${esc((KIND_LABEL[a] || a).toUpperCase())}</button>`)
+    .join('');
+  $('deployAgentBar').querySelectorAll('.deploy-agent-btn').forEach((btn) => {
+    btn.onclick = () => selectDeployAgent(btn.dataset.agent);
+  });
+
+  deployState.customCwd = '~';
+  $('fCwd').readOnly = false;
+  $('fCwd').value = '~';
+  $('fName').value = '';
+  $('fPrompt').value = '';
+
+  $('newDialog').showModal();
+  selectDeployAgent(initialAgent);
+};
+
 $('newForm').onsubmit = async (e) => {
   e.preventDefault();
+  if (deployState.mode === 'resume' && !deployState.selected) return;
+  const submitBtn = $('deploySubmitBtn');
+  submitBtn.disabled = true;
   try {
     const created = await api('/api/sessions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resume: $('fResume').value, agent: $('fAgent').value, cwd: $('fCwd').value.trim() || '~', name: $('fName').value.trim(), prompt: $('fPrompt').value.trim(), yolo: true, attach: false }),
+      body: JSON.stringify({
+        resume: $('fResume').value,
+        agent: $('fAgent').value,
+        cwd: $('fCwd').value.trim() || '~',
+        name: $('fName').value.trim(),
+        prompt: $('fPrompt').value.trim(),
+        yolo: true,
+        attach: false,
+      }),
     });
     state.selectedKey = created.key;
     state.lastChatSig = '';
     setMode('sessions');
     $('newDialog').close();
     renderWorkspace({ forceScroll: true });
-  } catch (err) { alert(err.message); }
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    syncDeployControls();
+  }
 };
 
 $('hbKind').onchange = () => {

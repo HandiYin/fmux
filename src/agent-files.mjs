@@ -97,3 +97,21 @@ export function readAgyHistory(root = defaultAgyHome()) {
   }
 }
 
+export function readAgyConversationMeta(root = defaultAgyHome()) {
+  const file = path.join(root, 'cache', 'conversation_metadata.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const convs = parsed?.conversations;
+    return convs && typeof convs === 'object' ? convs : {};
+  } catch {
+    return {};
+  }
+}
+
+// ---- DeepSeek Harness (dsh-tui) files (~/.dsh) ----
+
+export function defaultDshHome() {
+  return process.env.DSH_HOME || path.join(HOME, '.dsh');
+}
+
+
