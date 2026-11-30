@@ -199,6 +199,16 @@ export function startWebServer({
     }
     broadcast();
   };
+  const onRegTurnEnd = (session) => {
+    if (session) {
+      queueMgr.onTurnEnd(session);
+      queueMgr.reconcile(session);
+      if (session.status !== 'working' && session.status !== 'blocked') {
+        queueMgr.maybeFlush(session);
+      }
+    }
+    broadcast();
+  };
   const onRegRemoved = (session) => {
     if (session?.key) queueMgr.delete(session.key);
     broadcast();
@@ -208,7 +218,7 @@ export function startWebServer({
   for (const name of regEvents) router.registry.on(name, broadcast);
   router.registry.on('status', onRegSessionProgress);
   router.registry.on('output', onRegSessionProgress);
-  router.registry.on('turn_end', onRegSessionProgress);
+  router.registry.on('turn_end', onRegTurnEnd);
   router.registry.on('removed', onRegRemoved);
   opsEngine.on('changed', broadcast);
   gpuRegistry.on('changed', broadcast);
@@ -643,7 +653,7 @@ export function startWebServer({
           for (const name of regEvents) router.registry.off(name, broadcast);
           router.registry.off('status', onRegSessionProgress);
           router.registry.off('output', onRegSessionProgress);
-          router.registry.off('turn_end', onRegSessionProgress);
+          router.registry.off('turn_end', onRegTurnEnd);
           router.registry.off('removed', onRegRemoved);
           opsEngine.off('changed', broadcast);
           gpuRegistry.off('changed', broadcast);

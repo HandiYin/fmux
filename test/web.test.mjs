@@ -574,6 +574,46 @@ test('WebMUX candidate message queue lines up sent prompts, supports reorder/edi
     fs.appendFileSync(transcript, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n继续\n</USER_REQUEST>' })}\n`);
     const endDup = await (await fetch(`${base}/api/session/%251/turns`, { headers })).json();
     assert.deepEqual(endDup.pendingQueue, []);
+
+    // 6. Resilient reconciliation: 1-char IME/paste difference (77 sent vs 76 recorded) and zero-width chars
+    //    still dequeue cleanly, and slash commands / turn_end never remain stuck under the chat stream!
+    s.status = 'idle';
+    const sent77 = '为什么你洗完数据之后不能直接用 mimic 来做 而是要 DAGGER 你可以后台同时帮我跑一组 mimic 版本的吗？本机应该有很多 codebase\u200b';
+    const sentRes = await (await fetch(`${base}/api/session/%251/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: sent77 }),
+    })).json();
+    assert.equal(sentRes.injected, true);
+    fs.appendFileSync(transcript, `${JSON.stringify({
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>\n为什么你洗完数据之后不能直接用 mimic 来做 而是要 DAGGER 你可以后台同时帮我跑一组 mimic 版本的吗？本机应该有很多 codebase\n</USER_REQUEST>',
+    })}\n`);
+    const afterFuzzy = await (await fetch(`${base}/api/session/%251/turns`, { headers })).json();
+    assert.deepEqual(afterFuzzy.pendingQueue, []);
+
+    // Also test a 1-char dropped/altered prompt (no zero-width, actual character diff in middle)
+    s.status = 'idle';
+    const alteredSend = await (await fetch(`${base}/api/session/%251/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: '为什么你洗完数据之后不能直接用 mimic 来做 而是要 DAGGER 你可以后台同时帮我跑一组 mimic 版本的吗？本机应该有很多 codebase?' }),
+    })).json();
+    assert.equal(alteredSend.injected, true);
+    fs.appendFileSync(transcript, `${JSON.stringify({
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>\n为什么你洗完数据之后不能直接用 mimic 来做 而是要 DAGGER 你可以后台同时帮我跑一组 mimic 版本的吗？本机应该有很多 codebase\n</USER_REQUEST>',
+    })}\n`);
+    const afterAltered = await (await fetch(`${base}/api/session/%251/turns`, { headers })).json();
+    assert.deepEqual(afterAltered.pendingQueue, []);
+
+    // Slash command (writes no USER_INPUT line) clears immediately on turn_end after 800ms!
+    s.status = 'idle';
+    const slashRes = await (await fetch(`${base}/api/session/%251/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: '/compact' }),
+    })).json();
+    assert.equal(slashRes.injected, true);
+    await new Promise((r) => setTimeout(r, 850));
+    s.status = 'idle';
+    h.router.registry.emit('turn_end', s, { startedAt: Date.now() - 1000, endedAt: Date.now(), texts: [], tools: 0 });
+    const afterSlash = await (await fetch(`${base}/api/session/%251/turns`, { headers })).json();
+    assert.deepEqual(afterSlash.pendingQueue, []);
   } finally {
     await web.close();
   }

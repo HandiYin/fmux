@@ -846,12 +846,19 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
     tailWrap.dataset.sig = tailSig;
     const tailParts = [];
     for (const item of enteringItems) {
-      tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION</div><div class="msg-user">${esc(item.text)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span></div></div>`);
+      const canDismiss = !String(item.id || '').startsWith('opt-');
+      const dismissBtn = canDismiss
+        ? `<button type="button" class="btn xs ghost" data-qdismiss="${esc(item.id)}" style="margin-left:auto" title="手动关闭此发送提示">✕</button>`
+        : '';
+      tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION</div><div class="msg-user">${esc(item.text)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
     }
     if (stopNote) {
       tailParts.push(`<div class="stop-ack">■ 已向 ${esc(s.name)} 发送中断指令（${esc(stopNote.keyHint)}）</div>`);
     }
     tailWrap.innerHTML = tailParts.join('');
+    tailWrap.querySelectorAll('[data-qdismiss]').forEach((b) => {
+      b.onclick = () => queueAction(s.key, { action: 'remove', id: b.dataset.qdismiss });
+    });
     wireTurnButtons(tailWrap);
   }
 

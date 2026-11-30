@@ -2,11 +2,63 @@ import fs from 'node:fs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { log } from '../util.mjs';
 
-const normPrompt = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const MAX_SCAN_BYTES = 4 * 1024 * 1024;
+const normPrompt = (s) => String(s || '')
+  .replace(/[\u0000-\u001F\u007F\u200B-\u200D\uFEFF\u2060\u00AD]/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
 
 function safeFileSize(file) {
   if (!file) return 0;
   try { return fs.statSync(file).size; } catch { return 0; }
+}
+
+function bigramDice(a, b) {
+  if (!a || !b) return 0;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const counts = new Map();
+  let totalA = 0;
+  for (let i = 0; i < a.length - 1; i++) {
+    const g = a.slice(i, i + 2);
+    counts.set(g, (counts.get(g) || 0) + 1);
+    totalA++;
+  }
+  let inter = 0;
+  let totalB = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const g = b.slice(i, i + 2);
+    const c = counts.get(g) || 0;
+    if (c > 0) {
+      counts.set(g, c - 1);
+      inter++;
+    }
+    totalB++;
+  }
+  return (2 * inter) / (totalA + totalB);
+}
+
+// Match an injected prompt against a transcript USER_INPUT segment, tolerating
+// 1-2 character paste/IME/punctuation differences (e.g. 77 chars sent vs 76 recorded).
+function matchPromptInSegment(needleFull, segText, fromIdx) {
+  const slice = fromIdx > 0 ? segText.slice(fromIdx) : segText;
+  if (!slice || !needleFull) return -1;
+
+  const exactNeedle = needleFull.slice(0, 64);
+  const exactHit = slice.indexOf(exactNeedle);
+  if (exactHit >= 0) return fromIdx + exactHit + exactNeedle.length;
+
+  if (needleFull.length >= 20) {
+    const head = needleFull.slice(0, 16);
+    const tail = needleFull.slice(-16);
+    const headHit = slice.indexOf(head);
+    if (headHit >= 0) return fromIdx + headHit + Math.min(needleFull.length, slice.length - headHit);
+    const tailHit = slice.indexOf(tail);
+    if (tailHit >= 0) return fromIdx + tailHit + tail.length;
+    if (fromIdx === 0 && bigramDice(needleFull.slice(0, 120), slice.slice(0, 160)) >= 0.72) {
+      return segText.length;
+    }
+  }
+  return -1;
 }
 
 function readUserSegmentsSince(file, kind, minOffset) {
@@ -24,8 +76,10 @@ function readUserSegmentsSince(file, kind, minOffset) {
   try {
     const size = fs.statSync(file).size;
     if (size <= minOffset) return [];
-    const start = Math.max(0, minOffset);
-    const len = Math.min(size - start, 1024 * 1024);
+    // Always read the live tail (capped at MAX_SCAN_BYTES) so huge tool outputs never blind reconciliation.
+    const capped = size - Math.max(0, minOffset) > MAX_SCAN_BYTES;
+    const start = capped ? size - MAX_SCAN_BYTES : Math.max(0, minOffset);
+    const len = size - start;
     const buf = Buffer.alloc(len);
     fd = fs.openSync(file, 'r');
     const bytesRead = fs.readSync(fd, buf, 0, len, start);
@@ -33,6 +87,11 @@ function readUserSegmentsSince(file, kind, minOffset) {
     const slice = buf.subarray(0, bytesRead);
     const segs = [];
     let pos = 0;
+    if (capped) {
+      const firstNl = slice.indexOf(10, 0);
+      if (firstNl < 0) return [];
+      pos = firstNl + 1;
+    }
     while (pos < slice.length) {
       const nl = slice.indexOf(10, pos);
       if (nl < 0) break; // ignore incomplete trailing line
@@ -99,6 +158,20 @@ export class SessionQueueManager {
     return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
   }
 
+  // Called when the agent finishes a turn: any prompt injected before this turn completed
+  // has already been consumed and must never remain stuck in the entering banner.
+  onTurnEnd(session) {
+    if (!session) return false;
+    const q = this.queues.get(session.key);
+    if (!q || !q.items.length) return false;
+    const now = Date.now();
+    const before = q.items.length;
+    q.items = q.items.filter((x) => !(x.state === 'injected' && now - (x.injectedAt || x.createdAt) >= 800));
+    if (q.items.length === before) return false;
+    if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+    return true;
+  }
+
   reconcile(session) {
     if (!session) return false;
     const q = this.queues.get(session.key);
@@ -119,22 +192,55 @@ export class SessionQueueManager {
       }
       const minBase = Math.min(...injected.map((x) => x.baseSize || 0));
       const segs = readUserSegmentsSince(session.transcript, session.kind, minBase);
+      const matchedItems = [];
       if (segs.length) {
         const segCursor = new Map();
         for (const item of injected) {
-          const needle = normPrompt(item.text).slice(0, 80);
+          const needle = normPrompt(item.text);
           if (!needle) { removeIds.add(item.id); continue; }
           for (let si = 0; si < segs.length; si++) {
             const seg = segs[si];
             if (seg.endOffset <= (item.baseSize || 0)) continue;
             const fromIdx = segCursor.get(si) || 0;
-            const hit = seg.normText.indexOf(needle, fromIdx);
-            if (hit >= 0) {
-              segCursor.set(si, hit + needle.length);
+            const nextCursor = matchPromptInSegment(needle, seg.normText, fromIdx);
+            if (nextCursor >= 0) {
+              segCursor.set(si, nextCursor);
               removeIds.add(item.id);
+              matchedItems.push(item);
               break;
             }
           }
+        }
+      }
+
+      // FIFO progression: if a distinct later injected message already entered the transcript,
+      // any earlier injected message with different text was already processed/superseded.
+      for (const later of matchedItems) {
+        const laterNorm = normPrompt(later.text);
+        const laterAt = later.injectedAt || later.createdAt || 0;
+        for (const earlier of injected) {
+          if (removeIds.has(earlier.id)) continue;
+          const earlierAt = earlier.injectedAt || earlier.createdAt || 0;
+          if (earlierAt < laterAt && (normPrompt(earlier.text) !== laterNorm || laterAt - earlierAt >= 2000)) {
+            removeIds.add(earlier.id);
+          }
+        }
+      }
+
+      // Fallback eviction so slash commands (/compact, /rename, etc.) or heavily rewritten prompts
+      // can never remain stuck under the chat stream forever.
+      const isIdle = session.status !== 'working' && session.status !== 'blocked';
+      for (const item of injected) {
+        if (removeIds.has(item.id)) continue;
+        const age = now - (item.injectedAt || item.createdAt || now);
+        const grew = curSize > (item.baseSize || 0);
+        const hasNewUserSeg = segs.some((seg) => seg.endOffset > (item.baseSize || 0));
+        if (isIdle && age >= 8000) {
+          removeIds.add(item.id);
+        } else if (hasNewUserSeg && age >= 4000 && !injected.some((o) => o.id !== item.id && normPrompt(o.text) === normPrompt(item.text))) {
+          removeIds.add(item.id);
+        } else if (grew && age >= 25000) {
+          removeIds.add(item.id);
         }
       }
     }
