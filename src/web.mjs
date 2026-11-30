@@ -13,6 +13,7 @@ import { OpsEngine } from './ops.mjs';
 import { findDialog, looksWorking } from './screen.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
+import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
@@ -374,6 +375,49 @@ export function startWebServer({
         return;
       }
 
+      // ---- Local Files, Media Preview & Tailscale/Localhost Smart Proxy ----
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/file') {
+        const rawPath = url.searchParams.get('path') || '';
+        const cwd = url.searchParams.get('cwd') || '';
+        const download = url.searchParams.get('download') === '1';
+        try {
+          serveLocalFile(req, res, rawPath, { cwd, download });
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message });
+        }
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/file-meta') {
+        const rawPath = url.searchParams.get('path') || '';
+        const cwd = url.searchParams.get('cwd') || '';
+        try {
+          sendJson(res, 200, readFileMetaPayload(rawPath, cwd), req);
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message });
+        }
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/open-local') {
+        const rawTarget = url.searchParams.get('url') || '';
+        try {
+          const selfPort = typeof server.address() === 'object' ? server.address()?.port || port : port;
+          const resolved = await resolveOpenLocalTarget(req, rawTarget, { selfPort });
+          res.writeHead(302, { Location: resolved.location, 'Cache-Control': 'no-store' });
+          res.end();
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message });
+        }
+        return;
+      }
+      const proxyMatch = url.pathname.match(/^\/proxy\/(\d+)(\/.*)?$/);
+      if (proxyMatch) {
+        const targetPort = Number(proxyMatch[1]);
+        const restPath = `${proxyMatch[2] || '/'}${url.search || ''}`;
+        const selfPort = typeof server.address() === 'object' ? server.address()?.port || port : port;
+        handleLoopbackProxy(req, res, { port: targetPort, restPath, selfPort });
+        return;
+      }
+
       // ---- Global APIs ----
       if (req.method === 'GET' && url.pathname === '/api/quota') {
         sendJson(res, 200, quotaMonitor.snapshot());
@@ -646,6 +690,28 @@ export function startWebServer({
     } catch (err) {
       log('warn', 'web.request', { url: req.url, message: err.message });
       if (!res.headersSent) sendJson(res, 500, { error: err.message });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const proxyMatch = url.pathname.match(/^\/proxy\/(\d+)(\/.*)?$/);
+      if (!proxyMatch) { socket.destroy(); return; }
+      const authOk = (oidc && Boolean(oidc.getSession(req)))
+        || (token && (safeEqual(url.searchParams.get('token') || '', token)
+          || safeEqual((String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')), token)
+          || safeEqual(parseCookies(req.headers.cookie).fmux_token || '', token)))
+        || (!oidc && !token);
+      if (!authOk) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+      const selfPort = typeof server.address() === 'object' ? server.address()?.port || port : port;
+      handleLoopbackUpgrade(req, socket, head, {
+        port: Number(proxyMatch[1]),
+        restPath: `${proxyMatch[2] || '/'}${url.search || ''}`,
+        selfPort,
+      });
+    } catch {
+      socket.destroy();
     }
   });
 

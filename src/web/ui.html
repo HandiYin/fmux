@@ -543,6 +543,23 @@
   </form>
 </dialog>
 
+<dialog id="fileModal" class="file-modal">
+  <div class="modal-head">
+    <div class="fm-head-left">
+      <span id="fmTitle" class="fm-title">FILE PREVIEW</span>
+      <span id="fmMeta" class="fm-meta"></span>
+    </div>
+    <div class="fm-actions">
+      <button id="fmModeBtn" type="button" class="btn xs ghost" style="display:none">SOURCE</button>
+      <button id="fmCopyBtn" type="button" class="btn xs ghost" style="display:none">COPY PATH</button>
+      <a id="fmOpenTab" class="btn xs cyan" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none">OPEN TAB ↗</a>
+      <a id="fmDownload" class="btn xs ghost" style="display:none;text-decoration:none">DOWNLOAD ⬇</a>
+      <button id="fmCloseBtn" type="button" class="btn xs danger">✕</button>
+    </div>
+  </div>
+  <div id="fileModalBody" class="fm-body"></div>
+</dialog>
+
 <div id="quotaPopover" class="quota-popover" style="display:none">
   <div class="qp-head">
     <span>AGY QUOTA // TELEMETRY</span>

@@ -645,6 +645,77 @@ test('WebMUX candidate message queue lines up sent prompts, supports reorder/edi
     assert.match(appJsSrc, /cornerCollapsed:\s*true/);
     assert.match(uiHtmlSrc, /id="cornerBg" class="corner-bg collapsed"/);
     assert.match(uiHtmlSrc, /id="quotaPill"/);
+    assert.match(uiHtmlSrc, /id="fileModal"/);
+
+    // 8. Local file preview, Range streaming, secret blocking, Tailscale/localhost opener & loopback proxy.
+    const fDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-files-'));
+    const mdFile = path.join(fDir, 'report.md');
+    fs.writeFileSync(mdFile, '# Title\nLine two\nLine three\n');
+    const binFile = path.join(fDir, 'demo.mp4');
+    fs.writeFileSync(binFile, Buffer.from('0123456789abcdefghij'));
+
+    const metaRes = await (await fetch(`${base}/api/file-meta?path=${encodeURIComponent(`file://${mdFile}#L2-L3`)}`, { headers })).json();
+    assert.equal(metaRes.kind, 'markdown');
+    assert.equal(metaRes.lineStart, 2);
+    assert.equal(metaRes.lineEnd, 3);
+    assert.match(metaRes.text, /Line two/);
+
+    const dirRes = await (await fetch(`${base}/api/file-meta?path=${encodeURIComponent(fDir)}`, { headers })).json();
+    assert.equal(dirRes.kind, 'dir');
+    assert.ok(dirRes.entries.some((e) => e.name === 'report.md'));
+
+    const rangeRes = await fetch(`${base}/api/file?path=${encodeURIComponent(binFile)}`, {
+      headers: { ...headers, Range: 'bytes=4-9' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('content-range'), 'bytes 4-9/20');
+    assert.equal(await rangeRes.text(), '456789');
+
+    const secretRes = await fetch(`${base}/api/file?path=${encodeURIComponent('/etc/shadow')}`, { headers });
+    assert.equal(secretRes.status, 403);
+
+    // Loopback proxy + Tailscale smart open-local routing:
+    const http = await import('node:http');
+    const targetSrv = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>App</title></head><body><script src="/static/a.js"></script>OK:' + req.url + '</body></html>');
+    });
+    await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+    const targetPort = targetSrv.address().port;
+    try {
+      const proxied = await fetch(`${base}/proxy/${targetPort}/hello?x=1`, { headers });
+      assert.equal(proxied.status, 200);
+      const proxHtml = await proxied.text();
+      assert.match(proxHtml, new RegExp(`<base href="/proxy/${targetPort}/">`));
+      assert.match(proxHtml, new RegExp(`src="/proxy/${targetPort}/static/a\\.js"`));
+      assert.match(proxHtml, /OK:\/hello\?x=1/);
+
+      const { resolveOpenLocalTarget } = await import('../src/web/files.mjs');
+      // Over Tailscale HTTP when port is bound publicly -> direct Tailscale IP:port!
+      const tsDirect = await resolveOpenLocalTarget(
+        { headers: { host: '100.64.0.6:18790' }, socket: {} },
+        `http://127.0.0.1:${targetPort}/vis?a=1#top`,
+        { selfPort: 18790, probeTcp: async () => true },
+      );
+      assert.equal(tsDirect.location, `http://100.64.0.6:${targetPort}/vis?a=1#top`);
+      // Over Tailscale HTTP when port is loopback-only -> built-in /proxy/<port>/!
+      const tsProxy = await resolveOpenLocalTarget(
+        { headers: { host: '100.64.0.6:18790' }, socket: {} },
+        `http://localhost:${targetPort}/vis`,
+        { selfPort: 18790, probeTcp: async () => false },
+      );
+      assert.equal(tsProxy.location, `/proxy/${targetPort}/vis`);
+      // Over HTTPS tunnel -> always /proxy/<port>/ to avoid mixed-content block!
+      const httpsProxy = await resolveOpenLocalTarget(
+        { headers: { host: 'fmux.example.com', 'x-forwarded-proto': 'https' }, socket: {} },
+        `http://127.0.0.1:${targetPort}/tb`,
+        { selfPort: 18790, probeTcp: async () => true },
+      );
+      assert.equal(httpsProxy.location, `/proxy/${targetPort}/tb`);
+    } finally {
+      await new Promise((r) => targetSrv.close(r));
+      fs.rmSync(fDir, { recursive: true, force: true });
+    }
   } finally {
     await web.close();
   }

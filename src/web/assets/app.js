@@ -707,7 +707,7 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
   if (t.texts?.length) {
     const fullText = t.texts.join('\n\n');
     const turnBadge = t.done ? 'DONE' : (isLast && isTurnActive ? 'STREAMING' : 'STOPPED');
-    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span>${turnBadge}</span></div><div class="msg-bot-body">${renderMarkdown(fullText)}</div></div>`);
+    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span>${turnBadge}</span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
   }
   if (isLast && isTurnActive && !pend && !stopNote) {
     const lastTool = t.tools?.at(-1);
@@ -2089,6 +2089,189 @@ setInterval(() => {
     else if (state.tab === 'chat') renderWorkspace();
   }
 }, 2500);
+
+// ---- In-App PRTS File, Media, Image Lightbox & Directory Viewer ----
+let fileModalState = null;
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function renderCodeLines(text, lineStart = 0, lineEnd = 0) {
+  const lines = String(text || '').split('\n');
+  const html = lines.map((ln, idx) => {
+    const num = idx + 1;
+    const isHl = lineStart > 0 && num >= lineStart && num <= (lineEnd || lineStart);
+    return `<div class="fm-line${isHl ? ' hl' : ''}" data-ln="${num}"><span class="fm-ln">${num}</span><span class="fm-lc">${esc(ln)}</span></div>`;
+  }).join('');
+  return `<div class="fm-code">${html}</div>`;
+}
+
+function renderFileModalContent(meta, { mode = 'rendered' } = {}) {
+  const body = $('fileModalBody');
+  const modeBtn = $('fmModeBtn');
+  modeBtn.style.display = (meta.kind === 'markdown' || meta.kind === 'html') ? '' : 'none';
+  if (meta.kind === 'markdown') modeBtn.textContent = mode === 'source' ? 'RENDERED' : 'SOURCE';
+  else if (meta.kind === 'html') modeBtn.textContent = mode === 'source' ? 'PREVIEW' : 'SOURCE';
+
+  if (meta.kind === 'image') {
+    body.innerHTML = `<div class="fm-media-stage"><img id="fmImgEl" class="fm-img" src="${esc(meta.rawUrl)}" alt="${esc(meta.name)}" title="点击切换原始尺寸缩放" /><div class="fm-meta">点击图片切换 100% 缩放 · 右上角可新标签打开或下载</div></div>`;
+    const img = $('fmImgEl');
+    if (img) img.onclick = () => img.classList.toggle('zoomed');
+    return;
+  }
+  if (meta.kind === 'video') {
+    body.innerHTML = `<div class="fm-media-stage"><video class="fm-video" controls autoplay playsinline preload="metadata" src="${esc(meta.rawUrl)}"></video></div>`;
+    return;
+  }
+  if (meta.kind === 'audio') {
+    body.innerHTML = `<div class="fm-media-stage"><audio controls autoplay src="${esc(meta.rawUrl)}" style="width:min(520px,95%)"></audio></div>`;
+    return;
+  }
+  if (meta.kind === 'pdf') {
+    body.innerHTML = `<iframe class="fm-pdf" src="${esc(meta.rawUrl)}" title="${esc(meta.name)}"></iframe>`;
+    return;
+  }
+  if (meta.kind === 'dir') {
+    const rows = [];
+    if (meta.parent) {
+      rows.push(`<button type="button" class="fm-dir-row" data-dir-open="${esc(meta.parent)}"><span class="fm-dir-name">📁 .. (上级目录)</span><span class="fm-dir-size">DIR</span></button>`);
+    }
+    for (const ent of meta.entries || []) {
+      const ico = ent.isDir ? '📁' : ent.kind === 'image' ? '🖼' : ent.kind === 'video' ? '▶' : ent.kind === 'pdf' ? '📕' : '📄';
+      rows.push(`<button type="button" class="fm-dir-row" data-dir-open="${esc(ent.path)}"><span class="fm-dir-name">${ico} ${esc(ent.name)}</span><span class="fm-dir-size">${ent.isDir ? 'DIR' : fmtBytes(ent.size)}</span></button>`);
+    }
+    body.innerHTML = `<div class="fm-dir-list">${rows.join('') || '<div class="empty"><strong>EMPTY DIRECTORY</strong></div>'}</div>`;
+    body.querySelectorAll('[data-dir-open]').forEach((btn) => {
+      btn.onclick = () => openFilePreview({ filePath: btn.dataset.dirOpen });
+    });
+    return;
+  }
+  if (meta.kind === 'html' && mode !== 'source') {
+    body.innerHTML = `<div class="fm-banner"><span>HTML 页面预览（支持沙箱预览或右上角新标签完整打开）</span><a class="btn xs cyan" href="${esc(meta.rawUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">OPEN FULL PAGE ↗</a></div><iframe class="fm-pdf" sandbox="allow-scripts allow-forms" src="${esc(meta.rawUrl)}" title="${esc(meta.name)}"></iframe>`;
+    return;
+  }
+  if (meta.kind === 'markdown' && mode !== 'source') {
+    const trunc = meta.truncated ? '<div class="fm-banner"><span>文件较大，仅展示前 512 KB；点右上角 OPEN TAB / DOWNLOAD 查看完整文件</span></div>' : '';
+    body.innerHTML = `${trunc}<div class="fm-md msg-bot-body">${renderMarkdown(meta.text || '', 0, { cwd: meta.dir || '' })}</div>`;
+    wireTurnButtons(body);
+    return;
+  }
+  if (meta.kind === 'markdown' || meta.kind === 'text' || meta.kind === 'html') {
+    const trunc = meta.truncated ? '<div class="fm-banner"><span>文件较大，仅展示前 512 KB；点右上角 OPEN TAB / DOWNLOAD 查看完整文件</span></div>' : '';
+    body.innerHTML = `${trunc}${renderCodeLines(meta.text || '', meta.lineStart || 0, meta.lineEnd || 0)}`;
+    if (meta.lineStart > 0) {
+      const targetLine = body.querySelector(`.fm-line[data-ln="${meta.lineStart}"]`);
+      if (targetLine) targetLine.scrollIntoView({ block: 'center' });
+    }
+    return;
+  }
+  body.innerHTML = `<div class="empty"><strong>BINARY FILE // ${esc(meta.name)}</strong>${fmtBytes(meta.size)} · ${esc(meta.mime || 'application/octet-stream')}<div style="margin-top:14px"><a class="btn cyan" href="${esc(meta.downloadUrl || meta.rawUrl)}" style="text-decoration:none">DOWNLOAD FILE ⬇</a></div></div>`;
+}
+
+async function openFilePreview({ filePath = '', cwd = '', lineStart = 0, lineEnd = 0, imgSrc = '', alt = '' } = {}) {
+  const dlg = $('fileModal');
+  if (!dlg) return;
+  if (!dlg.open) dlg.showModal();
+  $('fmModeBtn').style.display = 'none';
+
+  // External remote image lightbox (no server fetch needed)
+  if (!filePath && imgSrc) {
+    const name = alt || imgSrc.split('/').pop()?.split('?')[0] || 'IMAGE';
+    $('fmTitle').textContent = `🖼 ${name}`;
+    $('fmMeta').textContent = imgSrc;
+    $('fmCopyBtn').style.display = 'none';
+    $('fmOpenTab').style.display = '';
+    $('fmOpenTab').href = imgSrc;
+    $('fmDownload').style.display = 'none';
+    fileModalState = { meta: { kind: 'image', name, rawUrl: imgSrc }, mode: 'rendered' };
+    renderFileModalContent(fileModalState.meta);
+    return;
+  }
+
+  $('fmTitle').textContent = filePath;
+  $('fmMeta').textContent = 'LOADING…';
+  $('fmCopyBtn').style.display = '';
+  $('fmOpenTab').style.display = 'none';
+  $('fmDownload').style.display = 'none';
+  $('fileModalBody').innerHTML = '<div class="ws-loading"><strong>READING FILE</strong><span>FETCHING FROM HOST…</span><div class="ws-loading-bar"></div></div>';
+
+  try {
+    const q = `path=${encodeURIComponent(filePath)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}`;
+    const meta = await api(`/api/file-meta?${q}`);
+    if (lineStart && !meta.lineStart) { meta.lineStart = lineStart; meta.lineEnd = lineEnd || lineStart; }
+    const ico = meta.kind === 'dir' ? '📁' : meta.kind === 'image' ? '🖼' : meta.kind === 'video' ? '▶' : meta.kind === 'pdf' ? '📕' : '📄';
+    $('fmTitle').textContent = `${ico} ${meta.name}`;
+    const lineTag = meta.lineStart ? ` · L${meta.lineStart}${meta.lineEnd && meta.lineEnd !== meta.lineStart ? `-L${meta.lineEnd}` : ''}` : '';
+    $('fmMeta').textContent = `${meta.path}${meta.kind === 'dir' ? ` · ${(meta.entries || []).length} items` : ` · ${fmtBytes(meta.size)}`}${lineTag}`;
+    if (meta.kind !== 'dir') {
+      $('fmOpenTab').style.display = '';
+      $('fmOpenTab').href = meta.rawUrl;
+      $('fmDownload').style.display = '';
+      $('fmDownload').href = meta.downloadUrl || `${meta.rawUrl}&download=1`;
+    }
+    const defaultMode = (meta.kind === 'markdown' && meta.lineStart > 0) ? 'source' : 'rendered';
+    fileModalState = { meta, mode: defaultMode };
+    renderFileModalContent(meta, { mode: defaultMode });
+  } catch (err) {
+    $('fmMeta').textContent = 'ERROR';
+    $('fileModalBody').innerHTML = `<div class="empty"><strong>UNABLE TO OPEN FILE</strong>${esc(err.message)}</div>`;
+  }
+}
+
+if ($('fmCloseBtn')) $('fmCloseBtn').onclick = () => $('fileModal')?.close();
+if ($('fmModeBtn')) {
+  $('fmModeBtn').onclick = () => {
+    if (!fileModalState?.meta) return;
+    fileModalState.mode = fileModalState.mode === 'source' ? 'rendered' : 'source';
+    renderFileModalContent(fileModalState.meta, { mode: fileModalState.mode });
+  };
+}
+if ($('fmCopyBtn')) {
+  $('fmCopyBtn').onclick = () => {
+    const p = fileModalState?.meta?.path || $('fmTitle').textContent;
+    if (p) navigator.clipboard?.writeText(p);
+    $('fmCopyBtn').textContent = 'COPIED';
+    setTimeout(() => { $('fmCopyBtn').textContent = 'COPY PATH'; }, 1200);
+  };
+}
+if ($('fileModal')) {
+  $('fileModal').addEventListener('click', (e) => {
+    if (e.target === $('fileModal')) $('fileModal').close();
+  });
+}
+
+function handleRichMediaClick(e) {
+  // Respect Ctrl/Cmd/Shift/middle-click for native open-in-new-tab
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
+  const img = e.target.closest('img.clickable-img');
+  if (img) {
+    e.preventDefault();
+    openFilePreview({
+      filePath: img.dataset.filePath || '',
+      cwd: img.dataset.fileCwd || selectedSession()?.cwd || '',
+      imgSrc: img.dataset.imgSrc || img.getAttribute('src') || '',
+      alt: img.getAttribute('alt') || '',
+    });
+    return;
+  }
+  const link = e.target.closest('a[data-file-path]');
+  if (link) {
+    e.preventDefault();
+    openFilePreview({
+      filePath: link.dataset.filePath,
+      cwd: link.dataset.fileCwd || selectedSession()?.cwd || '',
+      lineStart: Number(link.dataset.lineStart || 0),
+      lineEnd: Number(link.dataset.lineEnd || 0),
+    });
+  }
+}
+$('panel')?.addEventListener('click', handleRichMediaClick);
+$('fileModalBody')?.addEventListener('click', handleRichMediaClick);
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 connectSSE();

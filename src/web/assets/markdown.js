@@ -1,4 +1,4 @@
-// Full GFM Markdown (tables, task lists, nested lists, blockquotes, safe links),
+// Full GFM Markdown (tables, task lists, nested lists, blockquotes, smart file/image/Tailscale links),
 // LaTeX math (KaTeX + offline fallback), and TreeWalker semantic highlighter.
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -41,11 +41,106 @@ window.__onKatexReady = () => {
   });
 };
 
-// ---- Full GFM Markdown (Tables, Lists, Tasks, Links, Quotes) + Math Renderer ----
-function safeUrl(u) {
-  const s = String(u || '').trim();
-  if (/^(https?:\/\/|mailto:|\/|#)/i.test(s)) return s;
-  return '';
+// ---- Smart Link / File / Image / Tailscale URL Classification ----
+const LOCAL_ROOT_RE = /^(\/(?:home|tmp|mnt|var|opt|data|Users|root|srv|etc|workspace|work)\/|~\/)/;
+const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::(\d+))?(?:[/?#].*)?$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|avif)(?:$|[?#])/i;
+const MEDIA_EXT_RE = /\.(?:mp4|webm|mov|m4v|mkv|mp3|wav|ogg|m4a|pdf)(?:$|[?#])/i;
+const CODE_FILE_RE = /^(?:file:\/\/\/[^\s"'`<>]+|(?:\/(?:home|tmp|mnt|var|opt|data|Users|root|srv)\/|~\/)[^\s"'`<>]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?|#L?\d+(?:-L?\d+)?)?)$/;
+
+function stripLineFrag(raw) {
+  let clean = String(raw || '').trim();
+  let lineStart = 0;
+  let lineEnd = 0;
+  const hi = clean.indexOf('#');
+  if (hi >= 0) {
+    const frag = clean.slice(hi + 1);
+    const lm = frag.match(/^L?(\d+)(?:-L?(\d+))?$/i);
+    if (lm) {
+      clean = clean.slice(0, hi);
+      lineStart = Number(lm[1]) || 0;
+      lineEnd = Number(lm[2]) || lineStart;
+    }
+  }
+  return { clean, lineStart, lineEnd };
+}
+
+function fileApiUrl(pathStr, cwd = '') {
+  const { clean } = stripLineFrag(pathStr);
+  const q = `path=${encodeURIComponent(clean)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}`;
+  return `/api/file?${q}`;
+}
+
+function classifyUrl(rawUrl, { cwd = '', isImage = false } = {}) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  if (/^file:\/\//i.test(s) || LOCAL_ROOT_RE.test(s)) {
+    const { clean, lineStart, lineEnd } = stripLineFrag(s);
+    return {
+      kind: 'file',
+      href: fileApiUrl(clean, cwd),
+      filePath: clean,
+      cwd,
+      lineStart,
+      lineEnd,
+      isImg: isImage || IMAGE_EXT_RE.test(clean),
+      isMedia: MEDIA_EXT_RE.test(clean),
+    };
+  }
+  if (LOOPBACK_URL_RE.test(s)) {
+    return {
+      kind: 'local-http',
+      href: `/api/open-local?url=${encodeURIComponent(s)}`,
+      rawUrl: s,
+    };
+  }
+  if (/^(https?:\/\/|mailto:)/i.test(s)) {
+    return { kind: 'external', href: s };
+  }
+  if (s.startsWith('#')) {
+    return { kind: 'anchor', href: s };
+  }
+  // Relative file path when rendering with a known session/file cwd (e.g. docs/webmux.zh.md or ./plot.png)
+  if (cwd && !/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith('//')) {
+    const { clean, lineStart, lineEnd } = stripLineFrag(s);
+    if (clean && !clean.startsWith('/api/')) {
+      return {
+        kind: 'file',
+        href: fileApiUrl(clean, cwd),
+        filePath: clean,
+        cwd,
+        lineStart,
+        lineEnd,
+        isImg: isImage || IMAGE_EXT_RE.test(clean),
+        isMedia: MEDIA_EXT_RE.test(clean),
+      };
+    }
+  }
+  if (s.startsWith('/')) {
+    return { kind: 'external', href: s };
+  }
+  return null;
+}
+
+function buildLinkHtml(labelHtml, info) {
+  if (info.kind === 'file') {
+    const icon = info.isImg ? '🖼' : info.isMedia ? '▶' : '📄';
+    const lAttr = info.lineStart ? ` data-line-start="${info.lineStart}" data-line-end="${info.lineEnd || info.lineStart}"` : '';
+    const cAttr = info.cwd ? ` data-file-cwd="${esc(info.cwd)}"` : '';
+    return `<a class="md-link md-file-link" href="${esc(info.href)}" data-file-path="${esc(info.filePath)}"${cAttr}${lAttr} title="${esc(info.filePath)}"><span class="md-link-ico">${icon}</span>${labelHtml}</a>`;
+  }
+  if (info.kind === 'local-http') {
+    return `<a class="md-link md-local-link" href="${esc(info.href)}" target="_blank" rel="noopener noreferrer" data-local-url="${esc(info.rawUrl)}" title="通过本机 / Tailscale 自动路由打开：${esc(info.rawUrl)}">${labelHtml}<span class="md-ts-tag">TS ↗</span></a>`;
+  }
+  if (info.kind === 'anchor') {
+    return `<a class="md-link" href="${esc(info.href)}">${labelHtml}</a>`;
+  }
+  return `<a class="md-link" href="${esc(info.href)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`;
+}
+
+function buildImageHtml(alt, info) {
+  const fAttr = info.kind === 'file' ? ` data-file-path="${esc(info.filePath)}"${info.cwd ? ` data-file-cwd="${esc(info.cwd)}"` : ''}` : ` data-img-src="${esc(info.href)}"`;
+  return `<img class="md-img clickable-img" src="${esc(info.href)}" alt="${esc(alt)}"${fAttr} loading="lazy" title="点击放大预览" />`;
 }
 
 function splitTableRow(line) {
@@ -73,7 +168,8 @@ function isTableSep(line) {
   return cells.length >= 1 && cells.every((c) => /^:?-+:?$/.test(c));
 }
 
-function renderMarkdown(raw, depth = 0) {
+function renderMarkdown(raw, depth = 0, opts = {}) {
+  const cwd = opts?.cwd || '';
   const src = String(raw || '').replace(/\r\n/g, '\n');
   const blocks = [];
   const stashBlock = (html) => { const id = blocks.length; blocks.push(html); return `\u0000BLOCK_${id}\u0000`; };
@@ -88,26 +184,52 @@ function renderMarkdown(raw, depth = 0) {
   text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) =>
     stashBlock(`<div class="math-block" data-tex="${esc(tex)}" data-display="1">${renderMathTex(tex, true)}</div>`));
 
+  const renderInlineCode = (codeText) => {
+    const trimmed = codeText.trim();
+    if (CODE_FILE_RE.test(trimmed)) {
+      const info = classifyUrl(trimmed, { cwd });
+      if (info?.kind === 'file') {
+        const lAttr = info.lineStart ? ` data-line-start="${info.lineStart}" data-line-end="${info.lineEnd || info.lineStart}"` : '';
+        const cAttr = info.cwd ? ` data-file-cwd="${esc(info.cwd)}"` : '';
+        return `<a class="md-code-file" href="${esc(info.href)}" data-file-path="${esc(info.filePath)}"${cAttr}${lAttr} title="点击打开文件：${esc(trimmed)}"><code class="inline">${esc(codeText)}</code></a>`;
+      }
+    }
+    if (LOOPBACK_URL_RE.test(trimmed)) {
+      const info = classifyUrl(trimmed, { cwd });
+      if (info) return buildLinkHtml(`<code class="inline">${esc(codeText)}</code>`, info);
+    }
+    return `<code class="inline">${esc(codeText)}</code>`;
+  };
+
   const inline = (line) => {
     const inlines = [];
     const stashIn = (html) => { const i = inlines.length; inlines.push(html); return `\u0001IN_${i}\u0001`; };
     let s = String(line || '')
-      .replace(/``([^`\n]+?)``/g, (_, c) => stashIn(`<code class="inline">${esc(c.trim())}</code>`))
-      .replace(/`([^`\n]+)`/g, (_, c) => stashIn(`<code class="inline">${esc(c)}</code>`))
+      .replace(/``([^`\n]+?)``/g, (_, c) => stashIn(renderInlineCode(c.trim())))
+      .replace(/`([^`\n]+)`/g, (_, c) => stashIn(renderInlineCode(c)))
       .replace(/\\\((.+?)\\\)/g, (_, tex) => stashIn(`<span class="math-inline" data-tex="${esc(tex)}" data-display="0">${renderMathTex(tex, false)}</span>`))
       .replace(/(?<!\\)\$([^$\n]+?)(?<!\\)\$/g, (m, tex) => {
         if (/^\s|\s$|^\d+$/.test(tex)) return m;
         return stashIn(`<span class="math-inline" data-tex="${esc(tex)}" data-display="0">${renderMathTex(tex, false)}</span>`);
       })
       .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
-        const u = safeUrl(url);
-        return u ? stashIn(`<img class="md-img" src="${esc(u)}" alt="${esc(alt)}" loading="lazy" />`) : m;
+        const info = classifyUrl(url, { cwd, isImage: true });
+        return info ? stashIn(buildImageHtml(alt, info)) : m;
       })
       .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
-        const u = safeUrl(url);
-        if (!u) return m;
+        const info = classifyUrl(url, { cwd });
+        if (!info) return m;
         const inner = esc(label).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-        return stashIn(`<a class="md-link" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${inner}</a>`);
+        return stashIn(buildLinkHtml(inner, info));
+      })
+      // Auto-link bare https://, http://, and file:/// URLs in prose (including right after Chinese punctuation like ：，、)
+      .replace(/(^|[\s(>（【：，、；「『《—])((?:https?:\/\/|file:\/\/\/)[^\s<>()'"`\]）】]+)/gi, (m, lead, rawUrl) => {
+        let url = rawUrl;
+        let trail = '';
+        while (/[.,;:!?。，；！？]$/.test(url)) { trail = url.slice(-1) + trail; url = url.slice(0, -1); }
+        const info = classifyUrl(url, { cwd });
+        if (!info) return m;
+        return `${lead}${stashIn(buildLinkHtml(esc(url), info))}${trail}`;
       });
     s = esc(s)
       .replace(/\*\*\*([^*\n]+?)\*\*\*/g, '<strong><em>$1</em></strong>')
@@ -210,7 +332,7 @@ function renderMarkdown(raw, depth = 0) {
         j++;
       }
       const inner = depth < 3
-        ? renderMarkdown(qLines.join('\n'), depth + 1)
+        ? renderMarkdown(qLines.join('\n'), depth + 1, opts)
         : `<p>${qLines.map((l) => inline(l)).join('<br>')}</p>`;
       out.push(`<blockquote>${inner}</blockquote>`);
       i = j - 1;
@@ -324,5 +446,5 @@ function paintHighlightOnto(wrap, got) {
 }
 
 if (typeof window !== 'undefined') {
-  window.FMUX_MD = { esc, renderMarkdown, renderMathTex, hlWrap, paintHighlightOnto };
+  window.FMUX_MD = { esc, renderMarkdown, renderMathTex, hlWrap, paintHighlightOnto, classifyUrl };
 }
