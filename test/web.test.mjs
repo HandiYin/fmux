@@ -614,6 +614,37 @@ test('WebMUX candidate message queue lines up sent prompts, supports reorder/edi
     h.router.registry.emit('turn_end', s, { startedAt: Date.now() - 1000, endedAt: Date.now(), texts: [], tools: 0 });
     const afterSlash = await (await fetch(`${base}/api/session/%251/turns`, { headers })).json();
     assert.deepEqual(afterSlash.pendingQueue, []);
+
+    // 7. Weekly quota telemetry endpoint & default collapsed Async panel check.
+    const { parseAgyQuotaPayload, QuotaMonitor } = await import('../src/web/quota.mjs');
+    const parsedQ = parseAgyQuotaPayload({
+      email: 'dev@example.com',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.7845, reset_time: '2026-12-03T07:03:38Z', reset_in_seconds: 253172 },
+        'gemini-5h': { remaining_fraction: 0.956, reset_time: '2026-11-30T12:31:32Z', reset_in_seconds: 13646 },
+        '3p-weekly': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+      },
+    });
+    assert.equal(parsedQ.geminiWeekly.remainingPct, 78.5);
+    assert.equal(parsedQ.gemini5h.remainingPct, 95.6);
+    assert.equal(parsedQ.thirdPartyWeekly.remainingPct, 100);
+    assert.equal(parsedQ.thirdPartyWeekly.resetTime, '');
+
+    const qDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-'));
+    fs.writeFileSync(path.join(qDir, 'agy-quota.json'), JSON.stringify({
+      email: 'dev@example.com',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.642, reset_time: '2026-12-05T00:00:00Z', reset_in_seconds: 1000 } },
+    }));
+    const qMon = new QuotaMonitor({ stateDir: qDir, autoProbe: false });
+    assert.equal(qMon.snapshot().geminiWeekly.remainingPct, 64.2);
+    qMon.close();
+    fs.rmSync(qDir, { recursive: true, force: true });
+
+    const appJsSrc = fs.readFileSync(path.resolve('src/web/assets/app.js'), 'utf8');
+    const uiHtmlSrc = fs.readFileSync(path.resolve('src/web/ui.html'), 'utf8');
+    assert.match(appJsSrc, /cornerCollapsed:\s*true/);
+    assert.match(uiHtmlSrc, /id="cornerBg" class="corner-bg collapsed"/);
+    assert.match(uiHtmlSrc, /id="quotaPill"/);
   } finally {
     await web.close();
   }

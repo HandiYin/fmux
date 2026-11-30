@@ -15,6 +15,7 @@ import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
+import { QuotaMonitor } from './web/quota.mjs';
 import { createWallpaperStore } from './web/wallpaper.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
@@ -149,6 +150,11 @@ export function startWebServer({
   };
 
   const queueMgr = new SessionQueueManager({ router, broadcast });
+  const quotaMonitor = new QuotaMonitor({
+    stateDir: cfg.stateDir,
+    onChange: broadcast,
+    autoProbe: cfg.web?.quotaProbe !== false,
+  });
 
   // Metadata-keyed (size + mtimeMs, zero hashing) transcript turns cache so tab switches are <1ms.
   const turnsCache = new Map(); // file -> { rev, turns }
@@ -184,6 +190,7 @@ export function startWebServer({
       agents: Object.keys(cfg.agents || {}),
       ops: opsEngine.snapshot(),
       gpu: gpuRegistry.snapshot(),
+      quota: quotaMonitor.snapshot(),
       wallpaperVersion: wallpaperStore.readMeta()?.updatedAt || 0,
       oidcEnabled,
       now: Date.now(),
@@ -368,6 +375,15 @@ export function startWebServer({
       }
 
       // ---- Global APIs ----
+      if (req.method === 'GET' && url.pathname === '/api/quota') {
+        sendJson(res, 200, quotaMonitor.snapshot());
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/quota/refresh') {
+        const snap = await quotaMonitor.refresh({ force: true });
+        sendJson(res, 200, snap);
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/api/history') {
         sendJson(res, 200, { conversations: await router.api.history() });
         return;
@@ -648,6 +664,7 @@ export function startWebServer({
         close: () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
+          quotaMonitor.close();
           if (ownedOps) opsEngine.stop();
           if (ownedGpu) gpuRegistry.stop();
           for (const name of regEvents) router.registry.off(name, broadcast);

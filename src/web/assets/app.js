@@ -10,6 +10,7 @@ const state = {
   sessions: [], status: null, agents: [], user: null, authMode: 'local',
   ops: { heartbeats: [], goals: [] },
   gpu: { hostName: 'local', localGpus: [], leases: [], summary: {} },
+  quota: null, quotaOpen: false,
   selectedKey: null, mode: 'sessions', tab: 'chat', lastTab: 'chat', gpuClusterFilter: 'all', selectedTaskId: null,
   lastChatSig: '', lastChatKey: '', boostPollUntil: 0, pendingSend: null, stopNotice: null,
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
@@ -17,7 +18,7 @@ const state = {
   bootDone: false, viewEntryAnim: false,
   optimisticQueue: new Map(), queueCollapsed: false,
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
-  cornerCollapsed: false, cornerExpandedTaskId: null,
+  cornerCollapsed: true, cornerExpandedTaskId: null,
   theme: (() => { try { return localStorage.getItem('fmux_theme') || 'night'; } catch { return 'night'; } })(),
   wp: {
     version: 0,
@@ -365,7 +366,127 @@ function selectSessionKey(key, { animDir = '' } = {}) {
   flashPanelScan();
 }
 
+function fmtResetDuration(sec) {
+  sec = Math.max(0, Math.round(Number(sec) || 0));
+  if (!sec) return '';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function fmtResetClock(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function quotaTone(pct) {
+  if (pct < 20) return 'low';
+  if (pct < 50) return 'warn';
+  return 'ok';
+}
+
+function renderQuota() {
+  const q = state.quota;
+  const wrap = $('quotaWrap');
+  const rail = $('railQuota');
+  if (!wrap) return;
+  const wk = q?.geminiWeekly || q?.thirdPartyWeekly || null;
+  if (!wk) {
+    wrap.style.display = 'none';
+    if (rail) rail.style.display = 'none';
+    return;
+  }
+  wrap.style.display = '';
+  const pct = Number(wk.remainingPct);
+  const pctTxt = `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+  const tone = quotaTone(pct);
+  const pill = $('quotaPill');
+  pill.className = `quota-pill ${tone}`;
+  if ($('quotaPct').textContent !== pctTxt) $('quotaPct').textContent = pctTxt;
+  $('quotaBarFill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+
+  if (rail) {
+    const h5 = q?.gemini5h;
+    const h5Txt = h5 ? ` · 5H ${Number(h5.remainingPct).toFixed(1).replace(/\.0$/, '')}%` : '';
+    const railTxt = `WEEKLY ${pctTxt}${h5Txt}`;
+    rail.style.display = '';
+    rail.className = `rail-quota ${tone === 'ok' ? '' : tone}`.trim();
+    if (rail.textContent !== railTxt) rail.textContent = railTxt;
+  }
+
+  const syncBtn = $('quotaSyncBtn');
+  if (syncBtn) {
+    syncBtn.disabled = Boolean(q.refreshing);
+    syncBtn.textContent = q.refreshing ? 'SYNCING…' : '↻ SYNC';
+  }
+
+  const pop = $('quotaPopover');
+  pop.style.display = state.quotaOpen ? '' : 'none';
+  if (!state.quotaOpen) return;
+
+  const entries = [
+    ['GEMINI WEEKLY (主额度)', q.geminiWeekly],
+    ['GEMINI 5H 滚动窗口', q.gemini5h],
+    ['CLAUDE / GPT WEEKLY', q.thirdPartyWeekly],
+    ['CLAUDE / GPT 5H', q.thirdParty5h],
+  ].filter(([, b]) => b);
+
+  $('quotaRows').innerHTML = entries.map(([label, b]) => {
+    const p = Number(b.remainingPct);
+    const pStr = `${p.toFixed(1).replace(/\.0$/, '')}%`;
+    const t = quotaTone(p);
+    const resetSec = b.resetTime ? Math.max(0, Math.round((Date.parse(b.resetTime) - Date.now()) / 1000)) : b.resetInSec;
+    const resetInfo = resetSec > 0
+      ? `剩余 ${fmtResetDuration(resetSec)} 后重置${b.resetTime ? ` · ${fmtResetClock(b.resetTime)}` : ''}`
+      : '满额 / 尚未开始计周期';
+    return `<div class="qp-row">
+      <div class="qp-row-top"><span class="qp-name">${esc(label)}</span><span class="qp-val ${t === 'ok' ? '' : t}">${pStr}</span></div>
+      <div class="qp-bar"><div class="qp-bar-fill ${t === 'ok' ? '' : t}" style="width:${Math.max(0, Math.min(100, p))}%"></div></div>
+      <div class="qp-sub">${esc(resetInfo)}</div>
+    </div>`;
+  }).join('');
+
+  $('quotaFoot').innerHTML = `<span>${esc(q.email || 'AGY ACCOUNT')}</span><span>SYNC ${fmtTime(q.updatedAt)}</span>`;
+}
+
+if ($('quotaPill')) {
+  $('quotaPill').onclick = (e) => {
+    e.stopPropagation();
+    state.quotaOpen = !state.quotaOpen;
+    renderQuota();
+  };
+}
+if ($('quotaSyncBtn')) {
+  $('quotaSyncBtn').onclick = async (e) => {
+    e.stopPropagation();
+    if (state.quota) state.quota.refreshing = true;
+    renderQuota();
+    try {
+      const snap = await api('/api/quota/refresh', { method: 'POST' });
+      if (snap) state.quota = snap;
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      if (state.quota) state.quota.refreshing = false;
+      renderQuota();
+    }
+  };
+}
+document.addEventListener('click', (e) => {
+  if (state.quotaOpen && $('quotaWrap') && !$('quotaWrap').contains(e.target)) {
+    state.quotaOpen = false;
+    renderQuota();
+  }
+});
+
 function renderHeader() {
+  renderQuota();
   if (state.user) {
     $('opBadge').style.display = '';
     $('opBadge').innerHTML = `${state.user.avatarUrl ? `<img class="op-avatar" src="${esc(state.user.avatarUrl)}" alt="" />` : '<span class="op-dot"></span>'}<span>${esc(state.user.name || 'OPERATOR')}</span>`;
@@ -519,7 +640,9 @@ async function renderCornerBg(s) {
     }
   });
 }
-$('cornerToggle').onclick = () => { state.cornerCollapsed = !state.cornerCollapsed; renderCornerBg(selectedSession()); };
+const toggleCornerBg = () => { state.cornerCollapsed = !state.cornerCollapsed; renderCornerBg(selectedSession()); };
+$('cornerToggle').onclick = toggleCornerBg;
+if ($('cornerHeadClick')) $('cornerHeadClick').onclick = toggleCornerBg;
 $('cornerJump').onclick = () => {
   const prevTab = state.tab;
   state.tab = 'tasks';
@@ -1926,6 +2049,7 @@ function connectSSE() {
     state.agents = data.agents || [];
     if (data.ops) state.ops = data.ops;
     if (data.gpu) state.gpu = data.gpu;
+    if (data.quota) state.quota = data.quota;
     if (data.user) state.user = data.user;
     if (data.authMode) state.authMode = data.authMode;
     if (data.wallpaperVersion !== undefined && data.wallpaperVersion !== state.wp.version) {

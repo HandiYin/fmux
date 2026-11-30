@@ -37,6 +37,7 @@
     <span class="rail-cyan">TMUX DIRECT STREAM</span>
   </div>
   <div class="rail-right">
+    <span id="railQuota" class="rail-quota" style="display:none"></span>
     <span id="clock" class="rail-accent">--:--:--</span>
     <span>YOLO TMUX · DEEPSEEK HL</span>
   </div>
@@ -63,6 +64,21 @@
   </nav>
 
   <div class="header-right">
+    <div id="quotaWrap" class="quota-wrap" style="display:none">
+      <button id="quotaPill" type="button" class="quota-pill" title="点击查看 Weekly / 5h 额度详情并刷新">
+        <span class="q-lbl">WK</span>
+        <span id="quotaPct" class="q-pct">--%</span>
+        <span class="q-track"><span id="quotaBarFill" class="q-fill"></span></span>
+      </button>
+      <div id="quotaPopover" class="quota-popover" style="display:none">
+        <div class="qp-head">
+          <span>AGY QUOTA // TELEMETRY</span>
+          <button id="quotaSyncBtn" type="button" class="btn xs cyan">↻ SYNC</button>
+        </div>
+        <div id="quotaRows" class="qp-rows"></div>
+        <div id="quotaFoot" class="qp-foot"></div>
+      </div>
+    </div>
     <button id="themeBtn" class="btn ghost" title="切换日间 / 夜间模式">☀ DAY</button>
     <button id="wpBtn" class="btn ghost" title="上传磨砂网格背景壁纸">BG</button>
     <span id="opBadge" class="op-badge" style="display:none"></span>
@@ -131,13 +147,13 @@
     </div>
 
     <div class="panel-wrap">
-      <!-- Top-Right Async Mini-HUD directly below the Highlight bar -->
-      <div id="cornerBg" class="corner-bg" style="display:none">
+      <!-- Top-Right Async Mini-HUD directly below the Highlight bar (collapsed by default) -->
+      <div id="cornerBg" class="corner-bg collapsed" style="display:none">
         <div class="corner-bg-head">
-          <span class="corner-bg-title"><span id="cornerDot" class="corner-bg-dot"></span><span id="cornerTitle">ASYNC // 0</span></span>
+          <span id="cornerHeadClick" class="corner-bg-title" style="cursor:pointer"><span id="cornerDot" class="corner-bg-dot"></span><span id="cornerTitle">ASYNC // 0</span></span>
           <div style="display:flex;gap:4px">
             <button id="cornerJump" class="btn xs cyan" type="button">FULL ↗</button>
-            <button id="cornerToggle" class="btn xs ghost" type="button">−</button>
+            <button id="cornerToggle" class="btn xs ghost" type="button">+</button>
           </div>
         </div>
         <div id="cornerBody" class="corner-bg-body"></div>
