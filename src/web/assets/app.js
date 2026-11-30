@@ -429,6 +429,7 @@ function renderQuota() {
   const pop = $('quotaPopover');
   pop.style.display = state.quotaOpen ? '' : 'none';
   if (!state.quotaOpen) return;
+  positionQuotaPopover();
 
   const entries = [
     ['GEMINI WEEKLY (主额度)', q.geminiWeekly],
@@ -455,6 +456,17 @@ function renderQuota() {
   $('quotaFoot').innerHTML = `<span>${esc(q.email || 'AGY ACCOUNT')}</span><span>SYNC ${fmtTime(q.updatedAt)}</span>`;
 }
 
+function positionQuotaPopover() {
+  const pop = $('quotaPopover');
+  const pill = $('quotaPill');
+  if (!pop || !pill || !state.quotaOpen) return;
+  const r = pill.getBoundingClientRect();
+  const top = Math.min(window.innerHeight - 160, Math.round(r.bottom + 8));
+  const right = Math.max(10, Math.min(window.innerWidth - 290, Math.round(window.innerWidth - r.right)));
+  pop.style.top = `${top}px`;
+  pop.style.right = `${right}px`;
+}
+
 if ($('quotaPill')) {
   $('quotaPill').onclick = (e) => {
     e.stopPropagation();
@@ -462,6 +474,7 @@ if ($('quotaPill')) {
     renderQuota();
   };
 }
+window.addEventListener('resize', () => { if (state.quotaOpen) positionQuotaPopover(); });
 if ($('quotaSyncBtn')) {
   $('quotaSyncBtn').onclick = async (e) => {
     e.stopPropagation();
@@ -479,7 +492,10 @@ if ($('quotaSyncBtn')) {
   };
 }
 document.addEventListener('click', (e) => {
-  if (state.quotaOpen && $('quotaWrap') && !$('quotaWrap').contains(e.target)) {
+  if (!state.quotaOpen) return;
+  const inWrap = $('quotaWrap')?.contains(e.target);
+  const inPop = $('quotaPopover')?.contains(e.target);
+  if (!inWrap && !inPop) {
     state.quotaOpen = false;
     renderQuota();
   }
