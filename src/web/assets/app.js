@@ -678,7 +678,6 @@ function getSessionCache(key) {
 
 function wireTurnButtons(root) {
   root.querySelectorAll('.js-stop-turn').forEach((btn) => { btn.onclick = () => stopSession(); });
-  root.querySelectorAll('.hazard-box button').forEach((btn) => { btn.onclick = () => sendKeys([btn.dataset.key]); });
   root.querySelectorAll('.code-copy').forEach((btn) => {
     btn.onclick = () => {
       const pre = btn.closest('.code-frame')?.querySelector('pre');
@@ -687,6 +686,148 @@ function wireTurnButtons(root) {
       setTimeout(() => { btn.textContent = 'COPY'; }, 1200);
     };
   });
+}
+
+async function submitDialogAnswer(session, payload, dlgWrap) {
+  if (!session) return;
+  const statusEl = dlgWrap?.querySelector('.ask-status');
+  const controls = dlgWrap ? [...dlgWrap.querySelectorAll('button, input')] : [];
+  controls.forEach((el) => { el.disabled = true; });
+  if (statusEl) statusEl.textContent = '⏳ 正在向终端提交选择…';
+  try {
+    const res = await api(`/api/session/${encodeURIComponent(session.key)}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (statusEl) {
+      const label = String(res.answered || '').slice(0, 48);
+      statusEl.textContent = `✓ 已提交${label ? `：${label}` : ''}，等待模型继续…`;
+    }
+    setTimeout(() => renderWorkspace({ forceFetch: true }), 420);
+    setTimeout(() => renderWorkspace({ forceFetch: true }), 1200);
+  } catch (err) {
+    controls.forEach((el) => { el.disabled = false; });
+    if (statusEl) statusEl.textContent = `✕ ${err.message}`;
+    setTimeout(() => renderWorkspace({ forceFetch: true }), 300);
+  }
+}
+
+function renderAskDialog(dlgWrap, session, dialog) {
+  const dlgSig = dialog ? JSON.stringify(dialog) : '';
+  if (dlgWrap.dataset.sig === dlgSig) return false;
+  const hadPrev = Boolean(dlgWrap.dataset.sig);
+  dlgWrap.dataset.sig = dlgSig;
+  if (!dialog) {
+    dlgWrap.innerHTML = '';
+    return false;
+  }
+
+  const isMulti = Boolean(dialog.multiSelect);
+  const badgeProgress = dialog.progress ? `<span class="ask-badge">${esc(dialog.progress)}</span>` : '';
+  const badgeMode = `<span class="ask-badge mode">${isMulti ? 'MULTI-SELECT // 多选' : 'SINGLE // 单选'}</span>`;
+
+  const optionsHtml = dialog.options.map((o, i) => {
+    const num = esc(o.key || String(i + 1));
+    if (o.writeIn) {
+      return `<div class="ask-writein" data-idx="${i}">`
+        + `<span class="ask-keycap">${num}</span>`
+        + `<input type="text" class="ask-writein-input" placeholder="自定义回答（${esc(o.label)}），按 Enter 提交…" autocomplete="off" />`
+        + `<button type="button" class="btn solid xs ask-writein-send">提交</button>`
+        + '</div>';
+    }
+    const cleanLabel = o.recommended
+      ? o.label.replace(/^\s*\(Recommended\)\s*|^\s*（推荐）\s*/i, '').trim() || o.label
+      : o.label;
+    const recBadge = o.recommended ? '<span class="ask-rec-pill">RECOMMENDED</span>' : '';
+    const descHtml = o.description ? `<div class="ask-opt-desc">${esc(o.description)}</div>` : '';
+    const leftMark = isMulti
+      ? `<span class="ask-check" aria-hidden="true">${o.checked ? '☑' : '☐'}</span>`
+      : `<span class="ask-keycap">${num}</span>`;
+    const curTag = o.selected ? '<span class="ask-cur-tag">CUR</span>' : '';
+    return `<button type="button" class="ask-opt${o.recommended ? ' recommended' : ''}${o.checked ? ' checked' : ''}" data-idx="${i}">`
+      + leftMark
+      + `<span class="ask-opt-body"><span class="ask-opt-line">${recBadge}<span class="ask-opt-text">${esc(cleanLabel)}</span></span>${descHtml}</span>`
+      + `<span class="ask-opt-right">${curTag}<span class="ask-enter-hint">${isMulti ? 'TOGGLE' : '↵'}</span></span>`
+      + '</button>';
+  }).join('');
+
+  const multiSubmitHtml = isMulti
+    ? '<div class="ask-multi-bar"><button type="button" class="btn solid ask-multi-submit">确认提交所选选项</button></div>'
+    : '';
+
+  dlgWrap.innerHTML = `<div class="ask-card">`
+    + `<div class="ask-head">`
+    + `<div class="ask-head-left"><span class="ask-dot"></span><span class="ask-title">PRTS ALERT // ACTION REQUIRED</span>${badgeProgress}${badgeMode}</div>`
+    + `<button type="button" class="btn ghost xs ask-skip-btn">跳过 / ESC</button>`
+    + `</div>`
+    + (dialog.question ? `<div class="ask-question">${esc(dialog.question)}</div>` : '')
+    + `<div class="ask-options">${optionsHtml}</div>`
+    + multiSubmitHtml
+    + `<div class="ask-foot"><span class="ask-status">${isMulti ? '勾选需要的选项后点击下方按钮提交' : '点击选项直接向 Agent 作答'}</span>`
+    + (dialog.hint ? `<span class="ask-hint">${esc(dialog.hint)}</span>` : '')
+    + `</div>`
+    + `</div>`;
+
+  const skipBtn = dlgWrap.querySelector('.ask-skip-btn');
+  if (skipBtn) skipBtn.onclick = () => submitDialogAnswer(session, { key: 'esc' }, dlgWrap);
+
+  if (isMulti) {
+    const picked = new Set(dialog.options.map((o, i) => (o.checked ? i : -1)).filter((i) => i >= 0));
+    const submitBtn = dlgWrap.querySelector('.ask-multi-submit');
+    const syncMultiBtn = () => {
+      if (submitBtn) submitBtn.textContent = picked.size ? `确认提交所选选项（已选 ${picked.size} 项）` : '确认提交（不选任何项）';
+    };
+    syncMultiBtn();
+    dlgWrap.querySelectorAll('.ask-opt').forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.idx);
+        if (picked.has(idx)) picked.delete(idx);
+        else picked.add(idx);
+        const on = picked.has(idx);
+        btn.classList.toggle('checked', on);
+        const chk = btn.querySelector('.ask-check');
+        if (chk) chk.textContent = on ? '☑' : '☐';
+        syncMultiBtn();
+      };
+    });
+    if (submitBtn) {
+      submitBtn.onclick = () => submitDialogAnswer(session, { indices: [...picked] }, dlgWrap);
+    }
+  } else {
+    dlgWrap.querySelectorAll('.ask-opt').forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.idx);
+        const opt = dialog.options[idx];
+        submitDialogAnswer(session, { index: idx, expectedLabel: opt?.label || '' }, dlgWrap);
+      };
+    });
+  }
+
+  dlgWrap.querySelectorAll('.ask-writein').forEach((row) => {
+    const idx = Number(row.dataset.idx);
+    const input = row.querySelector('.ask-writein-input');
+    const sendBtn = row.querySelector('.ask-writein-send');
+    const doSend = () => {
+      const text = (input?.value || '').trim();
+      if (!text) {
+        input?.focus();
+        return;
+      }
+      submitDialogAnswer(session, { index: idx, text }, dlgWrap);
+    };
+    if (sendBtn) sendBtn.onclick = doSend;
+    if (input) {
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          doSend();
+        }
+      });
+    }
+  });
+
+  return !hadPrev || Boolean(dialog);
 }
 
 function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
@@ -906,27 +1047,12 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
 
   if (switched) {
     panel.dataset.view = viewId;
-    panel.innerHTML = '<div id="chatDialog"></div><div id="chatTurns" style="display:flex;flex-direction:column;gap:16px"></div><div id="chatTail" style="display:flex;flex-direction:column;gap:10px"></div>';
+    panel.innerHTML = '<div id="chatTurns" style="display:flex;flex-direction:column;gap:16px"></div><div id="chatTail" style="display:flex;flex-direction:column;gap:10px"></div><div id="chatDialog"></div>';
   }
   state.lastTab = 'chat';
   state.lastChatKey = s.key;
 
-  // 1) Dialog alert bar
-  const dlgWrap = $('chatDialog');
-  const dlgSig = dialog ? JSON.stringify(dialog) : '';
-  if (dlgWrap.dataset.sig !== dlgSig) {
-    dlgWrap.dataset.sig = dlgSig;
-    if (dialog) {
-      const opts = dialog.options.map((o, i) =>
-        `<button class="btn amber" data-key="${esc(o.key || String(i + 1))}">${esc(o.key ? `${o.key}. ` : '')}${esc(o.label)}</button>`).join('');
-      dlgWrap.innerHTML = `<div class="hazard-box"><div class="hazard-title">PRTS ALERT // CONFIRMATION REQUIRED</div><div class="hazard-q">${esc(dialog.question || '')}</div><div class="keybar" style="padding:0;background:transparent;border:0">${opts}<button class="btn ghost" data-key="esc">ESC</button></div></div>`;
-      wireTurnButtons(dlgWrap);
-    } else {
-      dlgWrap.innerHTML = '';
-    }
-  }
-
-  // 2) Incremental per-turn DOM diffing (finished turns never re-mount or blink!)
+  // 1) Incremental per-turn DOM diffing (finished turns never re-mount or blink!)
   const turnsWrap = $('chatTurns');
   if (!turns.length && !pend) {
     const emptySig = `empty:${s.kind}`;
@@ -1001,9 +1127,13 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
     wireTurnButtons(tailWrap);
   }
 
+  // 3) Interactive ask_question / confirmation card at the bottom of the chat stream
+  const activeDialog = dialog || s.dialog || null;
+  const dialogAppeared = renderAskDialog($('chatDialog'), s, activeDialog);
+
   applyAllHighlights();
   renderCornerBg(s);
-  if (forceScroll || switched || wasAtBottom) panel.scrollTop = panel.scrollHeight;
+  if (forceScroll || switched || wasAtBottom || dialogAppeared) panel.scrollTop = panel.scrollHeight;
 }
 
 function paintTasks(s, data) {
@@ -1324,6 +1454,9 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   const targetPrefix = tabAtStart === 'term' ? `term:${s.key}` : `${tabAtStart}:${s.key}`;
   const isSwitchingView = tabAtStart === 'term' ? panelView !== targetPrefix : !panelView.startsWith(targetPrefix);
 
+  if (s.status !== 'blocked') cache.dialog = null;
+  else if (s.dialog) cache.dialog = s.dialog;
+
   if (isSwitchingView) {
     resetHighlightQueue();
     if (tabAtStart === 'chat' && cache.turns) {
@@ -1374,7 +1507,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
       const sinceQ = cache.turns && cache.rev ? `?since=${encodeURIComponent(cache.rev)}` : '';
       const [turnsRes, screenData] = await Promise.all([
         api(`/api/session/${keyEnc}/turns${sinceQ}`, fetchOpts),
-        s.status === 'blocked' ? api(`/api/session/${keyEnc}/screen?lines=30`, fetchOpts) : Promise.resolve(null),
+        s.status === 'blocked' ? api(`/api/session/${keyEnc}/screen?lines=40`, fetchOpts) : Promise.resolve(null),
       ]);
       if (Array.isArray(turnsRes.pendingQueue)) {
         s.pendingQueue = turnsRes.pendingQueue;
@@ -1384,7 +1517,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
         cache.turns = turnsRes.turns;
       }
       if (turnsRes.rev !== undefined) cache.rev = turnsRes.rev;
-      cache.dialog = screenData?.dialog || null;
+      cache.dialog = screenData?.dialog || (s.status === 'blocked' ? (s.dialog || null) : null);
       if (seq !== wsRenderSeq || state.tab !== 'chat' || state.selectedKey !== keyAtStart) return;
       renderSessions();
       paintChat(s, cache.turns || [], cache.dialog, { forceScroll });

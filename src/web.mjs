@@ -10,7 +10,7 @@ import { createFeishuOidc, parseCookies } from './feishu-oidc.mjs';
 import { GpuRegistry } from './gpu.mjs';
 import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
-import { findDialog, looksWorking } from './screen.mjs';
+import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
@@ -180,6 +180,7 @@ export function startWebServer({
       const pendingQueue = queueMgr.serialize(live);
       return {
         ...s,
+        dialog: live.dialog || null,
         transcriptRev: readTranscriptRev(live.transcript),
         pendingQueue,
         queuePaused: queueMgr.isPaused(live),
@@ -668,6 +669,65 @@ export function startWebServer({
           router.touchAttached(session);
           broadcast();
           sendJson(res, 200, { ok: true, keys });
+          return;
+        }
+        if (req.method === 'POST' && action === 'answer') {
+          const body = await readJsonBody(req);
+          const rawKey = String(body.key || '').trim().toLowerCase();
+          const scheduleRefresh = () => {
+            setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 320);
+            setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 1050);
+          };
+          if (rawKey === 'esc' || rawKey === 'c-r') {
+            await router.tmux.sendKeys(session.key, [rawKey]);
+            router.touchAttached(session);
+            scheduleRefresh();
+            broadcast();
+            sendJson(res, 200, { ok: true, keys: [rawKey], answered: rawKey });
+            return;
+          }
+          const screen = await router.tmux.capture(session.key);
+          const dialog = findDialog(screen);
+          if (!dialog) {
+            await router.registry.poll().catch(() => {});
+            broadcast();
+            sendJson(res, 409, { error: '当前终端上已没有等待回答的选项（可能已提交或已关闭）' });
+            return;
+          }
+          const customText = typeof body.text === 'string' ? body.text.trim() : '';
+          let keys = [];
+          let answered = '';
+          if (Array.isArray(body.indices)) {
+            const idxs = body.indices.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < dialog.options.length);
+            keys = keysForMulti(dialog, idxs);
+            await router.tmux.sendKeys(session.key, keys);
+            answered = idxs.map((i) => dialog.options[i]?.label || `#${i + 1}`).join(', ');
+          } else if (customText) {
+            let idx = Number.isInteger(Number(body.index)) ? Number(body.index) : dialog.options.findIndex((o) => o.writeIn);
+            if (idx < 0 || idx >= dialog.options.length) idx = dialog.options.length - 1;
+            keys = keysFor(dialog, idx);
+            await router.tmux.sendKeys(session.key, keys);
+            await new Promise((r) => setTimeout(r, 220));
+            await router.tmux.sendText(session.key, customText, { keys: true });
+            answered = customText;
+          } else {
+            const idx = Number(body.index);
+            const opt = Number.isInteger(idx) ? dialog.options[idx] : null;
+            if (!opt) return sendJson(res, 400, { error: 'invalid option index' });
+            if (body.expectedLabel && !opt.label.startsWith(String(body.expectedLabel).slice(0, 24))) {
+              await router.registry.poll().catch(() => {});
+              broadcast();
+              return sendJson(res, 409, { error: '终端选项内容已更新，请重新选择' });
+            }
+            keys = keysFor(dialog, idx);
+            await router.tmux.sendKeys(session.key, keys);
+            answered = opt.label;
+          }
+          router.touchAttached(session);
+          router.blocked?.delete(session.key);
+          scheduleRefresh();
+          broadcast();
+          sendJson(res, 200, { ok: true, keys, answered });
           return;
         }
         if (req.method === 'POST' && action === 'attach') {

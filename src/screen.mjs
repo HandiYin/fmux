@@ -1,18 +1,81 @@
 // Heuristics over a captured pane. Used for agents that expose no status file, and to read
 // the options of a dialog that is blocking an agent.
 
-const CURSOR = '[❯›▶→]';
-const NUMBERED_RE = new RegExp(`^\\s*(${CURSOR})?\\s*(\\d)[.)]\\s+(\\S.*)$`);
-const CURSOR_RE = new RegExp(`^(\\s*)(${CURSOR})\\s+(\\S.*)$`);
-const MENU_HINT_RE = /Enter to (confirm|select|continue|submit)|Esc to (cancel|exit|go back)|to navigate|to select|↑\s*\/?\s*↓/i;
+const FANCY_CURSOR = '[❯›▶→]';
+const ANY_CURSOR = '[❯›▶→>]';
+const CHECKBOX_RE = /^(?:\[([ xX✓✔])\]|([☐☑☒]))\s+/;
+const NUMBERED_RE = new RegExp(`^\\s*(${ANY_CURSOR})?\\s*(?:(\\[[ xX✓✔]\\]|[☐☑☒])\\s+)?(\\d{1,2})[.)]\\s+(\\S.*)$`);
+const CURSOR_RE = new RegExp(`^(\\s*)(${ANY_CURSOR})\\s+(\\S.*)$`);
+const MENU_HINT_RE = /Enter to (confirm|select|continue|submit)|Esc to (cancel|exit|go back|skip)|enter\s+(?:Select|Submit|Confirm)|esc\s+(?:Skip|Cancel)|space\s+(?:Toggle|Select)|to navigate|to select|↑\s*\/?\s*↓/i;
+const NAV_ENTER_RE = /Enter to (confirm|select|continue|submit)|enter\s+(?:Select|Submit|Confirm)|↑\s*\/?\s*↓\s*Navigate|space\s+Toggle/i;
+const MULTI_HINT_RE = /space\s+(?:Toggle|to toggle|Select)|select all that apply|multi-?select/i;
+const PROGRESS_RE = /^(Question\s+\d+\s*\/\s*\d+)\s*:?\s*(.*)$/i;
+const WRITEIN_RE = /^(?:Write-in|Other|Type something|Custom|自定义)(?:\.{0,3}|…)?$/i;
+const STATUS_FOOTER_RE = /^esc to (?:cancel|interrupt)\b|^\?\s+for shortcuts\b/i;
 
 // Remove the side borders of a boxed dialog but keep the indentation inside it.
 function stripBorder(line) {
   return line.replace(/^\s*[│┃|]\s?/, '').replace(/\s*[│┃|]\s*$/, '');
 }
 
-function questionAbove(lines, first) {
-  return lines.slice(Math.max(0, first - 6), first).map((l) => l.trim()).filter((l) => l && !/^[─━═]+$/.test(l)).slice(-3).join('\n');
+function parseCheckbox(text) {
+  const m = text.match(CHECKBOX_RE);
+  if (!m) return { hasBox: false, checked: false, label: text };
+  const mark = m[1] ?? m[2] ?? '';
+  const checked = /[xX✓✔☑☒]/.test(mark);
+  return { hasBox: true, checked, label: text.slice(m[0].length).trim() };
+}
+
+function extractHeader(lines, first) {
+  const raw = lines
+    .slice(Math.max(0, first - 8), first)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^[─━═]+$/.test(l));
+  let progress = '';
+  const cleaned = [];
+  for (const line of raw) {
+    if (/^Question$/i.test(line)) continue;
+    const pm = line.match(PROGRESS_RE);
+    if (pm) {
+      progress = pm[1];
+      if (pm[2]?.trim()) cleaned.push(pm[2].trim());
+      continue;
+    }
+    // Strip leading "? " banner from AGY ask_question header if duplicated with Question 1/1 line.
+    const noQ = line.replace(/^\?\s+/, '');
+    if (cleaned.includes(noQ)) continue;
+    cleaned.push(line);
+  }
+  // If "? <text>" and "<text>" both appeared, keep only the clean <text>.
+  const deduped = [];
+  for (const l of cleaned) {
+    const bare = l.replace(/^\?\s+/, '');
+    if (l.startsWith('? ') && cleaned.some((o) => o !== l && o.includes(bare))) continue;
+    deduped.push(l);
+  }
+  return { progress, question: deduped.slice(-3).join('\n') };
+}
+
+function findHintLine(lines, fromIdx) {
+  const tail = lines.slice(fromIdx, fromIdx + 6);
+  for (const raw of tail) {
+    const t = raw.trim();
+    if (!t || /^[─━═]+$/.test(t) || STATUS_FOOTER_RE.test(t)) continue;
+    if (MENU_HINT_RE.test(t)) return t;
+  }
+  return '';
+}
+
+function enrichOption(opt) {
+  const label = opt.label.trim();
+  const recommended = /\(Recommended\)|（推荐）/i.test(label);
+  const writeIn = WRITEIN_RE.test(label);
+  return {
+    ...opt,
+    label,
+    recommended,
+    writeIn,
+  };
 }
 
 // A numbered choice list with a cursor on one option:
@@ -20,29 +83,69 @@ function questionAbove(lines, first) {
 //   ❯ 1. Yes
 //     2. Yes, and don't ask again
 //     3. No
+// Also supports AGY ask_question (ASCII `>` cursor + optional checkboxes + `↑/↓ Navigate · enter Select` hint).
 function findNumbered(lines) {
   let best = null;
   for (let i = 0; i < lines.length; i++) {
     const first = lines[i].match(NUMBERED_RE);
-    if (!first || first[2] !== '1') continue;
+    if (!first || first[3] !== '1') continue;
     const options = [];
     let j = i;
     let expected = 1;
-    let hasCursor = false;
+    let hasFancyCursor = false;
+    let hasAsciiCursor = false;
+    let hasCheckboxes = false;
     while (j < lines.length) {
-      const m = lines[j].match(NUMBERED_RE);
-      if (m && Number(m[2]) === expected) {
-        options.push({ key: m[2], label: m[3].trim(), selected: Boolean(m[1]) });
-        hasCursor ||= Boolean(m[1]);
+      const line = lines[j];
+      const trimmed = line.trim();
+      if (trimmed && (MENU_HINT_RE.test(trimmed) || STATUS_FOOTER_RE.test(trimmed))) break;
+      const m = line.match(NUMBERED_RE);
+      if (m && Number(m[3]) === expected) {
+        const cur = m[1] || '';
+        if (cur) {
+          if (new RegExp(FANCY_CURSOR).test(cur)) hasFancyCursor = true;
+          else hasAsciiCursor = true;
+        }
+        const preBox = m[2] ? parseCheckbox(`${m[2]} `) : { hasBox: false, checked: false };
+        const postBox = preBox.hasBox ? { hasBox: false, checked: false, label: m[4].trim() } : parseCheckbox(m[4].trim());
+        const hasBox = preBox.hasBox || postBox.hasBox;
+        const checked = preBox.hasBox ? preBox.checked : postBox.checked;
+        if (hasBox) hasCheckboxes = true;
+        options.push({
+          key: m[3],
+          label: postBox.label,
+          description: '',
+          selected: Boolean(cur),
+          checked,
+        });
         expected++;
-      } else if (lines[j].trim() === '' || /^\s{3,}\S/.test(lines[j]) || /^[\s─━]+$/.test(lines[j])) {
-        // blank line, a rule, or an indented description under the previous option
+      } else if (trimmed === '' || /^[\s─━═]+$/.test(line)) {
+        // blank line or horizontal rule
+      } else if (/^\s{3,}\S/.test(line) && options.length) {
+        // indented description under the previous option
+        const prev = options[options.length - 1];
+        prev.description = prev.description ? `${prev.description} ${trimmed}` : trimmed;
       } else {
         break;
       }
       j++;
     }
-    if (options.length >= 2 && hasCursor) best = { numbered: true, question: questionAbove(lines, i), options };
+    const hint = findHintLine(lines, j);
+    const { progress, question } = extractHeader(lines, i);
+    const hasCursor = hasFancyCursor || (hasAsciiCursor && Boolean(hint || progress || hasCheckboxes));
+    if (options.length >= 2 && hasCursor) {
+      const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
+      const navEnter = multiSelect || NAV_ENTER_RE.test(hint);
+      best = {
+        numbered: true,
+        navEnter,
+        multiSelect,
+        progress,
+        hint,
+        question,
+        options: options.map(enrichOption),
+      };
+    }
   }
   return best;
 }
@@ -57,32 +160,68 @@ function findMenu(lines) {
     const m = lines[i].match(CURSOR_RE);
     if (!m) continue;
     const col = lines[i].indexOf(m[3], m[1].length + m[2].length);
-    const isOption = (line) => line.length > col && line.slice(0, col).trim() === '' && /\S/.test(line[col]);
+    const isOption = (line) => line.length > col && line.slice(0, col).trim() === '' && /\S/.test(line[col]) && !MENU_HINT_RE.test(line.trim()) && !STATUS_FOOTER_RE.test(line.trim());
     let start = i;
     while (start > 0 && isOption(lines[start - 1])) start--;
     let end = i;
     while (end < lines.length - 1 && isOption(lines[end + 1])) end++;
     if (end === start) continue;
-    if (!MENU_HINT_RE.test(lines.slice(end + 1, end + 6).join('\n'))) continue;
-    const options = lines.slice(start, end + 1).map((line, idx) => ({ label: line.slice(col).trim(), selected: start + idx === i }));
-    return { numbered: false, question: questionAbove(lines, start), options };
+    const hint = findHintLine(lines, end + 1);
+    if (!hint) continue;
+    let hasCheckboxes = false;
+    const options = lines.slice(start, end + 1).map((line, idx) => {
+      const raw = line.slice(col).trim();
+      const box = parseCheckbox(raw);
+      if (box.hasBox) hasCheckboxes = true;
+      return enrichOption({
+        label: box.label,
+        description: '',
+        selected: start + idx === i,
+        checked: box.checked,
+      });
+    });
+    const { progress, question } = extractHeader(lines, start);
+    const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
+    return { numbered: false, navEnter: true, multiSelect, progress, hint, question, options };
   }
   return null;
 }
 
-export function findDialog(screen, window = 24) {
+export function findDialog(screen, window = 36) {
   const lines = screen.split('\n').slice(-window).map(stripBorder);
   return findNumbered(lines) || findMenu(lines);
 }
 
-// Keys that choose option `index`: its digit, or cursor moves from the selected option plus Enter.
+// Keys that choose option `index`: its digit (for hotkey-numbered dialogs),
+// or cursor moves from the selected option plus Enter (for arrow-navigated dialogs like AGY ask_question).
 export function keysFor(dialog, index) {
   const option = dialog.options[index];
   if (!option) throw new Error('no such option');
-  if (dialog.numbered) return [option.key];
+  if (dialog.numbered && !dialog.navEnter && !dialog.multiSelect) return [option.key];
   const selected = Math.max(0, dialog.options.findIndex((o) => o.selected));
   const delta = index - selected;
   return [...Array(Math.abs(delta)).fill(delta > 0 ? 'down' : 'up'), 'enter'];
+}
+
+// Keys that toggle checkboxes in a multi-select dialog to match `targetIndices`, then press Enter to submit.
+export function keysForMulti(dialog, targetIndices) {
+  const wanted = new Set(targetIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n < dialog.options.length));
+  let cur = Math.max(0, dialog.options.findIndex((o) => o.selected));
+  const keys = [];
+  for (let i = 0; i < dialog.options.length; i++) {
+    const opt = dialog.options[i];
+    if (opt.writeIn) continue;
+    const isChecked = Boolean(opt.checked);
+    const shouldCheck = wanted.has(i);
+    if (isChecked !== shouldCheck) {
+      const delta = i - cur;
+      if (delta !== 0) keys.push(...Array(Math.abs(delta)).fill(delta > 0 ? 'down' : 'up'));
+      keys.push('space');
+      cur = i;
+    }
+  }
+  keys.push('enter');
+  return keys;
 }
 
 // Claude, Codex, agy and dsh print interrupt hints or Braille spinners while running.

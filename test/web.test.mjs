@@ -848,3 +848,63 @@ test('listConversations & lookupConversation merge AGY metadata cache and parse 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('POST /api/session/:key/answer drives AGY ask_question single-select, write-in, multi-select, and ESC', async () => {
+  const askScreen = [
+    'Question 1/1: 选择运行模式？',
+    '',
+    '> 1. (Recommended) 快速评测',
+    '  2. 全量训练',
+    '  3. Write-in...',
+    '',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+  ].join('\n');
+  const s = session({ kind: 'agy', status: 'blocked', dialog: null });
+  const h = harness({ sessions: [s] });
+  h.tmux.screens.set('%1', askScreen);
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'ans-tok' };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer ans-tok', 'Content-Type': 'application/json' };
+  try {
+    // 1. Single-select option index 1 -> ['down', 'enter']
+    const r1 = await (await fetch(`${base}/api/session/%251/answer`, {
+      method: 'POST', headers, body: JSON.stringify({ index: 1, expectedLabel: '全量训练' }),
+    })).json();
+    assert.equal(r1.ok, true);
+    assert.deepEqual(r1.keys, ['down', 'enter']);
+    assert.deepEqual(h.tmux.keys.at(-1), ['%1', ['down', 'enter']]);
+
+    // 2. Write-in custom text -> navigates to Write-in... (index 2) + sends text
+    const r2 = await (await fetch(`${base}/api/session/%251/answer`, {
+      method: 'POST', headers, body: JSON.stringify({ index: 2, text: '先跑 5 个样本' }),
+    })).json();
+    assert.equal(r2.ok, true);
+    assert.deepEqual(r2.keys, ['down', 'down', 'enter']);
+    assert.deepEqual(h.tmux.sent.at(-1), ['%1', '先跑 5 个样本']);
+
+    // 3. Multi-select checkboxes
+    h.tmux.screens.set('%1', [
+      'Question 1/1: 选模块',
+      '> 1. [x] A',
+      '  2. [ ] B',
+      '  3. [ ] C',
+      '  ↑/↓ Navigate · space Toggle · enter Submit',
+    ].join('\n'));
+    const r3 = await (await fetch(`${base}/api/session/%251/answer`, {
+      method: 'POST', headers, body: JSON.stringify({ indices: [0, 2] }),
+    })).json();
+    assert.equal(r3.ok, true);
+    assert.deepEqual(r3.keys, ['down', 'down', 'space', 'enter']);
+
+    // 4. ESC skip
+    const r4 = await (await fetch(`${base}/api/session/%251/answer`, {
+      method: 'POST', headers, body: JSON.stringify({ key: 'esc' }),
+    })).json();
+    assert.equal(r4.ok, true);
+    assert.deepEqual(r4.keys, ['esc']);
+  } finally {
+    await web.close();
+  }
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compactScreen, findDialog, keysFor, looksWorking } from '../src/screen.mjs';
+import { compactScreen, findDialog, keysFor, keysForMulti, looksWorking } from '../src/screen.mjs';
 
 const PERMISSION = `
 ● I'll remove the folder.
@@ -95,4 +95,74 @@ test('compactScreen keeps the tail, shortens rules and long lines', () => {
   const head = compactScreen('─'.repeat(80) + '\n' + 'x'.repeat(300), 10, 40).split('\n');
   assert.equal(head[0], '────────');
   assert.equal(Array.from(head[1]).length, 41);
+});
+
+const AGY_ASK_SINGLE = `
+? 确认一下“开始跑”要启动哪条任务？
+
+Question
+────────────────────────────────────────────────────────────────────
+
+Question 1/1: 确认一下“开始跑”要启动哪条任务？
+
+> 1. (Recommended) 先跑 RealGT-34-v1 首期零样本榜单
+  2. 扩充 34 个物体剩余 ~156 条原始 take
+  3. 两条一起跑
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip · ctrl+r Review
+esc to cancel                                     Gemini 4 Neon · high
+`;
+
+const AGY_ASK_MULTI = `
+Question 2/3: 选择需要启用的模块：
+
+> 1. [x] Alpha module
+  2. [ ] Beta module
+  3. [ ] Gamma module
+
+  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip
+`;
+
+test('AGY ask_question single-select uses ASCII > cursor, arrow+enter navigation, and flags Recommended & Write-in', () => {
+  const dialog = findDialog(AGY_ASK_SINGLE);
+  assert.ok(dialog);
+  assert.equal(dialog.numbered, true);
+  assert.equal(dialog.navEnter, true);
+  assert.equal(dialog.multiSelect, false);
+  assert.equal(dialog.progress, 'Question 1/1');
+  assert.equal(dialog.question, '确认一下“开始跑”要启动哪条任务？');
+  assert.equal(dialog.options.length, 4);
+  assert.equal(dialog.options[0].selected, true);
+  assert.equal(dialog.options[0].recommended, true);
+  assert.equal(dialog.options[3].writeIn, true);
+  assert.deepEqual(keysFor(dialog, 0), ['enter']);
+  assert.deepEqual(keysFor(dialog, 2), ['down', 'down', 'enter']);
+  assert.deepEqual(keysFor(dialog, 3), ['down', 'down', 'down', 'enter']);
+});
+
+test('AGY ask_question multi-select parses checkboxes and computes space toggles + enter', () => {
+  const dialog = findDialog(AGY_ASK_MULTI);
+  assert.ok(dialog);
+  assert.equal(dialog.multiSelect, true);
+  assert.equal(dialog.progress, 'Question 2/3');
+  assert.deepEqual(dialog.options.map((o) => [o.label, o.checked]), [
+    ['Alpha module', true],
+    ['Beta module', false],
+    ['Gamma module', false],
+  ]);
+  // Uncheck option 0 (already checked) and check option 2 (currently unchecked)
+  assert.deepEqual(keysForMulti(dialog, [2]), ['space', 'down', 'down', 'space', 'enter']);
+});
+
+test('AGY normal prompt line with > does not trigger false-positive dialog', () => {
+  const normalAgy = `
+  1. First item in reply
+  2. Second item in reply
+────────────────────────────────────────────
+> 1. typing something
+────────────────────────────────────────────
+? for shortcuts          Gemini 4 Neon · high
+`;
+  assert.equal(findDialog(normalAgy), null);
 });
