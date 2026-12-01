@@ -174,6 +174,7 @@ export function createBtwEngine({ apiKey = '', baseUrl = '', fetchImpl = globalT
           buf = lines.pop() || '';
           for (const line of lines) {
             if (processLine(line)) {
+              try { await reader.cancel(); } catch {}
               onEvent?.({ type: 'done' });
               return { model: chosenModel, content, reasoning, contextTurns: ctx.contextTurns };
             }

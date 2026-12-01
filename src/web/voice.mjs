@@ -93,12 +93,13 @@ export function isWav16kMonoPcm16(buf) {
     const id = buf.toString('ascii', offset, offset + 4);
     const sz = buf.readUInt32LE(offset + 4);
     if (id === 'fmt ' && sz >= 16) {
+      if (offset + 24 > buf.byteLength) return false;
       const audioFmt = buf.readUInt16LE(offset + 8);
       const ch = buf.readUInt16LE(offset + 10);
       const sr = buf.readUInt32LE(offset + 12);
       const bps = buf.readUInt16LE(offset + 22);
       fmtOk = audioFmt === 1 && ch === 1 && sr === 16000 && bps === 16;
-    } else if (id === 'data' && sz >= 2) {
+    } else if (id === 'data' && sz >= 2 && offset + 8 + 2 <= buf.byteLength) {
       hasData = true;
       break;
     }
@@ -231,7 +232,7 @@ export class VoiceEngine {
   ensureWorker() {
     if (this.worker && this.worker.connected && !this.worker.killed) return this.worker;
     const child = fork(WORKER_PATH, [], {
-      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       env: { ...process.env },
     });
     child.on('message', (msg) => {
@@ -250,6 +251,7 @@ export class VoiceEngine {
     const onExit = (code) => {
       if (this.worker === child) this.worker = null;
       for (const [id, entry] of this.pending) {
+        if (entry.child !== child) continue;
         clearTimeout(entry.timer);
         entry.reject(new Error(`voice worker exited (${code ?? 'signal'})`));
         this.pending.delete(id);
@@ -269,8 +271,21 @@ export class VoiceEngine {
         this.pending.delete(id);
         reject(new Error(`voice ${op} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, onChunk });
-      child.send({ id, op, payload });
+      this.pending.set(id, { child, resolve, reject, timer, onChunk });
+      try {
+        child.send({ id, op, payload }, (err) => {
+          if (!err) return;
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          reject(err);
+        });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
 

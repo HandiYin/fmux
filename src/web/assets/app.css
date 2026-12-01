@@ -894,7 +894,7 @@ section.workspace { display: flex; flex-direction: column; min-width: 0; min-hei
 /* ---- Modals ---- */
 dialog {
   border: 1px solid var(--ink); background: var(--bg-elev); color: var(--ink);
-  width: min(500px, 92vw); padding: 0; overflow: hidden;
+  width: min(500px, 92vw); max-height: 92dvh; padding: 0; overflow-x: hidden; overflow-y: auto;
   clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 18px 100%, 0 calc(100% - 18px));
 }
 dialog[open] { animation: prtsDialogIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both; }
@@ -1367,8 +1367,7 @@ html[data-theme="day"].has-wallpaper .queue-tray { background: rgba(246, 249, 25
   .msg-bot-head > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .msg-bot-body { padding: 10px 12px; font-size: 14px; line-height: 1.66; overflow-wrap: anywhere; }
   .msg-bot-body table {
-    display: block; width: max-content; max-width: 100%; overflow-x: auto;
-    -webkit-overflow-scrolling: touch; border-collapse: collapse;
+    border-collapse: collapse;
   }
   .msg-bot-body th, .msg-bot-body td {
     padding: 6px 9px; font-size: 12.5px; white-space: nowrap;
@@ -1642,7 +1641,7 @@ dialog.deploy-dialog { width: min(660px, 95vw); max-height: 92dvh; overflow-y: a
 }
 .deploy-agent-btn {
   display: flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 8px 10px; background: var(--bg-rail); color: var(--ink-soft);
+  padding: 8px 10px; background: var(--bg-rail); color: var(--ink-2);
   border: 1px solid var(--line-strong); font-family: var(--mono); font-size: 11px; font-weight: 700;
   letter-spacing: 0.1em; cursor: pointer; transition: border-color .14s ease, background .14s ease, color .14s ease;
 }
@@ -1701,7 +1700,7 @@ dialog.deploy-dialog { width: min(660px, 95vw); max-height: 92dvh; overflow-y: a
 }
 .deploy-item-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; font-family: var(--mono); font-size: 10px; color: var(--muted); }
 .deploy-item-steps {
-  padding: 1px 5px; border: 1px solid var(--line-strong); color: var(--ink-soft); font-size: 9.5px;
+  padding: 1px 5px; border: 1px solid var(--line-strong); color: var(--ink-2); font-size: 9.5px;
 }
 .deploy-item-preview {
   font-size: 11px; color: var(--muted);
@@ -2033,7 +2032,7 @@ html.header-collapsed .header-tab-toggle .hdr-link-dot {
 .btw-pane {
   display: none; flex-direction: column; min-height: 0; min-width: 280px;
   width: var(--btw-width, 40%); max-width: 68%; flex-shrink: 0;
-  background: var(--bg-panel); border-left: 1px solid var(--line-strong);
+  background: var(--panel); border-left: 1px solid var(--line-strong);
   position: relative; z-index: 3; overflow: hidden;
 }
 .ws-split.btw-open .btw-resizer { display: block; }
@@ -2178,6 +2177,9 @@ html[data-theme="day"].has-wallpaper .btw-pane {
   .header-tab-toggle {
     height: 12px;
     min-width: 36px;
+  }
+  .header-tab-toggle::after {
+    inset: -4px -8px -3px;
   }
   .ws-tabs-group {
     flex: 1;

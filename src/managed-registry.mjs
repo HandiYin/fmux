@@ -135,6 +135,22 @@ export class ManagedRegistry extends Registry {
       || a.name.localeCompare(b.name));
   }
 
+  commit(s, status) {
+    if (!s) return;
+    const raw = s.paneId ? this.liveRegistry.sessions.get(s.paneId) : null;
+    if (raw) {
+      if (s.sentAt) raw.sentAt = s.sentAt;
+      if (s.stoppedAt === 0) raw.stoppedAt = 0;
+      this.liveRegistry.commit(raw, status);
+      s.status = raw.status;
+      s.statusSince = raw.statusSince;
+      s.pending = raw.pending;
+      s.pendingAt = raw.pendingAt;
+    } else {
+      super.commit(s, status);
+    }
+  }
+
   markStopped(s) {
     if (!s) return;
     const raw = s.paneId ? this.liveRegistry.sessions.get(s.paneId) : null;
@@ -236,7 +252,7 @@ export class ManagedRegistry extends Registry {
     if (!id || !s.single || !this.rawTmux.SESSION_NAME_RE?.test(s.tmuxSession) || !this.cfg.agents[s.kind]?.resume?.includes('{id}')) return;
     const prior = this.records.get(s.key);
     const record = {};
-    for (const field of ['key', 'name', 'tmuxSession', 'kind', 'cwd', 'title', 'lastText', 'lastPrompt', 'transcript', 'statusSince', 'lastUseAt']) record[field] = s[field];
+    for (const field of ['key', 'name', 'tmuxSession', 'kind', 'cwd', 'title', 'lastText', 'lastPrompt', 'transcript', 'statusSince', 'lastUseAt', 'unitId', 'model']) record[field] = s[field];
     Object.assign(record, { conversationId: id, flags: this.policies.get(s.key) ?? prior?.flags ?? '' });
     this.records.set(s.key, record);
   }

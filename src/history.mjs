@@ -30,7 +30,8 @@ function parseFileUri(uri) {
     try {
       return decodeURIComponent(new URL(raw).pathname);
     } catch {
-      return decodeURIComponent(raw.slice(7));
+      const stripped = raw.slice(7);
+      try { return decodeURIComponent(stripped); } catch { return stripped; }
     }
   }
   return raw;
@@ -43,22 +44,28 @@ function parseIsoMs(val) {
 }
 
 function claudeConversation(file, st) {
-  const head = parseJsonLines(readFileSlice(file, 0, Math.min(st.size, 48 * 1024)));
-  const first = head.find((d) => d.cwd);
-  if (!first || (first.entrypoint && first.entrypoint !== 'cli')) return null;
-  const tailStart = Math.max(0, st.size - 256 * 1024);
-  const tail = parseJsonLines(readFileSlice(file, tailStart, st.size - tailStart));
-  let aiTitle = '';
-  let customTitle = '';
-  let lastPrompt = '';
-  for (const d of tail) {
-    if (d.type === 'ai-title' && d.aiTitle) aiTitle = d.aiTitle;
-    else if (d.type === 'custom-title' && d.customTitle) customTitle = d.customTitle;
-    else if (d.type === 'last-prompt' && d.lastPrompt) lastPrompt = d.lastPrompt;
+  let head;
+  let tail;
+  try {
+    head = parseJsonLines(readFileSlice(file, 0, Math.min(st.size, 48 * 1024)));
+    const first = head.find((d) => d.cwd);
+    if (!first || (first.entrypoint && first.entrypoint !== 'cli')) return null;
+    const tailStart = Math.max(0, st.size - 256 * 1024);
+    tail = parseJsonLines(readFileSlice(file, tailStart, st.size - tailStart));
+    let aiTitle = '';
+    let customTitle = '';
+    let lastPrompt = '';
+    for (const d of tail) {
+      if (d.type === 'ai-title' && d.aiTitle) aiTitle = d.aiTitle;
+      else if (d.type === 'custom-title' && d.customTitle) customTitle = d.customTitle;
+      else if (d.type === 'last-prompt' && d.lastPrompt) lastPrompt = d.lastPrompt;
+    }
+    const title = customTitle || aiTitle || lastPrompt;
+    if (!title) return null;
+    return { agent: 'claude', id: path.basename(file, '.jsonl'), title, cwd: first.cwd, updatedAt: st.mtimeMs, lastPrompt };
+  } catch {
+    return null;
   }
-  const title = customTitle || aiTitle || lastPrompt;
-  if (!title) return null;
-  return { agent: 'claude', id: path.basename(file, '.jsonl'), title, cwd: first.cwd, updatedAt: st.mtimeMs, lastPrompt };
 }
 
 function claudeConversations(limit) {
@@ -108,20 +115,24 @@ function codexConversations(limit) {
   } catch {
     return [];
   }
-  const rows = [...latest.values()].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  const rows = [...latest.values()].sort((a, b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
   const rollouts = scanCodexRollouts(root);
   const out = [];
   for (const row of rows) {
     if (out.length >= limit) break;
     const file = rollouts.get(row.id);
     if (!file) continue;
-    // The first line holds the whole system prompt, so the two fields are cut out of its start.
-    const head = readFileSlice(file, 0, 4096);
-    const cwd = head.match(/"cwd":"((?:[^"\\]|\\.)*)"/)?.[1];
-    const originator = head.match(/"originator":"([^"]*)"/)?.[1];
-    // Only conversations held in the terminal UI; threads driven by a script (app-server) are not resumable by hand.
-    if (!cwd || (originator && originator !== 'codex-tui')) continue;
-    out.push({ agent: 'codex', id: row.id, title: row.thread_name || '(未命名)', cwd: JSON.parse(`"${cwd}"`), updatedAt: Date.parse(row.updated_at) || 0, lastPrompt: '' });
+    try {
+      // The first line holds the whole system prompt, so the two fields are cut out of its start.
+      const head = readFileSlice(file, 0, 4096);
+      const cwd = head.match(/"cwd":"((?:[^"\\]|\\.)*)"/)?.[1];
+      const originator = head.match(/"originator":"([^"]*)"/)?.[1];
+      // Only conversations held in the terminal UI; threads driven by a script (app-server) are not resumable by hand.
+      if (!cwd || (originator && originator !== 'codex-tui')) continue;
+      out.push({ agent: 'codex', id: row.id, title: row.thread_name || '(未命名)', cwd: JSON.parse(`"${cwd}"`), updatedAt: Date.parse(row.updated_at) || 0, lastPrompt: '' });
+    } catch {
+      continue;
+    }
   }
   return out;
 }

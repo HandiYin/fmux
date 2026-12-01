@@ -170,19 +170,29 @@ function isTableSep(line) {
 
 function renderMarkdown(raw, depth = 0, opts = {}) {
   const cwd = opts?.cwd || '';
-  const src = String(raw || '').replace(/\r\n/g, '\n');
+  const src = String(raw || '').replace(/\r\n/g, '\n').replace(/[\u0000\u0001]/g, '');
   const blocks = [];
   const stashBlock = (html) => { const id = blocks.length; blocks.push(html); return `\u0000BLOCK_${id}\u0000`; };
 
-  // Fenced code blocks (``` or ~~~, including trailing unclosed fence during streaming)
-  let text = src.replace(/(^|\n)[ \t]*(```|~~~)([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, (_, lead, _fence, lang, code) => {
+  // Fenced code blocks (``` or ~~~, including empty fences & trailing unclosed fence during streaming)
+  let text = src.replace(/(^|\n)[ \t]*(```|~~~)([^\n]*)\n([\s\S]*?)(?:(?:^|\n)[ \t]*\2[ \t]*(?=\n|$)|$)/g, (_, lead, _fence, info, code) => {
     const id = blocks.length;
-    return `${lead}${stashBlock(`<div class="code-frame"><div class="code-bar"><span>${esc((lang || 'TEXT').toUpperCase())}</span><button type="button" class="code-copy" data-copy="${id}">COPY</button></div><pre data-code="${id}">${esc(code.replace(/\n$/, ''))}</pre></div>`)}`;
+    const lang = String(info || '').trim().split(/\s+/)[0] || 'TEXT';
+    return `${lead}${stashBlock(`<div class="code-frame"><div class="code-bar"><span>${esc(lang.toUpperCase())}</span><button type="button" class="code-copy" data-copy="${id}">COPY</button></div><pre data-code="${id}">${esc(code.replace(/\n$/, ''))}</pre></div>`)}`;
+  });
+
+  // Protect inline backtick code spans before extracting display math so `echo $$` is never mangled
+  const codeSpans = [];
+  text = text.replace(/``[^`\n]+?``|`[^`\n]+`/g, (m) => {
+    const id = codeSpans.length;
+    codeSpans.push(m);
+    return `\u0001CS_${id}\u0001`;
   });
   text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) =>
     stashBlock(`<div class="math-block" data-tex="${esc(tex)}" data-display="1">${renderMathTex(tex, true)}</div>`));
   text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) =>
     stashBlock(`<div class="math-block" data-tex="${esc(tex)}" data-display="1">${renderMathTex(tex, true)}</div>`));
+  text = text.replace(/\u0001CS_(\d+)\u0001/g, (_, i) => codeSpans[Number(i)] ?? '');
 
   const renderInlineCode = (codeText) => {
     const trimmed = codeText.trim();
@@ -315,7 +325,7 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
     }
 
     // Headings h1-h6
-    const hm = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    const hm = line.match(/^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/);
     if (hm) {
       flushPara(); closeLists();
       out.push(`<h${hm[1].length}>${inline(hm[2])}</h${hm[1].length}>`);
@@ -370,10 +380,16 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
       continue;
     }
 
-    // Inline block token inside normal line
+    // Inline block token inside normal line (safely escape/render surrounding text via inline())
     if (/\u0000BLOCK_\d+\u0000/.test(line)) {
       flushPara(); closeLists();
-      out.push(line.replace(/\u0000BLOCK_(\d+)\u0000/g, (_, id) => blocks[Number(id)]));
+      const parts = line.split(/(\u0000BLOCK_\d+\u0000)/);
+      const rendered = parts.map((seg) => {
+        const m = seg.match(/^\u0000BLOCK_(\d+)\u0000$/);
+        if (m) return blocks[Number(m[1])] ?? '';
+        return seg.trim() ? `<p>${inline(seg.trim())}</p>` : '';
+      }).join('');
+      out.push(rendered);
       continue;
     }
 
@@ -390,6 +406,7 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
 
 // ---- DeepSeek Async Highlighting (TreeWalker skipping code & KaTeX) ----
 function hlWrap(root, quote, kind) {
+  if (!quote || !String(quote).trim()) return false;
   const map = [];
   let txt = '';
   let sp = false;

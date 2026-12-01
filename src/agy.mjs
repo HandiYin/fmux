@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { agyTranscriptPath, defaultAgyHome } from './agent-files.mjs';
-import { readTailSlice } from './jsonl.mjs';
+import { readFirstJsonLine, readTailSlice } from './jsonl.mjs';
 import { openFiles, procArgs } from './procs.mjs';
 import { oneLine } from './util.mjs';
 
@@ -213,10 +213,27 @@ export function agyAdapter(d) {
   return [];
 }
 
+// Subagent conversations always start with a SYSTEM_MESSAGE prompt rather than a USER_INPUT.
+// Cache classification per transcript path so repeated polls avoid redundant disk reads.
+const subagentTranscriptCache = new Map();
+
+export function isSubagentTranscript(file) {
+  if (!file) return false;
+  const cached = subagentTranscriptCache.get(file);
+  if (cached !== undefined) return cached;
+  const first = readFirstJsonLine(file);
+  if (!first || typeof first !== 'object' || !first.type) return false;
+  const isSub = first.type === 'SYSTEM_MESSAGE';
+  subagentTranscriptCache.set(file, isSub);
+  if (subagentTranscriptCache.size > 256) subagentTranscriptCache.delete(subagentTranscriptCache.keys().next().value);
+  return isSub;
+}
+
 // Locate an active or idle `agy` process's exact conversation transcript via:
-//   1. open presence/<uuid>.lock or conversations/<uuid>.db FD (when running)
-//   2. open log/cli-*.log FD (held open for the entire lifetime of agy, even when idle)
-//   3. cmdline `-r <uuid>` / `--resume <uuid>` fallback
+//   1. open presence/<uuid>.lock (only top-level interactive sessions hold a presence lock)
+//   2. open conversations/<uuid>.db FD, strictly excluding subagent conversations
+//   3. open log/cli-*.log FD (held open for the entire lifetime of agy), skipping subagents
+//   4. cmdline `-r <uuid>` / `--resume <uuid>` fallback
 export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, argsOf = procArgs } = {}) {
   return async (pid) => {
     const opened = await files(pid);
@@ -227,31 +244,53 @@ export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, a
         return agyTranscriptPath(m[1], root);
       }
     }
+
+    let resumeId = '';
+    const getResumeId = async () => {
+      if (resumeId !== '') return resumeId;
+      try {
+        const cmd = await argsOf(pid);
+        const m = RESUME_FLAG_RE.exec(String(cmd || ''));
+        resumeId = m ? m[1] : null;
+      } catch {
+        resumeId = null;
+      }
+      return resumeId;
+    };
+
+    const dbCandidates = [];
     for (const file of opened) {
       const m = CONV_DB_RE.exec(file);
-      if (m) {
-        const root = path.dirname(path.dirname(file));
-        return agyTranscriptPath(m[1], root);
+      if (!m) continue;
+      const root = path.dirname(path.dirname(file));
+      const found = agyTranscriptPath(m[1], root);
+      if (found && !isSubagentTranscript(found)) {
+        dbCandidates.push({ id: m[1], path: found });
       }
     }
+    if (dbCandidates.length === 1) return dbCandidates[0].path;
+    if (dbCandidates.length > 1) {
+      const rid = await getResumeId();
+      const preferred = rid ? dbCandidates.find((c) => c.id.toLowerCase() === rid.toLowerCase()) : null;
+      return (preferred || dbCandidates[0]).path;
+    }
+
     for (const file of opened) {
       if (!CLI_LOG_RE.test(file)) continue;
       const tail = readTailSlice(file, 256 * 1024);
       if (!tail) continue;
-      let lastId = '';
-      for (const m of tail.matchAll(LOG_CONV_RE)) lastId = m[1];
-      if (lastId) {
-        const root = path.dirname(path.dirname(file));
-        const found = agyTranscriptPath(lastId, root);
-        if (found) return found;
+      const ids = [...tail.matchAll(LOG_CONV_RE)].map((m) => m[1]);
+      const root = path.dirname(path.dirname(file));
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const found = agyTranscriptPath(ids[i], root);
+        if (found && !isSubagentTranscript(found)) return found;
       }
     }
-    try {
-      const cmd = await argsOf(pid);
-      const m = RESUME_FLAG_RE.exec(String(cmd || ''));
-      if (m) return agyTranscriptPath(m[1], home);
-    } catch {
-      // process exited or unreadable
+
+    const rid = await getResumeId();
+    if (rid) {
+      const found = agyTranscriptPath(rid, home);
+      if (found && !isSubagentTranscript(found)) return found;
     }
     return null;
   };

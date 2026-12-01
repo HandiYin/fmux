@@ -39,6 +39,31 @@ function safeEqual(a, b) {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
+function safeDecodeParam(raw) {
+  const s = String(raw || '');
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function parseStrictIndex(val) {
+  if (typeof val === 'number' && Number.isInteger(val)) return val;
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number(val.trim());
+  return null;
+}
+
+function stripProxyToken(url, hasToken) {
+  if (!hasToken || !url.searchParams.has('token')) return url.search || '';
+  const sp = new URLSearchParams(url.search);
+  sp.delete('token');
+  const q = sp.toString();
+  return q ? `?${q}` : '';
+}
+
 function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = '';
@@ -166,11 +191,22 @@ export function startWebServer({
   const sseClients = new Set();
 
   let pushTimer = null;
+  const writeSse = (res, chunk) => {
+    if (res.destroyed || res.writableEnded) {
+      sseClients.delete(res);
+      return;
+    }
+    try {
+      res.write(chunk);
+    } catch {
+      sseClients.delete(res);
+    }
+  };
   const pushStateNow = async () => {
     if (!sseClients.size) return;
     try {
       const payload = `event: state\ndata: ${JSON.stringify(await snapshot())}\n\n`;
-      for (const res of sseClients) res.write(payload);
+      for (const res of [...sseClients]) writeSse(res, payload);
     } catch (err) {
       log('warn', 'web.broadcast', { message: err.message });
     }
@@ -207,16 +243,23 @@ export function startWebServer({
   let tlsInfo = null;
 
   // Metadata-keyed (size + mtimeMs, zero hashing) transcript turns cache so tab switches are <1ms.
-  const turnsCache = new Map(); // file -> { rev, turns }
+  const MAX_TRANSCRIPT_TAIL_BYTES = 12 * 1024 * 1024;
+  const MAX_DISPLAY_TURNS = 80;
+  const turnsCache = new Map(); // file -> { rev, turns, omittedTurns, truncatedByBytes }
   function getCachedTurns(session) {
-    if (!session?.transcript || !adapters[session.kind]) return { rev: '', turns: [] };
+    if (!session?.transcript || !adapters[session.kind]) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false };
     const file = session.transcript;
     const rev = readTranscriptRev(file);
-    if (!rev) return { rev: '', turns: [] };
+    if (!rev) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false };
     const hit = turnsCache.get(file);
     if (hit && hit.rev === rev) return hit;
-    const turns = lastTurns(file, adapters[session.kind], 6 * 1024 * 1024).slice(-60);
-    const entry = { rev, turns };
+    let fileSize = 0;
+    try { fileSize = fs.statSync(file).size; } catch {}
+    const parsed = lastTurns(file, adapters[session.kind], MAX_TRANSCRIPT_TAIL_BYTES);
+    const turns = parsed.slice(-MAX_DISPLAY_TURNS);
+    const omittedTurns = Math.max(0, parsed.length - turns.length);
+    const truncatedByBytes = fileSize > MAX_TRANSCRIPT_TAIL_BYTES;
+    const entry = { rev, turns, omittedTurns, truncatedByBytes };
     turnsCache.set(file, entry);
     if (turnsCache.size > 32) turnsCache.delete(turnsCache.keys().next().value);
     return entry;
@@ -284,9 +327,14 @@ export function startWebServer({
   gpuRegistry.on('changed', broadcast);
 
   const keepalive = setInterval(() => {
-    for (const res of sseClients) res.write(': ping\n\n');
+    for (const res of [...sseClients]) writeSse(res, ': ping\n\n');
   }, 15000);
   keepalive.unref?.();
+
+  function isHttpsReq(req) {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    return Boolean(req.socket?.encrypted) || proto === 'https' || String(webCfg.publicUrl || '').startsWith('https://');
+  }
 
   function checkToken(req, url, res) {
     if (!token) return false;
@@ -296,9 +344,10 @@ export function startWebServer({
     const cookieToken = parseCookies(req.headers.cookie).fmux_token || '';
     if (queryToken && safeEqual(queryToken, token)) {
       if (url.pathname === '/') {
+        const sec = isHttpsReq(req) ? '; Secure' : '';
         res.writeHead(302, {
           Location: '/',
-          'Set-Cookie': `fmux_token=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax`,
+          'Set-Cookie': `fmux_token=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax${sec}`,
         });
         res.end();
         return 'redirected';
@@ -356,8 +405,20 @@ export function startWebServer({
         return;
       }
       if (req.method === 'POST' && url.pathname === '/auth/logout') {
-        if (oidc) oidc.logout(req, res);
-        else sendJson(res, 200, { ok: true });
+        const sec = isHttpsReq(req) ? '; Secure' : '';
+        const clearTok = `fmux_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${sec}`;
+        if (oidc) {
+          const origWriteHead = res.writeHead.bind(res);
+          res.writeHead = (status, hdrs = {}) => {
+            const existing = hdrs['Set-Cookie'];
+            const next = Array.isArray(existing) ? [...existing, clearTok] : existing ? [existing, clearTok] : [clearTok];
+            return origWriteHead(status, { ...hdrs, 'Set-Cookie': next });
+          };
+          oidc.logout(req, res);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': clearTok });
+          res.end(JSON.stringify({ ok: true }));
+        }
         return;
       }
 
@@ -402,9 +463,18 @@ export function startWebServer({
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
         });
+        const cleanup = () => sseClients.delete(res);
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
         sseClients.add(res);
-        res.write(`event: state\ndata: ${JSON.stringify({ ...(await snapshot()), user: auth.user, authMode: auth.mode })}\n\n`);
-        req.on('close', () => sseClients.delete(res));
+        try {
+          const snap = await snapshot();
+          writeSse(res, `event: state\ndata: ${JSON.stringify({ ...snap, user: auth.user, authMode: auth.mode })}\n\n`);
+        } catch {
+          cleanup();
+          if (!res.writableEnded) res.end();
+        }
         return;
       }
 
@@ -476,7 +546,7 @@ export function startWebServer({
       const proxyMatch = url.pathname.match(/^\/proxy\/(\d+)(\/.*)?$/);
       if (proxyMatch) {
         const targetPort = Number(proxyMatch[1]);
-        const restPath = `${proxyMatch[2] || '/'}${url.search || ''}`;
+        const restPath = `${proxyMatch[2] || '/'}${stripProxyToken(url, Boolean(token))}`;
         const selfPort = typeof server.address() === 'object' ? server.address()?.port || port : port;
         handleLoopbackProxy(req, res, { port: targetPort, restPath, selfPort });
         return;
@@ -584,7 +654,7 @@ export function startWebServer({
               signal: abortCtrl.signal,
               onChunk: writeChunk,
             });
-            if (!headersSent) {
+            if (!headersSent && !res.destroyed && !res.writableEnded && !abortCtrl.signal.aborted) {
               res.writeHead(200, {
                 'Content-Type': 'application/octet-stream',
                 'X-Voice-Format': 'pcm_s16le',
@@ -602,6 +672,7 @@ export function startWebServer({
             raw: Boolean(body.raw),
             signal: abortCtrl.signal,
           });
+          if (res.destroyed || res.writableEnded || abortCtrl.signal.aborted) return;
           res.writeHead(200, {
             'Content-Type': 'audio/wav',
             'Content-Length': String(out.wav.byteLength),
@@ -620,7 +691,7 @@ export function startWebServer({
       }
       if (req.method === 'POST' && url.pathname === '/api/upload') {
         try {
-          const rawName = decodeURIComponent(url.searchParams.get('name') || 'attachment');
+          const rawName = String(url.searchParams.get('name') || 'attachment');
           const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
           const buf = await readRawBody(req, 20 * 1024 * 1024);
           if (!buf.byteLength) return sendJson(res, 400, { error: 'empty file upload' });
@@ -727,7 +798,7 @@ export function startWebServer({
       // ---- Session-specific APIs ----
       const sessionMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/([a-z]+)$/);
       if (sessionMatch) {
-        const key = decodeURIComponent(sessionMatch[1]);
+        const key = safeDecodeParam(sessionMatch[1]);
         const action = sessionMatch[2];
         const session = router.registry.sessions.get(key) || router.registry.resolve(key);
         if (!session) return sendJson(res, 404, { error: `session not found: ${key}` });
@@ -741,18 +812,18 @@ export function startWebServer({
             sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, unchanged: true, pendingQueue, queuePaused }, req);
             return;
           }
-          const { turns } = getCachedTurns(session);
-          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, turns, pendingQueue, queuePaused }, req);
+          const { turns, omittedTurns, truncatedByBytes } = getCachedTurns(session);
+          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, turns, omittedTurns, truncatedByBytes, pendingQueue, queuePaused }, req);
           return;
         }
         if (req.method === 'GET' && action === 'screen') {
-          const lines = Math.max(10, Math.min(300, Number(url.searchParams.get('lines') || 80)));
+          const lines = clampInt(url.searchParams.get('lines'), 10, 300, 80);
           const screen = await router.tmux.capture(session.key, { history: Math.max(0, lines - 50) });
           sendJson(res, 200, { key: session.key, screen: screen.split('\n').slice(-lines).join('\n'), dialog: findDialog(screen) }, req);
           return;
         }
         if (req.method === 'GET' && action === 'tasks') {
-          const lines = Math.max(10, Math.min(300, Number(url.searchParams.get('lines') || 80)));
+          const lines = clampInt(url.searchParams.get('lines'), 10, 300, 80);
           const taskId = url.searchParams.get('taskId') || '';
           const tasks = listTasks(session);
           const selected = taskId
@@ -768,7 +839,9 @@ export function startWebServer({
         }
         if (req.method === 'POST' && action === 'model') {
           if (session.kind === 'shell') return sendJson(res, 400, { error: 'shell 会话不支持切换模型' });
-          if (session.status === 'working') return sendJson(res, 409, { error: '当前会话正在思考/生成中，请先等待完成或点击 STOP 后再切换' });
+          if (session.status === 'working' || session.status === 'blocked') {
+            return sendJson(res, 409, { error: '当前会话正在思考/等待确认中，请先等待完成或点击 STOP 后再切换' });
+          }
           const body = await readJsonBody(req);
           const model = String(body.model || '').trim();
           const effort = String(body.effort || '').trim().toLowerCase();
@@ -871,12 +944,13 @@ export function startWebServer({
           const keys = session.kind === 'shell' ? ['c-c'] : ['esc'];
           await router.tmux.sendKeys(session.key, keys);
           router.registry.markStopped?.(session);
+          const stopMarker = session.stoppedAt || Date.now();
           router.touchAttached(session);
           setTimeout(async () => {
             try {
-              if (session.kind !== 'shell') {
+              if (session.kind !== 'shell' && session.stoppedAt === stopMarker) {
                 const scr = await router.tmux.capture(session.key);
-                if (looksWorking(scr)) {
+                if (looksWorking(scr) && session.stoppedAt === stopMarker) {
                   await router.tmux.sendKeys(session.key, ['esc']);
                   router.registry.markStopped?.(session);
                 }
@@ -927,21 +1001,24 @@ export function startWebServer({
           let keys = [];
           let answered = '';
           if (Array.isArray(body.indices)) {
-            const idxs = body.indices.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < dialog.options.length);
+            const idxs = body.indices
+              .map(parseStrictIndex)
+              .filter((n) => n !== null && n >= 0 && n < dialog.options.length);
             keys = keysForMulti(dialog, idxs);
             await router.tmux.sendKeys(session.key, keys);
             answered = idxs.map((i) => dialog.options[i]?.label || `#${i + 1}`).join(', ');
           } else if (customText) {
-            let idx = Number.isInteger(Number(body.index)) ? Number(body.index) : dialog.options.findIndex((o) => o.writeIn);
+            const parsedIdx = parseStrictIndex(body.index);
+            let idx = parsedIdx !== null ? parsedIdx : dialog.options.findIndex((o) => o.writeIn);
             if (idx < 0 || idx >= dialog.options.length) idx = dialog.options.length - 1;
             keys = keysFor(dialog, idx);
             await router.tmux.sendKeys(session.key, keys);
             await new Promise((r) => setTimeout(r, 220));
-            await router.tmux.sendText(session.key, customText, { keys: true });
+            await router.tmux.sendText(session.key, customText, { keys: true, allowBlocked: true });
             answered = customText;
           } else {
-            const idx = Number(body.index);
-            const opt = Number.isInteger(idx) ? dialog.options[idx] : null;
+            const idx = parseStrictIndex(body.index);
+            const opt = idx !== null ? dialog.options[idx] : null;
             if (!opt) return sendJson(res, 400, { error: 'invalid option index' });
             if (body.expectedLabel && !opt.label.startsWith(String(body.expectedLabel).slice(0, 24))) {
               await router.registry.poll().catch(() => {});
@@ -980,8 +1057,8 @@ export function startWebServer({
           return;
         }
         if (req.method === 'POST' && action === 'kill') {
-          queueMgr.delete(session.key);
           await router.tmux.killSession(session.tmuxSession, { key: session.key });
+          queueMgr.delete(session.key);
           await router.registry.poll().catch(() => {});
           broadcast({ immediate: true });
           sendJson(res, 200, { killed: session.tmuxSession });
@@ -1012,7 +1089,7 @@ export function startWebServer({
       const selfPort = typeof server.address() === 'object' ? server.address()?.port || port : port;
       handleLoopbackUpgrade(req, socket, head, {
         port: Number(proxyMatch[1]),
-        restPath: `${proxyMatch[2] || '/'}${url.search || ''}`,
+        restPath: `${proxyMatch[2] || '/'}${stripProxyToken(url, Boolean(token))}`,
         selfPort,
       });
     } catch {

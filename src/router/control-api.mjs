@@ -24,8 +24,8 @@ export function createControlApi(router) {
       id: t.id, shortId: t.shortId, kind: t.kind, status: t.status, description: t.description,
       startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, hasLog: Boolean(t.logFile),
     })),
-    lastPrompt: s.lastPrompt.slice(0, 300),
-    lastText: s.lastText.slice(0, 600),
+    lastPrompt: String(s.lastPrompt || '').slice(0, 300),
+    lastText: String(s.lastText || '').slice(0, 600),
   });
 
   return {

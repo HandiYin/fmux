@@ -64,7 +64,10 @@ async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', pr
     if (!conversation) throw new Error(`找不到要恢复的对话：${resume}`);
     agent = conversation.agent;
     cwd = conversation.cwd;
-    template = router.cfg.agents[agent]?.resume?.replace('{id}', conversation.id);
+    if (!/^[A-Za-z0-9._:/-]+$/.test(String(conversation.id || ''))) {
+      throw new Error(`无效的历史对话 ID：${conversation.id}`);
+    }
+    template = router.cfg.agents[agent]?.resume?.replace('{id}', () => conversation.id);
     if (!template) throw new Error(`${agent} 没有配置恢复命令`);
   }
   const spec = router.cfg.agents[agent];

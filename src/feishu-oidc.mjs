@@ -83,7 +83,9 @@ export function createFeishuOidc({
       const saved = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
       const now = Date.now();
       for (const [sid, s] of Object.entries(saved || {})) {
-        if (sid && s && Number(s.expiresAt) > now && s.openId) sessions.set(sid, s);
+        if (sid && s && Number(s.expiresAt) > now && s.openId && allowed.size > 0 && allowed.has(s.openId)) {
+          sessions.set(sid, s);
+        }
       }
     } catch {
       // no persisted sessions yet
@@ -125,7 +127,8 @@ export function createFeishuOidc({
       return `${publicUrl.replace(/\/+$/, '')}/auth/callback`;
     }
     const proto = isSecureRequest(req, publicUrl) ? 'https' : 'http';
-    const host = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
+    const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const host = fwdHost || req.headers.host || '127.0.0.1';
     return `${proto}://${host}/auth/callback`;
   }
 
@@ -186,7 +189,7 @@ export function createFeishuOidc({
       for (const sid of sids) {
         if (!sid) continue;
         const sess = sessions.get(sid);
-        if (!sess || sess.expiresAt <= Date.now()) {
+        if (!sess || sess.expiresAt <= Date.now() || allowed.size === 0 || !allowed.has(sess.openId)) {
           sessions.delete(sid);
           continue;
         }
@@ -198,8 +201,10 @@ export function createFeishuOidc({
     startLogin(req, res, returnTo = '/') {
       prune();
       const state = randomToken(24);
-      const safeReturn = String(returnTo || '/').startsWith('/') && !String(returnTo).startsWith('//') ? returnTo : '/';
+      const rawReturn = String(returnTo || '/');
+      const safeReturn = /^\/(?![/\\])[^\r\n]*$/.test(rawReturn) ? rawReturn : '/';
       pendingStates.set(state, { expiresAt: Date.now() + STATE_TTL_MS, returnTo: safeReturn });
+      if (pendingStates.size > 1000) pendingStates.delete(pendingStates.keys().next().value);
       const cb = resolveRedirectUri(req);
       const authUrl = new URL(`${hosts.accounts}/open-apis/authen/v1/authorize`);
       authUrl.searchParams.set('client_id', appId);
@@ -254,7 +259,7 @@ export function createFeishuOidc({
       }
 
       const user = await exchangeCode(code);
-      if (allowed.size > 0 && !allowed.has(user.openId)) {
+      if (allowed.size === 0 || !allowed.has(user.openId)) {
         log('warn', 'oidc.denied', { openId: user.openId, name: user.name });
         res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(`<!DOCTYPE html><meta charset="utf-8"><body style="background:#0b0d10;color:#f2f5f8;font-family:monospace;padding:40px">

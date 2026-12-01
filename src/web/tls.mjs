@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,10 +36,10 @@ function collectLocalSans(extraHosts = []) {
     // tailscale optional
   }
   for (const h of extraHosts || []) {
-    const s = String(h || '').trim();
-    if (!s) continue;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(s) || s.includes(':')) ips.add(s);
-    else dns.add(s);
+    const s = String(h || '').trim().replace(/^\[|\]$/g, '');
+    if (!s || /[\r\n\s]/.test(s)) continue;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(s) || /^[0-9a-f:]+$/i.test(s) && s.includes(':')) ips.add(s);
+    else if (/^[a-z0-9.-]+$/i.test(s)) dns.add(s);
   }
   return { ips: [...ips].sort(), dns: [...dns].sort() };
 }
@@ -90,15 +91,28 @@ export function ensureLocalTlsCerts({ tlsDir, extraHosts = [] } = {}) {
   let prevSanKey = '';
   try { prevSanKey = fs.readFileSync(sanMeta, 'utf8'); } catch {}
 
-  if (!fs.existsSync(srvKey) || !fs.existsSync(srvCert) || prevSanKey !== sanKey) {
+  let certExpiring = false;
+  if (fs.existsSync(srvCert)) {
+    try {
+      const x509 = new crypto.X509Certificate(fs.readFileSync(srvCert));
+      const validToMs = Date.parse(x509.validTo);
+      if (Number.isFinite(validToMs) && validToMs - Date.now() < 30 * 24 * 3600 * 1000) certExpiring = true;
+    } catch {
+      certExpiring = true;
+    }
+  }
+
+  if (!fs.existsSync(srvKey) || !fs.existsSync(srvCert) || prevSanKey !== sanKey || certExpiring) {
+    const tmpKey = `${srvKey}.tmp.${process.pid}`;
+    const tmpCert = `${srvCert}.tmp.${process.pid}`;
     const csr = path.join(dir, 'server.csr');
     const ext = path.join(dir, 'server.ext');
     const srl = path.join(dir, 'fmux-ca.srl');
     try {
-      execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', srvKey], { stdio: 'ignore' });
-      fs.chmodSync(srvKey, 0o600);
+      execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', tmpKey], { stdio: 'ignore' });
+      fs.chmodSync(tmpKey, 0o600);
       execFileSync('openssl', [
-        'req', '-new', '-key', srvKey,
+        'req', '-new', '-key', tmpKey,
         '-subj', `/CN=${sans.dns[0] || 'localhost'}`,
         '-out', csr,
       ], { stdio: 'ignore' });
@@ -106,12 +120,14 @@ export function ensureLocalTlsCerts({ tlsDir, extraHosts = [] } = {}) {
       execFileSync('openssl', [
         'x509', '-req', '-in', csr,
         '-CA', caCert, '-CAkey', caKey, '-CAcreateserial',
-        '-out', srvCert, '-days', '825', '-sha256',
+        '-out', tmpCert, '-days', '825', '-sha256',
         '-extfile', ext,
       ], { stdio: 'ignore' });
+      fs.renameSync(tmpKey, srvKey);
+      fs.renameSync(tmpCert, srvCert);
       fs.writeFileSync(sanMeta, sanKey, 'utf8');
     } finally {
-      for (const f of [csr, ext, srl]) { try { fs.rmSync(f, { force: true }); } catch {} }
+      for (const f of [tmpKey, tmpCert, csr, ext, srl]) { try { fs.rmSync(f, { force: true }); } catch {} }
     }
   }
 

@@ -268,9 +268,20 @@ export class SessionQueueManager {
 
   async inject(session, item) {
     const baseSize = currentTranscriptMarker(session);
+    const prevState = item.state;
+    item.state = 'injecting';
     session.stoppedAt = 0;
-    const sent = await this.router.deliver(session, item.text);
-    if (!sent) return false;
+    let sent = false;
+    try {
+      sent = await this.router.deliver(session, item.text);
+    } catch (err) {
+      item.state = prevState;
+      throw err;
+    }
+    if (!sent) {
+      item.state = prevState;
+      return false;
+    }
     item.state = 'injected';
     item.injectedAt = Date.now();
     item.baseSize = baseSize;
@@ -289,7 +300,7 @@ export class SessionQueueManager {
     const q = this.queues.get(session.key);
     if (!q || !q.items.length || q.paused || q.flushing) return;
     if (session.status === 'working' || session.status === 'blocked') return;
-    if (session.kind !== 'shell' && q.items.some((x) => x.state === 'injected' && Date.now() - x.injectedAt < 4000)) return;
+    if (session.kind !== 'shell' && q.items.some((x) => (x.state === 'injected' && Date.now() - x.injectedAt < 4000) || x.state === 'injecting')) return;
     const head = q.items.find((x) => x.state === 'queued');
     if (!head) return;
     q.flushing = true;
@@ -315,7 +326,8 @@ export class SessionQueueManager {
       injectedAt: 0,
       baseSize: 0,
     };
-    const hasQueuedAhead = q.items.some((x) => x.state === 'queued')
+    const hasQueuedAhead = q.flushing
+      || q.items.some((x) => x.state === 'queued' || x.state === 'injecting')
       || (session.kind !== 'shell' && q.items.some((x) => x.state === 'injected' && Date.now() - x.injectedAt < 2500));
     const busyOrBlocked = session.status === 'working' || session.status === 'blocked';
 
@@ -327,7 +339,17 @@ export class SessionQueueManager {
     }
 
     q.items.push(item);
-    const sent = await this.inject(session, item);
+    q.flushing = true;
+    let sent = false;
+    try {
+      sent = await this.inject(session, item);
+    } catch (err) {
+      const idx = q.items.indexOf(item);
+      if (idx >= 0) q.items.splice(idx, 1);
+      throw err;
+    } finally {
+      q.flushing = false;
+    }
     this.broadcast();
     const pendingQueue = this.serialize(session);
     return {
@@ -372,10 +394,16 @@ export class SessionQueueManager {
         return { status: 409, body: { error: '当前会话正在等待终端确认，请先响应确认框后再注入' } };
       }
       q.paused = false;
-      const target = id
-        ? q.items.find((x) => x.id === id && x.state === 'queued')
-        : q.items.find((x) => x.state === 'queued');
-      if (target) await this.inject(session, target);
+      if (!q.flushing) {
+        const target = id
+          ? q.items.find((x) => x.id === id && x.state === 'queued')
+          : q.items.find((x) => x.state === 'queued');
+        if (target) {
+          q.flushing = true;
+          try { await this.inject(session, target); }
+          finally { q.flushing = false; }
+        }
+      }
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }

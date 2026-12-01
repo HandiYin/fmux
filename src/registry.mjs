@@ -64,18 +64,23 @@ export class Registry extends EventEmitter {
   }
 
   start() {
+    if (this.timer && this.timer !== false) return;
+    const token = {};
+    this._startToken = token;
     const tick = async () => {
+      if (this._startToken !== token || this.timer === false) return;
       try {
         await this.poll();
       } catch (err) {
         log('error', 'registry.poll', { message: err.message });
       }
-      if (this.timer !== false) this.timer = setTimeout(tick, this.intervalMs);
+      if (this._startToken === token && this.timer !== false) this.timer = setTimeout(tick, this.intervalMs);
     };
     this.timer = setTimeout(tick, 0);
   }
 
   stop() {
+    this._startToken = null;
     clearTimeout(this.timer);
     this.timer = false;
   }
@@ -400,7 +405,7 @@ export class Registry extends EventEmitter {
       }
       return;
     }
-    if (kind === 'codex' || kind === 'agy' || kind === 'dsh') {
+    if (kind === 'codex' || kind === 'agy' || kind === 'dsh' || (kind === 'claude' && s.transcript)) {
       log('info', 'transcript.bound', { session: s.name, kind, title: s.paneTitle, file: path.basename(file) });
       if (kind === 'codex') this.codexBindings.forget(s);
       s.transcript = null;

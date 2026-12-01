@@ -301,10 +301,22 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
   if (download) {
     headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(baseName)}`;
   }
-  // Sandbox inline SVG so untrusted SVG scripts cannot access WebMUX cookies/origin.
-  if (ext === '.svg' && !download) {
-    headers['Content-Security-Policy'] = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; sandbox";
+  // Sandbox inline SVG & HTML so untrusted local/uploaded files cannot access WebMUX cookies/origin.
+  if ((ext === '.svg' || ext === '.html' || ext === '.htm') && !download) {
+    headers['Content-Security-Policy'] = ext === '.svg'
+      ? "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; sandbox"
+      : 'sandbox allow-scripts allow-forms';
   }
+
+  const pipeFile = (opts) => {
+    const stream = fs.createReadStream(filePath, opts);
+    const abort = () => { if (!stream.destroyed) stream.destroy(); };
+    res.on('close', abort);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
+  };
 
   const rangeHeader = String(req.headers.range || '');
   if (rangeHeader && st.size > 0) {
@@ -325,7 +337,7 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
       headers['Content-Length'] = end - start + 1;
       res.writeHead(206, headers);
       if (req.method === 'HEAD') { res.end(); return; }
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      pipeFile({ start, end });
       return;
     }
   }
@@ -333,7 +345,7 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
   headers['Content-Length'] = st.size;
   res.writeHead(200, headers);
   if (req.method === 'HEAD') { res.end(); return; }
-  fs.createReadStream(filePath).pipe(res);
+  pipeFile();
 }
 
 // ---- Tailscale / Localhost smart opener & authenticated loopback proxy ----

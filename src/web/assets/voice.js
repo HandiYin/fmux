@@ -46,6 +46,7 @@
     mediaRecorder: null,
     mediaChunks: [],
     // TTS streaming playback state
+    ttsSeq: 0,
     ttsCtrl: null,
     ttsCtx: null,
     audioEl: null,
@@ -415,12 +416,16 @@
         src.connect(analyser);
         analyser.connect(proc);
         proc.connect(ctx.destination);
-        if (ctx.state === 'suspended') {
-          try { await ctx.resume(); } catch {}
-        }
         voice.sourceNode = src;
         voice.analyser = analyser;
         voice.procNode = proc;
+        if (ctx.state === 'suspended') {
+          try { await ctx.resume(); } catch {}
+        }
+        if (op !== voice.opSeq || !voice.recording) {
+          cleanupAudioCapture();
+          return;
+        }
       } else if (typeof MediaRecorder === 'function') {
         const mr = new MediaRecorder(stream);
         mr.ondataavailable = (ev) => { if (ev.data?.size) voice.mediaChunks.push(ev.data); };
@@ -537,7 +542,7 @@
     if (stopBarBtn) stopBarBtn.style.display = 'none';
   }
 
-  function speakBrowserFallback(text, btn) {
+  function speakBrowserFallback(text, btn, seq) {
     if (!window.speechSynthesis) throw new Error('浏览器不支持 SpeechSynthesis');
     const clean = String(text || '')
       .replace(/```[\s\S]*?```/g, ' 代码段已略过 ')
@@ -550,8 +555,8 @@
     const u = new SpeechSynthesisUtterance(clean);
     u.lang = /[\u4e00-\u9fff]/.test(clean) ? 'zh-CN' : 'en-US';
     u.rate = voice.speed;
-    u.onend = () => stopTts();
-    u.onerror = () => stopTts();
+    u.onend = () => { if (voice.ttsSeq === seq) stopTts(); };
+    u.onerror = () => { if (voice.ttsSeq === seq) stopTts(); };
     setBtnState(btn, 'playing');
     const stopBarBtn = $('ttsStopBtn');
     if (stopBarBtn) stopBarBtn.style.display = '';
@@ -566,6 +571,7 @@
       return;
     }
     stopTts();
+    const seq = ++voice.ttsSeq;
     voice.playingBtn = btn;
     voice.playingText = raw;
     setBtnState(btn, 'loading');
@@ -596,7 +602,8 @@
         ctrl.signal.addEventListener('abort', () => { try { reader.cancel().catch(() => {}); } catch {} });
 
         let nextTime = 0;
-        let lastSource = null;
+        let activeSources = 0;
+        let streamDone = false;
         let rest = new Uint8Array(0);
         let startedPlaying = false;
 
@@ -616,32 +623,38 @@
           const source = ctx.createBufferSource();
           source.buffer = audioBuf;
           source.connect(ctx.destination);
-          nextTime = Math.max(nextTime, ctx.currentTime + (lastSource ? 0 : START_DELAY));
+          nextTime = Math.max(nextTime, ctx.currentTime + (startedPlaying ? 0 : START_DELAY));
+          activeSources++;
+          source.onended = () => {
+            activeSources = Math.max(0, activeSources - 1);
+            if (streamDone && activeSources === 0 && voice.ttsSeq === seq && voice.ttsCtrl === ctrl) {
+              stopTts();
+            }
+          };
           source.start(nextTime);
           nextTime += audioBuf.duration;
-          lastSource = source;
           if (!startedPlaying) {
             startedPlaying = true;
             setBtnState(btn, 'playing');
           }
         }
-        if (ctrl.signal.aborted) return;
-        if (lastSource) {
-          lastSource.onended = () => { if (voice.ttsCtrl === ctrl) stopTts(); };
-        } else {
+        streamDone = true;
+        if (ctrl.signal.aborted || voice.ttsSeq !== seq) return;
+        if (activeSources === 0 || ctx.currentTime >= nextTime + 0.05) {
           stopTts();
         }
         return;
       } catch {
-        if (ctrl.signal.aborted || voice.ttsCtrl !== ctrl) return;
+        if (ctrl.signal.aborted || voice.ttsCtrl !== ctrl || voice.ttsSeq !== seq) return;
         try { ctx.close().catch(() => {}); } catch {}
         voice.ttsCtx = null;
         voice.ttsCtrl = null;
         // Fall through to browser SpeechSynthesis cleanly
       }
     }
+    if (voice.ttsSeq !== seq) return;
     try {
-      speakBrowserFallback(raw, btn);
+      speakBrowserFallback(raw, btn, seq);
     } catch {
       stopTts();
     }

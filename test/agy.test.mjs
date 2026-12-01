@@ -65,6 +65,21 @@ test('agy locator binds the exact active conversation via presence lock or db fd
     argsOf: async () => `agy --dangerously-skip-permissions -r ${CONV_ID}`,
   });
   assert.equal(await locateViaArgs(100), full);
+
+  // Subagent DB/log FDs must NEVER hijack the parent session's transcript while parent is sleeping!
+  const subLogsDir = path.join(root, 'brain', SUB_ID, '.system_generated', 'logs');
+  fs.mkdirSync(subLogsDir, { recursive: true });
+  const subFull = path.join(subLogsDir, 'transcript_full.jsonl');
+  fs.writeFileSync(full, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>parent</USER_REQUEST>' })}\n`);
+  fs.writeFileSync(subFull, `${JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'The following is a <SYSTEM_MESSAGE>...' })}\n`);
+  fs.appendFileSync(cliLog, `I1126 20:17:00 common.go:496] Streaming conversation ${SUB_ID}\n`);
+
+  const locateDuringSubagentSleep = createAgyLocator({
+    home: root,
+    files: async () => [path.join(root, 'conversations', `${SUB_ID}.db`), cliLog],
+    argsOf: async () => `agy --dangerously-skip-permissions -r ${CONV_ID}`,
+  });
+  assert.equal(await locateDuringSubagentSleep(100), full, 'ignores subagent db/log and keeps parent conversation');
 });
 
 test('agy adapter parses user prompts, planner tool calls, background commands, timers, subagents, and wakeups', () => {
