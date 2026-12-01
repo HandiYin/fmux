@@ -192,13 +192,36 @@
           </div>
         </div>
       </div>
-      <span id="modelSwitchMsg" class="model-msg"></span>
+      <div class="voice-controls">
+        <span id="modelSwitchMsg" class="model-msg"></span>
+        <button id="ttsAutoBtn" type="button" class="voice-pill" title="新回复自动语音播报（MeloTTS 本地语音）">🔇 TTS</button>
+        <button id="ttsSpeedBtn" type="button" class="voice-pill speed" title="点击切换朗读语速">1.05x</button>
+        <button id="ttsStopBtn" type="button" class="voice-pill stop" style="display:none" title="停止当前语音播报">■ 停止</button>
+      </div>
+    </div>
+
+    <div id="voiceRecBar" class="voice-rec-bar" style="display:none">
+      <div class="voice-rec-left">
+        <span class="voice-rec-dot"></span>
+        <span id="voiceMeters" class="voice-meters" style="display:none"><i></i><i></i><i></i><i></i><i></i></span>
+        <span id="voiceRecMsg" class="voice-rec-msg"></span>
+      </div>
+      <div class="voice-rec-right">
+        <button id="voiceLangBtn" type="button" class="btn xs ghost" title="切换 SenseVoice 识别语言">AUTO</button>
+        <button id="voiceUploadBtn" type="button" class="btn xs cyan" style="display:none" title="录音或上传音频文件识别">📁 录音/上传</button>
+        <span id="voiceRecActions" class="voice-rec-actions" style="display:none">
+          <button id="voiceRecCancel" type="button" class="btn xs ghost">取消</button>
+          <button id="voiceRecDone" type="button" class="btn xs solid">✓ 识别</button>
+        </span>
+      </div>
+      <input id="voiceFileInput" type="file" accept="audio/*" capture="microphone" style="display:none" />
     </div>
 
     <form id="composer" class="composer" style="display:none">
       <div class="composer-box">
         <span class="composer-prompt">&gt;_</span>
         <textarea id="input" rows="1" placeholder="输入指令后点击右侧 TRANSMIT 发送（Enter 换行，空输入按 Esc 停止）"></textarea>
+        <button id="micBtn" type="button" class="mic-btn" title="语音输入（DeepSeek SenseVoice 本地识别，填入草稿可编辑）" aria-label="语音输入">🎙</button>
       </div>
       <button id="stopBtn" type="button" class="btn stop-btn" disabled title="仅在模型思考/生成中可点击停止">■ STOP</button>
       <button id="sendBtn" type="submit" class="btn solid">TRANSMIT</button>
@@ -615,6 +638,7 @@
 </div>
 <script src="/assets/markdown.js"></script>
 <script src="/assets/wallpaper.js"></script>
+<script src="/assets/voice.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

@@ -908,3 +908,59 @@ test('POST /api/session/:key/answer drives AGY ask_question single-select, write
     await web.close();
   }
 });
+
+test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR + MeloTTS round-trip when models exist', async () => {
+  const { cleanTextForTts, isWav16kMonoPcm16 } = await import('../src/web/voice.mjs');
+  const cleaned = cleanTextForTts('### 总结\n\n已修复 [app.js](file:///a/b.js)。\n```js\nconsole.log(1);\n```\n详情见 https://example.com/x');
+  assert.match(cleaned, /总结/);
+  assert.match(cleaned, /app\.js/);
+  assert.match(cleaned, /代码段已略过/);
+  assert.ok(!cleaned.includes('console.log'));
+  assert.equal(isWav16kMonoPcm16(Buffer.from('not wav')), false);
+
+  const h = harness({ sessions: [] });
+  h.cfg.web = {
+    enabled: true, host: '127.0.0.1', port: 0, token: 'voice-tok',
+    voiceDir: path.join(os.homedir(), '.local', 'state', 'fmux', 'voice'),
+  };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer voice-tok' };
+  try {
+    const st = await (await fetch(`${base}/api/voice/status`, { headers })).json();
+    assert.equal(st.asr.engine, 'sensevoice-int8');
+    assert.equal(st.tts.engine, 'melo-tts-zh_en');
+
+    // Static voice.js asset serves cleanly
+    const assetRes = await fetch(`${base}/assets/voice.js`, { headers });
+    assert.equal(assetRes.status, 200);
+    assert.match(await assetRes.text(), /PRTSVoice/);
+
+    if (st.tts.ready && st.asr.ready) {
+      const ttsRes = await fetch(`${base}/api/voice/tts`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '系统运行正常，测试语音合成与识别。', speed: 1.05 }),
+      });
+      assert.equal(ttsRes.status, 200);
+      assert.equal(ttsRes.headers.get('content-type'), 'audio/wav');
+      const wavBuf = Buffer.from(await ttsRes.arrayBuffer());
+      assert.ok(wavBuf.byteLength > 2000);
+      assert.equal(wavBuf.toString('ascii', 0, 4), 'RIFF');
+
+      const asrRes = await fetch(`${base}/api/voice/asr?lang=zh`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'audio/wav' },
+        body: wavBuf,
+      });
+      assert.equal(asrRes.status, 200);
+      const asrData = await asrRes.json();
+      assert.equal(asrData.ok, true);
+      assert.equal(asrData.engine, 'sensevoice-int8');
+      assert.ok(asrData.text.length >= 4);
+    }
+  } finally {
+    await web.close();
+  }
+});

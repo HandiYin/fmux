@@ -17,6 +17,7 @@ import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolv
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
+import { VoiceEngine } from './web/voice.mjs';
 import { createWallpaperStore } from './web/wallpaper.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
@@ -25,6 +26,7 @@ const STATIC_ASSETS = new Map([
   ['/assets/app.css', { file: path.join(WEB_DIR, 'assets', 'app.css'), mime: 'text/css; charset=utf-8' }],
   ['/assets/markdown.js', { file: path.join(WEB_DIR, 'assets', 'markdown.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/wallpaper.js', { file: path.join(WEB_DIR, 'assets', 'wallpaper.js'), mime: 'application/javascript; charset=utf-8' }],
+  ['/assets/voice.js', { file: path.join(WEB_DIR, 'assets', 'voice.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/app.js', { file: path.join(WEB_DIR, 'assets', 'app.js'), mime: 'application/javascript; charset=utf-8' }],
 ]);
 
@@ -53,6 +55,24 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
         reject(new Error('invalid JSON body'));
       }
     });
+    req.on('error', reject);
+  });
+}
+
+function readRawBody(req, limit = 8 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    req.on('data', (chunk) => {
+      bytes += chunk.length;
+      if (bytes > limit) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -156,6 +176,10 @@ export function startWebServer({
     onChange: broadcast,
     autoProbe: cfg.web?.quotaProbe !== false,
   });
+  const voiceEngine = new VoiceEngine({
+    stateDir: cfg.stateDir,
+    voiceDir: cfg.web?.voiceDir || '',
+  });
 
   // Metadata-keyed (size + mtimeMs, zero hashing) transcript turns cache so tab switches are <1ms.
   const turnsCache = new Map(); // file -> { rev, turns }
@@ -193,6 +217,7 @@ export function startWebServer({
       ops: opsEngine.snapshot(),
       gpu: gpuRegistry.snapshot(),
       quota: quotaMonitor.snapshot(),
+      voice: voiceEngine.status(),
       wallpaperVersion: wallpaperStore.readMeta()?.updatedAt || 0,
       oidcEnabled,
       now: Date.now(),
@@ -463,6 +488,55 @@ export function startWebServer({
       if (req.method === 'POST' && url.pathname === '/api/highlight') {
         const body = await readJsonBody(req);
         sendJson(res, 200, highlighter.request(body.text || '', { marksOnly: Boolean(body.marks_only) }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/voice/status') {
+        sendJson(res, 200, voiceEngine.status());
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/voice/asr') {
+        const ct = String(req.headers['content-type'] || '');
+        let buffer;
+        let mimeType = ct.split(';')[0].trim() || 'audio/wav';
+        let language = url.searchParams.get('lang') || 'auto';
+        if (/application\/json/i.test(ct)) {
+          const body = await readJsonBody(req, 12 * 1024 * 1024);
+          buffer = Buffer.from(String(body.audioBase64 || ''), 'base64');
+          mimeType = String(body.mimeType || 'audio/wav');
+          language = String(body.language || language || 'auto');
+        } else {
+          buffer = await readRawBody(req, 8 * 1024 * 1024);
+        }
+        try {
+          const out = await voiceEngine.transcribe({ buffer, mimeType, language });
+          sendJson(res, 200, out);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/voice/tts') {
+        const body = await readJsonBody(req);
+        try {
+          const out = await voiceEngine.synthesize({
+            text: body.text || '',
+            speed: body.speed,
+            sid: body.sid,
+            raw: Boolean(body.raw),
+          });
+          res.writeHead(200, {
+            'Content-Type': 'audio/wav',
+            'Content-Length': String(out.wav.byteLength),
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=300',
+            'X-Voice-Engine': out.engine,
+            'X-Voice-Duration': String(out.durationSec || 0),
+            'X-Voice-Elapsed-Ms': String(out.elapsedMs || 0),
+          });
+          res.end(out.wav);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/detach') {
@@ -805,6 +879,7 @@ export function startWebServer({
           clearInterval(keepalive);
           clearTimeout(pushTimer);
           quotaMonitor.close();
+          voiceEngine.close();
           if (ownedOps) opsEngine.stop();
           if (ownedGpu) gpuRegistry.stop();
           for (const name of regEvents) router.registry.off(name, broadcast);

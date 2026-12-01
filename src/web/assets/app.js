@@ -711,6 +711,13 @@ function getSessionCache(key) {
 
 function wireTurnButtons(root) {
   root.querySelectorAll('.js-stop-turn').forEach((btn) => { btn.onclick = () => stopSession(); });
+  root.querySelectorAll('.tts-msg-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const wrap = btn.closest('.msg-bot-wrap');
+      const raw = wrap?.dataset?.raw || '';
+      if (raw) window.PRTSVoice?.speakText(raw, btn);
+    };
+  });
   root.querySelectorAll('.code-copy').forEach((btn) => {
     btn.onclick = () => {
       const pre = btn.closest('.code-frame')?.querySelector('pre');
@@ -881,7 +888,7 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
   if (t.texts?.length) {
     const fullText = t.texts.join('\n\n');
     const turnBadge = t.done ? 'DONE' : (isLast && isTurnActive ? 'STREAMING' : 'STOPPED');
-    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span>${turnBadge}</span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
+    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="tts-msg-btn" title="朗读此条回复（MeloTTS 本地语音）">🔊</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
   }
   if (isLast && isTurnActive && !pend && !stopNote) {
     const lastTool = t.tools?.at(-1);
@@ -1172,6 +1179,8 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
 
   applyAllHighlights();
   renderCornerBg(s);
+  if (switched) window.PRTSVoice?.seedSpokenTurns(s.key, turns);
+  else window.PRTSVoice?.maybeAutoSpeak(s.key, turns);
   if (forceScroll || switched || wasAtBottom || dialogAppeared) panel.scrollTop = panel.scrollHeight;
 }
 
@@ -2605,6 +2614,7 @@ function connectSSE() {
     if (data.ops) state.ops = data.ops;
     if (data.gpu) state.gpu = data.gpu;
     if (data.quota) state.quota = data.quota;
+    if (data.voice) window.PRTSVoice?.setStatus(data.voice);
     if (data.user) state.user = data.user;
     if (data.authMode) state.authMode = data.authMode;
     if (data.wallpaperVersion !== undefined && data.wallpaperVersion !== state.wp.version) {
@@ -2813,4 +2823,5 @@ $('panel')?.addEventListener('click', handleRichMediaClick);
 $('fileModalBody')?.addEventListener('click', handleRichMediaClick);
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
+window.PRTSVoice?.init();
 connectSSE();
