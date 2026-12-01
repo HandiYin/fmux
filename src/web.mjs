@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -17,6 +18,7 @@ import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolv
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
+import { ensureLocalTlsCerts } from './web/tls.mjs';
 import { VoiceEngine } from './web/voice.mjs';
 import { createWallpaperStore } from './web/wallpaper.mjs';
 
@@ -180,6 +182,8 @@ export function startWebServer({
     stateDir: cfg.stateDir,
     voiceDir: cfg.web?.voiceDir || '',
   });
+  let actualHttpsPort = 0;
+  let tlsInfo = null;
 
   // Metadata-keyed (size + mtimeMs, zero hashing) transcript turns cache so tab switches are <1ms.
   const turnsCache = new Map(); // file -> { rev, turns }
@@ -217,7 +221,8 @@ export function startWebServer({
       ops: opsEngine.snapshot(),
       gpu: gpuRegistry.snapshot(),
       quota: quotaMonitor.snapshot(),
-      voice: voiceEngine.status(),
+      voice: { ...voiceEngine.status(), httpsPort: actualHttpsPort },
+      httpsPort: actualHttpsPort,
       wallpaperVersion: wallpaperStore.readMeta()?.updatedAt || 0,
       oidcEnabled,
       now: Date.now(),
@@ -304,9 +309,21 @@ export function startWebServer({
     return { ok: false, handled: true };
   }
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const url = new URL(req.url || '/', `${req.socket?.encrypted ? 'https' : 'http'}://${req.headers.host || 'localhost'}`);
+
+      // Public local Root CA cert download (public cert only, enables one-tap HTTPS trust on iOS/Android/macOS)
+      if (req.method === 'GET' && url.pathname === '/ca.crt' && tlsInfo?.caPem) {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-x509-ca-cert',
+          'Content-Disposition': 'attachment; filename="fmux-local-ca.crt"',
+          'Content-Length': String(tlsInfo.caPem.byteLength),
+          'Cache-Control': 'no-store',
+        });
+        res.end(tlsInfo.caPem);
+        return;
+      }
 
       // Public OIDC endpoints
       if (oidc && req.method === 'GET' && url.pathname === '/auth/login') {
@@ -491,7 +508,7 @@ export function startWebServer({
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/voice/status') {
-        sendJson(res, 200, voiceEngine.status());
+        sendJson(res, 200, { ...voiceEngine.status(), httpsPort: actualHttpsPort });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/asr') {
@@ -903,11 +920,13 @@ export function startWebServer({
       log('warn', 'web.request', { url: req.url, message: err.message });
       if (!res.headersSent) sendJson(res, 500, { error: err.message });
     }
-  });
+  };
 
-  server.on('upgrade', (req, socket, head) => {
+  const server = http.createServer(handleRequest);
+
+  const handleUpgrade = (req, socket, head) => {
     try {
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const url = new URL(req.url || '/', `${req.socket?.encrypted ? 'https' : 'http'}://${req.headers.host || 'localhost'}`);
       const proxyMatch = url.pathname.match(/^\/proxy\/(\d+)(\/.*)?$/);
       if (!proxyMatch) { socket.destroy(); return; }
       const authOk = (oidc && Boolean(oidc.getSession(req)))
@@ -925,21 +944,56 @@ export function startWebServer({
     } catch {
       socket.destroy();
     }
-  });
+  };
+
+  server.on('upgrade', handleUpgrade);
+
+  const wantHttps = webCfg.https !== false && (webCfg.httpsPort !== undefined || port > 0);
+  const desiredHttpsPort = webCfg.httpsPort !== undefined ? Number(webCfg.httpsPort) : (port > 0 ? port + 1 : 0);
+  let httpsServer = null;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => {
+    server.listen(port, host, async () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-      log('info', 'web.listening', { host, port: actualPort, oidc: oidcEnabled, token: Boolean(token) });
+      if (wantHttps) {
+        try {
+          const extraHosts = [];
+          if (webCfg.publicUrl) {
+            try { extraHosts.push(new URL(webCfg.publicUrl).hostname); } catch {}
+          }
+          tlsInfo = ensureLocalTlsCerts({
+            tlsDir: webCfg.tlsDir || path.join(cfg.stateDir || path.join(process.env.HOME || '/tmp', '.local', 'state', 'fmux'), 'tls'),
+            extraHosts,
+          });
+          httpsServer = https.createServer({ key: tlsInfo.key, cert: tlsInfo.cert }, handleRequest);
+          httpsServer.on('upgrade', handleUpgrade);
+          await new Promise((resHttps, rejHttps) => {
+            httpsServer.once('error', rejHttps);
+            httpsServer.listen(desiredHttpsPort, host, () => {
+              const hAddr = httpsServer.address();
+              actualHttpsPort = typeof hAddr === 'object' && hAddr ? hAddr.port : desiredHttpsPort;
+              resHttps();
+            });
+          });
+          log('info', 'web.https.listening', { host, port: actualHttpsPort, ca: tlsInfo.caPath });
+        } catch (err) {
+          log('warn', 'web.https.disabled', { message: err.message });
+          httpsServer = null;
+          actualHttpsPort = 0;
+        }
+      }
+      log('info', 'web.listening', { host, port: actualPort, httpsPort: actualHttpsPort, oidc: oidcEnabled, token: Boolean(token) });
       resolve({
         server,
+        httpsServer,
         host,
         port: actualPort,
+        httpsPort: actualHttpsPort,
         ops: opsEngine,
         gpu: gpuRegistry,
-        close: () => {
+        close: async () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
           quotaMonitor.close();
@@ -955,7 +1009,10 @@ export function startWebServer({
           gpuRegistry.off('changed', broadcast);
           for (const client of sseClients) client.end();
           sseClients.clear();
-          return new Promise((done) => server.close(() => done()));
+          await Promise.all([
+            new Promise((done) => server.close(() => done())),
+            httpsServer ? new Promise((done) => httpsServer.close(() => done())) : Promise.resolve(),
+          ]);
         },
       });
     });

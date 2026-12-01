@@ -991,3 +991,45 @@ test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });
+
+test('Web server provisions local Root CA + SAN cert and serves dual HTTPS listener & /ca.crt', async () => {
+  const https = await import('node:https');
+  const tmpTls = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-tls-'));
+  const h = harness({ sessions: [] });
+  h.cfg.stateDir = tmpTls;
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, httpsPort: 0, https: true, token: 'tls-tok' };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  try {
+    assert.ok(web.httpsPort > 0);
+    // Public /ca.crt download works without auth
+    const caRes = await fetch(`http://127.0.0.1:${web.port}/ca.crt`);
+    assert.equal(caRes.status, 200);
+    const caPem = await caRes.text();
+    assert.match(caPem, /BEGIN CERTIFICATE/);
+
+    // HTTPS endpoint validates cleanly against the generated Root CA!
+    const statusJson = await new Promise((resolve, reject) => {
+      const req = https.request({
+        hostname: '127.0.0.1',
+        port: web.httpsPort,
+        path: '/api/voice/status',
+        method: 'GET',
+        ca: caPem,
+        headers: { Authorization: 'Bearer tls-tok' },
+      }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(statusJson.status, 200);
+    assert.equal(statusJson.body.httpsPort, web.httpsPort);
+  } finally {
+    await web.close();
+    fs.rmSync(tmpTls, { recursive: true, force: true });
+  }
+});

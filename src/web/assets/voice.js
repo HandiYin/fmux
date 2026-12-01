@@ -57,6 +57,10 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // Crisp PRTS tactical geometric SVGs (zero emojis)
+  const SVG_SPEAKER_ON = '<svg class="v-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.6 5.4a3.6 3.6 0 0 1 0 5.2M13.5 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>';
+  const SVG_SPEAKER_OFF = '<svg class="v-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.5 5.8l3 4.4M14.5 5.8l-3 4.4"/></svg>';
+
   // 4-bar animated SVG icon inspired by chat-demo ReadingBars.tsx
   function readingBarsSvg(mode) {
     const cls = mode === 'playing' ? 'rb-svg playing' : 'rb-svg loading';
@@ -214,7 +218,7 @@
     return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
   }
 
-  function showRecBar({ mode = 'hidden', msg = '', showUpload = false } = {}) {
+  function showRecBar({ mode = 'hidden', msg = '', showUpload = false, showHttps = false } = {}) {
     const bar = $('voiceRecBar');
     if (!bar) return;
     clearTimeout(voice.flashTimer);
@@ -233,13 +237,26 @@
     if (actRec) actRec.style.display = mode === 'recording' ? 'inline-flex' : 'none';
     const upBtn = $('voiceUploadBtn');
     if (upBtn) upBtn.style.display = showUpload ? 'inline-flex' : 'none';
+    const httpsPort = Number(voice.serverStatus?.httpsPort || 0);
+    const httpsLink = $('voiceHttpsLink');
+    const caLink = $('voiceCaLink');
+    if (httpsLink) {
+      if (showHttps && httpsPort > 0 && location.protocol !== 'https:') {
+        httpsLink.href = `https://${location.hostname}:${httpsPort}${location.pathname}${location.search}`;
+        httpsLink.textContent = `HTTPS :${httpsPort} ↗`;
+        httpsLink.style.display = 'inline-flex';
+      } else {
+        httpsLink.style.display = 'none';
+      }
+    }
+    if (caLink) caLink.style.display = (showHttps && httpsPort > 0 && location.protocol !== 'https:') ? 'inline-flex' : 'none';
     const langBtn = $('voiceLangBtn');
     if (langBtn) langBtn.textContent = voice.lang.toUpperCase();
   }
 
-  function flashVoiceStatus(msg, ms = 2600, { isError = false, showUpload = false } = {}) {
-    showRecBar({ mode: isError ? 'error' : 'info', msg, showUpload });
-    if (!showUpload) {
+  function flashVoiceStatus(msg, ms = 2600, { isError = false, showUpload = false, showHttps = false } = {}) {
+    showRecBar({ mode: isError ? 'error' : 'info', msg, showUpload, showHttps });
+    if (!showUpload && !showHttps) {
       voice.flashTimer = setTimeout(() => {
         if (!voice.recording && !voice.transcribing) showRecBar({ mode: 'hidden' });
       }, ms);
@@ -342,12 +359,15 @@
     stopTts();
     if (!navigator.mediaDevices?.getUserMedia) {
       const insecure = !window.isSecureContext;
+      const hp = Number(voice.serverStatus?.httpsPort || 0);
       flashVoiceStatus(
         insecure
-          ? '非 HTTPS 地址浏览器禁止实时麦克风（可用 tailscale serve 开启 HTTPS，或点右侧录音/上传）'
-          : '当前浏览器不支持麦克风采集，可点右侧上传音频识别',
-        6500,
-        { isError: true, showUpload: true },
+          ? (hp > 0
+            ? `HTTP 页面禁止实时麦克风 · 点右侧切换到 HTTPS :${hp} 即可实时录音（可同步下载 CA 证书信任）`
+            : '非 HTTPS 地址浏览器禁止实时麦克风 · 请改用 HTTPS 或点右侧 AUDIO ↑')
+          : '当前浏览器不支持麦克风采集 · 可点右侧 AUDIO ↑ 识别',
+        8000,
+        { isError: true, showUpload: true, showHttps: insecure },
       );
       return;
     }
@@ -484,7 +504,7 @@
       btn.innerHTML = readingBarsSvg('playing');
       btn.title = '朗读中（点击停止）';
     } else {
-      btn.textContent = '🔊';
+      btn.innerHTML = SVG_SPEAKER_ON;
       btn.title = '朗读此条回复（MeloTTS 本地语音）';
     }
   }
@@ -630,7 +650,9 @@
     const autoBtn = $('ttsAutoBtn');
     if (autoBtn) {
       autoBtn.classList.toggle('active', voice.autoSpeak);
-      autoBtn.textContent = voice.autoSpeak ? '🔊 AUTO' : '🔇 TTS';
+      autoBtn.innerHTML = voice.autoSpeak
+        ? `${SVG_SPEAKER_ON}<span>AUTO</span>`
+        : `${SVG_SPEAKER_OFF}<span>TTS</span>`;
     }
     const spdBtn = $('ttsSpeedBtn');
     if (spdBtn) spdBtn.textContent = `${voice.speed.toFixed(2).replace(/0$/, '')}x`;

@@ -87,7 +87,13 @@
       <div class="stat-cell"><div id="statActive" class="stat-num green">00</div><div class="stat-lbl">ACTIVE</div></div>
       <div class="stat-cell"><div id="statBg" class="stat-num cyan">00</div><div class="stat-lbl">BG-OPS</div></div>
     </div>
-    <div class="roster-head"><span>ACTIVE ROSTER</span><span>TMUX MATRIX</span></div>
+    <div class="roster-head">
+      <span class="rh-label">ACTIVE ROSTER</span>
+      <span class="rh-sub">TMUX MATRIX</span>
+      <button id="sidebarToggleBtn" type="button" class="sidebar-toggle" title="折叠 / 展开左侧会话栏 (Ctrl+B)" aria-label="折叠左侧会话栏">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5M5 3.5v9"/></svg>
+      </button>
+    </div>
     <div id="sessionList" class="session-list"></div>
   </aside>
 
@@ -203,9 +209,12 @@
       </div>
       <div class="voice-controls">
         <span id="modelSwitchMsg" class="model-msg"></span>
-        <button id="ttsAutoBtn" type="button" class="voice-pill" title="新回复自动语音播报（MeloTTS 本地语音）">🔇 TTS</button>
+        <button id="ttsAutoBtn" type="button" class="voice-pill" title="新回复自动语音播报（MeloTTS 本地语音）">
+          <svg class="v-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.5 5.5l3 5M14.5 5.5l-3 5"/></svg>
+          <span>TTS</span>
+        </button>
         <button id="ttsSpeedBtn" type="button" class="voice-pill speed" title="点击切换朗读语速">1.05x</button>
-        <button id="ttsStopBtn" type="button" class="voice-pill stop" style="display:none" title="停止当前语音播报">■ 停止</button>
+        <button id="ttsStopBtn" type="button" class="voice-pill stop" style="display:none" title="停止当前语音播报">■ STOP</button>
       </div>
     </div>
 
@@ -216,11 +225,13 @@
         <span id="voiceRecMsg" class="voice-rec-msg"></span>
       </div>
       <div class="voice-rec-right">
+        <a id="voiceHttpsLink" class="btn xs cyan" style="display:none;text-decoration:none" title="切换到 HTTPS 安全端口以启用实时麦克风">HTTPS ↗</a>
+        <a id="voiceCaLink" href="/ca.crt" class="btn xs ghost" style="display:none;text-decoration:none" title="下载本地 CA 根证书（手机/电脑安装信任一次即可永久绿锁）">CA.CRT</a>
         <button id="voiceLangBtn" type="button" class="btn xs ghost" title="切换 SenseVoice 识别语言">AUTO</button>
-        <button id="voiceUploadBtn" type="button" class="btn xs cyan" style="display:none" title="录音或上传音频文件识别">📁 录音/上传</button>
+        <button id="voiceUploadBtn" type="button" class="btn xs ghost" style="display:none" title="录音或上传音频文件识别">AUDIO ↑</button>
         <span id="voiceRecActions" class="voice-rec-actions" style="display:none">
-          <button id="voiceRecCancel" type="button" class="btn xs ghost">取消</button>
-          <button id="voiceRecDone" type="button" class="btn xs solid">✓ 识别</button>
+          <button id="voiceRecCancel" type="button" class="btn xs ghost">CANCEL</button>
+          <button id="voiceRecDone" type="button" class="btn xs solid">✓ ASR</button>
         </span>
       </div>
       <input id="voiceFileInput" type="file" accept="audio/*" capture="microphone" style="display:none" />
@@ -230,8 +241,12 @@
       <div class="composer-box">
         <span class="composer-prompt">&gt;_</span>
         <textarea id="input" rows="1" placeholder="输入指令后点击右侧 TRANSMIT 发送（Enter 换行，支持粘贴截图 / 拖放文件）"></textarea>
-        <button id="attachBtn" type="button" class="mic-btn attach-btn" title="上传图片或文件并插入路径到草稿（也可直接粘贴截图 / 拖放）" aria-label="上传附件">📎</button>
-        <button id="micBtn" type="button" class="mic-btn" title="语音输入（DeepSeek SenseVoice 本地识别，填入草稿可编辑）" aria-label="语音输入">🎙</button>
+        <button id="attachBtn" type="button" class="mic-btn attach-btn" title="上传图片或文件并插入路径到草稿（也可直接粘贴截图 / 拖放）" aria-label="上传附件">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M10.5 4.2L5.3 9.4a1.6 1.6 0 0 0 2.3 2.3l5.7-5.7a3 3 0 0 0-4.2-4.2L3.2 7.7a4.3 4.3 0 0 0 6.1 6.1l4.8-4.8"/></svg>
+        </button>
+        <button id="micBtn" type="button" class="mic-btn" title="语音输入（DeepSeek SenseVoice 本地识别，填入草稿可编辑）" aria-label="语音输入">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><rect x="5.7" y="1.8" width="4.6" height="7.4" rx="2.3"/><path d="M3.2 7.5a4.8 4.8 0 0 0 9.6 0M8 12.3v2.2M5.5 14.5h5"/></svg>
+        </button>
       </div>
       <input id="attachFileInput" type="file" style="display:none" />
       <button id="stopBtn" type="button" class="btn stop-btn" disabled title="仅在模型思考/生成中可点击停止">■ STOP</button>
