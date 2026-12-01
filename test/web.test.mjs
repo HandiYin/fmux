@@ -932,7 +932,7 @@ test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR
   try {
     const st = await (await fetch(`${base}/api/voice/status`, { headers })).json();
     assert.equal(st.asr.engine, 'sensevoice-int8');
-    assert.equal(st.tts.engine, 'melo-tts-zh_en');
+    assert.ok(['deepseek-tts', 'melo-tts-zh_en'].includes(st.tts.engine));
 
     // Static voice.js asset serves cleanly
     const assetRes = await fetch(`${base}/assets/voice.js`, { headers });

@@ -6,7 +6,7 @@
   const MAX_REC_SEC = 120;
   const START_DELAY = 0.1;
   const LANGS = ['auto', 'zh', 'en', 'ja', 'ko'];
-  const SPEEDS = [1.0, 1.15, 1.3, 0.9];
+  const VOICES = ['stella', 'tide'];
 
   // Logarithmic vocal-band spectrum constants (from deepseek-ai/chat-demo Spectrum.tsx)
   const BAR_W = 2;
@@ -24,7 +24,8 @@
     serverStatus: null,
     lang: (() => { try { return localStorage.getItem('fmux_asr_lang') || 'auto'; } catch { return 'auto'; } })(),
     autoSpeak: (() => { try { return localStorage.getItem('fmux_tts_auto') === '1'; } catch { return false; } })(),
-    speed: (() => { try { const v = Number(localStorage.getItem('fmux_tts_speed')); return Number.isFinite(v) && v >= 0.7 && v <= 1.6 ? v : 1.05; } catch { return 1.05; } })(),
+    ttsVoice: (() => { try { const v = localStorage.getItem('fmux_tts_voice'); return VOICES.includes(v) ? v : 'stella'; } catch { return 'stella'; } })(),
+    speed: 1.05,
     // ASR state
     recording: false,
     transcribing: false,
@@ -498,14 +499,14 @@
     if (mode === 'loading') {
       btn.classList.add('loading');
       btn.innerHTML = readingBarsSvg('loading');
-      btn.title = 'MeloTTS 合成中（点击停止）';
+      btn.title = 'DeepSeek TTS 合成中（点击停止）';
     } else if (mode === 'playing') {
       btn.classList.add('playing');
       btn.innerHTML = readingBarsSvg('playing');
       btn.title = '朗读中（点击停止）';
     } else {
       btn.innerHTML = SVG_SPEAKER_ON;
-      btn.title = '朗读此条回复（MeloTTS 本地语音）';
+      btn.title = '朗读此条回复（DeepSeek 官方 TTS）';
     }
   }
 
@@ -586,11 +587,11 @@
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: raw, speed: voice.speed, format: 'pcm', stream: true }),
+          body: JSON.stringify({ text: raw, voice: voice.ttsVoice, speed: voice.speed, format: 'pcm', stream: true }),
           signal: ctrl.signal,
         });
         if (!res.ok || !res.body) throw new Error(`TTS HTTP ${res.status}`);
-        const sampleRate = Math.max(8000, Number(res.headers.get('X-Sample-Rate') || 44100));
+        const sampleRate = Math.max(8000, Number(res.headers.get('X-Sample-Rate') || 24000));
         const reader = res.body.getReader();
         ctrl.signal.addEventListener('abort', () => { try { reader.cancel().catch(() => {}); } catch {} });
 
@@ -654,8 +655,8 @@
         ? `${SVG_SPEAKER_ON}<span>AUTO</span>`
         : `${SVG_SPEAKER_OFF}<span>TTS</span>`;
     }
-    const spdBtn = $('ttsSpeedBtn');
-    if (spdBtn) spdBtn.textContent = `${voice.speed.toFixed(2).replace(/0$/, '')}x`;
+    const voiceBtn = $('ttsVoiceBtn');
+    if (voiceBtn) voiceBtn.textContent = voice.ttsVoice.toUpperCase();
   }
 
   function maybeAutoSpeak(sessionKey, turns) {
@@ -725,12 +726,12 @@
         syncVoiceToolbar();
       };
     }
-    const spdBtn = $('ttsSpeedBtn');
-    if (spdBtn) {
-      spdBtn.onclick = () => {
-        const idx = (SPEEDS.findIndex((s) => Math.abs(s - voice.speed) < 0.08) + 1) % SPEEDS.length;
-        voice.speed = SPEEDS[idx];
-        try { localStorage.setItem('fmux_tts_speed', String(voice.speed)); } catch {}
+    const voiceBtn = $('ttsVoiceBtn');
+    if (voiceBtn) {
+      voiceBtn.onclick = () => {
+        const idx = (VOICES.indexOf(voice.ttsVoice) + 1) % VOICES.length;
+        voice.ttsVoice = VOICES[idx];
+        try { localStorage.setItem('fmux_tts_voice', voice.ttsVoice); } catch {}
         syncVoiceToolbar();
       };
     }

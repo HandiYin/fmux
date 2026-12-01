@@ -181,6 +181,9 @@ export function startWebServer({
   const voiceEngine = new VoiceEngine({
     stateDir: cfg.stateDir,
     voiceDir: cfg.web?.voiceDir || '',
+    apiKey: cfg.highlight?.apiKey || '',
+    baseUrl: cfg.highlight?.baseUrl || '',
+    deepseekTts: cfg.web?.deepseekTts !== false,
   });
   let actualHttpsPort = 0;
   let tlsInfo = null;
@@ -534,18 +537,21 @@ export function startWebServer({
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/tts') {
         const body = await readJsonBody(req);
+        const abortCtrl = new AbortController();
+        res.on('close', () => { if (!res.writableEnded) abortCtrl.abort(); });
+        const voiceId = String(body.voice || body.voice_id || 'stella').trim().toLowerCase();
         try {
           if (body.format === 'pcm' || body.stream === true) {
             let headersSent = false;
-            const writeChunk = (pcm, sampleRate) => {
+            const writeChunk = (pcm, sampleRate, engineName = 'deepseek-tts') => {
               if (res.destroyed || res.writableEnded) return;
               if (!headersSent) {
                 headersSent = true;
                 res.writeHead(200, {
                   'Content-Type': 'application/octet-stream',
                   'X-Voice-Format': 'pcm_s16le',
-                  'X-Sample-Rate': String(sampleRate || 44100),
-                  'X-Voice-Engine': 'melo-tts-zh_en',
+                  'X-Sample-Rate': String(sampleRate || 24000),
+                  'X-Voice-Engine': engineName,
                   'Cache-Control': 'no-store',
                 });
               }
@@ -553,16 +559,18 @@ export function startWebServer({
             };
             await voiceEngine.synthesizeStream({
               text: body.text || '',
+              voice: voiceId,
               speed: body.speed,
               sid: body.sid,
               raw: Boolean(body.raw),
+              signal: abortCtrl.signal,
               onChunk: writeChunk,
             });
             if (!headersSent) {
               res.writeHead(200, {
                 'Content-Type': 'application/octet-stream',
                 'X-Voice-Format': 'pcm_s16le',
-                'X-Sample-Rate': '44100',
+                'X-Sample-Rate': '24000',
               });
             }
             if (!res.writableEnded) res.end();
@@ -570,9 +578,11 @@ export function startWebServer({
           }
           const out = await voiceEngine.synthesize({
             text: body.text || '',
+            voice: voiceId,
             speed: body.speed,
             sid: body.sid,
             raw: Boolean(body.raw),
+            signal: abortCtrl.signal,
           });
           res.writeHead(200, {
             'Content-Type': 'audio/wav',
@@ -585,7 +595,7 @@ export function startWebServer({
           });
           res.end(out.wav);
         } catch (err) {
-          if (!res.headersSent) sendJson(res, 400, { error: err.message });
+          if (!res.headersSent && !abortCtrl.signal.aborted) sendJson(res, 400, { error: err.message });
           else if (!res.writableEnded) res.end();
         }
         return;

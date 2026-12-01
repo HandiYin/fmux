@@ -923,7 +923,7 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
     const fullText = t.texts.join('\n\n');
     const turnBadge = t.done ? 'DONE' : (isLast && isTurnActive ? 'STREAMING' : 'STOPPED');
     const speakerSvg = '<svg class="v-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.6 5.4a3.6 3.6 0 0 1 0 5.2M13.5 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>';
-    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="copy-msg-btn" title="复制本条回复 Markdown">COPY</button><button type="button" class="tts-msg-btn" title="朗读此条回复（MeloTTS 本地语音）">${speakerSvg}</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
+    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="copy-msg-btn" title="复制本条回复 Markdown">COPY</button><button type="button" class="tts-msg-btn" title="朗读此条回复（DeepSeek 官方 TTS）">${speakerSvg}</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
   }
   if (isLast && isTurnActive && !pend && !stopNote) {
     const lastTool = t.tools?.at(-1);

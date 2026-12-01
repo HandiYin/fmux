@@ -8,7 +8,50 @@ import { fileURLToPath } from 'node:url';
 const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'voice-worker.mjs');
 const MAX_ASR_BYTES = 8 * 1024 * 1024;
 const MAX_TTS_CHARS = 1400;
+const MAX_DEEPSEEK_TTS_CHARS = 4000;
+const DEEPSEEK_TTS_SAMPLE_RATE = 24000;
+const DEEPSEEK_VOICES = ['stella', 'tide'];
 const SUPPORTED_LANGUAGES = ['auto', 'zh', 'en', 'yue', 'ja', 'ko'];
+
+function resolveDeepSeekCreds({ apiKey = '', baseUrl = '' } = {}) {
+  let key = String(apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
+  let url = String(baseUrl || '').trim();
+  if (!key || !url) {
+    try {
+      const raw = fs.readFileSync(path.join(os.homedir(), '.dsh', '.credentials.yaml'), 'utf8');
+      if (!key) {
+        const m = raw.match(/api[_-]?key\s*:\s*['"]?([^\s'"]+)/i) || raw.match(/token\s*:\s*['"]?([^\s'"]+)/i);
+        if (m) key = m[1].trim();
+      }
+      if (!url) {
+        const u = raw.match(/base[_-]?url\s*:\s*['"]?(https?:\/\/[^\s'"]+)/i);
+        if (u) url = u[1].trim();
+      }
+    } catch {
+      // no local dsh credentials
+    }
+  }
+  const origin = (url || 'https://api.deepseek.com').replace(/\/v1\/?$/, '').replace(/\/+$/, '');
+  return { apiKey: key, origin };
+}
+
+function wrapPcm16AsWav(pcmBuf, sampleRate) {
+  const hdr = Buffer.alloc(44);
+  hdr.write('RIFF', 0, 4, 'ascii');
+  hdr.writeUInt32LE(36 + pcmBuf.byteLength, 4);
+  hdr.write('WAVE', 8, 4, 'ascii');
+  hdr.write('fmt ', 12, 4, 'ascii');
+  hdr.writeUInt32LE(16, 16);
+  hdr.writeUInt16LE(1, 20);
+  hdr.writeUInt16LE(1, 22);
+  hdr.writeUInt32LE(sampleRate, 24);
+  hdr.writeUInt32LE(sampleRate * 2, 28);
+  hdr.writeUInt16LE(2, 32);
+  hdr.writeUInt16LE(16, 34);
+  hdr.write('data', 36, 4, 'ascii');
+  hdr.writeUInt32LE(pcmBuf.byteLength, 40);
+  return Buffer.concat([hdr, pcmBuf]);
+}
 
 function findFfmpeg() {
   const candidates = [
@@ -132,22 +175,40 @@ export function cleanTextForTts(markdown, maxChars = MAX_TTS_CHARS) {
 }
 
 export class VoiceEngine {
-  constructor({ stateDir = path.join(os.homedir(), '.local', 'state', 'fmux'), voiceDir = '' } = {}) {
+  constructor({
+    stateDir = path.join(os.homedir(), '.local', 'state', 'fmux'),
+    voiceDir = '',
+    apiKey = '',
+    baseUrl = '',
+    deepseekTts = true,
+    fetchImpl = globalThis.fetch,
+  } = {}) {
     this.rootDir = voiceDir || process.env.FMUX_VOICE_DIR || path.join(stateDir, 'voice');
     this.asrDir = path.join(this.rootDir, 'sensevoice');
     this.ttsDir = path.join(this.rootDir, 'tts', 'vits-melo-tts-zh_en');
+    this.deepseekTts = deepseekTts !== false;
+    this.cfgApiKey = apiKey;
+    this.cfgBaseUrl = baseUrl;
+    this.fetchImpl = fetchImpl;
     this.worker = null;
     this.reqId = 0;
     this.pending = new Map();
-    this.ttsCache = new Map(); // `${speed}|${sid}|${cleanText}` -> { wav, durationSec, engine }
+    this.ttsCache = new Map();
+  }
+
+  getDeepSeekCreds() {
+    if (!this.deepseekTts) return { apiKey: '', origin: '' };
+    return resolveDeepSeekCreds({ apiKey: this.cfgApiKey, baseUrl: this.cfgBaseUrl });
   }
 
   status() {
     const hasSherpa = canResolveSherpa();
     const hasAsrModel = (fs.existsSync(path.join(this.asrDir, 'model.int8.onnx')) || fs.existsSync(path.join(this.asrDir, 'model.onnx')))
       && fs.existsSync(path.join(this.asrDir, 'tokens.txt'));
-    const hasTtsModel = fs.existsSync(path.join(this.ttsDir, 'model.onnx'))
+    const hasLocalTts = hasSherpa
+      && fs.existsSync(path.join(this.ttsDir, 'model.onnx'))
       && fs.existsSync(path.join(this.ttsDir, 'tokens.txt'));
+    const hasDeepSeekTts = Boolean(this.getDeepSeekCreds().apiKey);
     return {
       asr: {
         ready: hasSherpa && hasAsrModel,
@@ -156,9 +217,12 @@ export class VoiceEngine {
         maxAudioBytes: MAX_ASR_BYTES,
       },
       tts: {
-        ready: hasSherpa && hasTtsModel,
-        engine: 'melo-tts-zh_en',
+        ready: hasDeepSeekTts || hasLocalTts,
+        engine: hasDeepSeekTts ? 'deepseek-tts' : 'melo-tts-zh_en',
+        voices: DEEPSEEK_VOICES,
+        defaultVoice: 'stella',
         defaultSpeed: 1.05,
+        localFallback: hasLocalTts,
         browserFallback: true,
       },
     };
@@ -224,9 +288,81 @@ export class VoiceEngine {
     return { ok: true, ...result };
   }
 
-  async synthesize({ text, speed = 1.05, sid = 0, raw = false } = {}) {
+  async synthesizeDeepSeekPcm({ text, voice = 'stella', signal, onChunk } = {}) {
+    const { apiKey, origin } = this.getDeepSeekCreds();
+    if (!apiKey) throw new Error('DeepSeek API key not configured');
+    const voiceId = DEEPSEEK_VOICES.includes(String(voice || '').toLowerCase())
+      ? String(voice).toLowerCase()
+      : 'stella';
+    const payloadText = String(text || '').trim().slice(0, MAX_DEEPSEEK_TTS_CHARS);
+    if (!payloadText) throw new Error('没有可朗读的文本内容');
+
+    const cacheKey = `ds-pcm|${voiceId}|${payloadText}`;
+    const hit = this.ttsCache.get(cacheKey);
+    if (hit) {
+      onChunk?.(hit.pcm, hit.sampleRate, 'deepseek-tts');
+      return { pcm: hit.pcm, sampleRate: hit.sampleRate, durationSec: hit.durationSec, elapsedMs: 0, engine: 'deepseek-tts', cached: true };
+    }
+
+    const started = performance.now();
+    const res = await this.fetchImpl(`${origin}/v1/tools/tts`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        text: payloadText,
+        voice_id: voiceId,
+        format: 'pcm',
+        filter_markdown: true,
+      }),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`DeepSeek TTS HTTP ${res.status}${errTxt ? `: ${errTxt.slice(0, 120)}` : ''}`);
+    }
+    const ct = String(res.headers.get('content-type') || '');
+    const srMatch = ct.match(/rate=(\d+)/i);
+    const sampleRate = srMatch ? Number(srMatch[1]) : DEEPSEEK_TTS_SAMPLE_RATE;
+    const reader = res.body.getReader();
+    const bufs = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      bufs.push(chunk);
+      onChunk?.(chunk, sampleRate, 'deepseek-tts');
+    }
+    const pcm = Buffer.concat(bufs);
+    const durationSec = Number((pcm.byteLength / (sampleRate * 2)).toFixed(2));
+    const elapsedMs = Math.round(performance.now() - started);
+    if (pcm.byteLength > 0 && !signal?.aborted) {
+      this.ttsCache.set(cacheKey, { pcm, sampleRate, durationSec, engine: 'deepseek-tts' });
+      if (this.ttsCache.size > 24) this.ttsCache.delete(this.ttsCache.keys().next().value);
+    }
+    return { pcm, sampleRate, durationSec, elapsedMs, engine: 'deepseek-tts', cached: false };
+  }
+
+  async synthesize({ text, voice = 'stella', speed = 1.05, sid = 0, raw = false, signal } = {}) {
     const st = this.status();
-    if (!st.tts.ready) throw new Error('本地 MeloTTS 语音合成模型尚未就绪');
+    if (!st.tts.ready) throw new Error('TTS 语音合成未就绪');
+    if (this.getDeepSeekCreds().apiKey) {
+      try {
+        const ds = await this.synthesizeDeepSeekPcm({ text, voice, signal });
+        return {
+          wav: wrapPcm16AsWav(ds.pcm, ds.sampleRate),
+          durationSec: ds.durationSec,
+          elapsedMs: ds.elapsedMs,
+          engine: 'deepseek-tts',
+          cached: ds.cached,
+        };
+      } catch (err) {
+        if (!st.tts.localFallback || signal?.aborted) throw err;
+      }
+    }
     const cleaned = raw ? String(text || '').trim().slice(0, MAX_TTS_CHARS) : cleanTextForTts(text);
     if (!cleaned) throw new Error('没有可朗读的文本内容');
     const safeSpeed = Math.max(0.6, Math.min(1.8, Number(speed) || 1.05));
@@ -248,10 +384,26 @@ export class VoiceEngine {
     return { ...entry, text: cleaned, cached: false };
   }
 
-  // Sentence-chunked streaming raw PCM16 synthesis (first sentence plays in ~250ms, zero wait!).
-  async synthesizeStream({ text, speed = 1.05, sid = 0, raw = false, onChunk } = {}) {
+  // Streaming raw PCM16 synthesis: DeepSeek official /v1/tools/tts (24kHz) primary, local MeloTTS fallback.
+  async synthesizeStream({ text, voice = 'stella', speed = 1.05, sid = 0, raw = false, signal, onChunk } = {}) {
     const st = this.status();
-    if (!st.tts.ready) throw new Error('本地 MeloTTS 语音合成模型尚未就绪');
+    if (!st.tts.ready) throw new Error('TTS 语音合成未就绪');
+    if (this.getDeepSeekCreds().apiKey) {
+      let emitted = false;
+      try {
+        return await this.synthesizeDeepSeekPcm({
+          text,
+          voice,
+          signal,
+          onChunk: (pcm, sr, eng) => {
+            emitted = true;
+            onChunk?.(pcm, sr, eng);
+          },
+        });
+      } catch (err) {
+        if (emitted || !st.tts.localFallback || signal?.aborted) throw err;
+      }
+    }
     const cleaned = raw ? String(text || '').trim().slice(0, MAX_TTS_CHARS) : cleanTextForTts(text);
     if (!cleaned) throw new Error('没有可朗读的文本内容');
     const safeSpeed = Math.max(0.6, Math.min(1.8, Number(speed) || 1.05));
@@ -259,7 +411,7 @@ export class VoiceEngine {
     const cacheKey = `pcm|${safeSpeed.toFixed(2)}|${safeSid}|${cleaned}`;
     const hit = this.ttsCache.get(cacheKey);
     if (hit) {
-      onChunk?.(hit.pcm, hit.sampleRate);
+      onChunk?.(hit.pcm, hit.sampleRate, hit.engine);
       return { sampleRate: hit.sampleRate, durationSec: hit.durationSec, engine: hit.engine, cached: true };
     }
     const bufs = [];
@@ -274,7 +426,7 @@ export class VoiceEngine {
         const pcm = Buffer.from(msg.pcmBase64, 'base64');
         sr = msg.sampleRate || sr;
         bufs.push(pcm);
-        onChunk?.(pcm, sr);
+        onChunk?.(pcm, sr, 'melo-tts-zh_en');
       },
     });
     if (bufs.length) {
