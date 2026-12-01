@@ -51,7 +51,7 @@
       <rect class="core" x="14" y="14" width="4" height="4"/>
     </svg>
     <div>
-      <div class="brand-title">PRTS // FMUX</div>
+      <div class="brand-title"><span class="brand-prefix">PRTS // </span>FMUX</div>
       <div class="brand-sub">TACTICAL AGENT ORCHESTRATION</div>
     </div>
   </div>
@@ -71,11 +71,11 @@
         <span class="q-track"><span id="quotaBarFill" class="q-fill"></span></span>
       </button>
     </div>
-    <button id="themeBtn" class="btn ghost" title="切换日间 / 夜间模式">☀ DAY</button>
+    <button id="themeBtn" class="btn ghost" title="切换日间 / 夜间模式"><span class="lbl-ico">☀</span><span class="lbl-full"> DAY</span></button>
     <button id="wpBtn" class="btn ghost" title="上传磨砂网格背景壁纸">BG</button>
     <span id="opBadge" class="op-badge" style="display:none"></span>
-    <button id="newBtn" class="btn solid">+ DEPLOY</button>
-    <button id="logoutBtn" class="btn ghost" style="display:none">LOGOUT</button>
+    <button id="newBtn" class="btn solid"><span class="lbl-full">+ DEPLOY</span><span class="lbl-short">+ NEW</span></button>
+    <button id="logoutBtn" class="btn ghost" style="display:none" title="退出登录"><span class="lbl-full">LOGOUT</span><span class="lbl-short">⎋</span></button>
   </div>
 </header>
 
@@ -112,10 +112,12 @@
       </div>
 
       <div id="wsSubtabs" class="subtabs">
-        <button class="subtab active" data-tab="chat">COMM 对话</button>
-        <button class="subtab" data-tab="tasks">ASYNC 后台任务 <span id="taskBadge" class="cnt" style="display:none">0</span></button>
-        <button class="subtab" data-tab="term">TTY 终端</button>
+        <button class="subtab active" data-tab="chat">COMM<span class="subtab-long"> 对话</span></button>
+        <button class="subtab" data-tab="tasks">ASYNC<span class="subtab-long"> 后台任务</span> <span id="taskBadge" class="cnt" style="display:none">0</span></button>
+        <button class="subtab" data-tab="term">TTY<span class="subtab-long"> 终端</span></button>
       </div>
+
+      <button id="wsMenuBtn" type="button" class="btn ghost ws-menu-btn" aria-label="会话操作与高亮" title="会话详情、高亮开关与操作">⋯</button>
 
       <div class="ws-actions">
         <button id="renameBtn" class="btn ghost" title="重命名 tmux 会话与内部 Agent 对话标题">RENAME</button>
@@ -597,6 +599,19 @@
   </div>
   <div id="quotaRows" class="qp-rows"></div>
   <div id="quotaFoot" class="qp-foot"></div>
+</div>
+
+<div id="wsMenuPopover" class="ws-menu-popover" style="display:none">
+  <div class="wsm-head">
+    <div id="wsmTitle" class="wsm-title"></div>
+    <div id="wsmSub" class="wsm-sub"></div>
+  </div>
+  <div class="wsm-list">
+    <button id="wsmHlToggle" type="button" class="wsm-item"><span>HIGHLIGHTS // 高亮栏</span><span id="wsmHlState" class="wsm-tag">OFF</span></button>
+    <button id="wsmRename" type="button" class="wsm-item"><span>RENAME // 重命名会话</span><span class="wsm-tag">EDIT</span></button>
+    <button id="wsmEsc" type="button" class="wsm-item"><span>ESC // 发送中断键</span><span class="wsm-tag">KEY</span></button>
+    <button id="wsmKill" type="button" class="wsm-item danger"><span>KILL // 销毁 tmux 会话</span><span class="wsm-tag">⚠</span></button>
+  </div>
 </div>
 <script src="/assets/markdown.js"></script>
 <script src="/assets/wallpaper.js"></script>

@@ -47,7 +47,9 @@ setInterval(updateClock, 1000);
 function applyTheme(mode) {
   state.theme = mode === 'day' ? 'day' : 'night';
   document.documentElement.dataset.theme = state.theme;
-  $('themeBtn').textContent = state.theme === 'day' ? '☾ NIGHT' : '☀ DAY';
+  $('themeBtn').innerHTML = state.theme === 'day'
+    ? '<span class="lbl-ico">☾</span><span class="lbl-full"> NIGHT</span>'
+    : '<span class="lbl-ico">☀</span><span class="lbl-full"> DAY</span>';
   try { localStorage.setItem('fmux_theme', state.theme); } catch {}
 }
 applyTheme(state.theme);
@@ -875,13 +877,14 @@ function syncStopButton(s) {
   const inp = $('input');
   if (s && sendBtn && inp) {
     const willQueue = s.status === 'working' || s.status === 'blocked' || q.some((x) => x.state === 'queued');
-    const nextLbl = willQueue ? 'QUEUE +' : 'TRANSMIT';
+    const isMob = window.innerWidth <= 920;
+    const nextLbl = willQueue ? (isMob ? 'QUEUE' : 'QUEUE +') : (isMob ? 'SEND' : 'TRANSMIT');
     if (sendBtn.textContent !== nextLbl) sendBtn.textContent = nextLbl;
     sendBtn.classList.toggle('cyan', willQueue);
     sendBtn.classList.toggle('solid', !willQueue);
     const nextPh = willQueue
-      ? '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）'
-      : '输入指令后点击右侧 TRANSMIT 发送（Enter 换行，空输入按 Esc 停止）';
+      ? (isMob ? '运行中，点 QUEUE 加入候选队列…' : '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）')
+      : (isMob ? '输入指令后点 SEND 发送…' : '输入指令后点击右侧 TRANSMIT 发送（Enter 换行，空输入按 Esc 停止）');
     if (inp.placeholder !== nextPh) inp.placeholder = nextPh;
   }
   return active;
@@ -2054,11 +2057,81 @@ $('composer').onsubmit = async (e) => {
 $('input').addEventListener('input', () => {
   const el = $('input');
   el.style.height = 'auto';
-  el.style.height = `${Math.min(130, el.scrollHeight)}px`;
+  const nextH = Math.min(130, el.scrollHeight);
+  el.style.height = `${nextH}px`;
+  el.style.overflowY = el.scrollHeight > 130 ? 'auto' : 'hidden';
 });
 $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('input').value && !$('stopBtn').disabled) { e.preventDefault(); stopSession(); }
 });
+
+// ---- Mobile Workspace Action Popover (⋯) ----
+function closeWsMenu() {
+  const pop = $('wsMenuPopover');
+  if (pop) pop.style.display = 'none';
+}
+
+function positionWsMenu() {
+  const pop = $('wsMenuPopover');
+  const btn = $('wsMenuBtn');
+  if (!pop || !btn || pop.style.display === 'none') return;
+  const r = btn.getBoundingClientRect();
+  const top = Math.min(window.innerHeight - 220, Math.round(r.bottom + 6));
+  const right = Math.max(8, Math.round(window.innerWidth - r.right));
+  pop.style.top = `${Math.max(8, top)}px`;
+  pop.style.right = `${right}px`;
+}
+
+function syncWsMenuMeta() {
+  const s = selectedSession();
+  if (!s) return;
+  const fixedId = s.unitId ? `${pad2(s.unitId)} // ` : '';
+  $('wsmTitle').textContent = `${fixedId}${s.name} · ${(KIND_LABEL[s.kind] || s.kind).toUpperCase()}`;
+  $('wsmSub').textContent = [s.model, s.cwd, s.title].filter(Boolean).join(' · ');
+  const hlOpen = document.documentElement.classList.contains('mobile-hl-open');
+  const stEl = $('wsmHlState');
+  if (stEl) {
+    stEl.textContent = hlOpen ? 'ON' : 'OFF';
+    stEl.classList.toggle('on', hlOpen);
+  }
+  const hlRow = $('wsmHlToggle');
+  if (hlRow) hlRow.style.display = state.tab === 'chat' ? '' : 'none';
+}
+
+if ($('wsMenuBtn')) {
+  $('wsMenuBtn').onclick = (e) => {
+    e.stopPropagation();
+    const pop = $('wsMenuPopover');
+    const willOpen = pop.style.display === 'none';
+    if (willOpen) {
+      syncWsMenuMeta();
+      pop.style.display = '';
+      positionWsMenu();
+    } else {
+      closeWsMenu();
+    }
+  };
+  $('wsmHlToggle').onclick = () => {
+    document.documentElement.classList.toggle('mobile-hl-open');
+    syncWsMenuMeta();
+    closeWsMenu();
+  };
+  $('wsmRename').onclick = () => { closeWsMenu(); $('renameBtn')?.click(); };
+  $('wsmEsc').onclick = () => { closeWsMenu(); $('escBtn')?.click(); };
+  $('wsmKill').onclick = () => { closeWsMenu(); $('killBtn')?.click(); };
+  document.addEventListener('click', (e) => {
+    const pop = $('wsMenuPopover');
+    if (!pop || pop.style.display === 'none') return;
+    if (!pop.contains(e.target) && e.target !== $('wsMenuBtn')) closeWsMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeWsMenu();
+  });
+  window.addEventListener('resize', () => {
+    positionWsMenu();
+    syncStopButton(selectedSession());
+  });
+}
 
 const DEPLOY_HISTORY_AGENTS = new Set(['agy', 'codex', 'claude', 'dsh']);
 const DEPLOY_CONTINUE_AGENTS = new Set(['agy', 'codex', 'claude', 'dsh', 'pi']);
