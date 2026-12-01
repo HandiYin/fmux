@@ -1040,3 +1040,82 @@ test('Web server provisions local Root CA + SAN cert and serves dual HTTPS liste
     fs.rmSync(tmpTls, { recursive: true, force: true });
   }
 });
+
+test('POST /api/session/:key/btw streams side-talk replies with read-only session context without touching tmux, and UI exposes header collapse + BTW split pane', async () => {
+  const s = session({ kind: 'agy', name: 'main_agent', cwd: '/home/ubuntu/fmux', lastText: 'All 224 tests passed on refactor branch.' });
+  const h = harness({ sessions: [s] });
+  let tmuxTouched = false;
+  h.router.tmux.sendText = async () => { tmuxTouched = true; };
+  h.router.tmux.sendKeys = async () => { tmuxTouched = true; };
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'btw-tok' };
+  h.cfg.highlight = { enabled: false, apiKey: 'sk-test-btw', baseUrl: 'https://api.deepseek.com/v1' };
+
+  const seenBodies = [];
+  const mockFetch = async (_url, opts) => {
+    seenBodies.push(JSON.parse(opts.body));
+    const sse = [
+      'data: {"choices":[{"delta":{"reasoning_content":"Checking context..."}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"Side answer: "}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"looks clean!"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(sse));
+        controller.close();
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg, fetchImpl: mockFetch });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer btw-tok', 'Content-Type': 'application/json' };
+  try {
+    // 1) UI HTML exposes top header collapse controls and BTW split pane.
+    const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer btw-tok' } })).text();
+    assert.match(html, /id="headerToggleBtn"/);
+    assert.match(html, /id="headerRestoreBtn"/);
+    assert.match(html, /id="btwToggleBtn"/);
+    assert.match(html, /id="wsSplit"/);
+    assert.match(html, /id="btwPane"/);
+
+    // 2) Streaming BTW with context=true injects session snapshot without touching tmux.
+    const res1 = await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/btw`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'deepseek-reasoner',
+        includeContext: true,
+        messages: [{ role: 'user', content: '这个改动会影响性能吗？' }],
+      }),
+    });
+    assert.equal(res1.status, 200);
+    const events1 = (await res1.text()).trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(events1[0].type, 'meta');
+    assert.equal(events1[0].model, 'deepseek-reasoner');
+    assert.equal(events1[0].contextTurns, 1);
+    assert.equal(events1.filter((e) => e.type === 'reasoning').map((e) => e.delta).join(''), 'Checking context...');
+    assert.equal(events1.filter((e) => e.type === 'content').map((e) => e.delta).join(''), 'Side answer: looks clean!');
+    assert.equal(events1[events1.length - 1].type, 'done');
+    assert.equal(tmuxTouched, false);
+    assert.match(seenBodies[0].messages[0].content, /main_agent/);
+    assert.match(seenBodies[0].messages[0].content, /224 tests passed/);
+
+    // 3) Streaming BTW with includeContext=false keeps system prompt isolated.
+    const res2 = await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/btw`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        includeContext: false,
+        messages: [{ role: 'user', content: 'Pure side question' }],
+      }),
+    });
+    assert.equal(res2.status, 200);
+    const events2 = (await res2.text()).trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(events2[0].contextTurns, 0);
+    assert.doesNotMatch(seenBodies[1].messages[0].content, /224 tests passed/);
+  } finally {
+    await web.close();
+  }
+});

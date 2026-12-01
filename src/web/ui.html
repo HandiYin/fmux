@@ -78,6 +78,11 @@
     <button id="logoutBtn" class="btn ghost" style="display:none" title="退出登录"><span class="lbl-full">LOGOUT</span><span class="lbl-short">⎋</span></button>
   </div>
 </header>
+<button id="headerRestoreBtn" type="button" class="header-restore-btn" title="展开顶层菜单 (Ctrl+Shift+H)" aria-label="展开顶层菜单">
+  <span id="headerRestoreDot" class="hdr-link-dot ok"></span>
+  <span>MENU</span>
+  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true"><path d="M3.5 6L8 10.5 12.5 6"/></svg>
+</button>
 
 <!-- 01 // SESSIONS -->
 <main id="viewSessions">
@@ -123,6 +128,11 @@
         <button class="subtab" data-tab="term">TTY<span class="subtab-long"> 终端</span></button>
       </div>
 
+      <button id="btwToggleBtn" type="button" class="btn ghost btw-toggle-btn" title="分屏打开 / 关闭 Side Talk (BTW) 旁白对话（不打断主会话 · Ctrl+\）" aria-label="Side Talk BTW 分屏">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11"/><path d="M9 2.5v11"/></svg>
+        <span>BTW</span>
+      </button>
+
       <button id="wsMenuBtn" type="button" class="btn ghost ws-menu-btn" aria-label="会话操作与高亮" title="会话详情、高亮开关与操作">⋯</button>
 
       <div class="ws-actions">
@@ -131,7 +141,15 @@
         <button id="escBtn" class="btn ghost" title="向终端发送 ESC">ESC</button>
         <button id="killBtn" class="btn danger" title="销毁整个 tmux 会话">KILL</button>
       </div>
+
+      <button id="headerToggleBtn" type="button" class="btn ghost header-toggle-btn" title="折叠 / 展开顶层菜单 (Ctrl+Shift+H)" aria-label="折叠顶层菜单">
+        <span id="headerLinkDot" class="hdr-link-dot ok"></span>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square" aria-hidden="true"><path d="M3.5 10L8 5.5 12.5 10M3.5 3.5h9"/></svg>
+      </button>
     </div>
+
+    <div id="wsSplit" class="ws-split">
+    <div class="ws-main-col">
 
     <div id="hlBar" class="hl-bar" style="display:none">
       <div class="hl-controls">
@@ -251,6 +269,39 @@
       <button id="stopBtn" type="button" class="btn stop-btn" disabled title="仅在模型思考/生成中可点击停止">■ STOP</button>
       <button id="sendBtn" type="submit" class="btn solid">TRANSMIT</button>
     </form>
+    </div>
+
+    <div id="btwResizer" class="btw-resizer" title="拖动调节分屏宽度"></div>
+
+    <div id="btwPane" class="btw-pane" role="complementary" aria-label="Side Talk BTW">
+      <div class="btw-head">
+        <div class="btw-head-left">
+          <span class="btw-tag">BTW</span>
+          <span class="btw-title">SIDE TALK</span>
+          <span id="btwSessionTag" class="btw-session-tag"></span>
+        </div>
+        <div class="btw-head-right">
+          <button id="btwCtxBtn" type="button" class="btw-chip active" title="附带当前主会话最近对话作为只读上下文（不写入、不打断主会话）">CTX:ON</button>
+          <button id="btwModelBtn" type="button" class="btw-chip" title="切换 BTW 模型：CHAT (deepseek-chat) / R1 (deepseek-reasoner)">CHAT</button>
+          <button id="btwClearBtn" type="button" class="btw-chip" title="清空当前会话的 BTW 旁白记录">CLR</button>
+          <button id="btwCloseBtn" type="button" class="btw-close" title="关闭 BTW 分屏 (Ctrl+\)" aria-label="关闭 BTW 分屏">×</button>
+        </div>
+      </div>
+      <div id="btwList" class="btw-list"></div>
+      <form id="btwForm" class="btw-composer">
+        <div class="btw-input-wrap">
+          <textarea id="btwInput" rows="1" placeholder="顺便问一句… 不打断左侧 Agent，不污染主上下文（Enter 换行，Ctrl+Enter 发送）"></textarea>
+        </div>
+        <div class="btw-composer-bar">
+          <span id="btwMeta" class="btw-meta">DEEPSEEK · READ-ONLY CONTEXT</span>
+          <div class="btw-composer-btns">
+            <button id="btwStopBtn" type="button" class="btn xs danger" style="display:none">■ STOP</button>
+            <button id="btwSendBtn" type="submit" class="btn xs solid">ASK BTW</button>
+          </div>
+        </div>
+      </form>
+    </div>
+    </div>
   </section>
 </main>
 

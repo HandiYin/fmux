@@ -14,6 +14,7 @@ import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
+import { createBtwEngine } from './web/btw.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
@@ -152,6 +153,12 @@ export function startWebServer({
     model: hlCfg.model || 'deepseek-chat',
     apiKey: hlCfg.apiKey || '',
     enabled: hlCfg.enabled !== false,
+    fetchImpl,
+  });
+
+  const btwEngine = createBtwEngine({
+    baseUrl: hlCfg.baseUrl || 'https://api.deepseek.com/v1',
+    apiKey: hlCfg.apiKey || '',
     fetchImpl,
   });
 
@@ -784,6 +791,52 @@ export function startWebServer({
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });
           const result = await queueMgr.enqueueOrSend(session, trimmed, { immediate: Boolean(body.immediate) });
           sendJson(res, 200, result);
+          return;
+        }
+        if (req.method === 'POST' && action === 'btw') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const includeContext = body.includeContext !== false;
+          const model = String(body.model || 'deepseek-chat').trim();
+          const messages = Array.isArray(body.messages) ? body.messages : [];
+          const { turns } = includeContext ? getCachedTurns(session) : { turns: [] };
+          const abortCtrl = new AbortController();
+          res.on('close', () => { if (!res.writableEnded) abortCtrl.abort(); });
+          let headersSent = false;
+          const writeEvent = (ev) => {
+            if (res.destroyed || res.writableEnded) return;
+            if (!headersSent) {
+              headersSent = true;
+              res.writeHead(200, {
+                'Content-Type': 'application/x-ndjson; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Accel-Buffering': 'no',
+              });
+            }
+            res.write(`${JSON.stringify(ev)}\n`);
+          };
+          try {
+            await btwEngine.streamReply({
+              session,
+              turns,
+              messages,
+              model,
+              includeContext,
+              signal: abortCtrl.signal,
+              onEvent: writeEvent,
+            });
+            if (!res.writableEnded) res.end();
+          } catch (err) {
+            if (abortCtrl.signal.aborted) {
+              if (!res.writableEnded) res.end();
+              return;
+            }
+            if (headersSent) {
+              writeEvent({ type: 'error', message: err.message });
+              if (!res.writableEnded) res.end();
+            } else {
+              sendJson(res, 400, { error: err.message });
+            }
+          }
           return;
         }
         if (action === 'queue') {

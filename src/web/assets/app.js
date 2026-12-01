@@ -26,6 +26,15 @@ const state = {
     blur: LS.get('fmux_wp_blur', 6),
   },
   hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cache: new Map() },
+  btw: {
+    open: LS.get('fmux_btw_open', false),
+    includeContext: LS.get('fmux_btw_ctx', true),
+    model: LS.get('fmux_btw_model', 'deepseek-chat'),
+    widthPct: LS.get('fmux_btw_width', 40),
+    threads: new Map(),
+    drafts: new Map(),
+    aborts: new Map(),
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -321,6 +330,7 @@ function setMode(mode) {
     triggerAnim(targetEl, dir, 290);
     if (mode === 'sessions') flashPanelScan();
   }
+  syncHeaderRestoreNeed?.();
 }
 document.querySelectorAll('.mode-btn').forEach((b) => { b.onclick = () => { if (state.mode !== b.dataset.mode) setMode(b.dataset.mode); }; });
 
@@ -369,6 +379,7 @@ function selectSessionKey(key, { animDir = '' } = {}) {
   window.PRTSVoice?.cancelVoiceInput();
   closeOutlinePopover?.();
   saveSessionDraft(state.selectedKey);
+  saveBtwDraft?.(state.selectedKey);
   const ordered = orderedSessions();
   const prevIdx = ordered.findIndex((x) => x.key === state.selectedKey);
   const nextIdx = ordered.findIndex((x) => x.key === key);
@@ -377,8 +388,10 @@ function selectSessionKey(key, { animDir = '' } = {}) {
   state.cornerExpandedTaskId = null;
   state.lastChatSig = '';
   loadSessionDraft(key);
+  loadBtwDraft?.(key);
   renderSessions();
   renderWorkspace({ forceScroll: true });
+  renderBtwPane?.({ forceScroll: true });
 
   const card = $('sessionList')?.querySelector(`.unit-card[data-key="${CSS.escape(key)}"]`);
   if (card) {
@@ -1504,6 +1517,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   const s = selectedSession();
   $('wsBar').style.display = s ? '' : 'none';
   $('composer').style.display = s ? '' : 'none';
+  syncHeaderRestoreNeed?.();
   if (!s) {
     $('queueTray').style.display = 'none';
     $('modelBar').style.display = 'none';
@@ -1512,8 +1526,10 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     $('cornerBg').style.display = 'none';
     $('panel').dataset.view = 'empty';
     $('panel').innerHTML = '<div class="empty"><strong>PRTS TERMINAL READY</strong>SELECT AN AGENT UNIT FROM THE ROSTER</div>';
+    renderBtwPane?.({ syncOnly: true });
     return;
   }
+  renderBtwPane?.({ syncOnly: true });
   const fixedId = s.unitId ? `${pad2(s.unitId)} // ` : '';
   $('wsWatermark').textContent = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
   if ($('wsTitle').textContent !== `${fixedId}${s.name}`) $('wsTitle').textContent = `${fixedId}${s.name}`;
@@ -2034,6 +2050,10 @@ async function executeKillSession(s) {
     state.sessionCache.delete(s.key);
     state.optimisticQueue.delete(s.key);
     state.drafts.delete(s.key);
+    const btwAbort = state.btw.aborts.get(s.key);
+    if (btwAbort) { try { btwAbort.abort(); } catch {} state.btw.aborts.delete(s.key); }
+    state.btw.threads.delete(s.key);
+    state.btw.drafts.delete(s.key);
     state.sessions = state.sessions.filter((x) => x.key !== s.key);
     if (card?.isConnected) card.remove();
     wsEl?.classList.remove('ws-killing');
@@ -2084,6 +2104,18 @@ $('composer').onsubmit = async (e) => {
   const s = selectedSession();
   const text = $('input').value.trim();
   if (!s || !text) return;
+  // Local /btw slash shortcut: open right-hand Side Talk split pane without touching tmux!
+  const btwCmd = text.match(/^\/btw(?:\s+([\s\S]*))?$/i);
+  if (btwCmd) {
+    state.drafts.delete(s.key);
+    $('input').value = '';
+    resizeComposerInput($('input'));
+    setBtwOpen(true);
+    const q = (btwCmd[1] || '').trim();
+    if (q) sendBtwQuestion(q);
+    else $('btwInput')?.focus();
+    return;
+  }
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();
   state.drafts.delete(s.key);
@@ -2654,8 +2686,18 @@ $('gpuForm').onsubmit = async (e) => {
 
 function connectSSE() {
   const es = new EventSource('/api/events');
-  es.onopen = () => { $('sseDot').classList.add('ok'); $('linkText').textContent = 'ONLINE'; };
-  es.onerror = () => { $('sseDot').classList.remove('ok'); $('linkText').textContent = 'RECONNECTING'; };
+  es.onopen = () => {
+    $('sseDot').classList.add('ok');
+    $('headerLinkDot')?.classList.add('ok');
+    $('headerRestoreDot')?.classList.add('ok');
+    $('linkText').textContent = 'ONLINE';
+  };
+  es.onerror = () => {
+    $('sseDot').classList.remove('ok');
+    $('headerLinkDot')?.classList.remove('ok');
+    $('headerRestoreDot')?.classList.remove('ok');
+    $('linkText').textContent = 'RECONNECTING';
+  };
   es.addEventListener('state', (e) => {
     const data = JSON.parse(e.data);
     state.sessions = data.sessions || [];
@@ -3169,8 +3211,412 @@ document.addEventListener('keydown', (e) => {
     if (document.querySelector('dialog[open]')) return;
     e.preventDefault();
     setSidebarCollapsed(!document.documentElement.classList.contains('sidebar-collapsed'));
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'h') {
+    if (document.querySelector('dialog[open]')) return;
+    e.preventDefault();
+    setHeaderCollapsed(!document.documentElement.classList.contains('header-collapsed'));
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === '\\') {
+    if (document.querySelector('dialog[open]')) return;
+    if (state.mode !== 'sessions' || !selectedSession()) return;
+    e.preventDefault();
+    setBtwOpen(!state.btw.open);
   }
 });
+
+// ---- Collapsible Top Header (Ctrl+Shift+H) ----
+function syncHeaderRestoreNeed() {
+  const wsVisible = state.mode === 'sessions' && Boolean(selectedSession());
+  document.documentElement.classList.toggle('need-header-restore', !wsVisible);
+}
+
+function setHeaderCollapsed(collapsed) {
+  const on = Boolean(collapsed);
+  document.documentElement.classList.toggle('header-collapsed', on);
+  LS.set('fmux_header_collapsed', on);
+  const btn = $('headerToggleBtn');
+  if (btn) {
+    btn.title = on ? '展开顶层菜单 (Ctrl+Shift+H)' : '折叠顶层菜单 (Ctrl+Shift+H)';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  syncHeaderRestoreNeed();
+}
+setHeaderCollapsed(LS.get('fmux_header_collapsed', false));
+if ($('headerToggleBtn')) {
+  $('headerToggleBtn').onclick = () => {
+    setHeaderCollapsed(!document.documentElement.classList.contains('header-collapsed'));
+  };
+}
+if ($('headerRestoreBtn')) {
+  $('headerRestoreBtn').onclick = () => setHeaderCollapsed(false);
+}
+
+// ---- Side Talk (BTW) Split-Screen Mode (Ctrl+\ or /btw) ----
+const BTW_SPEAKER_SVG = '<svg class="v-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.6 5.4a3.6 3.6 0 0 1 0 5.2"/></svg>';
+
+function resizeBtwInput(el = $('btwInput')) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const nextH = el.value ? Math.min(120, el.scrollHeight) : 0;
+  el.style.height = nextH ? `${nextH}px` : '';
+  el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+}
+
+function saveBtwDraft(key = state.selectedKey) {
+  if (!key) return;
+  const el = $('btwInput');
+  if (!el) return;
+  if (el.value && el.value.trim()) state.btw.drafts.set(key, el.value);
+  else state.btw.drafts.delete(key);
+}
+
+function loadBtwDraft(key = state.selectedKey) {
+  const el = $('btwInput');
+  if (!el) return;
+  const next = key ? (state.btw.drafts.get(key) || '') : '';
+  if (el.value !== next) el.value = next;
+  resizeBtwInput(el);
+}
+
+function applyBtwWidth(pct) {
+  const clamped = Math.max(26, Math.min(66, Number(pct) || 40));
+  state.btw.widthPct = clamped;
+  const pane = $('btwPane');
+  if (pane) pane.style.setProperty('--btw-width', `${clamped}%`);
+}
+
+function syncBtwControls() {
+  const s = selectedSession();
+  const split = $('wsSplit');
+  const open = Boolean(state.btw.open && s);
+  if (split) split.classList.toggle('btw-open', open);
+  const toggleBtn = $('btwToggleBtn');
+  if (toggleBtn) toggleBtn.classList.toggle('active', open);
+  const tag = $('btwSessionTag');
+  if (tag) tag.textContent = s ? `// ${s.name}` : '';
+  const ctxBtn = $('btwCtxBtn');
+  if (ctxBtn) {
+    ctxBtn.textContent = state.btw.includeContext ? 'CTX:ON' : 'CTX:OFF';
+    ctxBtn.classList.toggle('active', state.btw.includeContext);
+  }
+  const modelBtn = $('btwModelBtn');
+  if (modelBtn) {
+    const isR1 = state.btw.model === 'deepseek-reasoner';
+    modelBtn.textContent = isR1 ? 'R1' : 'CHAT';
+    modelBtn.classList.toggle('r1', isR1);
+  }
+  const streaming = Boolean(s && state.btw.aborts.has(s.key));
+  const stopBtn = $('btwStopBtn');
+  const sendBtn = $('btwSendBtn');
+  if (stopBtn) stopBtn.style.display = streaming ? '' : 'none';
+  if (sendBtn) sendBtn.disabled = streaming;
+  const meta = $('btwMeta');
+  if (meta) {
+    const mName = state.btw.model === 'deepseek-reasoner' ? 'DEEPSEEK-R1' : 'DEEPSEEK-CHAT';
+    meta.textContent = state.btw.includeContext
+      ? `${mName} · READ-ONLY SESSION CTX`
+      : `${mName} · ISOLATED (NO CTX)`;
+  }
+}
+
+function setBtwOpen(open) {
+  state.btw.open = Boolean(open);
+  LS.set('fmux_btw_open', state.btw.open);
+  applyBtwWidth(state.btw.widthPct);
+  syncBtwControls();
+  if (state.btw.open) {
+    loadBtwDraft(state.selectedKey);
+    renderBtwPane({ forceScroll: true });
+    requestAnimationFrame(() => $('btwInput')?.focus());
+  }
+}
+
+let lastBtwRenderKey = '';
+function renderBtwPane({ forceScroll = false, syncOnly = false } = {}) {
+  syncBtwControls();
+  const s = selectedSession();
+  const list = $('btwList');
+  if (!list) return;
+  if (!s) {
+    lastBtwRenderKey = '';
+    list.innerHTML = '';
+    return;
+  }
+  if (syncOnly && lastBtwRenderKey === s.key) return;
+  lastBtwRenderKey = s.key;
+  const thread = state.btw.threads.get(s.key) || [];
+  const wasNearBottom = forceScroll || (list.scrollHeight - list.scrollTop - list.clientHeight < 64);
+
+  if (!thread.length) {
+    list.innerHTML = `
+      <div class="btw-empty">
+        <strong>BTW // SIDE TALK READY</strong>
+        <p>在右侧随时顺便提问、核对概念或草拟下一步指令，<strong>完全不打断左侧 Agent</strong>，也不污染主会话上下文。</p>
+        <p>支持在主输入框直接输入 <code>/btw 问题</code> 一键呼出，或按 <code>Ctrl+\\</code> 开关分屏。</p>
+      </div>`;
+    return;
+  }
+
+  const cwd = s.cwd || '';
+  list.innerHTML = thread.map((m) => {
+    if (m.role === 'user') {
+      return `<div class="btw-msg" data-btw-id="${esc(m.id)}"><div class="btw-msg-user">${esc(m.content)}</div></div>`;
+    }
+    const label = m.model === 'deepseek-reasoner' ? 'DEEPSEEK-R1' : 'DEEPSEEK-CHAT';
+    const ctxTag = m.contextTurns ? ` · CTX:${m.contextTurns}T` : '';
+    const thinkHtml = m.reasoning
+      ? `<details class="btw-think"${m.streaming && !m.content ? ' open' : ''}><summary>THINKING${m.streaming && !m.content ? '…' : ''}</summary><div class="btw-think-body">${esc(m.reasoning)}</div></details>`
+      : '';
+    const bodyHtml = m.error
+      ? `<div style="color:var(--red);font-family:var(--mono);font-size:11.5px">${esc(m.error)}</div>`
+      : `${renderMarkdown(m.content || '', 0, { cwd })}${m.streaming ? '<span class="btw-cursor"></span>' : ''}`;
+    const actionsHtml = !m.streaming && m.content && !m.error
+      ? `<span class="btw-msg-actions">
+          <button type="button" class="btw-act-btn btw-copy" title="复制 Markdown">COPY</button>
+          <button type="button" class="btw-act-btn btw-tts" title="DeepSeek 官方 TTS 朗读">${BTW_SPEAKER_SVG}</button>
+          <button type="button" class="btw-act-btn btw-to-main" title="将此条内容填入左侧主输入框草稿">→ MAIN</button>
+        </span>`
+      : '';
+    return `<div class="btw-msg" data-btw-id="${esc(m.id)}">
+      <div class="btw-msg-bot${m.error ? ' is-error' : ''}" data-raw="${esc(m.content || '')}">
+        <div class="btw-msg-head"><span>${esc(label)}${esc(ctxTag)}</span>${actionsHtml}</div>
+        ${thinkHtml}
+        <div class="btw-msg-body">${bodyHtml}</div>
+      </div>
+    </div>`;
+  }).join('');
+
+  if (wasNearBottom) list.scrollTop = list.scrollHeight;
+}
+
+async function sendBtwQuestion(rawQuestion) {
+  const s = selectedSession();
+  const question = String(rawQuestion || '').trim();
+  if (!s || !question) return;
+  const key = s.key;
+  if (state.btw.aborts.has(key)) return;
+
+  const thread = state.btw.threads.get(key) || [];
+  const historyPayload = thread
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content && !m.error && !m.streaming)
+    .map((m) => ({ role: m.role, content: m.content }));
+  historyPayload.push({ role: 'user', content: question });
+
+  const userMsg = { id: `u-${Date.now()}`, role: 'user', content: question };
+  const botMsg = {
+    id: `a-${Date.now() + 1}`,
+    role: 'assistant',
+    content: '',
+    reasoning: '',
+    model: state.btw.model,
+    contextTurns: 0,
+    streaming: true,
+    error: '',
+  };
+  thread.push(userMsg, botMsg);
+  state.btw.threads.set(key, thread);
+  state.btw.drafts.delete(key);
+  if (state.selectedKey === key && $('btwInput')) {
+    $('btwInput').value = '';
+    resizeBtwInput($('btwInput'));
+  }
+
+  const ctrl = new AbortController();
+  state.btw.aborts.set(key, ctrl);
+  renderBtwPane({ forceScroll: true });
+
+  let paintPending = false;
+  const schedulePaint = () => {
+    if (paintPending || state.selectedKey !== key) return;
+    paintPending = true;
+    requestAnimationFrame(() => {
+      paintPending = false;
+      if (state.selectedKey === key) renderBtwPane();
+    });
+  };
+
+  try {
+    const res = await fetch(`/api/session/${encodeURIComponent(key)}/btw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: historyPayload,
+        model: state.btw.model,
+        includeContext: state.btw.includeContext,
+      }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    if (!res.body) throw new Error('Empty stream');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let ev;
+        try { ev = JSON.parse(trimmed); } catch { continue; }
+        if (ev.type === 'meta') {
+          if (ev.model) botMsg.model = ev.model;
+          botMsg.contextTurns = Number(ev.contextTurns || 0);
+        } else if (ev.type === 'reasoning') {
+          botMsg.reasoning += ev.delta || '';
+        } else if (ev.type === 'content') {
+          botMsg.content += ev.delta || '';
+        } else if (ev.type === 'error') {
+          botMsg.error = ev.message || 'BTW stream error';
+        }
+        schedulePaint();
+      }
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      botMsg.error = err?.message || String(err);
+    }
+  } finally {
+    botMsg.streaming = false;
+    state.btw.aborts.delete(key);
+    if (state.selectedKey === key) renderBtwPane();
+    else syncBtwControls();
+  }
+}
+
+applyBtwWidth(state.btw.widthPct);
+syncBtwControls();
+
+if ($('btwToggleBtn')) {
+  $('btwToggleBtn').onclick = () => setBtwOpen(!state.btw.open);
+}
+if ($('btwCloseBtn')) {
+  $('btwCloseBtn').onclick = () => setBtwOpen(false);
+}
+if ($('btwCtxBtn')) {
+  $('btwCtxBtn').onclick = () => {
+    state.btw.includeContext = !state.btw.includeContext;
+    LS.set('fmux_btw_ctx', state.btw.includeContext);
+    syncBtwControls();
+  };
+}
+if ($('btwModelBtn')) {
+  $('btwModelBtn').onclick = () => {
+    state.btw.model = state.btw.model === 'deepseek-reasoner' ? 'deepseek-chat' : 'deepseek-reasoner';
+    LS.set('fmux_btw_model', state.btw.model);
+    syncBtwControls();
+  };
+}
+if ($('btwClearBtn')) {
+  $('btwClearBtn').onclick = () => {
+    const s = selectedSession();
+    if (!s) return;
+    const ctrl = state.btw.aborts.get(s.key);
+    if (ctrl) { try { ctrl.abort(); } catch {} state.btw.aborts.delete(s.key); }
+    state.btw.threads.delete(s.key);
+    lastBtwRenderKey = '';
+    renderBtwPane({ forceScroll: true });
+  };
+}
+if ($('btwStopBtn')) {
+  $('btwStopBtn').onclick = () => {
+    const s = selectedSession();
+    if (!s) return;
+    const ctrl = state.btw.aborts.get(s.key);
+    if (ctrl) { try { ctrl.abort(); } catch {} }
+  };
+}
+if ($('btwInput')) {
+  $('btwInput').addEventListener('input', () => {
+    resizeBtwInput($('btwInput'));
+    saveBtwDraft(state.selectedKey);
+  });
+  $('btwInput').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      $('btwForm')?.requestSubmit();
+    }
+  });
+}
+if ($('btwForm')) {
+  $('btwForm').onsubmit = (e) => {
+    e.preventDefault();
+    const val = $('btwInput')?.value.trim() || '';
+    if (val) sendBtwQuestion(val);
+  };
+}
+if ($('btwList')) {
+  $('btwList').addEventListener('click', async (e) => {
+    const bot = e.target.closest('.btw-msg-bot');
+    const raw = bot?.dataset.raw || '';
+    if (!raw) return;
+    const copyBtn = e.target.closest('.btw-copy');
+    if (copyBtn) {
+      e.preventDefault();
+      try {
+        await navigator.clipboard.writeText(raw);
+        copyBtn.textContent = 'COPIED';
+        copyBtn.classList.add('copied');
+        setTimeout(() => { copyBtn.textContent = 'COPY'; copyBtn.classList.remove('copied'); }, 1400);
+      } catch {}
+      return;
+    }
+    const ttsBtn = e.target.closest('.btw-tts');
+    if (ttsBtn) {
+      e.preventDefault();
+      window.PRTSVoice?.speakText(raw, ttsBtn);
+      return;
+    }
+    const toMainBtn = e.target.closest('.btw-to-main');
+    if (toMainBtn) {
+      e.preventDefault();
+      const inputEl = $('input');
+      if (inputEl) {
+        inputEl.value = inputEl.value.trim() ? `${inputEl.value.trim()}\n\n${raw}` : raw;
+        resizeComposerInput(inputEl);
+        saveSessionDraft(state.selectedKey);
+        if (window.innerWidth <= 920) setBtwOpen(false);
+        inputEl.focus();
+      }
+    }
+  });
+}
+if ($('btwResizer')) {
+  $('btwResizer').addEventListener('pointerdown', (e) => {
+    if (window.innerWidth <= 920) return;
+    e.preventDefault();
+    const split = $('wsSplit');
+    if (!split) return;
+    const resizer = $('btwResizer');
+    resizer.classList.add('dragging');
+    resizer.setPointerCapture?.(e.pointerId);
+    const onMove = (ev) => {
+      const rect = split.getBoundingClientRect();
+      if (!rect.width) return;
+      const pct = ((rect.right - ev.clientX) / rect.width) * 100;
+      applyBtwWidth(pct);
+    };
+    const onUp = () => {
+      resizer.classList.remove('dragging');
+      LS.set('fmux_btw_width', state.btw.widthPct);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+}
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 window.PRTSVoice?.init();
