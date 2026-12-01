@@ -16,7 +16,7 @@ const state = {
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, knownUnitKeys: new Set(), rosterSeeded: false,
   bootDone: false, viewEntryAnim: false,
-  optimisticQueue: new Map(), queueCollapsed: false,
+  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(),
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
   cornerCollapsed: true, cornerExpandedTaskId: null,
   theme: (() => { try { return localStorage.getItem('fmux_theme') || 'night'; } catch { return 'night'; } })(),
@@ -338,8 +338,34 @@ function getEffectiveQueue(s) {
   return [...serverList, ...stillPending].map((x, i) => ({ ...x, rank: i + 1 }));
 }
 
+function resizeComposerInput(el = $('input')) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const nextH = el.value ? Math.min(130, el.scrollHeight) : 0;
+  el.style.height = nextH ? `${nextH}px` : '';
+  el.style.overflowY = el.scrollHeight > 130 ? 'auto' : 'hidden';
+}
+
+function saveSessionDraft(key = state.selectedKey) {
+  if (!key) return;
+  const el = $('input');
+  if (!el) return;
+  const val = el.value;
+  if (val && val.trim()) state.drafts.set(key, val);
+  else state.drafts.delete(key);
+}
+
+function loadSessionDraft(key = state.selectedKey) {
+  const el = $('input');
+  if (!el) return;
+  const next = key ? (state.drafts.get(key) || '') : '';
+  if (el.value !== next) el.value = next;
+  resizeComposerInput(el);
+}
+
 function selectSessionKey(key, { animDir = '' } = {}) {
   if (!key || state.selectedKey === key || state.killingKeys.has(key)) return;
+  saveSessionDraft(state.selectedKey);
   const ordered = orderedSessions();
   const prevIdx = ordered.findIndex((x) => x.key === state.selectedKey);
   const nextIdx = ordered.findIndex((x) => x.key === key);
@@ -347,6 +373,7 @@ function selectSessionKey(key, { animDir = '' } = {}) {
   state.selectedTaskId = null;
   state.cornerExpandedTaskId = null;
   state.lastChatSig = '';
+  loadSessionDraft(key);
   renderSessions();
   renderWorkspace({ forceScroll: true });
 
@@ -534,7 +561,10 @@ function renderSessions() {
     return;
   }
   if (total && (!state.selectedKey || !sessions.some((s) => s.key === state.selectedKey))) {
+    const prevKey = state.selectedKey;
+    if (prevKey && sessions.some((s) => s.key === prevKey)) saveSessionDraft(prevKey);
     state.selectedKey = sessions[0].key;
+    loadSessionDraft(state.selectedKey);
   }
 
   // Patch .unit-card DOM nodes in-place in fixed unitId order so cards never float, jump scroll, or drop clicks.
@@ -583,7 +613,8 @@ function renderSessions() {
     const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
     const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
     const qTag = qLen > 0 ? `<span class="u-chip st-blocked">QUEUE:${qLen}</span>` : '';
-    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}`;
+    const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
+    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${draftTag}`;
     const metaEl = card.querySelector('.u-meta');
     if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
     const prevText = s.note || s.lastText || s.title || s.cwd || '';
@@ -904,11 +935,16 @@ async function queueAction(sessionKey, payload, { restoreToInput = false } = {})
       target.queuePaused = Boolean(res.queuePaused);
     }
     if (restoreToInput && res.removed?.text) {
-      const inp = $('input');
-      inp.value = inp.value.trim() ? `${inp.value.trim()}\n${res.removed.text}` : res.removed.text;
-      inp.style.height = 'auto';
-      inp.style.height = `${Math.min(130, inp.scrollHeight)}px`;
-      inp.focus();
+      if (state.selectedKey === sessionKey) {
+        const inp = $('input');
+        inp.value = inp.value.trim() ? `${inp.value.trim()}\n${res.removed.text}` : res.removed.text;
+        saveSessionDraft(sessionKey);
+        resizeComposerInput(inp);
+        inp.focus();
+      } else {
+        const prev = (state.drafts.get(sessionKey) || '').trim();
+        state.drafts.set(sessionKey, prev ? `${prev}\n${res.removed.text}` : res.removed.text);
+      }
     }
     renderSessions();
     const cur = selectedSession();
@@ -1946,6 +1982,7 @@ async function executeKillSession(s) {
     state.knownUnitKeys.delete(s.key);
     state.sessionCache.delete(s.key);
     state.optimisticQueue.delete(s.key);
+    state.drafts.delete(s.key);
     state.sessions = state.sessions.filter((x) => x.key !== s.key);
     if (card?.isConnected) card.remove();
     wsEl?.classList.remove('ws-killing');
@@ -1957,6 +1994,7 @@ async function executeKillSession(s) {
         : (orderedSessions()[0]?.key || null);
       state.selectedKey = nextSel;
       state.lastChatSig = '';
+      loadSessionDraft(nextSel);
       renderSessions();
       await renderWorkspace({ forceScroll: true });
       if (nextSel) {
@@ -1995,8 +2033,9 @@ $('composer').onsubmit = async (e) => {
   const s = selectedSession();
   const text = $('input').value.trim();
   if (!s || !text) return;
+  state.drafts.delete(s.key);
   $('input').value = '';
-  $('input').style.height = '';
+  resizeComposerInput($('input'));
   state.stoppedKeys.delete(s.key);
   state.stopNotice = null;
   s.stoppedAt = 0;
@@ -2056,10 +2095,12 @@ $('composer').onsubmit = async (e) => {
 };
 $('input').addEventListener('input', () => {
   const el = $('input');
-  el.style.height = 'auto';
-  const nextH = Math.min(130, el.scrollHeight);
-  el.style.height = `${nextH}px`;
-  el.style.overflowY = el.scrollHeight > 130 ? 'auto' : 'hidden';
+  const key = state.selectedKey;
+  const hadDraft = key ? state.drafts.has(key) : false;
+  saveSessionDraft(key);
+  resizeComposerInput(el);
+  const hasDraft = key ? state.drafts.has(key) : false;
+  if (hadDraft !== hasDraft) renderSessions();
 });
 $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('input').value && !$('stopBtn').disabled) { e.preventDefault(); stopSession(); }
@@ -2436,8 +2477,10 @@ $('newForm').onsubmit = async (e) => {
         attach: false,
       }),
     });
+    saveSessionDraft(state.selectedKey);
     state.selectedKey = created.key;
     state.lastChatSig = '';
+    loadSessionDraft(created.key);
     setMode('sessions');
     $('newDialog').close();
     renderWorkspace({ forceScroll: true });

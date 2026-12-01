@@ -374,6 +374,7 @@ aside {
 .u-chip.st-working { color: var(--green); border-color: var(--green); background: var(--green-dim); }
 .u-chip.st-background { color: var(--cyan); border-color: var(--cyan); background: var(--cyan-dim); }
 .u-chip.st-blocked { color: var(--amber); border-color: var(--amber); background: var(--amber-dim); }
+.u-chip.st-draft { color: var(--cyan); border-color: rgba(34, 187, 255, 0.55); background: var(--cyan-dim); }
 .u-chip.st-error { color: var(--red); border-color: var(--red); background: var(--red-dim); }
 .u-chip.linked { background: var(--cyan); color: #fff; border-color: var(--cyan); }
 .u-preview { margin-top: 7px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
