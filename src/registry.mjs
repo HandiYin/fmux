@@ -94,7 +94,7 @@ export class Registry extends EventEmitter {
   // never float up when tasks start or finish, while killing middle sessions compacts IDs forward (1..N).
   listStable() {
     return [...this.sessions.values()].sort((a, b) =>
-      (a.unitId || 0) - (b.unitId || 0) || paneNum(a.key) - paneNum(b.key));
+      (a.unitId || Number.MAX_SAFE_INTEGER) - (b.unitId || Number.MAX_SAFE_INTEGER) || paneNum(a.key) - paneNum(b.key));
   }
 
   markStopped(s) {

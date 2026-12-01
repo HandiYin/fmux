@@ -2078,6 +2078,38 @@ html[data-theme="day"].has-wallpaper .btw-pane {
 .btw-chip:hover { border-color: var(--cyan); color: var(--ink); }
 .btw-chip.active { border-color: var(--cyan); color: var(--cyan); background: var(--cyan-dim); }
 .btw-chip.r1 { border-color: var(--amber); color: var(--amber); background: var(--amber-dim); }
+.btw-chip.danger { border-color: var(--red); color: var(--red); background: var(--red-dim); }
+.btw-chip.danger:hover { background: var(--red); color: #fff; }
+.btw-toggle-btn.has-branch::after {
+  content: ""; width: 6px; height: 6px; background: var(--cyan); display: inline-block; flex-shrink: 0;
+}
+.btw-toggle-btn.has-branch.is-working::after {
+  background: var(--green); box-shadow: 0 0 6px rgba(31, 209, 139, 0.8);
+}
+.btw-inherited {
+  border: 1px dashed var(--line-strong); background: var(--bg-rail);
+  font-family: var(--mono); font-size: 10px; color: var(--muted);
+}
+.btw-inherited summary {
+  cursor: pointer; padding: 6px 10px; letter-spacing: 0.08em; user-select: none; color: var(--cyan);
+}
+.btw-inherited-list {
+  border-top: 1px solid var(--line); padding: 6px 10px; display: flex; flex-direction: column; gap: 4px;
+  max-height: 160px; overflow-y: auto;
+}
+.btw-inherited-row {
+  font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.btw-branch-banner {
+  padding: 6px 10px; border: 1px solid var(--line-strong); border-left: 2px solid var(--cyan);
+  background: var(--bg-rail); font-family: var(--mono); font-size: 10px; color: var(--muted);
+  letter-spacing: 0.06em;
+}
+.btw-term {
+  margin: 0; padding: 10px; background: #070a0f; color: #d6e2f0;
+  border: 1px solid var(--line-strong); font-family: var(--mono); font-size: 11.5px; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-all; overflow: auto; flex: 1;
+}
 .btw-close {
   width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: 1px solid var(--line); color: var(--muted);

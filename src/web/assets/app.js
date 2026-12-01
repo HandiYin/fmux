@@ -28,12 +28,12 @@ const state = {
   hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cache: new Map() },
   btw: {
     open: LS.get('fmux_btw_open', false),
-    includeContext: LS.get('fmux_btw_ctx', true),
-    model: LS.get('fmux_btw_model', 'deepseek-chat'),
+    view: 'chat',
     widthPct: LS.get('fmux_btw_width', 40),
-    threads: new Map(),
     drafts: new Map(),
-    aborts: new Map(),
+    forking: new Set(),
+    cache: new Map(), // branchKey -> { rev, turns, dialog, screen, sig }
+    pendingPrompt: new Map(), // parentKey -> { text, at }
   },
 };
 
@@ -565,7 +565,7 @@ function renderHeader() {
 
 function renderSessions() {
   renderHeader();
-  const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
+  const allLive = orderedSessions().filter((s) => !s.isBtwBranch && !state.killingKeys.has(s.key));
   const sessions = allLive.filter((s) => !s.hidden);
   const hiddenSessions = allLive.filter((s) => s.hidden);
   const total = sessions.length;
@@ -2106,11 +2106,9 @@ async function executeKillSession(s) {
     state.drafts.delete(s.key);
     state.stoppedKeys.delete(s.key);
     state.lastTurnCount.delete(s.key);
-    const btwAbort = state.btw.aborts.get(s.key);
-    if (btwAbort) { try { btwAbort.abort(); } catch {} state.btw.aborts.delete(s.key); }
-    state.btw.threads.delete(s.key);
     state.btw.drafts.delete(s.key);
-    state.sessions = state.sessions.filter((x) => x.key !== s.key);
+    state.btw.pendingPrompt.delete(s.key);
+    state.sessions = state.sessions.filter((x) => x.key !== s.key && x.btwParentKey !== s.key);
     if (card?.isConnected) card.remove();
     wsEl?.classList.remove('ws-killing');
     fxEl?.classList.remove('active');
@@ -2120,9 +2118,9 @@ async function executeKillSession(s) {
       window.PRTSVoice?.cancelVoiceInput();
       closeOutlinePopover?.();
       closeWsMenu?.();
-      const nextSel = neighbor && state.sessions.some((x) => x.key === neighbor.key && !x.hidden)
+      const nextSel = neighbor && state.sessions.some((x) => x.key === neighbor.key && !x.hidden && !x.isBtwBranch)
         ? neighbor.key
-        : (orderedSessions().find((x) => !x.hidden)?.key || null);
+        : (orderedSessions().find((x) => !x.hidden && !x.isBtwBranch)?.key || null);
       state.selectedKey = nextSel;
       state.lastChatSig = '';
       loadSessionDraft(nextSel);
@@ -3542,8 +3540,26 @@ if ($('headerToggleBtn')) {
   };
 }
 
-// ---- Side Talk (BTW) Split-Screen Mode (Ctrl+\ or /btw) ----
+// ---- Real Harness BTW Branch Session Split-Screen (Ctrl+\ or /btw) ----
 const BTW_SPEAKER_SVG = '<svg class="v-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.6 5.4a3.6 3.6 0 0 1 0 5.2"/></svg>';
+
+function getBtwBranch(parent = selectedSession()) {
+  if (!parent) return null;
+  if (parent.btwBranchKey) {
+    const direct = state.sessions.find((x) => x.key === parent.btwBranchKey);
+    if (direct) return direct;
+  }
+  return state.sessions.find((x) => x.isBtwBranch && x.btwParentKey === parent.key) || null;
+}
+
+function getBtwCache(branchKey) {
+  let c = state.btw.cache.get(branchKey);
+  if (!c) {
+    c = { rev: '', turns: null, dialog: null, screen: '', sig: '' };
+    state.btw.cache.set(branchKey, c);
+  }
+  return c;
+}
 
 function resizeBtwInput(el = $('btwInput')) {
   if (!el) return;
@@ -3578,35 +3594,68 @@ function applyBtwWidth(pct) {
 
 function syncBtwControls() {
   const s = selectedSession();
+  const br = getBtwBranch(s);
+  const forking = Boolean(s && state.btw.forking.has(s.key));
   const split = $('wsSplit');
   const open = Boolean(state.btw.open && s);
   if (split) split.classList.toggle('btw-open', open);
+
   const toggleBtn = $('btwToggleBtn');
-  if (toggleBtn) toggleBtn.classList.toggle('active', open);
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', open);
+    toggleBtn.classList.toggle('has-branch', Boolean(br));
+    toggleBtn.classList.toggle('is-working', Boolean(br && br.status === 'working'));
+  }
+
   const tag = $('btwSessionTag');
   if (tag) tag.textContent = s ? `// ${s.name}` : '';
-  const ctxBtn = $('btwCtxBtn');
-  if (ctxBtn) {
-    ctxBtn.textContent = state.btw.includeContext ? 'CTX:ON' : 'CTX:OFF';
-    ctxBtn.classList.toggle('active', state.btw.includeContext);
+
+  const stChip = $('btwStatusChip');
+  if (stChip) {
+    if (br) {
+      stChip.style.display = '';
+      stChip.textContent = STATUS_LABEL[br.status] || br.status || 'READY';
+      stChip.className = `u-chip st-${br.status || 'idle'}`;
+    } else if (forking) {
+      stChip.style.display = '';
+      stChip.textContent = 'FORKING…';
+      stChip.className = 'u-chip st-working';
+    } else {
+      stChip.style.display = 'none';
+    }
   }
-  const modelBtn = $('btwModelBtn');
-  if (modelBtn) {
-    const isR1 = state.btw.model === 'deepseek-reasoner';
-    modelBtn.textContent = isR1 ? 'R1' : 'CHAT';
-    modelBtn.classList.toggle('r1', isR1);
+
+  const viewBtn = $('btwViewBtn');
+  if (viewBtn) {
+    viewBtn.style.display = br ? '' : 'none';
+    viewBtn.textContent = state.btw.view === 'term' ? 'COMM' : 'TTY';
+    viewBtn.classList.toggle('active', state.btw.view === 'term');
   }
-  const streaming = Boolean(s && state.btw.aborts.has(s.key));
-  const stopBtn = $('btwStopBtn');
+  if ($('btwReforkBtn')) $('btwReforkBtn').style.display = br && !forking ? '' : 'none';
+  if ($('btwPromoteBtn')) $('btwPromoteBtn').style.display = br && !forking ? '' : 'none';
+  if ($('btwKillBtn')) $('btwKillBtn').style.display = br && !forking ? '' : 'none';
+
+  const brWorking = Boolean(br && (br.status === 'working' || (br.pendingQueue || []).some((x) => x.state === 'injected')));
+  if ($('btwStopBtn')) $('btwStopBtn').style.display = brWorking ? '' : 'none';
   const sendBtn = $('btwSendBtn');
-  if (stopBtn) stopBtn.style.display = streaming ? '' : 'none';
-  if (sendBtn) sendBtn.disabled = streaming;
+  if (sendBtn) {
+    sendBtn.disabled = forking || !s || s.kind === 'shell';
+    sendBtn.textContent = forking ? 'FORKING…' : (brWorking ? 'QUEUE +' : 'ASK BTW');
+  }
+
   const meta = $('btwMeta');
   if (meta) {
-    const mName = state.btw.model === 'deepseek-reasoner' ? 'DEEPSEEK-R1' : 'DEEPSEEK-CHAT';
-    meta.textContent = state.btw.includeContext
-      ? `${mName} · READ-ONLY SESSION CTX`
-      : `${mName} · ISOLATED (NO CTX)`;
+    if (!s) meta.textContent = 'HARNESS BRANCH SESSION';
+    else if (s.kind === 'shell') meta.textContent = 'SHELL 会话不支持分叉 Agent 分支';
+    else if (forking) meta.textContent = `正在分叉 ${(KIND_LABEL[s.kind] || s.kind).toUpperCase()} 分支会话…`;
+    else if (br) {
+      const k = (KIND_LABEL[br.kind] || br.kind || '').toUpperCase();
+      const modeTag = br.btwForked ? 'FORKED FULL CTX' : 'FRESH BRANCH';
+      meta.textContent = `${k}${br.model ? ` · ${br.model}` : ''} · ${modeTag}`;
+    } else {
+      const k = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
+      meta.textContent = `${k} NATIVE BRANCH · 首次提问自动分叉`;
+    }
   }
 }
 
@@ -3617,182 +3666,277 @@ function setBtwOpen(open) {
   syncBtwControls();
   if (state.btw.open) {
     loadBtwDraft(state.selectedKey);
-    renderBtwPane({ forceScroll: true });
+    renderBtwPane({ forceScroll: true, forceFetch: true });
     requestAnimationFrame(() => $('btwInput')?.focus());
   }
 }
 
-let lastBtwRenderKey = '';
-function renderBtwPane({ forceScroll = false, syncOnly = false } = {}) {
+function paintBtwTurns(parent, br, turns, dialog, { forceScroll = false } = {}) {
+  const list = $('btwList');
+  if (!list) return;
+  const baseCut = Math.max(0, Number(br.btwBaseTurnCount || 0));
+  const inherited = baseCut > 0 ? turns.slice(0, Math.min(baseCut, turns.length)) : [];
+  const branchTurns = baseCut > 0 ? turns.slice(Math.min(baseCut, turns.length)) : turns;
+  const pending = state.btw.pendingPrompt.get(parent.key);
+  const showPending = pending && Date.now() - pending.at < 15000 && !branchTurns.some((t) => t.prompt && t.prompt.includes(pending.text.slice(0, 24)));
+  const isWorking = br.status === 'working';
+  const brQueue = (br.pendingQueue || []).filter((x) => x.state === 'queued');
+
+  const sig = JSON.stringify([
+    'chat', br.key, br.status, br.model || '', inherited.length,
+    branchTurns.map((t) => [t.prompt, t.thoughts?.length || 0, t.tools?.length || 0, t.tools?.at(-1)?.summary || '', t.texts?.length || 0, t.texts?.at(-1)?.length || 0, Boolean(t.done)]),
+    showPending ? pending.text : '',
+    brQueue.map((x) => x.text),
+    dialog ? JSON.stringify(dialog) : '',
+  ]);
+  const cache = getBtwCache(br.key);
+  if (cache.sig === sig && list.dataset.view === `btw:${br.key}`) return;
+  cache.sig = sig;
+  const switched = list.dataset.view !== `btw:${br.key}`;
+  const wasNearBottom = switched || forceScroll || (list.scrollHeight - list.scrollTop - list.clientHeight < 72);
+  list.dataset.view = `btw:${br.key}`;
+
+  const parts = [];
+  const kindLbl = (KIND_LABEL[br.kind] || br.kind || 'AGENT').toUpperCase();
+  parts.push(`<div class="btw-branch-banner">${br.btwForked ? `BRANCHED FROM ${esc(parent.name)} · 完整上下文已继承（${esc(kindLbl)} · 独立工具/权限）` : `${esc(kindLbl)} BRANCH READY · 独立分支会话（不打断左侧主会话）`}</div>`);
+
+  if (inherited.length) {
+    const rows = inherited.slice(-12).map((t, i) => `<div class="btw-inherited-row">T-${pad2(i + 1)}: ${esc(String(t.prompt || '(context)').slice(0, 90))}</div>`).join('');
+    parts.push(`<details class="btw-inherited"><summary>▸ INHERITED FROM PARENT · ${inherited.length} TURNS IN CONTEXT</summary><div class="btw-inherited-list">${rows}</div></details>`);
+  }
+
+  if (!branchTurns.length && !showPending) {
+    parts.push(`<div class="btw-empty"><strong>${esc(kindLbl)} BRANCH LIVE</strong><p>分支会话已就绪，拥有主会话全部历史与完整工具权限。直接在下方提问即可。</p></div>`);
+  } else {
+    const cwd = br.cwd || parent.cwd || '';
+    branchTurns.forEach((t, i) => {
+      const isLast = i === branchTurns.length - 1;
+      if (t.prompt) {
+        parts.push(`<div class="btw-msg"><div class="btw-msg-user">${esc(t.prompt)}</div></div>`);
+      }
+      const trace = [];
+      if (t.thoughts?.length) {
+        const openAttr = isLast && isWorking && !t.texts?.length ? ' open' : '';
+        trace.push(`<details class="btw-think"${openAttr}><summary>▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</summary><div class="btw-think-body">${esc(t.thoughts.join('\n\n---\n\n'))}</div></details>`);
+      }
+      if (t.tools?.length) {
+        const rows = t.tools.slice(-8).map((tl) => `<div class="tool-row"><span class="tool-name">⚙ ${esc(tl.name)}</span><span class="tool-sum">${esc(tl.summary)}</span></div>`).join('');
+        trace.push(`<div class="tools-list">${rows}</div>`);
+      }
+      const fullText = (t.texts || []).join('\n\n');
+      const livePulse = (isLast && isWorking)
+        ? `<div class="live-pulse"><span class="dot"></span><span>${esc(t.tools?.at(-1) ? `RUNNING · ${t.tools.at(-1).name}` : 'BRANCH AGENT WORKING…')}</span></div>`
+        : '';
+      if (trace.length || fullText || livePulse) {
+        const actions = fullText
+          ? `<span class="btw-msg-actions">
+              <button type="button" class="btw-act-btn btw-copy" title="复制 Markdown">COPY</button>
+              <button type="button" class="btw-act-btn btw-tts" title="DeepSeek 官方 TTS 朗读">${BTW_SPEAKER_SVG}</button>
+              <button type="button" class="btw-act-btn btw-to-main" title="填入左侧主会话草稿">→ MAIN</button>
+            </span>`
+          : '';
+        parts.push(`<div class="btw-msg">
+          <div class="btw-msg-bot" data-raw="${esc(fullText)}">
+            <div class="btw-msg-head"><span>${esc(kindLbl)}${br.model ? ` // ${esc(br.model)}` : ''} · B-${pad2(i + 1)}</span>${actions}</div>
+            ${trace.join('')}
+            ${fullText ? `<div class="btw-msg-body msg-bot-body">${renderMarkdown(fullText, 0, { cwd })}</div>` : ''}
+            ${livePulse}
+          </div>
+        </div>`);
+      }
+    });
+    if (showPending) {
+      parts.push(`<div class="btw-msg"><div class="btw-msg-user">${esc(pending.text)}</div></div>`);
+      parts.push(`<div class="live-pulse"><span class="dot"></span><span>LAUNCHING ${esc(kindLbl)} BRANCH & EXECUTING…</span></div>`);
+    }
+  }
+
+  if (brQueue.length) {
+    parts.push(`<div class="btw-branch-banner">QUEUED IN BRANCH (${brQueue.length}): ${esc(brQueue[0].text.slice(0, 70))}</div>`);
+  }
+  parts.push('<div id="btwDialogWrap"></div>');
+  list.innerHTML = parts.join('');
+  if (dialog && $('btwDialogWrap')) {
+    renderAskDialog($('btwDialogWrap'), br, dialog);
+  }
+  if (wasNearBottom) list.scrollTop = list.scrollHeight;
+}
+
+let btwFetchSeq = 0;
+async function renderBtwPane({ forceScroll = false, forceFetch = false, syncOnly = false } = {}) {
   syncBtwControls();
   const s = selectedSession();
   const list = $('btwList');
   if (!list) return;
-  if (!s) {
-    lastBtwRenderKey = '';
-    list.innerHTML = '';
-    return;
-  }
-  if (syncOnly && lastBtwRenderKey === s.key) return;
-  lastBtwRenderKey = s.key;
-  const thread = state.btw.threads.get(s.key) || [];
-  const wasNearBottom = forceScroll || (list.scrollHeight - list.scrollTop - list.clientHeight < 64);
+  if (!s || !state.btw.open) return;
 
-  if (!thread.length) {
+  const br = getBtwBranch(s);
+  const forking = state.btw.forking.has(s.key);
+  if (!br) {
+    const emptyView = `btw-empty:${s.key}:${forking ? '1' : '0'}`;
+    if (list.dataset.view === emptyView && syncOnly) return;
+    list.dataset.view = emptyView;
+    const kindLbl = (KIND_LABEL[s.kind] || s.kind || 'AGENT').toUpperCase();
+    if (forking) {
+      list.innerHTML = `<div class="ws-loading"><strong>FORKING ${esc(kindLbl)} BRANCH</strong><span>正在克隆 ${esc(s.name)} 对话状态并启动独立分支…</span><div class="ws-loading-bar"></div></div>`;
+      return;
+    }
+    if (s.kind === 'shell') {
+      list.innerHTML = '<div class="btw-empty"><strong>SHELL UNIT</strong><p>Shell 会话没有 Agent 对话上下文，请切换到 AGY / CLAUDE / CODEX / DSH 会话使用 BTW 分支。</p></div>';
+      return;
+    }
     list.innerHTML = `
       <div class="btw-empty">
-        <strong>BTW // SIDE TALK READY</strong>
-        <p>在右侧随时顺便提问、核对概念或草拟下一步指令，<strong>完全不打断左侧 Agent</strong>，也不污染主会话上下文。</p>
-        <p>支持在主输入框直接输入 <code>/btw 问题</code> 一键呼出，或按 <code>Ctrl+\\</code> 开关分屏。</p>
+        <strong>BTW // ${esc(kindLbl)} BRANCH SESSION</strong>
+        <p>一键从 <strong>${esc(s.name)}</strong> 分叉一个<strong>真正的独立 ${esc(kindLbl)} 分支会话</strong>：继承完整对话上下文，拥有全部读文件 / 搜代码 / 跑命令能力，<strong>完全不打断左侧主会话</strong>。</p>
+        <p><button id="btwForkNowBtn" type="button" class="btn xs cyan">+ FORK ${esc(kindLbl)} BRANCH</button></p>
+        <p>或直接在下方输入问题（或在左侧输入 <code>/btw 问题</code>）自动分叉并提问。</p>
       </div>`;
+    if ($('btwForkNowBtn')) $('btwForkNowBtn').onclick = () => openOrForkBtw({ fresh: false });
     return;
   }
 
-  const cwd = s.cwd || '';
-  list.innerHTML = thread.map((m) => {
-    if (m.role === 'user') {
-      return `<div class="btw-msg" data-btw-id="${esc(m.id)}"><div class="btw-msg-user">${esc(m.content)}</div></div>`;
-    }
-    const label = m.model === 'deepseek-reasoner' ? 'DEEPSEEK-R1' : 'DEEPSEEK-CHAT';
-    const ctxTag = m.contextTurns ? ` · CTX:${m.contextTurns}T` : '';
-    const thinkHtml = m.reasoning
-      ? `<details class="btw-think"${m.streaming && !m.content ? ' open' : ''}><summary>THINKING${m.streaming && !m.content ? '…' : ''}</summary><div class="btw-think-body">${esc(m.reasoning)}</div></details>`
-      : '';
-    const bodyHtml = m.error
-      ? `<div style="color:var(--red);font-family:var(--mono);font-size:11.5px">${esc(m.error)}</div>`
-      : `${renderMarkdown(m.content || '', 0, { cwd })}${m.streaming ? '<span class="btw-cursor"></span>' : ''}`;
-    const actionsHtml = !m.streaming && m.content && !m.error
-      ? `<span class="btw-msg-actions">
-          <button type="button" class="btw-act-btn btw-copy" title="复制 Markdown">COPY</button>
-          <button type="button" class="btw-act-btn btw-tts" title="DeepSeek 官方 TTS 朗读">${BTW_SPEAKER_SVG}</button>
-          <button type="button" class="btw-act-btn btw-to-main" title="将此条内容填入左侧主输入框草稿">→ MAIN</button>
-        </span>`
-      : '';
-    return `<div class="btw-msg" data-btw-id="${esc(m.id)}">
-      <div class="btw-msg-bot${m.error ? ' is-error' : ''}" data-raw="${esc(m.content || '')}">
-        <div class="btw-msg-head"><span>${esc(label)}${esc(ctxTag)}</span>${actionsHtml}</div>
-        ${thinkHtml}
-        <div class="btw-msg-body msg-bot-body">${bodyHtml}</div>
-      </div>
-    </div>`;
-  }).join('');
+  const cache = getBtwCache(br.key);
+  if (state.btw.view === 'term') {
+    const seq = ++btwFetchSeq;
+    try {
+      const data = await api(`/api/session/${encodeURIComponent(br.key)}/screen?lines=80`);
+      if (seq !== btwFetchSeq || state.selectedKey !== s.key || state.btw.view !== 'term') return;
+      cache.screen = data.screen || '';
+      list.dataset.view = `btw-term:${br.key}`;
+      list.innerHTML = `<pre class="btw-term">${esc(cache.screen || '(empty branch terminal)')}</pre>`;
+      const pre = list.querySelector('.btw-term');
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    } catch {}
+    return;
+  }
 
-  if (wasNearBottom) list.scrollTop = list.scrollHeight;
+  // Paint cached turns immediately if available
+  if (cache.turns) {
+    paintBtwTurns(s, br, cache.turns, cache.dialog, { forceScroll });
+  }
+  const hasPending = state.btw.pendingPrompt.has(s.key);
+  if (!forceFetch && cache.turns && br.status !== 'blocked' && !hasPending && br.transcriptRev && cache.rev === br.transcriptRev) {
+    return;
+  }
+
+  const seq = ++btwFetchSeq;
+  try {
+    const sinceQ = cache.turns && cache.rev ? `?since=${encodeURIComponent(cache.rev)}` : '';
+    const [turnsRes, screenRes] = await Promise.all([
+      api(`/api/session/${encodeURIComponent(br.key)}/turns${sinceQ}`),
+      br.status === 'blocked' ? api(`/api/session/${encodeURIComponent(br.key)}/screen?lines=40`) : Promise.resolve(null),
+    ]);
+    if (seq !== btwFetchSeq || state.selectedKey !== s.key || !state.btw.open || state.btw.view !== 'chat') return;
+    if (!turnsRes.unchanged && Array.isArray(turnsRes.turns)) {
+      cache.turns = turnsRes.turns;
+      const pend = state.btw.pendingPrompt.get(s.key);
+      if (pend) {
+        const lastTurn = turnsRes.turns[turnsRes.turns.length - 1];
+        const minLen = Number.isFinite(pend.baseLen) ? pend.baseLen : Number(br.btwBaseTurnCount || 0);
+        if (turnsRes.turns.length > minLen || (lastTurn && String(lastTurn.prompt || '').trim() === pend.text)) {
+          state.btw.pendingPrompt.delete(s.key);
+        }
+      }
+    }
+    const stalePend = state.btw.pendingPrompt.get(s.key);
+    if (stalePend && br.status !== 'working' && Date.now() - stalePend.at > 45000) {
+      state.btw.pendingPrompt.delete(s.key);
+    }
+    if (turnsRes.rev !== undefined) cache.rev = turnsRes.rev;
+    cache.dialog = screenRes?.dialog || (br.status === 'blocked' ? (br.dialog || null) : null);
+    const liveParent = state.sessions.find((x) => x.key === s.key) || s;
+    const liveBr = getBtwBranch(liveParent) || br;
+    paintBtwTurns(liveParent, liveBr, cache.turns || [], cache.dialog, { forceScroll });
+  } catch {}
+}
+
+async function openOrForkBtw({ fresh = false, prompt = '' } = {}) {
+  const s = selectedSession();
+  if (!s || s.kind === 'shell') return null;
+  if (state.btw.forking.has(s.key)) return null;
+  state.btw.forking.add(s.key);
+  if (prompt) state.btw.pendingPrompt.set(s.key, { text: prompt, at: Date.now() });
+  renderBtwPane({ forceScroll: true });
+  try {
+    const res = await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: fresh ? 'fork' : 'open', fresh, prompt }),
+    });
+    if (res.branch?.key) {
+      const idx = state.sessions.findIndex((x) => x.key === res.branch.key);
+      if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.branch };
+      else state.sessions = [...state.sessions, res.branch];
+      const p = state.sessions.find((x) => x.key === s.key);
+      if (p) { p.btwBranchKey = res.branch.key; p.btwForked = Boolean(res.meta?.forked); }
+      state.btw.cache.delete(res.branch.key);
+    }
+    state.btw.view = 'chat';
+    return res.branch || null;
+  } catch (err) {
+    state.btw.pendingPrompt.delete(s.key);
+    alert(err.message);
+    return null;
+  } finally {
+    state.btw.forking.delete(s.key);
+    renderBtwPane({ forceScroll: true, forceFetch: true });
+  }
 }
 
 async function sendBtwQuestion(rawQuestion) {
   const s = selectedSession();
-  const question = String(rawQuestion || '').trim();
-  if (!s || !question) return;
-  const key = s.key;
-  if (state.btw.aborts.has(key)) return;
-
-  const thread = state.btw.threads.get(key) || [];
-  const historyPayload = thread
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content && !m.error && !m.streaming)
-    .map((m) => ({ role: m.role, content: m.content }));
-  historyPayload.push({ role: 'user', content: question });
-
-  const userMsg = { id: `u-${Date.now()}`, role: 'user', content: question };
-  const botMsg = {
-    id: `a-${Date.now() + 1}`,
-    role: 'assistant',
-    content: '',
-    reasoning: '',
-    model: state.btw.model,
-    contextTurns: 0,
-    streaming: true,
-    error: '',
-  };
-  thread.push(userMsg, botMsg);
-  state.btw.threads.set(key, thread);
-  state.btw.drafts.delete(key);
-  if (state.selectedKey === key && $('btwInput')) {
+  const text = String(rawQuestion || '').trim();
+  if (!s || !text || s.kind === 'shell') return;
+  const parentKey = s.key;
+  state.btw.drafts.delete(parentKey);
+  if (state.selectedKey === parentKey && $('btwInput')) {
     $('btwInput').value = '';
     resizeBtwInput($('btwInput'));
   }
 
-  const ctrl = new AbortController();
-  state.btw.aborts.set(key, ctrl);
+  const existingBr = getBtwBranch(s);
+  if (!existingBr) {
+    await openOrForkBtw({ fresh: false, prompt: text });
+    return;
+  }
+
+  const baseLen = Array.isArray(getBtwCache(existingBr.key)?.turns)
+    ? getBtwCache(existingBr.key).turns.length
+    : Number(existingBr.btwBaseTurnCount || 0);
+  state.btw.pendingPrompt.set(parentKey, { text, at: Date.now(), baseLen });
   renderBtwPane({ forceScroll: true });
-
-  let paintPending = false;
-  const schedulePaint = () => {
-    if (paintPending || state.selectedKey !== key) return;
-    paintPending = true;
-    requestAnimationFrame(() => {
-      paintPending = false;
-      if (state.selectedKey === key) renderBtwPane();
-    });
-  };
-
   try {
-    const res = await fetch(`/api/session/${encodeURIComponent(key)}/btw`, {
+    await api(`/api/session/${encodeURIComponent(parentKey)}/btw`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        messages: historyPayload,
-        model: state.btw.model,
-        includeContext: state.btw.includeContext,
-      }),
-      signal: ctrl.signal,
+      body: JSON.stringify({ action: 'send', text }),
     });
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || `HTTP ${res.status}`);
-    }
-    if (!res.body) throw new Error('Empty stream');
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let ev;
-        try { ev = JSON.parse(trimmed); } catch { continue; }
-        if (ev.type === 'meta') {
-          if (ev.model) botMsg.model = ev.model;
-          botMsg.contextTurns = Number(ev.contextTurns || 0);
-        } else if (ev.type === 'reasoning') {
-          botMsg.reasoning += ev.delta || '';
-        } else if (ev.type === 'content') {
-          botMsg.content += ev.delta || '';
-        } else if (ev.type === 'error') {
-          botMsg.error = ev.message || 'BTW stream error';
-        }
-        schedulePaint();
-      }
-    }
-    buf += decoder.decode();
-    for (const line of buf.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let ev;
-      try { ev = JSON.parse(trimmed); } catch { continue; }
-      if (ev.type === 'reasoning') botMsg.reasoning += ev.delta || '';
-      else if (ev.type === 'content') botMsg.content += ev.delta || '';
-      else if (ev.type === 'error') botMsg.error = ev.message || 'BTW stream error';
-    }
+    setTimeout(() => renderBtwPane({ forceScroll: true, forceFetch: true }), 650);
   } catch (err) {
-    if (err?.name !== 'AbortError') {
-      botMsg.error = err?.message || String(err);
+    state.btw.pendingPrompt.delete(parentKey);
+    if (state.selectedKey === parentKey && $('btwInput') && !$('btwInput').value.trim()) {
+      $('btwInput').value = text;
+      saveBtwDraft(parentKey);
+      resizeBtwInput($('btwInput'));
     }
-  } finally {
-    botMsg.streaming = false;
-    if (state.btw.aborts.get(key) === ctrl) state.btw.aborts.delete(key);
-    if (state.selectedKey === key) renderBtwPane();
-    else syncBtwControls();
+    alert(err.message);
   }
 }
 
 applyBtwWidth(state.btw.widthPct);
 syncBtwControls();
+
+// Background live poll for active BTW branch pane (thoughts, tool calls, terminal)
+setInterval(() => {
+  if (!state.btw.open || state.mode !== 'sessions') return;
+  const s = selectedSession();
+  const br = getBtwBranch(s);
+  if (!br) return;
+  if (state.btw.view === 'term' || br.status === 'working' || br.status === 'blocked' || state.btw.pendingPrompt.has(s.key)) {
+    renderBtwPane({ forceFetch: true });
+  }
+}, 1800);
 
 if ($('btwToggleBtn')) {
   $('btwToggleBtn').onclick = () => setBtwOpen(!state.btw.open);
@@ -3800,37 +3944,71 @@ if ($('btwToggleBtn')) {
 if ($('btwCloseBtn')) {
   $('btwCloseBtn').onclick = () => setBtwOpen(false);
 }
-if ($('btwCtxBtn')) {
-  $('btwCtxBtn').onclick = () => {
-    state.btw.includeContext = !state.btw.includeContext;
-    LS.set('fmux_btw_ctx', state.btw.includeContext);
-    syncBtwControls();
+if ($('btwViewBtn')) {
+  $('btwViewBtn').onclick = () => {
+    state.btw.view = state.btw.view === 'term' ? 'chat' : 'term';
+    const br = getBtwBranch();
+    if (br) getBtwCache(br.key).sig = '';
+    renderBtwPane({ forceScroll: true, forceFetch: true });
   };
 }
-if ($('btwModelBtn')) {
-  $('btwModelBtn').onclick = () => {
-    state.btw.model = state.btw.model === 'deepseek-reasoner' ? 'deepseek-chat' : 'deepseek-reasoner';
-    LS.set('fmux_btw_model', state.btw.model);
-    syncBtwControls();
-  };
+if ($('btwReforkBtn')) {
+  $('btwReforkBtn').onclick = () => openOrForkBtw({ fresh: true });
 }
-if ($('btwClearBtn')) {
-  $('btwClearBtn').onclick = () => {
+if ($('btwPromoteBtn')) {
+  $('btwPromoteBtn').onclick = async () => {
     const s = selectedSession();
     if (!s) return;
-    const ctrl = state.btw.aborts.get(s.key);
-    if (ctrl) { try { ctrl.abort(); } catch {} state.btw.aborts.delete(s.key); }
-    state.btw.threads.delete(s.key);
-    lastBtwRenderKey = '';
-    renderBtwPane({ forceScroll: true });
+    try {
+      const res = await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'promote' }),
+      });
+      setBtwOpen(false);
+      if (res.branchKey) {
+        const br = state.sessions.find((x) => x.key === res.branchKey);
+        if (br) { br.isBtwBranch = false; br.btwParentKey = ''; }
+        s.btwBranchKey = '';
+        renderSessions();
+        selectSessionKey(res.branchKey);
+      }
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+}
+if ($('btwKillBtn')) {
+  $('btwKillBtn').onclick = async () => {
+    const s = selectedSession();
+    if (!s) return;
+    try {
+      await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'close' }),
+      });
+      state.btw.pendingPrompt.delete(s.key);
+      s.btwBranchKey = '';
+      state.sessions = state.sessions.filter((x) => !(x.isBtwBranch && x.btwParentKey === s.key));
+      renderBtwPane({ forceScroll: true });
+    } catch (err) {
+      alert(err.message);
+    }
   };
 }
 if ($('btwStopBtn')) {
-  $('btwStopBtn').onclick = () => {
+  $('btwStopBtn').onclick = async () => {
     const s = selectedSession();
     if (!s) return;
-    const ctrl = state.btw.aborts.get(s.key);
-    if (ctrl) { try { ctrl.abort(); } catch {} }
+    try {
+      await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'stop' }),
+      });
+      setTimeout(() => renderBtwPane({ forceFetch: true }), 400);
+    } catch {}
   };
 }
 if ($('btwInput')) {

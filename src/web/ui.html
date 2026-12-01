@@ -280,27 +280,29 @@
 
     <div id="btwResizer" class="btw-resizer" title="拖动调节分屏宽度"></div>
 
-    <div id="btwPane" class="btw-pane" role="complementary" aria-label="Side Talk BTW">
+    <div id="btwPane" class="btw-pane" role="complementary" aria-label="BTW Branch Session">
       <div class="btw-head">
         <div class="btw-head-left">
           <span class="btw-tag">BTW</span>
-          <span class="btw-title">SIDE TALK</span>
+          <span class="btw-title">BRANCH</span>
           <span id="btwSessionTag" class="btw-session-tag"></span>
+          <span id="btwStatusChip" class="u-chip" style="display:none"></span>
         </div>
         <div class="btw-head-right">
-          <button id="btwCtxBtn" type="button" class="btw-chip active" title="附带当前主会话最近对话作为只读上下文（不写入、不打断主会话）">CTX:ON</button>
-          <button id="btwModelBtn" type="button" class="btw-chip" title="切换 BTW 模型：CHAT (deepseek-chat) / R1 (deepseek-reasoner)">CHAT</button>
-          <button id="btwClearBtn" type="button" class="btw-chip" title="清空当前会话的 BTW 旁白记录">CLR</button>
-          <button id="btwCloseBtn" type="button" class="btw-close" title="关闭 BTW 分屏 (Ctrl+\)" aria-label="关闭 BTW 分屏">×</button>
+          <button id="btwViewBtn" type="button" class="btw-chip" style="display:none" title="在分支对话（COMM）与分支终端（TTY）之间切换">TTY</button>
+          <button id="btwReforkBtn" type="button" class="btw-chip" style="display:none" title="销毁旧分支并从当前主会话最新状态重新分叉">RE-FORK</button>
+          <button id="btwPromoteBtn" type="button" class="btw-chip active" style="display:none" title="将此 BTW 分支升级为左侧常驻独立会话">PROMOTE ↗</button>
+          <button id="btwKillBtn" type="button" class="btw-chip danger" style="display:none" title="销毁当前 BTW 分支 tmux 会话（不影响左侧主会话）">KILL</button>
+          <button id="btwCloseBtn" type="button" class="btw-close" title="收起 BTW 分屏（分支保留在后台运行 · Ctrl+\）" aria-label="收起 BTW 分屏">×</button>
         </div>
       </div>
       <div id="btwList" class="btw-list"></div>
       <form id="btwForm" class="btw-composer">
         <div class="btw-input-wrap">
-          <textarea id="btwInput" rows="1" placeholder="顺便问一句… 不打断左侧 Agent，不污染主上下文（Enter 换行，Ctrl+Enter 发送）"></textarea>
+          <textarea id="btwInput" rows="1" placeholder="在独立分支会话中提问或查代码… 拥有完整工具权限，不打断左侧主会话（Ctrl+Enter 发送）"></textarea>
         </div>
         <div class="btw-composer-bar">
-          <span id="btwMeta" class="btw-meta">DEEPSEEK · READ-ONLY CONTEXT</span>
+          <span id="btwMeta" class="btw-meta">HARNESS BRANCH SESSION</span>
           <div class="btw-composer-btns">
             <button id="btwStopBtn" type="button" class="btn xs danger" style="display:none">■ STOP</button>
             <button id="btwSendBtn" type="submit" class="btn xs solid">ASK BTW</button>

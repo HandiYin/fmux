@@ -1,195 +1,343 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { defaultAgyHome } from '../agent-files.mjs';
+import { log, quoteArg } from '../util.mjs';
 
-const ALLOWED_MODELS = new Set(['deepseek-chat', 'deepseek-reasoner']);
-const MAX_CONTEXT_TURNS = 6;
-const MAX_CONTEXT_CHARS = 12000;
-const MAX_HISTORY_MESSAGES = 24;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]+$/;
 
-function resolveDeepSeekConfig({ apiKey = '', baseUrl = '' } = {}) {
-  let key = String(apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
-  let url = String(baseUrl || '').trim();
-  if (!key || !url) {
-    try {
-      const raw = fs.readFileSync(path.join(os.homedir(), '.dsh', '.credentials.yaml'), 'utf8');
-      if (!key) {
-        const m = raw.match(/api[_-]?key\s*:\s*['"]?([^\s'"]+)/i) || raw.match(/token\s*:\s*['"]?([^\s'"]+)/i);
-        if (m) key = m[1].trim();
-      }
-      if (!url) {
-        const u = raw.match(/base[_-]?url\s*:\s*['"]?(https?:\/\/[^\s'"]+)/i);
-        if (u) url = u[1].trim();
-      }
-    } catch {
-      // no local credentials
-    }
+const DEFAULT_AGENT_SPECS = {
+  agy: { flags: '--dangerously-skip-permissions', command: 'agy {flags}', promptFlag: '-i' },
+  claude: { flags: '--dangerously-skip-permissions', command: 'claude {flags} -n {name}' },
+  codex: { flags: '--yolo', command: 'codex {flags}' },
+  dsh: { flags: '', command: 'dsh-tui', promptFlag: '--' },
+  pi: { flags: '', command: 'pi' },
+};
+
+export function extractParentConvId(session) {
+  if (!session) return '';
+  const kind = String(session.kind || '');
+  const transcript = String(session.transcript || '');
+  if (kind === 'agy') {
+    const m = transcript.match(/[/\\]brain[/\\]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[/\\]/i);
+    if (m) return m[1];
+    if (session.conversationId && UUID_RE.test(session.conversationId)) return session.conversationId;
+    return '';
   }
-  const normalizedBase = (url || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
-  const endpoint = normalizedBase.endsWith('/chat/completions')
-    ? normalizedBase
-    : `${normalizedBase}/chat/completions`;
-  return { apiKey: key, endpoint };
+  if (kind === 'claude') {
+    if (session.conversationId && SAFE_ID_RE.test(session.conversationId)) return session.conversationId;
+    if (transcript.endsWith('.jsonl')) {
+      const id = path.basename(transcript, '.jsonl');
+      if (SAFE_ID_RE.test(id)) return id;
+    }
+    return '';
+  }
+  if (kind === 'codex') {
+    if (session.conversationId && UUID_RE.test(session.conversationId)) return session.conversationId;
+    const m = path.basename(transcript).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i);
+    return m ? m[1] : '';
+  }
+  if (kind === 'dsh') {
+    if (session.conversationId && SAFE_ID_RE.test(session.conversationId)) return session.conversationId;
+    if (transcript.endsWith('.zstd')) {
+      const dirName = path.basename(path.dirname(transcript));
+      if (SAFE_ID_RE.test(dirName)) return dirName;
+    }
+    return '';
+  }
+  return '';
 }
 
-export function buildSessionContextText(session, turns = []) {
-  const headerLines = [
-    `Active session: ${session?.name || 'unknown'} (${session?.kind || 'agent'})`,
-    session?.cwd ? `Working directory: ${session.cwd}` : '',
-    session?.model ? `Session model: ${session.model}` : '',
-    session?.status ? `Session status: ${session.status}` : '',
-  ].filter(Boolean);
-
-  const recent = Array.isArray(turns) ? turns.slice(-MAX_CONTEXT_TURNS) : [];
-  const blocks = [];
-  let budget = MAX_CONTEXT_CHARS;
-  for (let i = recent.length - 1; i >= 0 && budget > 200; i--) {
-    const t = recent[i] || {};
-    const prompt = String(t.prompt || '').trim();
-    const reply = Array.isArray(t.texts) ? t.texts.join('\n\n').trim() : String(t.text || '').trim();
-    const parts = [];
-    if (prompt) parts.push(`User: ${prompt.slice(0, 1800)}`);
-    if (reply) parts.push(`Agent: ${reply.slice(0, 2600)}`);
-    const block = parts.join('\n');
-    if (!block) continue;
-    if (block.length > budget) {
-      blocks.unshift(block.slice(0, budget) + '…');
-      budget = 0;
-      break;
-    }
-    blocks.unshift(block);
-    budget -= block.length + 12;
+// Online WAL-safe SQLite clone of an Antigravity (`agy`) conversation DB to a fresh branch UUID.
+// Safe to run even while the parent `agy` process is actively mid-turn!
+export async function cloneAgyConversationDb(parentConvId, { agyHome = defaultAgyHome() } = {}) {
+  const srcDbPath = path.join(agyHome, 'conversations', `${parentConvId}.db`);
+  if (!fs.existsSync(srcDbPath)) return null;
+  const branchConvId = crypto.randomUUID();
+  const branchTrajId = crypto.randomUUID();
+  const dstDbPath = path.join(agyHome, 'conversations', `${branchConvId}.db`);
+  const src = new DatabaseSync(srcDbPath, { readOnly: true });
+  try {
+    await backup(src, dstDbPath);
+  } finally {
+    try { src.close(); } catch {}
   }
-
-  if (!blocks.length && session?.lastText) {
-    blocks.push(`Latest output:\n${String(session.lastText).slice(0, 2000)}`);
+  const dst = new DatabaseSync(dstDbPath);
+  try {
+    dst.prepare('UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?').run(branchTrajId, branchConvId);
+  } finally {
+    try { dst.close(); } catch {}
   }
+  try { fs.chmodSync(dstDbPath, 0o600); } catch {}
+  return { branchConvId, dstDbPath };
+}
 
-  return {
-    contextTurns: blocks.length,
-    text: `${headerLines.join('\n')}${blocks.length ? `\n\nRecent conversation context:\n${blocks.join('\n\n---\n\n')}` : ''}`,
+// Fork a DSH `.zstd` session transcript into a sibling directory with a new session ID.
+export function cloneDshSessionTranscript(transcriptPath) {
+  if (!transcriptPath || !transcriptPath.endsWith('.zstd') || !fs.existsSync(transcriptPath)) return null;
+  const raw = execFileSync('zstd', ['-dc', transcriptPath], { maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' });
+  const nl = raw.indexOf('\n');
+  const firstLine = nl >= 0 ? raw.slice(0, nl) : raw;
+  const rest = nl >= 0 ? raw.slice(nl) : '';
+  const hdr = JSON.parse(firstLine);
+  const branchUuid = crypto.randomUUID();
+  const branchSessionId = `session-${branchUuid}`;
+  const nextHdr = {
+    ...hdr,
+    id: branchSessionId,
+    parentSession: hdr.id || path.basename(path.dirname(transcriptPath)),
+    createdAt: Date.now(),
   };
+  const nextDir = path.join(path.dirname(path.dirname(transcriptPath)), branchUuid);
+  fs.mkdirSync(nextDir, { recursive: true, mode: 0o700 });
+  const dstPath = path.join(nextDir, path.basename(transcriptPath));
+  const compressed = execFileSync('zstd', ['-c', '-q'], { input: `${JSON.stringify(nextHdr)}${rest}`, maxBuffer: 64 * 1024 * 1024 });
+  fs.writeFileSync(dstPath, compressed, { mode: 0o600 });
+  return { branchConvId: branchSessionId, dstPath };
 }
 
-export function createBtwEngine({ apiKey = '', baseUrl = '', fetchImpl = globalThis.fetch } = {}) {
-  return {
-    async streamReply({
-      session,
-      turns = [],
-      messages = [],
-      model = 'deepseek-chat',
-      includeContext = true,
-      signal,
-      onEvent,
-    }) {
-      const { apiKey: resolvedKey, endpoint } = resolveDeepSeekConfig({ apiKey, baseUrl });
-      if (!resolvedKey) {
-        throw new Error('DeepSeek API key 未配置（请检查 ~/.dsh/.credentials.yaml 或 DEEPSEEK_API_KEY）');
+function makeBranchTmuxName(parentName, takenNames) {
+  const slug = String(parentName || 'unit')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 26) || 'unit';
+  for (let i = 0; i < 8; i++) {
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const cand = `btw-${slug}-${suffix}`;
+    if (!takenNames.has(cand)) return cand;
+  }
+  return `btw-${Date.now().toString(36)}`;
+}
+
+export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = defaultAgyHome() } = {}) {
+  const kind = String(parent?.kind || '');
+  if (!kind || kind === 'shell') {
+    throw new Error('Shell 会话没有 Agent 对话上下文，无法分叉 BTW 分支会话');
+  }
+  const cfgSpec = cfg?.agents?.[kind];
+  const baseSpec = DEFAULT_AGENT_SPECS[kind];
+  const spec = baseSpec || cfgSpec ? { ...baseSpec, ...cfgSpec } : null;
+  if (!spec) throw new Error(`不支持的 Agent 类型：${kind}`);
+  const flags = spec.flags || '';
+  const parentConvId = extractParentConvId(parent);
+  const trimmedPrompt = String(prompt || '').trim();
+  const promptPart = trimmedPrompt
+    ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(trimmedPrompt)}` : quoteArg(trimmedPrompt))
+    : '';
+
+  if (kind === 'agy') {
+    if (parentConvId) {
+      const cloned = await cloneAgyConversationDb(parentConvId, { agyHome });
+      if (cloned) {
+        const base = `agy ${flags} -r ${cloned.branchConvId}`.replace(/\s+/g, ' ').trim();
+        return {
+          command: promptPart ? `${base} ${promptPart}` : base,
+          forked: true,
+          branchConvId: cloned.branchConvId,
+          copiesOldTranscript: false,
+        };
       }
+    }
+    const base = `agy ${flags}`.replace(/\s+/g, ' ').trim();
+    return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
+  }
 
-      const chosenModel = ALLOWED_MODELS.has(String(model || '').trim())
-        ? String(model).trim()
-        : 'deepseek-chat';
-
-      const cleanHistory = (Array.isArray(messages) ? messages : [])
-        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
-        .slice(-MAX_HISTORY_MESSAGES)
-        .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 16000) }));
-
-      if (!cleanHistory.length || cleanHistory[cleanHistory.length - 1].role !== 'user') {
-        throw new Error('BTW 消息不能为空');
-      }
-
-      const ctx = includeContext ? buildSessionContextText(session, turns) : { contextTurns: 0, text: '' };
-      const systemPrompt = [
-        'You are the Side Talk (BTW) assistant inside PRTS WebMUX.',
-        'The user is chatting with you in a side split-pane alongside an active coding agent session so they can ask quick questions, verify concepts, inspect ideas, or draft follow-up prompts WITHOUT interrupting or polluting the main agent session.',
-        'Reply concisely and clearly in the user\'s language using clean Markdown.',
-        'You do not have direct shell/file execution tools in this side pane—do not claim you ran commands or edited files.',
-        ctx.text ? `\n[Main Session Context Snapshot]\n${ctx.text}` : '',
-      ].filter(Boolean).join('\n');
-
-      onEvent?.({ type: 'meta', model: chosenModel, contextTurns: ctx.contextTurns, includeContext: Boolean(includeContext) });
-
-      const payload = {
-        model: chosenModel,
-        stream: true,
-        messages: [{ role: 'system', content: systemPrompt }, ...cleanHistory],
+  if (kind === 'claude') {
+    if (parentConvId && SAFE_ID_RE.test(parentConvId)) {
+      const base = `claude ${flags} --resume ${parentConvId} --fork-session`.replace(/\s+/g, ' ').trim();
+      return {
+        command: promptPart ? `${base} ${promptPart}` : base,
+        forked: true,
+        branchConvId: '',
+        copiesOldTranscript: true,
       };
-      if (chosenModel === 'deepseek-chat') payload.temperature = 0.6;
+    }
+    const base = `claude ${flags}`.replace(/\s+/g, ' ').trim();
+    return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
+  }
 
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resolvedKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal,
-      });
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`DeepSeek BTW API error (${res.status}): ${errText.slice(0, 240) || res.statusText}`);
-      }
-      if (!res.body) {
-        throw new Error('DeepSeek BTW API returned empty stream');
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      let content = '';
-      let reasoning = '';
-
-      const processLine = (line) => {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) return false;
-        const data = trimmed.slice(5).trim();
-        if (data === '[DONE]') return true;
-        let parsed;
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          return false;
-        }
-        const delta = parsed?.choices?.[0]?.delta || {};
-        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-          reasoning += delta.reasoning_content;
-          onEvent?.({ type: 'reasoning', delta: delta.reasoning_content });
-        }
-        if (typeof delta.content === 'string' && delta.content) {
-          content += delta.content;
-          onEvent?.({ type: 'content', delta: delta.content });
-        }
-        return false;
+  if (kind === 'codex') {
+    if (parentConvId && SAFE_ID_RE.test(parentConvId)) {
+      const base = `codex fork ${flags} ${parentConvId}`.replace(/\s+/g, ' ').trim();
+      return {
+        command: promptPart ? `${base} ${promptPart}` : base,
+        forked: true,
+        branchConvId: '',
+        copiesOldTranscript: true,
       };
+    }
+    const base = `codex ${flags}`.replace(/\s+/g, ' ').trim();
+    return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
+  }
 
+  if (kind === 'dsh') {
+    if (parent.transcript && String(parent.transcript).endsWith('.zstd')) {
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop() || '';
-          for (const line of lines) {
-            if (processLine(line)) {
-              try { await reader.cancel(); } catch {}
-              onEvent?.({ type: 'done' });
-              return { model: chosenModel, content, reasoning, contextTurns: ctx.contextTurns };
-            }
-          }
+        const cloned = cloneDshSessionTranscript(parent.transcript);
+        if (cloned) {
+          const base = `dsh-tui --resume ${cloned.branchConvId}`.replace(/\s+/g, ' ').trim();
+          return {
+            command: promptPart ? `${base} ${promptPart}` : base,
+            forked: true,
+            branchConvId: cloned.branchConvId,
+            copiesOldTranscript: true,
+          };
         }
-        buf += decoder.decode();
-        if (buf.trim()) {
-          for (const line of buf.split('\n')) processLine(line);
-        }
-      } finally {
-        try { reader.releaseLock(); } catch {}
+      } catch (err) {
+        log('warn', 'btw.dsh_clone', { session: parent.name, message: err.message });
       }
+    }
+    const base = `dsh-tui ${flags}`.replace(/\s+/g, ' ').trim();
+    return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
+  }
 
-      onEvent?.({ type: 'done' });
-      return { model: chosenModel, content, reasoning, contextTurns: ctx.contextTurns };
-    },
-  };
+  const base = (spec.command || kind).replace('{flags}', flags).replace('{name}', parent.name || kind).replace(/\s+/g, ' ').trim();
+  return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
+}
+
+export class BtwBranchManager {
+  constructor({ router, cfg, getTurnCount, agyHome = defaultAgyHome() }) {
+    this.router = router;
+    this.cfg = cfg;
+    this.getTurnCount = getTurnCount || (() => 0);
+    this.agyHome = agyHome;
+    this.memMap = new Map();
+    this.inflight = new Map();
+  }
+
+  readMap() {
+    const saved = this.router.store?.get?.('btwBranches');
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      return new Map(Object.entries(saved));
+    }
+    return new Map(this.memMap);
+  }
+
+  writeMap(map) {
+    this.memMap = new Map(map);
+    this.router.store?.set?.('btwBranches', Object.fromEntries(map.entries()));
+  }
+
+  // Returns live mappings and prunes any branch sessions that are no longer alive in tmux.
+  liveState() {
+    const map = this.readMap();
+    const sessions = this.router.registry.sessions;
+    const byParent = new Map();
+    const byBranch = new Map();
+    let dirty = false;
+    for (const [parentKey, rec] of map) {
+      if (!rec?.branchKey) { dirty = true; continue; }
+      const branch = sessions.get(rec.branchKey)
+        || [...sessions.values()].find((s) => s.tmuxSession === rec.branchTmux);
+      if (!branch) {
+        // Keep brand-new entries for a brief 8s startup window while tmux polls.
+        if (Date.now() - Number(rec.createdAt || 0) > 8000) dirty = true;
+        continue;
+      }
+      if (branch.key !== rec.branchKey) {
+        rec.branchKey = branch.key;
+        dirty = true;
+      }
+      byParent.set(parentKey, { ...rec, branch });
+      byBranch.set(branch.key, { ...rec, parentKey });
+    }
+    if (dirty) {
+      const next = new Map();
+      for (const [pk, entry] of byParent) {
+        const { branch: _b, ...clean } = entry;
+        next.set(pk, clean);
+      }
+      this.writeMap(next);
+    }
+    return { byParent, byBranch };
+  }
+
+  getBranchForParent(parentKey) {
+    return this.liveState().byParent.get(parentKey) || null;
+  }
+
+  async openOrFork(parent, { fresh = false, prompt = '' } = {}) {
+    if (!parent) throw new Error('session not found');
+    const existing = this.getBranchForParent(parent.key);
+    if (existing && !fresh) {
+      return { branch: existing.branch, meta: existing, reused: true };
+    }
+    if (this.inflight.has(parent.key)) {
+      return this.inflight.get(parent.key);
+    }
+    const work = (async () => {
+      if (existing && fresh) {
+        await this.closeBranch(parent.key).catch(() => {});
+      }
+      const cwd = parent.cwd && fs.existsSync(parent.cwd) ? parent.cwd : (process.env.HOME || '/tmp');
+      const taken = new Set(this.router.registry.list().map((s) => s.tmuxSession));
+      const branchTmux = makeBranchTmuxName(parent.tmuxSession || parent.name, taken);
+      const baseTurnCount = this.getTurnCount(parent);
+      const launch = await buildBranchLaunch(parent, this.cfg, { prompt, agyHome: this.agyHome });
+      await this.router.tmux.newSession({ name: branchTmux, cwd, command: launch.command });
+      await this.router.registry.poll();
+      const branch = this.router.registry.list().find((s) => s.tmuxSession === branchTmux);
+      if (!branch) throw new Error('BTW 分支会话创建后未出现在 tmux 中');
+      this.router.registry.setLaunchPolicy?.(branch, { agent: parent.kind, yolo: true });
+      const rec = {
+        branchKey: branch.key,
+        branchTmux,
+        parentKey: parent.key,
+        parentName: parent.name,
+        parentConvId: extractParentConvId(parent),
+        agent: parent.kind,
+        forked: launch.forked,
+        branchConvId: launch.branchConvId || '',
+        baseTurnCount: launch.copiesOldTranscript ? baseTurnCount : 0,
+        createdAt: Date.now(),
+      };
+      const map = this.readMap();
+      map.set(parent.key, rec);
+      this.writeMap(map);
+      log('info', 'btw.branch_created', { parent: parent.name, branch: branchTmux, agent: parent.kind, forked: launch.forked });
+      return { branch, meta: rec, reused: false, sentPrompt: Boolean(String(prompt || '').trim()) };
+    })();
+    this.inflight.set(parent.key, work);
+    try {
+      return await work;
+    } finally {
+      if (this.inflight.get(parent.key) === work) this.inflight.delete(parent.key);
+    }
+  }
+
+  async promoteBranch(parentKey) {
+    const existing = this.getBranchForParent(parentKey);
+    if (!existing) throw new Error('当前会话没有活跃的 BTW 分支');
+    const map = this.readMap();
+    map.delete(parentKey);
+    this.writeMap(map);
+    log('info', 'btw.branch_promoted', { parent: existing.parentName, branch: existing.branchTmux });
+    return { branch: existing.branch, meta: existing };
+  }
+
+  async closeBranch(parentKey) {
+    const existing = this.getBranchForParent(parentKey);
+    const map = this.readMap();
+    map.delete(parentKey);
+    this.writeMap(map);
+    if (!existing?.branch) return { closed: false };
+    try {
+      await this.router.tmux.killSession(existing.branch.tmuxSession, { key: existing.branch.key });
+      await this.router.registry.poll().catch(() => {});
+    } catch (err) {
+      log('warn', 'btw.branch_close', { branch: existing.branch.name, message: err.message });
+    }
+    // Remove throwaway cloned agy SQLite DB after branch termination (never touches parent DB).
+    if (existing.forked && existing.agent === 'agy' && existing.branchConvId
+      && UUID_RE.test(existing.branchConvId) && existing.branchConvId !== existing.parentConvId) {
+      const base = path.join(this.agyHome, 'conversations', `${existing.branchConvId}.db`);
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { fs.unlinkSync(`${base}${suffix}`); } catch {}
+      }
+    }
+    return { closed: true, branchName: existing.branch.name };
+  }
 }

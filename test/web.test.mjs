@@ -1041,82 +1041,145 @@ test('Web server provisions local Root CA + SAN cert and serves dual HTTPS liste
   }
 });
 
-test('POST /api/session/:key/btw streams side-talk replies with read-only session context without touching tmux, and UI exposes header collapse + BTW split pane', async () => {
-  const s = session({ kind: 'agy', name: 'main_agent', cwd: '/home/ubuntu/fmux', lastText: 'All 224 tests passed on refactor branch.' });
-  const h = harness({ sessions: [s] });
-  let tmuxTouched = false;
-  h.router.tmux.sendText = async () => { tmuxTouched = true; };
-  h.router.tmux.sendKeys = async () => { tmuxTouched = true; };
-  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'btw-tok' };
-  h.cfg.highlight = { enabled: false, apiKey: 'sk-test-btw', baseUrl: 'https://api.deepseek.com/v1' };
+test('POST /api/session/:key/btw forks a real harness branch session (agy SQLite clone, claude --fork-session, codex fork) without touching parent', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { buildBranchLaunch } = await import('../src/web/btw.mjs');
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-btw-agy-'));
+  const parentConvId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const convDir = path.join(tmpAgy, 'conversations');
+  const logsDir = path.join(tmpAgy, 'brain', parentConvId, '.system_generated', 'logs');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+  const parentDbPath = path.join(convDir, `${parentConvId}.db`);
+  const db = new DatabaseSync(parentDbPath);
+  db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER)');
+  db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER)');
+  db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run('11111111-1111-1111-1111-111111111111', parentConvId);
+  db.prepare('INSERT INTO steps VALUES (0, 1), (1, 2)').run();
+  db.close();
+  const parentTranscript = path.join(logsDir, 'transcript_full.jsonl');
+  fs.writeFileSync(parentTranscript, '');
 
-  const seenBodies = [];
-  const mockFetch = async (_url, opts) => {
-    seenBodies.push(JSON.parse(opts.body));
-    const sse = [
-      'data: {"choices":[{"delta":{"reasoning_content":"Checking context..."}}]}\n\n',
-      'data: {"choices":[{"delta":{"content":"Side answer: "}}]}\n\n',
-      'data: {"choices":[{"delta":{"content":"looks clean!"}}]}\n\n',
-      'data: [DONE]\n\n',
-    ].join('');
-    return new Response(new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(sse));
-        controller.close();
-      },
-    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  const parentSess = session({
+    key: '%1', name: 'main_agent', tmuxSession: 'main_agent', kind: 'agy',
+    cwd: '/tmp', transcript: parentTranscript, unitId: 1,
+  });
+  const h = harness({ sessions: [parentSess] });
+  const launched = [];
+  const delivered = [];
+  let killedBranch = '';
+  h.router.tmux.newSession = async (opts) => {
+    launched.push(opts);
+    const br = session({ key: `%${launched.length + 10}`, name: opts.name, tmuxSession: opts.name, kind: 'agy', cwd: opts.cwd, status: 'idle' });
+    h.router.registry.sessions.set(br.key, br);
   };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    killedBranch = name;
+    if (key) h.router.registry.sessions.delete(key);
+  };
+  h.router.deliver = async (s, text) => { delivered.push({ key: s.key, text }); return true; };
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'btw-tok', agyHome: tmpAgy };
+  h.cfg.highlight = { enabled: false };
 
-  const web = await startWebServer({ router: h.router, cfg: h.cfg, fetchImpl: mockFetch });
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
   const base = `http://127.0.0.1:${web.port}`;
   const headers = { Authorization: 'Bearer btw-tok', 'Content-Type': 'application/json' };
   try {
-    // 1) UI HTML exposes top header collapse controls and BTW split pane.
+    // 1) UI HTML exposes top header collapse controls and BTW branch split pane.
     const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer btw-tok' } })).text();
     assert.match(html, /id="headerToggleBtn"/);
     assert.match(html, /class="top-chrome"/);
     assert.match(html, /id="btwToggleBtn"/);
     assert.match(html, /id="wsSplit"/);
     assert.match(html, /id="btwPane"/);
+    assert.match(html, /id="btwPromoteBtn"/);
 
-    // 2) Streaming BTW with context=true injects session snapshot without touching tmux.
-    const res1 = await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/btw`, {
+    // 2) Sending a BTW question auto-forks an agy SQLite branch DB and launches `agy ... -r <branchUuid> -i '...'`.
+    const send1 = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: 'deepseek-reasoner',
-        includeContext: true,
-        messages: [{ role: 'user', content: '这个改动会影响性能吗？' }],
-      }),
-    });
-    assert.equal(res1.status, 200);
-    const events1 = (await res1.text()).trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(events1[0].type, 'meta');
-    assert.equal(events1[0].model, 'deepseek-reasoner');
-    assert.equal(events1[0].contextTurns, 1);
-    assert.equal(events1.filter((e) => e.type === 'reasoning').map((e) => e.delta).join(''), 'Checking context...');
-    assert.equal(events1.filter((e) => e.type === 'content').map((e) => e.delta).join(''), 'Side answer: looks clean!');
-    assert.equal(events1[events1.length - 1].type, 'done');
-    assert.equal(tmuxTouched, false);
-    assert.match(seenBodies[0].messages[0].content, /main_agent/);
-    assert.match(seenBodies[0].messages[0].content, /224 tests passed/);
+      body: JSON.stringify({ action: 'send', text: '检查一下 retry 逻辑在哪' }),
+    })).json();
+    assert.equal(send1.ok, true);
+    assert.equal(send1.forkedNow, true);
+    assert.equal(send1.meta.forked, true);
+    assert.ok(send1.meta.branchConvId && send1.meta.branchConvId !== parentConvId);
+    assert.equal(launched.length, 1);
+    assert.match(launched[0].command, new RegExp(`agy .* -r ${send1.meta.branchConvId} -i '检查一下 retry 逻辑在哪'`));
+    assert.equal(delivered.length, 0, 'parent session must never be touched');
 
-    // 3) Streaming BTW with includeContext=false keeps system prompt isolated.
-    const res2 = await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/btw`, {
+    // Verify cloned SQLite DB has copied steps and rewritten cascade_id without mutating parent DB.
+    const clonedDb = new DatabaseSync(path.join(convDir, `${send1.meta.branchConvId}.db`), { readOnly: true });
+    const metaRow = clonedDb.prepare('SELECT trajectory_id, cascade_id FROM trajectory_meta').get();
+    const stepCount = clonedDb.prepare('SELECT count(*) AS c FROM steps').get().c;
+    clonedDb.close();
+    assert.equal(metaRow.cascade_id, send1.meta.branchConvId);
+    assert.notEqual(metaRow.trajectory_id, '11111111-1111-1111-1111-111111111111');
+    assert.equal(stepCount, 2);
+
+    // 3) Snapshot marks branch as isBtwBranch=true (unitId=0) and links parent.btwBranchKey.
+    const snap1 = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer btw-tok' } })).json();
+    const pSnap = snap1.sessions.find((x) => x.key === parentSess.key);
+    const bSnap = snap1.sessions.find((x) => x.key === send1.branch.key);
+    assert.equal(pSnap.btwBranchKey, send1.branch.key);
+    assert.equal(pSnap.unitId, 1);
+    assert.equal(bSnap.isBtwBranch, true);
+    assert.equal(bSnap.unitId, 0);
+
+    // 4) Follow-up BTW message delivers ONLY to the branch session, never the parent.
+    const send2 = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: 'deepseek-chat',
-        includeContext: false,
-        messages: [{ role: 'user', content: 'Pure side question' }],
-      }),
-    });
-    assert.equal(res2.status, 200);
-    const events2 = (await res2.text()).trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(events2[0].contextTurns, 0);
-    assert.doesNotMatch(seenBodies[1].messages[0].content, /224 tests passed/);
+      body: JSON.stringify({ action: 'send', text: '再看下超时配置' }),
+    })).json();
+    assert.equal(send2.ok, true);
+    assert.deepEqual(delivered, [{ key: send1.branch.key, text: '再看下超时配置' }]);
+
+    // 5) Promote turns the branch into a visible top-level session; close/kill cleans up a fresh fork.
+    const prom = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'promote' }),
+    })).json();
+    assert.equal(prom.ok, true);
+    const snap2 = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer btw-tok' } })).json();
+    assert.equal(snap2.sessions.find((x) => x.key === send1.branch.key).isBtwBranch, false);
+    assert.equal(snap2.sessions.find((x) => x.key === send1.branch.key).unitId, 2);
+
+    // Fork a fresh branch and close it — verifies throwaway agy branch DB is cleaned up without touching parent DB
+    const reforked = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'fork' }),
+    })).json();
+    const reforkDbPath = path.join(convDir, `${reforked.meta.branchConvId}.db`);
+    assert.equal(fs.existsSync(reforkDbPath), true);
+    const closed = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'close' }),
+    })).json();
+    assert.equal(closed.ok, true);
+    assert.equal(closed.closed, true);
+    assert.ok(killedBranch.startsWith('btw-'));
+    assert.equal(fs.existsSync(reforkDbPath), false, 'killed throwaway branch DB should be cleaned up');
+    assert.equal(fs.existsSync(parentDbPath), true, 'parent DB must remain intact');
+
+    // 6) Verify native fork commands for claude and codex harnesses.
+    const claudeLaunch = await buildBranchLaunch(
+      { kind: 'claude', name: 'c1', conversationId: '11111111-aaaa-bbbb-cccc-000000000001' },
+      h.cfg,
+      { prompt: 'check api' },
+    );
+    assert.equal(claudeLaunch.forked, true);
+    assert.match(claudeLaunch.command, /--resume 11111111-aaaa-bbbb-cccc-000000000001 --fork-session 'check api'/);
+
+    const codexLaunch = await buildBranchLaunch(
+      { kind: 'codex', name: 'x1', transcript: '/tmp/rollout-2026-12-01-22222222-aaaa-bbbb-cccc-000000000002.jsonl' },
+      h.cfg,
+      { prompt: 'inspect logs' },
+    );
+    assert.equal(codexLaunch.forked, true);
+    assert.match(codexLaunch.command, /codex fork .* 22222222-aaaa-bbbb-cccc-000000000002 'inspect logs'/);
   } finally {
     await web.close();
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
   }
 });
 

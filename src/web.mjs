@@ -14,7 +14,7 @@ import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
-import { createBtwEngine } from './web/btw.mjs';
+import { BtwBranchManager } from './web/btw.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
@@ -181,12 +181,6 @@ export function startWebServer({
     fetchImpl,
   });
 
-  const btwEngine = createBtwEngine({
-    baseUrl: hlCfg.baseUrl || 'https://api.deepseek.com/v1',
-    apiKey: hlCfg.apiKey || '',
-    fetchImpl,
-  });
-
   const wallpaperStore = createWallpaperStore(cfg.stateDir);
   const sseClients = new Set();
 
@@ -279,18 +273,36 @@ export function startWebServer({
     router.store?.set?.('hiddenSessions', arr);
   };
 
+  const btwMgr = new BtwBranchManager({
+    router,
+    cfg,
+    getTurnCount: (s) => getCachedTurns(s).turns.length,
+    agyHome: webCfg.agyHome || undefined,
+  });
+
   const snapshot = async () => {
     const rawSessions = await router.api.ls({ stable: true });
     const hidden = getHiddenSet();
+    const { byParent, byBranch } = btwMgr.liveState();
     let visIdx = 0;
     const sessions = rawSessions.map((s) => {
       const live = router.registry.sessions.get(s.key) || s;
       const pendingQueue = queueMgr.serialize(live);
-      const isHidden = hidden.has(sessionHideId(live));
+      const branchRec = byBranch.get(s.key) || null;
+      const childRec = byParent.get(s.key) || null;
+      const isBtwBranch = Boolean(branchRec);
+      const isHidden = !isBtwBranch && hidden.has(sessionHideId(live));
       return {
         ...s,
         hidden: isHidden,
-        unitId: isHidden ? 0 : ++visIdx,
+        isBtwBranch,
+        btwParentKey: branchRec?.parentKey || '',
+        btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
+        btwBaseTurnCount: Number(branchRec?.baseTurnCount || 0),
+        btwBranchKey: childRec?.branchKey || '',
+        btwBranchStatus: childRec?.branch?.status || '',
+        btwBranchName: childRec?.branch?.name || '',
+        unitId: (isHidden || isBtwBranch) ? 0 : ++visIdx,
         dialog: live.dialog || null,
         transcriptRev: readTranscriptRev(live.transcript),
         pendingQueue,
@@ -906,47 +918,66 @@ export function startWebServer({
         }
         if (req.method === 'POST' && action === 'btw') {
           const body = await readJsonBody(req, 512 * 1024);
-          const includeContext = body.includeContext !== false;
-          const model = String(body.model || 'deepseek-chat').trim();
-          const messages = Array.isArray(body.messages) ? body.messages : [];
-          const { turns } = includeContext ? getCachedTurns(session) : { turns: [] };
-          const abortCtrl = new AbortController();
-          res.on('close', () => { if (!res.writableEnded) abortCtrl.abort(); });
-          let headersSent = false;
-          const writeEvent = (ev) => {
-            if (res.destroyed || res.writableEnded) return;
-            if (!headersSent) {
-              headersSent = true;
-              res.writeHead(200, {
-                'Content-Type': 'application/x-ndjson; charset=utf-8',
-                'Cache-Control': 'no-store',
-                'X-Accel-Buffering': 'no',
-              });
-            }
-            res.write(`${JSON.stringify(ev)}\n`);
-          };
+          const op = String(body.action || 'open').trim().toLowerCase();
           try {
-            await btwEngine.streamReply({
-              session,
-              turns,
-              messages,
-              model,
-              includeContext,
-              signal: abortCtrl.signal,
-              onEvent: writeEvent,
-            });
-            if (!res.writableEnded) res.end();
-          } catch (err) {
-            if (abortCtrl.signal.aborted) {
-              if (!res.writableEnded) res.end();
+            if (op === 'open' || op === 'fork') {
+              const prompt = String(body.prompt || body.text || '').trim();
+              const out = await btwMgr.openOrFork(session, { fresh: op === 'fork' || Boolean(body.fresh), prompt });
+              broadcast({ immediate: true });
+              const branchSnap = (await snapshot()).sessions.find((x) => x.key === out.branch.key) || {
+                key: out.branch.key, name: out.branch.name, kind: out.branch.kind, status: out.branch.status, isBtwBranch: true,
+              };
+              sendJson(res, 200, { ok: true, branch: branchSnap, meta: out.meta, reused: out.reused, sentPrompt: Boolean(out.sentPrompt) });
               return;
             }
-            if (headersSent) {
-              writeEvent({ type: 'error', message: err.message });
-              if (!res.writableEnded) res.end();
-            } else {
-              sendJson(res, 400, { error: err.message });
+            if (op === 'send') {
+              const text = String(body.text || body.prompt || '').trim();
+              if (!text) return sendJson(res, 400, { error: 'text is empty' });
+              const existing = btwMgr.getBranchForParent(session.key);
+              if (!existing) {
+                const out = await btwMgr.openOrFork(session, { fresh: false, prompt: text });
+                broadcast({ immediate: true });
+                const branchSnap = (await snapshot()).sessions.find((x) => x.key === out.branch.key) || {
+                  key: out.branch.key, name: out.branch.name, kind: out.branch.kind, status: out.branch.status, isBtwBranch: true,
+                };
+                sendJson(res, 200, { ok: true, branch: branchSnap, meta: out.meta, forkedNow: true });
+                return;
+              }
+              const sendRes = await queueMgr.enqueueOrSend(existing.branch, text, { immediate: Boolean(body.immediate) });
+              broadcast({ immediate: true });
+              sendJson(res, 200, { ok: true, branchKey: existing.branch.key, ...sendRes });
+              return;
             }
+            if (op === 'stop') {
+              const existing = btwMgr.getBranchForParent(session.key);
+              if (!existing?.branch) return sendJson(res, 200, { ok: true, stopped: false });
+              const br = existing.branch;
+              queueMgr.pauseIfQueued(br.key);
+              const keys = br.kind === 'shell' ? ['c-c'] : ['esc'];
+              await router.tmux.sendKeys(br.key, keys);
+              router.registry.markStopped?.(br);
+              setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 450);
+              broadcast({ immediate: true });
+              sendJson(res, 200, { ok: true, stopped: br.name });
+              return;
+            }
+            if (op === 'promote') {
+              const out = await btwMgr.promoteBranch(session.key);
+              broadcast({ immediate: true });
+              sendJson(res, 200, { ok: true, branchKey: out.branch.key, name: out.branch.name });
+              return;
+            }
+            if (op === 'close' || op === 'kill') {
+              const existing = btwMgr.getBranchForParent(session.key);
+              if (existing?.branch) queueMgr.delete(existing.branch.key);
+              const out = await btwMgr.closeBranch(session.key);
+              broadcast({ immediate: true });
+              sendJson(res, 200, { ok: true, ...out });
+              return;
+            }
+            sendJson(res, 400, { error: `unknown btw action: ${op}` });
+          } catch (err) {
+            sendJson(res, 400, { error: err.message });
           }
           return;
         }
@@ -1099,6 +1130,7 @@ export function startWebServer({
           return;
         }
         if (req.method === 'POST' && action === 'kill') {
+          await btwMgr.closeBranch(session.key).catch(() => {});
           await router.tmux.killSession(session.tmuxSession, { key: session.key });
           queueMgr.delete(session.key);
           const hid = getHiddenSet();
