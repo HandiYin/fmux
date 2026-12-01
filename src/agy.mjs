@@ -383,22 +383,52 @@ export async function listAgyModels({ force = false, execImpl = execFile } = {})
   return cachedAgyModels;
 }
 
-// Parse live model & reasoning effort from the bottom status line of an `agy` tmux pane, e.g.:
+// Parse live status, model, reasoning effort, and background task count from the bottom status line
+// of an `agy` tmux pane, e.g.:
 //   "? for shortcuts                                         Gemini 4 Carbon · high"
+//   "? for shortcuts                       Gemini 4 Neon · high · 1 task(s) · /tasks"
 //   "esc to cancel                                           Gemini 4 Neon · xhigh"
 //   "? for shortcuts                                         Orchestrator (Carbon)"
-export function parseAgyFooter(screen) {
+export function parseAgyStatusBar(screen) {
   const lines = String(screen || '').split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-5);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
-    const m = line.match(/(?:(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel).*?\s{2,}|\s{6,})([A-Za-z][A-Za-z0-9 .()+-]{2,48}?)(?:\s*·\s*(low|medium|high|xhigh|max))?\s*$/i);
-    if (!m) continue;
-    const family = m[1].trim();
-    if (/^(for shortcuts|to cancel|ctrl\+|shift\+)/i.test(family)) continue;
-    const effort = m[2] ? m[2].toLowerCase() : '';
-    return { family, effort, display: effort ? `${family} · ${effort}` : family };
+    const isReady = /^\s*\?\s+for\s+shortcuts\b/i.test(line);
+    const isWorking = /^\s*esc\s+to\s+cancel\b/i.test(line);
+    const taskMatch = line.match(/·\s*(\d+)\s+task\(s\)(?:\s*·\s*\/tasks)?\s*$/i);
+    const taskCount = taskMatch ? Number(taskMatch[1]) : ((isReady || isWorking) ? 0 : null);
+    const stripped = taskMatch ? line.slice(0, taskMatch.index).trimEnd() : line;
+    const m = stripped.match(/(?:(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel).*?\s{2,}|\s{6,})([A-Za-z][A-Za-z0-9 .()+-]{2,48}?)(?:\s*·\s*(low|medium|high|xhigh|max))?\s*$/i);
+    if (m) {
+      const family = m[1].trim();
+      if (!/^(for shortcuts|to cancel|ctrl\+|shift\+)/i.test(family)) {
+        const effort = m[2] ? m[2].toLowerCase() : '';
+        return {
+          family,
+          effort,
+          display: effort ? `${family} · ${effort}` : family,
+          state: isWorking ? 'working' : (isReady ? 'ready' : ''),
+          taskCount,
+        };
+      }
+    }
+    if (isReady || isWorking) {
+      return {
+        family: '',
+        effort: '',
+        display: '',
+        state: isWorking ? 'working' : 'ready',
+        taskCount,
+      };
+    }
   }
   return null;
+}
+
+export function parseAgyFooter(screen) {
+  const bar = parseAgyStatusBar(screen);
+  if (!bar || !bar.family) return null;
+  return { family: bar.family, effort: bar.effort, display: bar.display };
 }
 
 export function inferEffortFromModel(model) {

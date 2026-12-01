@@ -220,7 +220,11 @@ export function startWebServer({
     pushTimer.unref?.();
   };
 
-  const queueMgr = new SessionQueueManager({ router, broadcast });
+  const queueMgr = new SessionQueueManager({
+    router,
+    broadcast,
+    ...(typeof webCfg.queueVerifyMs === 'number' ? { verifyDelayMs: webCfg.queueVerifyMs } : {}),
+  });
   const quotaMonitor = new QuotaMonitor({
     stateDir: cfg.stateDir,
     onChange: broadcast,
@@ -1224,6 +1228,7 @@ export function startWebServer({
         close: async () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
+          queueMgr.close();
           quotaMonitor.close();
           voiceEngine.close();
           if (ownedOps) opsEngine.stop();

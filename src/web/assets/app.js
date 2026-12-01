@@ -1066,9 +1066,12 @@ function renderQueueTray(s) {
     : `CANDIDATE QUEUE // ${queuedItems.length} QUEUED`;
   if ($('queueTitle').textContent !== titleTxt) $('queueTitle').textContent = titleTxt;
 
-  const hintTxt = paused
-    ? '因手动 STOP 已暂停自动派发 · 点击 RESUME 恢复或逐条撤回/编辑'
-    : '尚未进入会话的候选消息按序排队 · 当前回合结束后自动依序送入对话流';
+  const hasFailed = queuedItems.some((x) => Boolean(x.failedNote));
+  const hintTxt = hasFailed
+    ? '部分消息未能确认送达终端，已自动保留在队列中 · 可点 INJECT ↗ 重发或 ✎ 撤回编辑'
+    : (paused
+      ? '因手动 STOP 已暂停自动派发 · 点击 RESUME 恢复或逐条撤回/编辑'
+      : '尚未进入会话的候选消息按序排队 · 当前回合结束后自动依序送入对话流');
   if ($('queueHint').textContent !== hintTxt) $('queueHint').textContent = hintTxt;
 
   $('queueResumeBtn').style.display = paused ? '' : 'none';
@@ -1102,10 +1105,12 @@ function renderQueueTray(s) {
     if (rankEl.textContent !== rankTxt) rankEl.textContent = rankTxt;
 
     const chipEl = row.querySelector('.q-chip');
-    const chipCls = `q-chip ${paused ? 'paused' : ''}`.trim();
-    const chipTxt = paused ? 'PAUSED · 已暂停' : 'QUEUED · 排队待发';
+    const chipCls = `q-chip ${(paused || item.failedNote) ? 'paused' : ''}`.trim();
+    const chipTxt = item.failedNote ? 'RETRY · 未确认送达' : (paused ? 'PAUSED · 已暂停' : 'QUEUED · 排队待发');
     if (chipEl.className !== chipCls) chipEl.className = chipCls;
     if (chipEl.textContent !== chipTxt) chipEl.textContent = chipTxt;
+    if (item.failedNote) chipEl.title = item.failedNote;
+    else chipEl.removeAttribute('title');
 
     const textEl = row.querySelector('.q-text');
     const oneLineTxt = item.text.replace(/\s+/g, ' ');
@@ -2212,9 +2217,10 @@ $('composer').onsubmit = async (e) => {
     const rem = (state.optimisticQueue.get(s.key) || []).filter((x) => x.id !== optId);
     if (rem.length) state.optimisticQueue.set(s.key, rem);
     else state.optimisticQueue.delete(s.key);
+    const liveSess = state.sessions.find((x) => x.key === s.key) || s;
     if (Array.isArray(res.pendingQueue)) {
-      s.pendingQueue = res.pendingQueue;
-      s.queuePaused = Boolean(res.queuePaused);
+      liveSess.pendingQueue = res.pendingQueue;
+      liveSess.queuePaused = Boolean(res.queuePaused);
     }
     state.boostPollUntil = Date.now() + 60000;
     renderSessions();

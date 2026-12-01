@@ -19,7 +19,7 @@ export function createControlApi(router) {
     modelFamily: s.modelFamily || '',
     effort: s.effort || '',
     attached: router.attachedKey() === s.key,
-    runningTasks: runningTasks(s).length,
+    runningTasks: Math.max(runningTasks(s).length, s.footerTaskCount || 0),
     tasks: listTasks(s).slice(0, 10).map((t) => ({
       id: t.id, shortId: t.shortId, kind: t.kind, status: t.status, description: t.description,
       startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, hasLog: Boolean(t.logFile),

@@ -1231,3 +1231,149 @@ test('POST /api/session/:key/hide hides sessions without killing tmux, compacts 
     await web.close();
   }
 });
+
+test('READY / ASYNC / RUNNING classification handles open agy DB after turn_end, footer taskCount, and reply text containing 执行中', async () => {
+  const { parseAgyStatusBar } = await import('../src/agy.mjs');
+  const { looksWorking } = await import('../src/screen.mjs');
+  const { Registry } = await import('../src/registry.mjs');
+
+  assert.deepEqual(
+    parseAgyStatusBar('>\n────\n? for shortcuts                                 Gemini 4 Neon · high · 1 task(s) · /tasks'),
+    { family: 'Gemini 4 Neon', effort: 'high', display: 'Gemini 4 Neon · high', state: 'ready', taskCount: 1 },
+  );
+  assert.deepEqual(
+    parseAgyStatusBar('esc to cancel                                   Gemini 4 Neon · high'),
+    { family: 'Gemini 4 Neon', effort: 'high', display: 'Gemini 4 Neon · high', state: 'working', taskCount: 0 },
+  );
+  // Finished reply body mentioning "执行中" must NOT falsely report looksWorking=true!
+  assert.equal(
+    looksWorking('任务目前仍在后台执行中，稍后汇报。\n\n────\n>\n────\n? for shortcuts    Gemini 4 Neon · high'),
+    false,
+  );
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-state-split-'));
+  const trFile = path.join(dir, 'transcript_full.jsonl');
+  fs.writeFileSync(trFile, '');
+  const append = (row) => fs.appendFileSync(trFile, `${JSON.stringify(row)}\n`);
+
+  // Simulate S0 / btw-S0: DB FD remains open AFTER turn finishes, with 1 background task running!
+  let screen = 'esc to cancel                                   Gemini 4 Neon · high · 1 task(s) · /tasks';
+  const tmux = {
+    listPanes: async () => [{ sessionName: 'S0', windowIndex: 0, windowName: 'agy', paneIndex: 0, paneId: '%3', panePid: 300, command: 'agy', cwd: '/tmp', title: '', tty: '/dev/pts/3', clients: 0, activityAt: 1000, inMode: false, single: true }],
+    lastClientActivity: async () => 0,
+    capture: async () => screen,
+    sendKeys: async () => {},
+  };
+  const reg = new Registry({
+    tmux,
+    probe: {
+      snapshot: async () => ({ procs: new Map(), children: new Map() }),
+      findAgent: async () => ({ kind: 'agy', pid: 301 }),
+      readClaudeMeta: () => null,
+      locateTranscript: async () => trFile,
+      hasAgyActiveDb: async () => true, // stays true even after turn finishes!
+    },
+  });
+
+  try {
+    await reg.poll();
+    const s = reg.sessions.get('%3');
+    assert.equal(s.status, 'working');
+
+    // Turn finishes cleanly (PLANNER_RESPONSE DONE, 0 tools), footer switches to `? for shortcuts · 1 task(s) · /tasks`,
+    // even while DB FD stays open AND reply text mentions "执行中": MUST become `background` (ASYNC), NOT stay `working`!
+    append({ type: 'PLANNER_RESPONSE', status: 'DONE', content: '三张卡全部在后台执行中。' });
+    screen = '三张卡全部在后台执行中。\n────\n>\n────\n? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks';
+    await reg.poll();
+    await reg.poll();
+    assert.equal(s.status, 'background');
+    assert.equal(s.footerTaskCount, 1);
+
+    // Seed a ghost stale task (>15s old), then footer switches to 0 tasks -> reconciles to `idle` (READY)!
+    s.tasks.set('ghost/task-1', { id: 'ghost/task-1', shortId: 'task-1', kind: 'command', description: 'old', status: 'running', startedAt: Date.now() - 30000 });
+    screen = '全部完成。\n────\n>\n────\n? for shortcuts    Gemini 4 Neon · high';
+    await reg.poll();
+    await reg.poll();
+    assert.equal(s.status, 'idle');
+    assert.equal(s.tasks.get('ghost/task-1').status, 'done');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SessionQueueManager guards freshly-appeared dialogs, recovers unsubmitted input, auto-retries dropped pastes, and preserves unconfirmed messages', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-noswallow-'));
+  const transcript = path.join(dir, 'transcript_full.jsonl');
+  fs.writeFileSync(transcript, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' })}\n`);
+
+  const s = session({ kind: 'agy', status: 'background', transcript });
+  const h = harness({ sessions: [s] });
+  const delivered = [];
+  const keysSent = [];
+  let liveScreen = '────\n>\n────\n? for shortcuts    Gemini 4 Neon · high';
+  h.router.tmux.capture = async () => liveScreen;
+  h.router.tmux.sendKeys = async (key, keys) => { keysSent.push([key, keys]); };
+  h.router.deliver = async (sess, text) => { delivered.push(text); return true; };
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'ns-tok', queueVerifyMs: 80 };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer ns-tok', 'Content-Type': 'application/json' };
+  try {
+    // 1) Live dialog guard: dialog appeared between polls -> refuses to paste into dialog, queues safely & marks blocked!
+    liveScreen = [
+      'Question 1/1: Deploy now?',
+      '> 1. Yes (Recommended)',
+      '  2. No',
+      '↑/↓ Navigate · enter Select · esc Skip',
+    ].join('\n');
+    const dlgRes = await (await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: '别被弹窗吞掉' }),
+    })).json();
+    assert.equal(dlgRes.queued, true);
+    assert.equal(dlgRes.injected, false);
+    assert.equal(delivered.length, 0);
+    assert.equal(s.status, 'blocked');
+    await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/queue`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'clear', all: true }),
+    });
+
+    // 2) Text stuck in input box (`> ...`), Enter missed -> sends ONLY Enter (no duplicate paste)!
+    s.status = 'idle';
+    liveScreen = '────\n> 帮我检查一下重试逻辑\n────\n? for shortcuts    Gemini 4 Neon · high';
+    const stuckRes = await (await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: '帮我检查一下重试逻辑' }),
+    })).json();
+    assert.equal(stuckRes.injected, true);
+    assert.equal(delivered.length, 1);
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(delivered.length, 1, 'must NOT double-paste when text is already in input box');
+    assert.deepEqual(keysSent, [['%1', ['enter']]]);
+    fs.appendFileSync(transcript, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n帮我检查一下重试逻辑\n</USER_REQUEST>' })}\n`);
+    const afterEnter = await (await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/turns`, { headers })).json();
+    assert.deepEqual(afterEnter.pendingQueue, []);
+
+    // 3) Paste completely dropped (empty `>`, transcript unchanged, fake turn_end fires) ->
+    //    must NOT silently delete; auto-retries ONCE, and if still unconfirmed, preserves back in Candidate Queue!
+    delivered.length = 0;
+    s.status = 'background';
+    liveScreen = '────\n>\n────\n? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks';
+    await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/send`, {
+      method: 'POST', headers, body: JSON.stringify({ text: '不要吞掉我这条60字长消息' }),
+    });
+    assert.equal(delivered.length, 1);
+    // Wait for 1st verify -> auto-retry (delivered.length === 2), then 2nd verify -> preserved in queued + paused!
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(delivered.length, 2, 'must auto-retry dropped paste once');
+    const preserved = await (await fetch(`${base}/api/session/${encodeURIComponent(s.key)}/turns`, { headers })).json();
+    assert.equal(preserved.pendingQueue.length, 1);
+    assert.equal(preserved.pendingQueue[0].state, 'queued');
+    assert.equal(preserved.pendingQueue[0].text, '不要吞掉我这条60字长消息');
+    assert.ok(preserved.pendingQueue[0].failedNote.length > 0);
+    assert.equal(preserved.queuePaused, true);
+  } finally {
+    await web.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

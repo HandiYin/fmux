@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hasAgyActiveDb, inferEffortFromModel, parseAgyFooter, readAgyConversationTitle } from './agy.mjs';
+import { hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
 import { applyTaskEvent, convIdFromTranscript, runningTasks, seedTasksFromTranscript, taskNote } from './agy-tasks.mjs';
 import { CodexBindingStore } from './codex-bindings.mjs';
 import { pick } from './match.mjs';
@@ -106,7 +106,7 @@ export class Registry extends EventEmitter {
     s.pending = null;
     s.pendingAt = 0;
     if (s.status === 'working') {
-      const next = runningTasks(s).length > 0 ? 'background' : 'idle';
+      const next = Math.max(runningTasks(s).length, s.footerTaskCount || 0) > 0 ? 'background' : 'idle';
       this.commit(s, next);
       this.emit('changed');
     }
@@ -194,7 +194,7 @@ export class Registry extends EventEmitter {
       this.sessions.delete(key);
       this.emit('removed', session);
     }
-    const signature = this.list().map((s) => [s.key, s.unitId, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), runningTasks(s).length, s.tasks.size].join('\u0001')).join('\u0002');
+    const signature = this.list().map((s) => [s.key, s.unitId, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), Math.max(runningTasks(s).length, s.footerTaskCount || 0), s.tasks.size].join('\u0001')).join('\u0002');
     if (signature !== this.signature) {
       this.signature = signature;
       this.emit('changed');
@@ -248,7 +248,8 @@ export class Registry extends EventEmitter {
 
     const detected = await this.detectStatus(pane, snap, kind, meta);
     let { status, note } = detected;
-    const { dialog, footer } = detected;
+    const { dialog, footer, statusBar } = detected;
+    s.footerTaskCount = (kind === 'agy' && typeof statusBar?.taskCount === 'number') ? statusBar.taskCount : null;
     if (footer) {
       s.modelFamily = footer.family;
       s.effort = footer.effort;
@@ -256,33 +257,54 @@ export class Registry extends EventEmitter {
     } else if (s.model && !s.effort) {
       s.effort = inferEffortFromModel(s.model);
     }
+    // Reconcile ghost running tasks when agy's authoritative footer confirms 0 active tasks.
+    if (kind === 'agy' && statusBar?.taskCount === 0 && s.tasks?.size) {
+      const now = Date.now();
+      let reconciled = false;
+      for (const t of s.tasks.values()) {
+        if (t.status === 'running' && now - (t.lastTickAt || t.startedAt || 0) >= 12000) {
+          t.status = 'done';
+          t.endedAt = now;
+          if (!t.summary) t.summary = '后台任务已结束';
+          reconciled = true;
+        }
+      }
+      if (reconciled) this.emit('task_update', s, { type: 'task_reconcile' });
+    }
     // 1) Startup grace right after WebMUX/router delivers a prompt (prevents READY->RUNNING->READY dip).
     const activeSinceStop = !s.stoppedAt || (s.lastActivityAt && s.lastActivityAt > s.stoppedAt + 3000);
     const recentSend = s.sentAt && (!s.stoppedAt || s.sentAt > s.stoppedAt) && Date.now() - s.sentAt < 5000;
     if (status === 'idle' && !sawTurnEnd && recentSend) {
       status = 'working';
     }
-    // 2) For `agy`, an open `conversations/<uuid>.db` FD means a turn is actively running in-process
-    //    even across 90s thinking steps or synchronous tool executions where the TUI briefly redraws.
-    if (status === 'idle' && kind === 'agy' && s.agentPid && (!s.stoppedAt || Date.now() - s.stoppedAt > 4000)) {
+    const agyFooterReady = kind === 'agy' && statusBar?.state === 'ready';
+    const turnInFlight = Boolean(s.turn && (s.turn.inProgress || s.turn.tools > 0 || s.turn.thinking));
+    const quietAtReadyPrompt = agyFooterReady && s.lastActivityAt && (Date.now() - s.lastActivityAt >= 15000);
+    // 2) For `agy`, an open `conversations/<uuid>.db` FD bridges transient TUI redraws ONLY while a turn
+    //    is genuinely in flight (`turnInFlight` && `!sawTurnEnd`). `agy` keeps `.db` open after turns end
+    //    (especially with background tasks), so a lingering FD must NEVER trap READY/ASYNC in RUNNING!
+    if (status === 'idle' && kind === 'agy' && s.agentPid && !sawTurnEnd && turnInFlight && activeSinceStop && !quietAtReadyPrompt && (!s.stoppedAt || Date.now() - s.stoppedAt > 4000)) {
       if (await this.probe.hasAgyActiveDb?.(s.agentPid)) {
         status = 'working';
         if (!note && s.turn?.lastTool) note = s.turn.lastTool;
       }
     }
-    // 3) Transcript-activity bridge: hold `working` across multi-step tool calls & long reasoning (up to 120s)
+    // 3) Transcript-activity bridge: hold `working` across multi-step tool calls & long reasoning (up to 120s,
+    //    or 15s if agy's footer already returned to `? for shortcuts` after an aborted/errored turn)
     //    until `turn_end` arrives, unless an explicit status file (`claude` idle) or `markStopped` says otherwise.
     const claudeExplicitIdle = kind === 'claude' && meta?.status === 'idle';
-    if (status === 'idle' && !claudeExplicitIdle && !sawTurnEnd && s.turn && s.lastActivityAt && activeSinceStop && Date.now() - s.lastActivityAt < 120000 && (s.turn.inProgress || s.turn.tools > 0 || s.turn.thinking)) {
+    const maxBridgeMs = agyFooterReady ? 15000 : 120000;
+    if (status === 'idle' && !claudeExplicitIdle && !sawTurnEnd && turnInFlight && s.lastActivityAt && activeSinceStop && Date.now() - s.lastActivityAt < maxBridgeMs) {
       status = 'working';
       if (!note && s.turn.lastTool) note = s.turn.lastTool;
     }
     const bgRunning = runningTasks(s);
-    if (status === 'idle' && bgRunning.length > 0) {
+    const bgCount = Math.max(bgRunning.length, s.footerTaskCount || 0);
+    if (status === 'idle' && bgCount > 0) {
       status = 'background';
-      note = taskNote(s);
-    } else if (bgRunning.length > 0 && !note) {
-      note = taskNote(s);
+      note = taskNote(s) || `后台任务 ${bgCount} 个`;
+    } else if (bgCount > 0 && !note) {
+      note = taskNote(s) || `后台任务 ${bgCount} 个`;
     }
     s.note = note || (kind === 'codex' && !s.transcript ? '未定位到回复记录，请用 /rename 设置唯一会话名；可点「终端」查看回复。' : '');
     s.dialog = dialog;
@@ -379,9 +401,14 @@ export class Registry extends EventEmitter {
     }
     const screen = await this.tmux.capture(pane.paneId);
     const dialog = findDialog(screen);
-    const status = dialog ? 'blocked' : looksWorking(screen) ? 'working' : 'idle';
-    const footer = kind === 'agy' ? parseAgyFooter(screen) : null;
-    return { status, note: '', dialog, footer };
+    const statusBar = kind === 'agy' ? parseAgyStatusBar(screen) : null;
+    const footer = statusBar?.family ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display } : null;
+    let status;
+    if (dialog) status = 'blocked';
+    else if (kind === 'agy' && statusBar?.state === 'working') status = 'working';
+    else if (kind === 'agy' && statusBar?.state === 'ready') status = 'idle';
+    else status = looksWorking(screen) ? 'working' : 'idle';
+    return { status, note: '', dialog, footer, statusBar };
   }
 
   async followTranscript(s, kind, meta) {

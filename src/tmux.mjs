@@ -107,6 +107,7 @@ async function typeLine(paneId, line) {
 // line is typed, and several lines are pasted.
 const MAX_TYPED_LINES = WINDOWS ? 1 : 40;
 const MAX_TYPED_CHARS = 4000;
+let pasteSeq = 0;
 
 // Can this text go in key by key, with Ctrl+J between lines? "@" opens a file picker in the
 // agents' input box, where Enter would pick a file and not send the message.
@@ -139,10 +140,11 @@ export async function sendText(paneId, text, { enter = true, typed = '', keys = 
     await typeLine(paneId, text);
   } else if (text.length > 0) {
     // Not argv: tmux would read a trailing ";" as a command separator, and a long text may not fit.
-    const buffer = `fmux-${process.pid}`;
+    // Unique per-call buffer name prevents concurrent sends (e.g. main + BTW branch) from colliding.
+    const buffer = `fmux-${process.pid}-${++pasteSeq}`;
     if (WINDOWS) {
       // psmux loads a buffer from a file. It does not say that it reads "-" as standard input.
-      const file = path.join(os.tmpdir(), `fmux-paste-${process.pid}-${Date.now()}.txt`);
+      const file = path.join(os.tmpdir(), `fmux-paste-${process.pid}-${Date.now()}-${pasteSeq}.txt`);
       fs.writeFileSync(file, text, { mode: 0o600 });
       try {
         await tmux(['load-buffer', '-b', buffer, file]);
@@ -156,7 +158,10 @@ export async function sendText(paneId, text, { enter = true, typed = '', keys = 
     pasted = true;
   }
   if (enter) {
-    await sleep(pasted && (text.includes('\n') || text.length > 300) ? 450 : 150);
+    const enterDelay = pasted
+      ? (text.includes('\n') || text.length > 300 ? 450 : (text.length > 80 ? 280 : 200))
+      : 150;
+    await sleep(enterDelay);
     await tmux(['send-keys', '-t', paneId, 'Enter']);
   }
 }

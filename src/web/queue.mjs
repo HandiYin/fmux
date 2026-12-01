@@ -1,12 +1,42 @@
 import fs from 'node:fs';
+import { parseAgyStatusBar } from '../agy.mjs';
+import { findDialog, looksWorking } from '../screen.mjs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { log } from '../util.mjs';
 
 const MAX_SCAN_BYTES = 4 * 1024 * 1024;
+const VERIFY_DELAY_MS = 4500;
 const normPrompt = (s) => String(s || '')
   .replace(/[\u0000-\u001F\u007F\u200B-\u200D\uFEFF\u2060\u00AD]/g, ' ')
   .replace(/\s+/g, ' ')
   .trim();
+
+// Matches interactive slash commands (/compact, /rename foo, /model bar) while NOT matching
+// Unix file paths like `/home/ubuntu/...` or `/tmp/foo.png`.
+function isSlashCommand(text) {
+  return /^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/.test(String(text || '').trim());
+}
+
+// Detect whether an injected prompt is visibly sitting unsubmitted inside the agent's `>` input box.
+function promptVisibleInInputBox(screen, text) {
+  const needle = normPrompt(text).slice(0, 20);
+  if (!needle || needle.length < 3) return false;
+  const tail = String(screen || '').split('\n').slice(-12);
+  let collecting = false;
+  const boxLines = [];
+  for (const line of tail) {
+    if (/^\s*[>›❯]\s+\S/.test(line)) {
+      collecting = true;
+      boxLines.push(line.replace(/^\s*[>›❯]\s+/, ''));
+    } else if (collecting) {
+      if (/^[\s─━═]*$/.test(line) || /^\s*(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel)/i.test(line)) break;
+      boxLines.push(line);
+    }
+  }
+  if (!boxLines.length) return false;
+  const boxNorm = normPrompt(boxLines.join(' '));
+  return boxNorm.includes(needle) || (needle.length >= 10 && boxNorm.includes(needle.slice(0, 10)));
+}
 
 function safeFileSize(file) {
   if (!file) return 0;
@@ -128,10 +158,12 @@ function currentTranscriptMarker(session) {
 // auto-dispatches on turn completion, pauses on manual STOP, and reconciles injected prompts
 // against newly appended transcript bytes (or zstd turn count) with zero full-file hashing.
 export class SessionQueueManager {
-  constructor({ router, broadcast }) {
+  constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS }) {
     this.router = router;
     this.broadcast = broadcast;
+    this.verifyDelayMs = verifyDelayMs;
     this.queues = new Map(); // session.key -> { items: [], paused: false, flushing: false, nextSeq: 1 }
+    this.verifyTimers = new Map(); // `${sessionKey}:${itemId}` -> timer
   }
 
   get(key) {
@@ -143,8 +175,24 @@ export class SessionQueueManager {
     return q;
   }
 
+  clearVerifyTimers(key) {
+    const prefix = `${key}:`;
+    for (const [tk, timer] of this.verifyTimers) {
+      if (tk.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.verifyTimers.delete(tk);
+      }
+    }
+  }
+
   delete(key) {
+    this.clearVerifyTimers(key);
     this.queues.delete(key);
+  }
+
+  close() {
+    for (const timer of this.verifyTimers.values()) clearTimeout(timer);
+    this.verifyTimers.clear();
   }
 
   pauseIfQueued(key) {
@@ -158,15 +206,29 @@ export class SessionQueueManager {
     return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
   }
 
-  // Called when the agent finishes a turn: any prompt injected before this turn completed
-  // has already been consumed and must never remain stuck in the entering banner.
+  // Called when the agent finishes a turn: clear injected items that were genuinely consumed
+  // (transcript grew, slash command, or shell). NEVER silently delete a real user message when
+  // curSize === baseSize (that happens when optimistic `working` times out after a swallowed paste!).
   onTurnEnd(session) {
     if (!session) return false;
     const q = this.queues.get(session.key);
     if (!q || !q.items.length) return false;
     const now = Date.now();
+    const hasTranscript = Boolean(session.kind !== 'shell' && session.transcript && adapters[session.kind]);
+    const curSize = hasTranscript ? currentTranscriptMarker(session) : 0;
     const before = q.items.length;
-    q.items = q.items.filter((x) => !(x.state === 'injected' && now - (x.injectedAt || x.createdAt) >= 800));
+    const unverifiedIds = [];
+    q.items = q.items.filter((x) => {
+      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 800) return true;
+      if (!hasTranscript || isSlashCommand(x.text) || curSize > (x.baseSize || 0)) {
+        return false; // consumed cleanly
+      }
+      unverifiedIds.push(x.id);
+      return true; // keep until verifyOrRecover checks/retries or preserves it!
+    });
+    for (const id of unverifiedIds) {
+      this.scheduleVerify(session.key, id, 250);
+    }
     if (q.items.length === before) return false;
     if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
     return true;
@@ -228,14 +290,16 @@ export class SessionQueueManager {
       }
 
       // Fallback eviction so slash commands (/compact, /rename, etc.) or heavily rewritten prompts
-      // can never remain stuck under the chat stream forever.
+      // that genuinely caused transcript growth never remain stuck forever — while NEVER silently
+      // deleting a normal user message when ZERO bytes entered the transcript!
       const isIdle = session.status !== 'working' && session.status !== 'blocked';
       for (const item of injected) {
         if (removeIds.has(item.id)) continue;
         const age = now - (item.injectedAt || item.createdAt || now);
         const grew = curSize > (item.baseSize || 0);
+        const slash = isSlashCommand(item.text);
         const hasNewUserSeg = segs.some((seg) => seg.endOffset > (item.baseSize || 0));
-        if (isIdle && age >= 8000) {
+        if (isIdle && age >= 8000 && (grew || slash)) {
           removeIds.add(item.id);
         } else if (hasNewUserSeg && age >= 4000 && !injected.some((o) => o.id !== item.id && normPrompt(o.text) === normPrompt(item.text))) {
           removeIds.add(item.id);
@@ -263,13 +327,104 @@ export class SessionQueueManager {
       state: x.state,
       createdAt: x.createdAt,
       injectedAt: x.injectedAt || 0,
+      failedNote: x.failedNote || '',
+      retries: x.retries || 0,
     }));
   }
 
+  scheduleVerify(sessionKey, itemId, delayMs = this.verifyDelayMs) {
+    if (!this.verifyDelayMs || this.verifyDelayMs <= 0) return;
+    const tk = `${sessionKey}:${itemId}`;
+    const prev = this.verifyTimers.get(tk);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.verifyTimers.delete(tk);
+      this.verifyOrRecover(sessionKey, itemId).catch((err) => {
+        log('warn', 'web.queue_verify', { key: sessionKey, message: err.message });
+      });
+    }, Math.max(50, delayMs));
+    timer.unref?.();
+    this.verifyTimers.set(tk, timer);
+  }
+
+  // Post-delivery safeguard: if a real message did not enter the transcript AND the pane is still
+  // sitting idle at the prompt, press Enter (if stuck in `>`) or auto-retry delivery ONCE; if it
+  // still cannot be confirmed, preserve it back in the Candidate Queue instead of swallowing it.
+  async verifyOrRecover(sessionKey, itemId) {
+    const session = this.router.registry?.sessions?.get?.(sessionKey);
+    const q = this.queues.get(sessionKey);
+    if (!session || !q || q.flushing) return;
+    this.reconcile(session);
+    const item = q.items.find((x) => x.id === itemId && x.state === 'injected');
+    if (!item) return;
+    if (session.kind === 'shell' || !session.transcript || !adapters[session.kind] || isSlashCommand(item.text)) return;
+
+    const curSize = currentTranscriptMarker(session);
+    if (curSize > (item.baseSize || 0)) return; // transcript grew -> agent received it
+
+    let screen = '';
+    try {
+      if (this.router.tmux?.capture) screen = await this.router.tmux.capture(session.key);
+    } catch {
+      return;
+    }
+    if (findDialog(screen)) return;
+    const statusBar = session.kind === 'agy' ? parseAgyStatusBar(screen) : null;
+    const screenBusy = (session.kind === 'agy' && statusBar?.state === 'working')
+      || (session.kind !== 'agy' && looksWorking(screen))
+      || (session.kind === 'agy' && !statusBar && looksWorking(screen));
+    if (screenBusy) return; // agent is genuinely processing, transcript just hasn't flushed yet
+
+    // Case 1: Prompt text is visibly sitting inside the input box (`> ...`), only Enter was missed.
+    if (promptVisibleInInputBox(screen, item.text) && (item.enterRetries || 0) < 1 && this.router.tmux?.sendKeys) {
+      item.enterRetries = (item.enterRetries || 0) + 1;
+      item.injectedAt = Date.now();
+      log('warn', 'web.queue_recover_enter', { session: session.name, chars: item.text.length });
+      await this.router.tmux.sendKeys(session.key, ['enter']);
+      this.scheduleVerify(session.key, item.id, this.verifyDelayMs);
+      return;
+    }
+
+    // Case 2: Input box is empty (paste was dropped/ignored by TUI) -> auto-retry ONCE cleanly.
+    if ((item.retries || 0) < 1) {
+      item.retries = (item.retries || 0) + 1;
+      log('warn', 'web.queue_auto_retry', { session: session.name, chars: item.text.length, retry: item.retries });
+      q.flushing = true;
+      try {
+        await this.inject(session, item);
+      } finally {
+        q.flushing = false;
+      }
+      this.broadcast();
+      return;
+    }
+
+    // Case 3: Still unconfirmed after recovery -> preserve in Candidate Queue (NEVER silently drop!).
+    item.state = 'queued';
+    item.injectedAt = 0;
+    item.failedNote = '未能确认送达，已保留在队列（可点 INJECT 重发或 ✎ 编辑）';
+    q.paused = true;
+    log('warn', 'web.queue_unverified_preserved', { session: session.name, chars: item.text.length });
+    this.broadcast();
+  }
+
   async inject(session, item) {
+    // Live pre-injection guard: never paste a message into a freshly-appeared confirmation/ask dialog.
+    if (session.kind !== 'shell' && this.router.tmux?.capture) {
+      try {
+        const liveScreen = await this.router.tmux.capture(session.key);
+        const liveDialog = findDialog(liveScreen);
+        if (liveDialog) {
+          session.dialog = liveDialog;
+          this.router.registry.commit?.(session, 'blocked');
+          return false;
+        }
+      } catch {}
+    }
     const baseSize = currentTranscriptMarker(session);
     const prevState = item.state;
     item.state = 'injecting';
+    item.failedNote = '';
     session.stoppedAt = 0;
     let sent = false;
     try {
@@ -288,9 +443,14 @@ export class SessionQueueManager {
     if (session.kind !== 'shell') {
       session.sentAt = Date.now();
       this.router.registry.commit?.(session, 'working');
+      if (session.transcript && adapters[session.kind] && !isSlashCommand(item.text)) {
+        this.scheduleVerify(session.key, item.id, this.verifyDelayMs);
+      }
     }
-    setTimeout(() => this.router.registry.poll().then(() => this.broadcast()).catch(() => {}), 800);
-    setTimeout(() => this.router.registry.poll().then(() => this.broadcast()).catch(() => {}), 2200);
+    const t1 = setTimeout(() => this.router.registry.poll().then(() => this.broadcast()).catch(() => {}), 800);
+    const t2 = setTimeout(() => this.router.registry.poll().then(() => this.broadcast()).catch(() => {}), 2200);
+    t1.unref?.();
+    t2.unref?.();
     return true;
   }
 
@@ -399,6 +559,9 @@ export class SessionQueueManager {
           ? q.items.find((x) => x.id === id && x.state === 'queued')
           : q.items.find((x) => x.state === 'queued');
         if (target) {
+          target.retries = 0;
+          target.enterRetries = 0;
+          target.failedNote = '';
           q.flushing = true;
           try { await this.inject(session, target); }
           finally { q.flushing = false; }
@@ -409,6 +572,13 @@ export class SessionQueueManager {
     }
     if (action === 'resume') {
       q.paused = false;
+      for (const item of q.items) {
+        if (item.state === 'queued') {
+          item.retries = 0;
+          item.enterRetries = 0;
+          item.failedNote = '';
+        }
+      }
       await this.maybeFlush(session);
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: false } };

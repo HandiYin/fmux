@@ -225,9 +225,16 @@ export function keysForMulti(dialog, targetIndices) {
 }
 
 // Claude, Codex, agy and dsh print interrupt hints or Braille spinners while running.
+// Check footer hints only near the very bottom so finished assistant replies mentioning
+// words like "执行中" or "esc to cancel" never cause a false permanent RUNNING lock.
 export function looksWorking(screen) {
-  const bottom = screen.split('\n').slice(-16).join('\n');
-  return /esc to (interrupt|cancel)|ctrl\+c to (interrupt|cancel)|esc\s*(?:中断|取消)|思考中|执行中|[\u2801-\u28ff]\s*(Working|Thinking|Compacting|Retrying|Running)|^\s*[\u2801-\u28ff]\s+\S/im.test(bottom);
+  const lines = String(screen || '').split('\n');
+  const tail16 = lines.slice(-16).join('\n');
+  const tail6 = lines.slice(-6).join('\n');
+  const hasFooterHint = /\b(?:esc to (?:interrupt|cancel)|ctrl\+c to (?:interrupt|cancel)|esc\s*(?:中断|取消))/im.test(tail6);
+  const hasZhStatusBar = /(?:[\u2801-\u28ff]|⏳|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏)\s*(?:思考中|执行中)|^\s*(?:思考中|执行中)[.…·\s]*$/m.test(tail6);
+  const hasSpinner = /[\u2801-\u28ff]\s*(?:Working|Thinking|Compacting|Retrying|Running)|^\s*[\u2801-\u28ff]\s+\S/im.test(tail16);
+  return hasFooterHint || hasZhStatusBar || hasSpinner;
 }
 
 // Trim a capture for a phone: drop blank runs, shorten rules, keep the last `maxLines`.
