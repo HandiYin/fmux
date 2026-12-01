@@ -30,6 +30,7 @@
 <div id="wpLayer" aria-hidden="true"></div>
 <div id="wpFrost" aria-hidden="true"></div>
 
+<div class="top-chrome">
 <div class="prts-rail">
   <div class="rail-left">
     <span class="rail-pill"><span id="sseDot" class="pulse-dot"></span>NEURAL LINK: <span id="linkText" class="rail-accent">SYNCING</span></span>
@@ -78,11 +79,11 @@
     <button id="logoutBtn" class="btn ghost" style="display:none" title="退出登录"><span class="lbl-full">LOGOUT</span><span class="lbl-short">⎋</span></button>
   </div>
 </header>
-<button id="headerRestoreBtn" type="button" class="header-restore-btn" title="展开顶层菜单 (Ctrl+Shift+H)" aria-label="展开顶层菜单">
-  <span id="headerRestoreDot" class="hdr-link-dot ok"></span>
-  <span>MENU</span>
-  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true"><path d="M3.5 6L8 10.5 12.5 6"/></svg>
+<button id="headerToggleBtn" type="button" class="header-tab-toggle" title="折叠顶层菜单 (Ctrl+Shift+H)" aria-label="折叠顶层菜单">
+  <span id="headerLinkDot" class="hdr-link-dot ok"></span>
+  <svg width="11" height="9" viewBox="0 0 12 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" aria-hidden="true"><path d="M2 6L6 2l4 4"/></svg>
 </button>
+</div>
 
 <!-- 01 // SESSIONS -->
 <main id="viewSessions">
@@ -122,16 +123,18 @@
         <div id="wsSub" class="ws-sub"></div>
       </div>
 
-      <div id="wsSubtabs" class="subtabs">
-        <button class="subtab active" data-tab="chat">COMM<span class="subtab-long"> 对话</span></button>
-        <button class="subtab" data-tab="tasks">ASYNC<span class="subtab-long"> 后台任务</span> <span id="taskBadge" class="cnt" style="display:none">0</span></button>
-        <button class="subtab" data-tab="term">TTY<span class="subtab-long"> 终端</span></button>
-      </div>
+      <div class="ws-tabs-group">
+        <div id="wsSubtabs" class="subtabs">
+          <button class="subtab active" data-tab="chat">COMM<span class="subtab-long"> 对话</span></button>
+          <button class="subtab" data-tab="tasks">ASYNC<span class="subtab-long"> 后台任务</span> <span id="taskBadge" class="cnt" style="display:none">0</span></button>
+          <button class="subtab" data-tab="term">TTY<span class="subtab-long"> 终端</span></button>
+        </div>
 
-      <button id="btwToggleBtn" type="button" class="btn ghost btw-toggle-btn" title="分屏打开 / 关闭 Side Talk (BTW) 旁白对话（不打断主会话 · Ctrl+\）" aria-label="Side Talk BTW 分屏">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11"/><path d="M9 2.5v11"/></svg>
-        <span>BTW</span>
-      </button>
+        <button id="btwToggleBtn" type="button" class="btn ghost btw-toggle-btn" title="分屏打开 / 关闭 Side Talk (BTW) 旁白对话（不打断主会话 · Ctrl+\）" aria-label="Side Talk BTW 分屏">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11"/><path d="M9 2.5v11"/></svg>
+          <span>BTW</span>
+        </button>
+      </div>
 
       <button id="wsMenuBtn" type="button" class="btn ghost ws-menu-btn" aria-label="会话操作与高亮" title="会话详情、高亮开关与操作">⋯</button>
 
@@ -141,11 +144,6 @@
         <button id="escBtn" class="btn ghost" title="向终端发送 ESC">ESC</button>
         <button id="killBtn" class="btn danger" title="销毁整个 tmux 会话">KILL</button>
       </div>
-
-      <button id="headerToggleBtn" type="button" class="btn ghost header-toggle-btn" title="折叠 / 展开顶层菜单 (Ctrl+Shift+H)" aria-label="折叠顶层菜单">
-        <span id="headerLinkDot" class="hdr-link-dot ok"></span>
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square" aria-hidden="true"><path d="M3.5 10L8 5.5 12.5 10M3.5 3.5h9"/></svg>
-      </button>
     </div>
 
     <div id="wsSplit" class="ws-split">

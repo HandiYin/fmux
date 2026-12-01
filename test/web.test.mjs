@@ -1074,7 +1074,7 @@ test('POST /api/session/:key/btw streams side-talk replies with read-only sessio
     // 1) UI HTML exposes top header collapse controls and BTW split pane.
     const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer btw-tok' } })).text();
     assert.match(html, /id="headerToggleBtn"/);
-    assert.match(html, /id="headerRestoreBtn"/);
+    assert.match(html, /class="top-chrome"/);
     assert.match(html, /id="btwToggleBtn"/);
     assert.match(html, /id="wsSplit"/);
     assert.match(html, /id="btwPane"/);

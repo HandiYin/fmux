@@ -96,7 +96,9 @@ export function createControlApi(router) {
     new: async ({ name, agent, cwd, prompt, resume, yolo = true, attach = true }) => {
       const session = await router.createSession({ name, agent, cwd, prompt, resume, yolo });
       if (attach) await router.attach(session);
-      return summary(session);
+      const stable = router.registry.listStable ? router.registry.listStable() : router.registry.list();
+      const idx = stable.findIndex((s) => s.key === session.key);
+      return { ...summary(session), unitId: idx >= 0 ? idx + 1 : (session.unitId || stable.length || 1) };
     },
     kill: async ({ ref }) => {
       const session = router.need(ref);

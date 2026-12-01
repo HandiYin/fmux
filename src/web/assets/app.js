@@ -14,7 +14,7 @@ const state = {
   selectedKey: null, mode: 'sessions', tab: 'chat', lastTab: 'chat', gpuClusterFilter: 'all', selectedTaskId: null,
   lastChatSig: '', lastChatKey: '', boostPollUntil: 0, pendingSend: null, stopNotice: null,
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
-  killingKeys: new Set(), killTargetKey: null, knownUnitKeys: new Set(), rosterSeeded: false,
+  killingKeys: new Set(), killTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
   bootDone: false, viewEntryAnim: false,
   optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(),
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
@@ -607,7 +607,7 @@ function renderSessions() {
         card.classList.add('deploy-enter');
         setTimeout(() => card.classList.remove('deploy-enter'), 400);
       }
-      list.appendChild(card);
+      list.insertBefore(card, list.children[idx] || null);
     } else if (!state.killingKeys.size && list.children[idx] !== card) {
       list.insertBefore(card, list.children[idx] || null);
     }
@@ -2045,6 +2045,7 @@ async function executeKillSession(s) {
       api(`/api/session/${encodeURIComponent(s.key)}/kill`, { method: 'POST' }),
       sleepMs(430),
     ]);
+    state.recentlyCreated.delete(s.key);
     state.killingKeys.delete(s.key);
     state.knownUnitKeys.delete(s.key);
     state.sessionCache.delete(s.key);
@@ -2066,8 +2067,10 @@ async function executeKillSession(s) {
       state.selectedKey = nextSel;
       state.lastChatSig = '';
       loadSessionDraft(nextSel);
+      loadBtwDraft?.(nextSel);
       renderSessions();
       await renderWorkspace({ forceScroll: true });
+      renderBtwPane?.({ forceScroll: true });
       if (nextSel) {
         triggerAnim($('panel'), 'anim-unit-up', 250);
         triggerAnim(document.querySelector('.ws-identity'), 'anim-id', 250);
@@ -2077,6 +2080,7 @@ async function executeKillSession(s) {
       renderSessions();
     }
   } catch (err) {
+    state.recentlyCreated.delete(s.key);
     state.killingKeys.delete(s.key);
     if (card) {
       card.classList.remove('killing');
@@ -2568,13 +2572,27 @@ $('newForm').onsubmit = async (e) => {
         attach: false,
       }),
     });
+    // Immediately upsert the newly created session into state.sessions and guard it against
+    // any stale in-flight SSE state frame so renderSessions() NEVER drops selection back to #01.
+    if (created && created.key) {
+      state.killingKeys.delete(created.key);
+      state.recentlyCreated.set(created.key, { session: created, until: Date.now() + 5000 });
+      const idx = state.sessions.findIndex((x) => x.key === created.key);
+      if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...created };
+      else state.sessions = [...state.sessions, created];
+    }
     saveSessionDraft(state.selectedKey);
+    saveBtwDraft?.(state.selectedKey);
     state.selectedKey = created.key;
     state.lastChatSig = '';
     loadSessionDraft(created.key);
+    loadBtwDraft?.(created.key);
     setMode('sessions');
     $('newDialog').close();
     renderWorkspace({ forceScroll: true });
+    renderBtwPane?.({ forceScroll: true });
+    const newCard = $('sessionList')?.querySelector(`.unit-card[data-key="${CSS.escape(created.key)}"]`);
+    if (newCard) newCard.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
   } catch (err) {
     alert(err.message);
   } finally {
@@ -2700,7 +2718,17 @@ function connectSSE() {
   };
   es.addEventListener('state', (e) => {
     const data = JSON.parse(e.data);
-    state.sessions = data.sessions || [];
+    const incoming = Array.isArray(data.sessions) ? data.sessions : [];
+    const now = Date.now();
+    const merged = [...incoming];
+    for (const [k, entry] of state.recentlyCreated) {
+      if (incoming.some((x) => x.key === k) || now >= entry.until || state.killingKeys.has(k)) {
+        state.recentlyCreated.delete(k);
+      } else {
+        merged.push(entry.session);
+      }
+    }
+    state.sessions = merged;
     state.status = data.status || null;
     state.agents = data.agents || [];
     if (data.ops) state.ops = data.ops;
@@ -3228,10 +3256,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---- Collapsible Top Header (Ctrl+Shift+H) ----
-function syncHeaderRestoreNeed() {
-  const wsVisible = state.mode === 'sessions' && Boolean(selectedSession());
-  document.documentElement.classList.toggle('need-header-restore', !wsVisible);
-}
+function syncHeaderRestoreNeed() {}
 
 function setHeaderCollapsed(collapsed) {
   const on = Boolean(collapsed);
@@ -3242,16 +3267,12 @@ function setHeaderCollapsed(collapsed) {
     btn.title = on ? '展开顶层菜单 (Ctrl+Shift+H)' : '折叠顶层菜单 (Ctrl+Shift+H)';
     btn.setAttribute('aria-label', btn.title);
   }
-  syncHeaderRestoreNeed();
 }
 setHeaderCollapsed(LS.get('fmux_header_collapsed', false));
 if ($('headerToggleBtn')) {
   $('headerToggleBtn').onclick = () => {
     setHeaderCollapsed(!document.documentElement.classList.contains('header-collapsed'));
   };
-}
-if ($('headerRestoreBtn')) {
-  $('headerRestoreBtn').onclick = () => setHeaderCollapsed(false);
 }
 
 // ---- Side Talk (BTW) Split-Screen Mode (Ctrl+\ or /btw) ----

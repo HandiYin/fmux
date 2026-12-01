@@ -1919,37 +1919,88 @@ dialog.deploy-dialog { width: min(660px, 95vw); max-height: 92dvh; overflow-y: a
   .scroll-bottom-btn { right: 10px; bottom: 10px; padding: 6px 10px; font-size: 10px; }
 }
 
-/* ---- Collapsible Top Header (Ctrl+Shift+H) ---- */
+/* ---- Collapsible Top Header (Ctrl+Shift+H) — zero-footprint top-edge handle ---- */
+.top-chrome {
+  position: relative;
+  z-index: 45;
+  flex-shrink: 0;
+}
 html.header-collapsed .prts-rail,
 html.header-collapsed header {
   display: none !important;
 }
-.header-toggle-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 5px 8px; flex-shrink: 0; position: relative;
+.header-tab-toggle {
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  z-index: 55;
+  height: 13px;
+  min-width: 40px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  background: var(--bg-header);
+  color: var(--muted);
+  border: 1px solid var(--line-strong);
+  border-top: 0;
+  cursor: pointer;
+  opacity: 0.45;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 5px) 100%, 5px 100%);
+  transition: opacity 0.16s ease, color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
 }
-.header-toggle-btn svg { transition: transform 0.18s ease; display: block; }
-html.header-collapsed .header-toggle-btn svg { transform: rotate(180deg); }
+.header-tab-toggle::after {
+  content: "";
+  position: absolute;
+  inset: -4px -10px -8px;
+}
+.header-tab-toggle:hover,
+.header-tab-toggle:focus-visible {
+  opacity: 1;
+  color: var(--cyan);
+  border-color: var(--cyan);
+  background: var(--bg-elev);
+}
+.header-tab-toggle svg {
+  display: block;
+  transition: transform 0.18s ease;
+}
 .hdr-link-dot {
-  width: 6px; height: 6px; background: var(--red); display: none; flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  background: var(--red);
+  display: none;
+  flex-shrink: 0;
 }
-.hdr-link-dot.ok { background: var(--green); box-shadow: 0 0 6px rgba(31, 209, 139, 0.7); }
-html.header-collapsed .header-toggle-btn .hdr-link-dot { display: inline-block; }
-html.header-collapsed .header-toggle-btn {
-  border-color: var(--cyan); color: var(--cyan); background: var(--cyan-dim);
+.hdr-link-dot.ok {
+  background: var(--green);
+  box-shadow: 0 0 5px rgba(31, 209, 139, 0.75);
 }
-.header-restore-btn {
-  display: none; position: fixed; top: 8px; right: 12px; z-index: 60;
-  align-items: center; gap: 6px; padding: 5px 10px;
-  background: var(--bg-elev); color: var(--cyan); border: 1px solid var(--cyan);
-  font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: 0.12em;
-  cursor: pointer; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
-  clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 0 100%);
-  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+html.header-collapsed .header-tab-toggle {
+  opacity: 0.75;
+  color: var(--cyan);
+  border-color: var(--line-strong);
+  background: var(--bg-elev);
 }
-.header-restore-btn .hdr-link-dot { display: inline-block; }
-.header-restore-btn:hover { background: var(--cyan-dim); }
-html.header-collapsed.need-header-restore .header-restore-btn { display: inline-flex; }
+html.header-collapsed .header-tab-toggle:hover {
+  opacity: 1;
+  border-color: var(--cyan);
+  background: var(--cyan-dim);
+}
+html.header-collapsed .header-tab-toggle svg {
+  transform: rotate(180deg);
+}
+html.header-collapsed .header-tab-toggle .hdr-link-dot {
+  display: inline-block;
+}
+.ws-tabs-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 
 /* ---- Side Talk (BTW) Split-Screen ---- */
 .btw-toggle-btn {
@@ -2124,13 +2175,22 @@ html[data-theme="day"].has-wallpaper .btw-pane {
 .btw-composer-btns { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
 
 @media (max-width: 920px) {
+  .header-tab-toggle {
+    height: 12px;
+    min-width: 36px;
+  }
+  .ws-tabs-group {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    order: 1;
+  }
   .btw-toggle-btn {
-    order: 2; padding: 0 7px; height: 30px; font-size: 10px; gap: 4px;
+    padding: 0 7px; height: 30px; font-size: 10px; gap: 4px;
   }
-  .ws-menu-btn { order: 3; }
-  .header-toggle-btn {
-    order: 4; min-width: 30px; height: 30px; padding: 0 6px;
-  }
+  .ws-menu-btn { order: 2; }
   .ws-split.btw-open .btw-resizer { display: none; }
   .ws-split.btw-open .btw-pane {
     position: absolute; inset: 0; width: 100% !important; max-width: 100%; min-width: 0;

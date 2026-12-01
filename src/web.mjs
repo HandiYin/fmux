@@ -166,16 +166,26 @@ export function startWebServer({
   const sseClients = new Set();
 
   let pushTimer = null;
-  const broadcast = () => {
-    if (!sseClients.size || pushTimer) return;
-    pushTimer = setTimeout(async () => {
+  const pushStateNow = async () => {
+    if (!sseClients.size) return;
+    try {
+      const payload = `event: state\ndata: ${JSON.stringify(await snapshot())}\n\n`;
+      for (const res of sseClients) res.write(payload);
+    } catch (err) {
+      log('warn', 'web.broadcast', { message: err.message });
+    }
+  };
+  const broadcast = ({ immediate = false } = {}) => {
+    if (!sseClients.size) return;
+    if (immediate) {
+      if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+      void pushStateNow();
+      return;
+    }
+    if (pushTimer) return;
+    pushTimer = setTimeout(() => {
       pushTimer = null;
-      try {
-        const payload = `event: state\ndata: ${JSON.stringify(await snapshot())}\n\n`;
-        for (const res of sseClients) res.write(payload);
-      } catch (err) {
-        log('warn', 'web.broadcast', { message: err.message });
-      }
+      void pushStateNow();
     }, 150);
     pushTimer.unref?.();
   };
@@ -655,7 +665,7 @@ export function startWebServer({
           yolo: body.yolo !== false,
           attach: body.attach !== false,
         });
-        broadcast();
+        broadcast({ immediate: true });
         sendJson(res, 200, created);
         return;
       }
@@ -973,7 +983,7 @@ export function startWebServer({
           queueMgr.delete(session.key);
           await router.tmux.killSession(session.tmuxSession, { key: session.key });
           await router.registry.poll().catch(() => {});
-          broadcast();
+          broadcast({ immediate: true });
           sendJson(res, 200, { killed: session.tmuxSession });
           return;
         }

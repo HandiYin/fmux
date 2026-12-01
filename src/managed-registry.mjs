@@ -281,7 +281,7 @@ export class ManagedRegistry extends Registry {
         log('info', 'lifecycle.retired', { session: s.name });
       });
     }
-    const signature = this.list().map((s) => [s.key, s.name, s.kind, s.status, s.dormant, s.model || '', s.effort || '', s.note, s.title || '', s.lastText.slice(0, 80), runningTasks(s).length, s.tasks?.size || 0].join('\u0001')).join('\u0002');
+    const signature = this.list().map((s) => [s.key, s.unitId || 0, s.name, s.kind, s.status, s.dormant, s.model || '', s.effort || '', s.note, s.title || '', s.lastText.slice(0, 80), runningTasks(s).length, s.tasks?.size || 0].join('\u0001')).join('\u0002');
     if (signature !== this.signature) { this.signature = signature; this.emit('changed'); }
   }
 
