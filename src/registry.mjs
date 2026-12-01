@@ -85,8 +85,8 @@ export class Registry extends EventEmitter {
       a.tmuxSession.localeCompare(b.tmuxSession) || a.windowIndex - b.windowIndex || a.paneIndex - b.paneIndex);
   }
 
-  // Fixed creation-order list for WebMUX: ordered by immutable unitId / tmux paneId so sessions
-  // never float up or change their left-hand ID when tasks start, finish, or close.
+  // Creation-order list for WebMUX: ordered by compact sequential unitId / tmux paneId so sessions
+  // never float up when tasks start or finish, while killing middle sessions compacts IDs forward (1..N).
   listStable() {
     return [...this.sessions.values()].sort((a, b) =>
       (a.unitId || 0) - (b.unitId || 0) || paneNum(a.key) - paneNum(b.key));
@@ -138,23 +138,28 @@ export class Registry extends EventEmitter {
     const seen = new Set();
     const visible = panes
       .filter((p) => this.allows(p.sessionName) && !INTERNAL_SESSION.test(p.sessionName))
-      .sort((a, b) => paneNum(a.paneId) - paneNum(b.paneId));
-    // Rebase unitIds cleanly to 1..N only when none of the saved paneIds are alive anymore (e.g. fresh tmux server).
-    if (visible.length && !visible.some((p) => this.unitIds.has(p.paneId))) {
-      this.unitIds.clear();
-      this.nextUnitId = 1;
-    }
-    let idsChanged = false;
-    for (const pane of visible) {
-      if (!this.unitIds.has(pane.paneId)) {
-        this.unitIds.set(pane.paneId, this.nextUnitId++);
-        idsChanged = true;
+      .sort((a, b) => {
+        const ua = this.unitIds.get(a.paneId) ?? Number.MAX_SAFE_INTEGER;
+        const ub = this.unitIds.get(b.paneId) ?? Number.MAX_SAFE_INTEGER;
+        return ua - ub || paneNum(a.paneId) - paneNum(b.paneId);
+      });
+    // Compact unitIds sequentially (1..N) in current top-to-bottom order so killing middle sessions
+    // shifts remaining numbers forward cleanly without leaving gaps.
+    const nextUnitIds = new Map();
+    visible.forEach((pane, idx) => nextUnitIds.set(pane.paneId, idx + 1));
+    let idsChanged = nextUnitIds.size !== this.unitIds.size;
+    if (!idsChanged) {
+      for (const [k, v] of nextUnitIds) {
+        if (this.unitIds.get(k) !== v) {
+          idsChanged = true;
+          break;
+        }
       }
     }
+    this.unitIds = nextUnitIds;
+    this.nextUnitId = visible.length + 1;
     if (idsChanged && this.store?.set) {
-      // Keep bounded map of recent paneIds so state.json stays tiny.
-      const entries = [...this.unitIds.entries()].slice(-128);
-      this.store.set('unitIds', Object.fromEntries(entries));
+      this.store.set('unitIds', Object.fromEntries(this.unitIds.entries()));
     }
     for (const pane of visible) {
       seen.add(pane.paneId);
@@ -184,7 +189,7 @@ export class Registry extends EventEmitter {
       this.sessions.delete(key);
       this.emit('removed', session);
     }
-    const signature = this.list().map((s) => [s.key, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), runningTasks(s).length, s.tasks.size].join('\u0001')).join('\u0002');
+    const signature = this.list().map((s) => [s.key, s.unitId, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), runningTasks(s).length, s.tasks.size].join('\u0001')).join('\u0002');
     if (signature !== this.signature) {
       this.signature = signature;
       this.emit('changed');

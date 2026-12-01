@@ -29,8 +29,10 @@ export function createControlApi(router) {
   });
 
   return {
-    ls: async ({ stable = false } = {}) =>
-      (stable && router.registry.listStable ? router.registry.listStable() : router.registry.list()).map(summary),
+    ls: async ({ stable = false } = {}) => {
+      const list = stable && router.registry.listStable ? router.registry.listStable() : router.registry.list();
+      return list.map((s, idx) => (stable ? { ...summary(s), unitId: idx + 1 } : summary(s)));
+    },
     status: async () => ({
       pid: process.pid,
       uptimeSec: Math.round((Date.now() - router.startedAt) / 1000),

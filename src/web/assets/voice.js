@@ -6,7 +6,7 @@
   const MAX_REC_SEC = 120;
   const START_DELAY = 0.1;
   const LANGS = ['auto', 'zh', 'en', 'ja', 'ko'];
-  const VOICES = ['stella', 'tide'];
+  const DEFAULT_TTS_VOICE = 'stella';
 
   // Logarithmic vocal-band spectrum constants (from deepseek-ai/chat-demo Spectrum.tsx)
   const BAR_W = 2;
@@ -24,7 +24,7 @@
     serverStatus: null,
     lang: (() => { try { return localStorage.getItem('fmux_asr_lang') || 'auto'; } catch { return 'auto'; } })(),
     autoSpeak: (() => { try { return localStorage.getItem('fmux_tts_auto') === '1'; } catch { return false; } })(),
-    ttsVoice: (() => { try { const v = localStorage.getItem('fmux_tts_voice'); return VOICES.includes(v) ? v : 'stella'; } catch { return 'stella'; } })(),
+    ttsVoice: DEFAULT_TTS_VOICE,
     speed: 1.05,
     // ASR state
     recording: false,
@@ -655,8 +655,6 @@
         ? `${SVG_SPEAKER_ON}<span>AUTO</span>`
         : `${SVG_SPEAKER_OFF}<span>TTS</span>`;
     }
-    const voiceBtn = $('ttsVoiceBtn');
-    if (voiceBtn) voiceBtn.textContent = voice.ttsVoice.toUpperCase();
   }
 
   function maybeAutoSpeak(sessionKey, turns) {
@@ -723,15 +721,6 @@
         voice.autoSpeak = !voice.autoSpeak;
         try { localStorage.setItem('fmux_tts_auto', voice.autoSpeak ? '1' : '0'); } catch {}
         if (!voice.autoSpeak) stopTts();
-        syncVoiceToolbar();
-      };
-    }
-    const voiceBtn = $('ttsVoiceBtn');
-    if (voiceBtn) {
-      voiceBtn.onclick = () => {
-        const idx = (VOICES.indexOf(voice.ttsVoice) + 1) % VOICES.length;
-        voice.ttsVoice = VOICES[idx];
-        try { localStorage.setItem('fmux_tts_voice', voice.ttsVoice); } catch {}
         syncVoiceToolbar();
       };
     }

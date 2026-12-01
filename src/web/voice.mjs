@@ -10,7 +10,7 @@ const MAX_ASR_BYTES = 8 * 1024 * 1024;
 const MAX_TTS_CHARS = 1400;
 const MAX_DEEPSEEK_TTS_CHARS = 4000;
 const DEEPSEEK_TTS_SAMPLE_RATE = 24000;
-const DEEPSEEK_VOICES = ['stella', 'tide'];
+const DEEPSEEK_VOICES = ['stella'];
 const SUPPORTED_LANGUAGES = ['auto', 'zh', 'en', 'yue', 'ja', 'ko'];
 
 function resolveDeepSeekCreds({ apiKey = '', baseUrl = '' } = {}) {

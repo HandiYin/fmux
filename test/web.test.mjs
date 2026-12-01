@@ -253,7 +253,7 @@ test('WebMUX UI supports full GFM Markdown tables, lists, links, and wallpaper c
     assert.match(out, /<div class="code-frame">.*print\(&quot;streaming\.\.\.&quot;\)/);
 });
 
-test('WebMUX preserves fixed unitIds in creation order and markStopped prevents thinking resurrection', async () => {
+test('WebMUX preserves creation order with compact sequential unitIds and markStopped prevents thinking resurrection', async () => {
   const { Registry } = await import('../src/registry.mjs');
   const panes = [
     { sessionName: 'handibot', windowIndex: 0, windowName: 'bash', paneIndex: 0, paneId: '%0', panePid: 100, command: 'bash', cwd: '/tmp', title: '', tty: '/dev/pts/0', clients: 0, activityAt: 1000, inMode: false, single: true },
@@ -288,10 +288,15 @@ test('WebMUX preserves fixed unitIds in creation order and markStopped prevents 
   s3.lastActivityAt = Date.now();
   assert.deepEqual(reg.listStable().map((s) => [s.name, s.unitId]), [['handibot', 1], ['work', 2], ['aaa-task', 3]]);
 
-  // Even if session #2 ('work') closes, 'aaa-task' keeps its fixed unitId 3 (never shifts to 2).
+  // When middle session #2 ('work') closes, remaining sessions keep top-to-bottom order and compact forward (1..N).
   panes.splice(1, 1);
   await reg.poll();
-  assert.deepEqual(reg.listStable().map((s) => [s.name, s.unitId]), [['handibot', 1], ['aaa-task', 3]]);
+  assert.deepEqual(reg.listStable().map((s) => [s.name, s.unitId]), [['handibot', 1], ['aaa-task', 2]]);
+
+  // A subsequent new session appends cleanly as #3 without gaps.
+  panes.push({ sessionName: 'beta-task', windowIndex: 0, windowName: 'agy', paneIndex: 0, paneId: '%7', panePid: 103, command: 'agy', cwd: '/tmp', title: '', tty: '/dev/pts/3', clients: 0, activityAt: 10000, inMode: false, single: true });
+  await reg.poll();
+  assert.deepEqual(reg.listStable().map((s) => [s.name, s.unitId]), [['handibot', 1], ['aaa-task', 2], ['beta-task', 3]]);
 
   // Stopping 'aaa-task' immediately clears working/turn state and subsequent polls stay idle.
   reg.markStopped(s3);
@@ -933,6 +938,8 @@ test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR
     const st = await (await fetch(`${base}/api/voice/status`, { headers })).json();
     assert.equal(st.asr.engine, 'sensevoice-int8');
     assert.ok(['deepseek-tts', 'melo-tts-zh_en'].includes(st.tts.engine));
+    assert.deepEqual(st.tts.voices, ['stella']);
+    assert.equal(st.tts.defaultVoice, 'stella');
 
     // Static voice.js asset serves cleanly
     const assetRes = await fetch(`${base}/assets/voice.js`, { headers });

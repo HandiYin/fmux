@@ -603,7 +603,7 @@ function renderSessions() {
     const keepExtra = ['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)).map((c) => ` ${c}`).join('');
     const nextCls = `unit-card st-${s.status}${active}${keepExtra}`;
     if (card.className !== nextCls) card.className = nextCls;
-    const fixedId = pad2(s.unitId || idx + 1);
+    const fixedId = pad2(idx + 1);
     const idxEl = card.querySelector('.u-idx');
     if (idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
     const nameEl = card.querySelector('.u-name');
