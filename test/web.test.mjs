@@ -918,7 +918,9 @@ test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR
   assert.ok(!cleaned.includes('console.log'));
   assert.equal(isWav16kMonoPcm16(Buffer.from('not wav')), false);
 
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-voice-state-'));
   const h = harness({ sessions: [] });
+  h.cfg.stateDir = tmpState;
   h.cfg.web = {
     enabled: true, host: '127.0.0.1', port: 0, token: 'voice-tok',
     voiceDir: path.join(os.homedir(), '.local', 'state', 'fmux', 'voice'),
@@ -959,8 +961,33 @@ test('Voice API exposes status, cleans Markdown for TTS, and runs SenseVoice ASR
       assert.equal(asrData.ok, true);
       assert.equal(asrData.engine, 'sensevoice-int8');
       assert.ok(asrData.text.length >= 4);
+
+      // Streaming raw PCM16 TTS (chat-demo readAloud.ts protocol)
+      const pcmRes = await fetch(`${base}/api/voice/tts`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '第一句测试。第二句测试。', speed: 1.1, format: 'pcm', stream: true }),
+      });
+      assert.equal(pcmRes.status, 200);
+      assert.equal(pcmRes.headers.get('x-voice-format'), 'pcm_s16le');
+      const pcmBytes = (await pcmRes.arrayBuffer()).byteLength;
+      assert.ok(pcmBytes > 4000);
     }
+
+    // File / image attachment upload endpoint (zero SHA256)
+    const upRes = await fetch(`${base}/api/upload?name=shot.png`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'image/png' },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+    });
+    assert.equal(upRes.status, 200);
+    const upData = await upRes.json();
+    assert.equal(upData.ok, true);
+    assert.match(upData.path, /uploads\/.*shot\.png$/);
+    assert.equal(fs.existsSync(upData.path), true);
+    fs.rmSync(upData.path, { force: true });
   } finally {
     await web.close();
+    fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });

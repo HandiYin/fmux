@@ -518,6 +518,39 @@ export function startWebServer({
       if (req.method === 'POST' && url.pathname === '/api/voice/tts') {
         const body = await readJsonBody(req);
         try {
+          if (body.format === 'pcm' || body.stream === true) {
+            let headersSent = false;
+            const writeChunk = (pcm, sampleRate) => {
+              if (res.destroyed || res.writableEnded) return;
+              if (!headersSent) {
+                headersSent = true;
+                res.writeHead(200, {
+                  'Content-Type': 'application/octet-stream',
+                  'X-Voice-Format': 'pcm_s16le',
+                  'X-Sample-Rate': String(sampleRate || 44100),
+                  'X-Voice-Engine': 'melo-tts-zh_en',
+                  'Cache-Control': 'no-store',
+                });
+              }
+              res.write(pcm);
+            };
+            await voiceEngine.synthesizeStream({
+              text: body.text || '',
+              speed: body.speed,
+              sid: body.sid,
+              raw: Boolean(body.raw),
+              onChunk: writeChunk,
+            });
+            if (!headersSent) {
+              res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'X-Voice-Format': 'pcm_s16le',
+                'X-Sample-Rate': '44100',
+              });
+            }
+            if (!res.writableEnded) res.end();
+            return;
+          }
           const out = await voiceEngine.synthesize({
             text: body.text || '',
             speed: body.speed,
@@ -534,6 +567,37 @@ export function startWebServer({
             'X-Voice-Elapsed-Ms': String(out.elapsedMs || 0),
           });
           res.end(out.wav);
+        } catch (err) {
+          if (!res.headersSent) sendJson(res, 400, { error: err.message });
+          else if (!res.writableEnded) res.end();
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/upload') {
+        try {
+          const rawName = decodeURIComponent(url.searchParams.get('name') || 'attachment');
+          const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+          const buf = await readRawBody(req, 20 * 1024 * 1024);
+          if (!buf.byteLength) return sendJson(res, 400, { error: 'empty file upload' });
+          const baseName = path.basename(rawName).replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/^\.+/, '').slice(0, 80) || 'file';
+          const extFromMime = !path.extname(baseName)
+            ? (mime === 'image/png' ? '.png' : mime === 'image/jpeg' ? '.jpg' : mime === 'image/webp' ? '.webp' : mime === 'image/gif' ? '.gif' : mime === 'application/pdf' ? '.pdf' : '')
+            : '';
+          const uploadDir = path.join(cfg.stateDir || path.join(process.env.HOME || '/tmp', '.local', 'state', 'fmux'), 'uploads');
+          fs.mkdirSync(uploadDir, { recursive: true });
+          const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+          const rand = crypto.randomBytes(3).toString('hex');
+          const fileName = `${stamp}-${rand}-${baseName}${extFromMime}`;
+          const savedPath = path.join(uploadDir, fileName);
+          fs.writeFileSync(savedPath, buf);
+          sendJson(res, 200, {
+            ok: true,
+            name: `${baseName}${extFromMime}`,
+            path: savedPath,
+            size: buf.byteLength,
+            mime,
+            previewUrl: `/api/file?path=${encodeURIComponent(savedPath)}`,
+          });
         } catch (err) {
           sendJson(res, 400, { error: err.message });
         }

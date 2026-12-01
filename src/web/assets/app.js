@@ -365,6 +365,9 @@ function loadSessionDraft(key = state.selectedKey) {
 
 function selectSessionKey(key, { animDir = '' } = {}) {
   if (!key || state.selectedKey === key || state.killingKeys.has(key)) return;
+  window.PRTSVoice?.stopTts();
+  window.PRTSVoice?.cancelVoiceInput();
+  closeOutlinePopover?.();
   saveSessionDraft(state.selectedKey);
   const ordered = orderedSessions();
   const prevIdx = ordered.findIndex((x) => x.key === state.selectedKey);
@@ -709,8 +712,36 @@ function getSessionCache(key) {
   return c;
 }
 
+function copyPlainText(text) {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {});
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  } catch {}
+  return Promise.resolve();
+}
+
 function wireTurnButtons(root) {
   root.querySelectorAll('.js-stop-turn').forEach((btn) => { btn.onclick = () => stopSession(); });
+  root.querySelectorAll('.copy-msg-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const wrap = btn.closest('.msg-bot-wrap');
+      const raw = wrap?.dataset?.raw || '';
+      if (!raw) return;
+      copyPlainText(raw);
+      btn.textContent = '✓';
+      btn.classList.add('copied');
+      setTimeout(() => { btn.textContent = 'COPY'; btn.classList.remove('copied'); }, 1300);
+    };
+  });
   root.querySelectorAll('.tts-msg-btn').forEach((btn) => {
     btn.onclick = () => {
       const wrap = btn.closest('.msg-bot-wrap');
@@ -721,7 +752,7 @@ function wireTurnButtons(root) {
   root.querySelectorAll('.code-copy').forEach((btn) => {
     btn.onclick = () => {
       const pre = btn.closest('.code-frame')?.querySelector('pre');
-      if (pre) navigator.clipboard?.writeText(pre.textContent || '');
+      if (pre) copyPlainText(pre.textContent || '');
       btn.textContent = 'COPIED';
       setTimeout(() => { btn.textContent = 'COPY'; }, 1200);
     };
@@ -888,7 +919,7 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
   if (t.texts?.length) {
     const fullText = t.texts.join('\n\n');
     const turnBadge = t.done ? 'DONE' : (isLast && isTurnActive ? 'STREAMING' : 'STOPPED');
-    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="tts-msg-btn" title="朗读此条回复（MeloTTS 本地语音）">🔊</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
+    chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="copy-msg-btn" title="复制本条回复 Markdown">COPY</button><button type="button" class="tts-msg-btn" title="朗读此条回复（MeloTTS 本地语音）">🔊</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
   }
   if (isLast && isTurnActive && !pend && !stopNote) {
     const lastTool = t.tools?.at(-1);
@@ -1089,11 +1120,13 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
 
   const viewId = `chat:${s.key}`;
   const switched = panel.dataset.view !== viewId;
-  const wasAtBottom = switched || (panel.scrollHeight - panel.scrollTop - panel.clientHeight) < 90;
+  const wasAtBottom = switched || chatScroll.sticky || (panel.scrollHeight - panel.scrollTop - panel.clientHeight) < 90;
 
   if (switched) {
     panel.dataset.view = viewId;
     panel.innerHTML = '<div id="chatTurns" style="display:flex;flex-direction:column;gap:16px"></div><div id="chatTail" style="display:flex;flex-direction:column;gap:10px"></div><div id="chatDialog"></div>';
+    chatScroll.sticky = true;
+    observeChatTurnsResize();
   }
   state.lastTab = 'chat';
   state.lastChatKey = s.key;
@@ -1181,7 +1214,12 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
   renderCornerBg(s);
   if (switched) window.PRTSVoice?.seedSpokenTurns(s.key, turns);
   else window.PRTSVoice?.maybeAutoSpeak(s.key, turns);
-  if (forceScroll || switched || wasAtBottom || dialogAppeared) panel.scrollTop = panel.scrollHeight;
+  if (forceScroll || switched || wasAtBottom || dialogAppeared) {
+    chatScroll.sticky = true;
+    panel.scrollTop = panel.scrollHeight;
+    chatScroll.lastTop = panel.scrollTop;
+  }
+  syncScrollBottomBtn();
 }
 
 function paintTasks(s, data) {
@@ -2042,6 +2080,8 @@ $('composer').onsubmit = async (e) => {
   const s = selectedSession();
   const text = $('input').value.trim();
   if (!s || !text) return;
+  window.PRTSVoice?.stopTts();
+  window.PRTSVoice?.cancelVoiceInput();
   state.drafts.delete(s.key);
   $('input').value = '';
   resizeComposerInput($('input'));
@@ -2146,6 +2186,11 @@ function syncWsMenuMeta() {
   }
   const hlRow = $('wsmHlToggle');
   if (hlRow) hlRow.style.display = state.tab === 'chat' ? '' : 'none';
+  const olCnt = $('wsmOutlineCnt');
+  const turnsLen = getSessionCache(s.key)?.turns?.length || 0;
+  if (olCnt) olCnt.textContent = String(turnsLen);
+  const olRow = $('wsmOutline');
+  if (olRow) olRow.style.display = state.tab === 'chat' ? '' : 'none';
 }
 
 if ($('wsMenuBtn')) {
@@ -2161,6 +2206,7 @@ if ($('wsMenuBtn')) {
       closeWsMenu();
     }
   };
+  if ($('wsmOutline')) $('wsmOutline').onclick = () => { closeWsMenu(); openOutlinePopover($('wsMenuBtn')); };
   $('wsmHlToggle').onclick = () => {
     document.documentElement.classList.toggle('mobile-hl-open');
     syncWsMenuMeta();
@@ -2821,6 +2867,281 @@ function handleRichMediaClick(e) {
 }
 $('panel')?.addEventListener('click', handleRichMediaClick);
 $('fileModalBody')?.addEventListener('click', handleRichMediaClick);
+
+// ---- Smart Sticky-Scroll + ResizeObserver + Floating Jump-to-Bottom (from chat-demo MessageList.tsx) ----
+const chatScroll = { sticky: true, lastTop: 0, observer: null };
+
+function syncScrollBottomBtn() {
+  const btn = $('scrollBottomBtn');
+  const panel = $('panel');
+  if (!btn || !panel) return;
+  if (state.tab !== 'chat') {
+    btn.style.display = 'none';
+    return;
+  }
+  const dist = panel.scrollHeight - panel.scrollTop - panel.clientHeight;
+  const show = dist > 140;
+  btn.style.display = show ? 'inline-flex' : 'none';
+  const s = selectedSession();
+  btn.classList.toggle('streaming', Boolean(show && s && s.status === 'working'));
+}
+
+function observeChatTurnsResize() {
+  const panel = $('panel');
+  const turns = $('chatTurns');
+  if (!panel || typeof ResizeObserver !== 'function') return;
+  try { chatScroll.observer?.disconnect(); } catch {}
+  chatScroll.observer = new ResizeObserver(() => {
+    if (state.tab !== 'chat') return;
+    if (chatScroll.sticky) {
+      panel.scrollTop = panel.scrollHeight;
+      chatScroll.lastTop = panel.scrollTop;
+    }
+    syncScrollBottomBtn();
+  });
+  chatScroll.observer.observe(panel);
+  if (turns) chatScroll.observer.observe(turns);
+}
+
+$('panel')?.addEventListener('scroll', () => {
+  const panel = $('panel');
+  if (!panel || state.tab !== 'chat') return;
+  const nearBottom = (panel.scrollHeight - panel.scrollTop - panel.clientHeight) < 48;
+  // Only unstick when the user actively scrolls UP, never when content grows taller!
+  if (nearBottom) {
+    chatScroll.sticky = true;
+  } else if (panel.scrollTop < chatScroll.lastTop - 2) {
+    chatScroll.sticky = false;
+  }
+  chatScroll.lastTop = panel.scrollTop;
+  syncScrollBottomBtn();
+}, { passive: true });
+
+if ($('scrollBottomBtn')) {
+  $('scrollBottomBtn').onclick = () => {
+    const panel = $('panel');
+    if (!panel) return;
+    chatScroll.sticky = true;
+    const dist = panel.scrollHeight - panel.scrollTop - panel.clientHeight;
+    if (dist > 1800) panel.scrollTop = panel.scrollHeight;
+    else panel.scrollTo({ top: panel.scrollHeight, behavior: 'smooth' });
+    chatScroll.lastTop = panel.scrollTop;
+    syncScrollBottomBtn();
+    setTimeout(syncScrollBottomBtn, 300);
+  };
+}
+
+// ---- Turn Outline Quick-Jump Popover (inspired by dsh-session-turn-outline) ----
+function closeOutlinePopover() {
+  const pop = $('outlinePopover');
+  if (pop) pop.style.display = 'none';
+}
+
+function openOutlinePopover(anchorEl) {
+  const pop = $('outlinePopover');
+  const listEl = $('outlineList');
+  const s = selectedSession();
+  if (!pop || !listEl || !s) return;
+  const turns = getSessionCache(s.key)?.turns || [];
+  if (!turns.length) {
+    listEl.innerHTML = '<div class="ol-empty">当前会话暂无历史轮次</div>';
+  } else {
+    listEl.innerHTML = turns.map((t, i) => {
+      const prompt = String(t.prompt || '(无用户输入)').replace(/\s+/g, ' ').trim();
+      const reply = String((t.texts || []).at(-1) || '').replace(/[#*`>\n]+/g, ' ').trim();
+      return `<button type="button" class="ol-item" data-turn-idx="${i}">`
+        + `<span class="ol-idx">T-${pad2(i + 1)}</span>`
+        + `<span class="ol-body"><span class="ol-prompt">${esc(prompt.slice(0, 72))}</span>`
+        + (reply ? `<span class="ol-reply">${esc(reply.slice(0, 64))}</span>` : '')
+        + '</span></button>';
+    }).join('');
+    listEl.querySelectorAll('.ol-item').forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.turnIdx);
+        const block = $('chatTurns')?.children[idx];
+        closeOutlinePopover();
+        if (block) {
+          chatScroll.sticky = false;
+          block.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          triggerAnim(block, 'turn-jump-flash', 900);
+          setTimeout(syncScrollBottomBtn, 320);
+        }
+      };
+    });
+  }
+  pop.style.display = 'flex';
+  if (anchorEl) {
+    const r = anchorEl.getBoundingClientRect();
+    pop.style.top = `${Math.min(window.innerHeight - 260, Math.round(r.bottom + 6))}px`;
+    pop.style.right = `${Math.max(10, Math.round(window.innerWidth - r.right))}px`;
+  }
+}
+
+if ($('outlineBtn')) {
+  $('outlineBtn').onclick = (e) => {
+    e.stopPropagation();
+    const pop = $('outlinePopover');
+    if (pop.style.display !== 'none') closeOutlinePopover();
+    else openOutlinePopover($('outlineBtn'));
+  };
+}
+if ($('outlineCloseBtn')) $('outlineCloseBtn').onclick = () => closeOutlinePopover();
+document.addEventListener('click', (e) => {
+  const pop = $('outlinePopover');
+  if (!pop || pop.style.display === 'none') return;
+  if (!pop.contains(e.target) && e.target !== $('outlineBtn') && e.target !== $('wsmOutline')) closeOutlinePopover();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeOutlinePopover();
+});
+
+// ---- Clipboard Image Paste, Drag-and-Drop, & File Attachment Upload (from chat-demo ChatInput + DragMask) ----
+async function uploadAndInsertFile(file) {
+  if (!file) return;
+  const s = selectedSession();
+  if (!s) return;
+  const name = file.name || `paste-${Date.now()}.${(file.type || 'image/png').split('/')[1] || 'png'}`;
+  const bar = $('voiceRecBar');
+  const msgEl = $('voiceRecMsg');
+  if (bar && msgEl) {
+    bar.style.display = 'flex';
+    bar.dataset.mode = 'busy';
+    msgEl.textContent = `⏳ 正在上传 ${name}…`;
+  }
+  try {
+    const res = await fetch(`/api/upload?name=${encodeURIComponent(name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.path) throw new Error(data.error || `HTTP ${res.status}`);
+    const inp = $('input');
+    if (inp) {
+      const prefix = inp.value && !/\s$/.test(inp.value) ? ' ' : '';
+      inp.value = `${inp.value}${prefix}${data.path} `;
+      saveSessionDraft(s.key);
+      resizeComposerInput(inp);
+      inp.focus();
+      renderSessions();
+    }
+    if (bar && msgEl) {
+      bar.dataset.mode = 'info';
+      msgEl.textContent = `✓ 已上传 ${data.name}，路径已插入草稿`;
+      setTimeout(() => { if (!window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) bar.style.display = 'none'; }, 2400);
+    }
+  } catch (err) {
+    if (bar && msgEl) {
+      bar.dataset.mode = 'error';
+      msgEl.textContent = `上传失败：${err.message}`;
+      setTimeout(() => { if (!window.PRTSVoice?.state?.recording) bar.style.display = 'none'; }, 3500);
+    }
+  }
+}
+
+if ($('attachBtn') && $('attachFileInput')) {
+  $('attachBtn').onclick = () => $('attachFileInput').click();
+  $('attachFileInput').onchange = async () => {
+    const file = $('attachFileInput').files?.[0];
+    $('attachFileInput').value = '';
+    if (file) await uploadAndInsertFile(file);
+  };
+}
+
+$('input')?.addEventListener('paste', (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const fileItem = items.find((it) => it.kind === 'file');
+  if (!fileItem) return;
+  const file = fileItem.getAsFile();
+  if (!file) return;
+  e.preventDefault();
+  uploadAndInsertFile(file);
+});
+
+(() => {
+  const ws = $('workspaceEl');
+  const mask = $('dragMask');
+  if (!ws || !mask) return;
+  let depth = 0;
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  ws.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth += 1;
+    mask.style.display = 'flex';
+  });
+  ws.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+  });
+  ws.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) mask.style.display = 'none';
+  });
+  ws.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    mask.style.display = 'none';
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadAndInsertFile(file);
+  });
+})();
+
+// ---- Mobile visualViewport Keyboard Lock & Outer Page Bounce Prevention (from chat-demo viewport.ts) ----
+(() => {
+  const vp = window.visualViewport;
+  const inputSel = 'textarea, input:not([type="file"]):not([type="checkbox"]):not([type="radio"])';
+  let raf = 0;
+
+  const resetVp = () => {
+    document.body.style.removeProperty('--app-viewport-height');
+    document.body.style.removeProperty('--app-viewport-top');
+    document.body.classList.remove('mob-kb-open');
+  };
+
+  const updateVp = () => {
+    if (window.innerWidth > 920 || !vp) { resetVp(); return; }
+    if (vp.scale && vp.scale !== 1) return;
+    if (!document.activeElement?.matches?.(inputSel)) { resetVp(); return; }
+    document.body.style.setProperty('--app-viewport-height', `${Math.round(vp.height)}px`);
+    document.body.style.setProperty('--app-viewport-top', `${Math.round(vp.offsetTop)}px`);
+    document.body.classList.add('mob-kb-open');
+    if (chatScroll.sticky && state.tab === 'chat') {
+      const panel = $('panel');
+      if (panel) panel.scrollTop = panel.scrollHeight;
+    }
+  };
+
+  const scheduleVp = () => {
+    updateVp();
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(updateVp);
+  };
+
+  vp?.addEventListener('resize', scheduleVp);
+  vp?.addEventListener('scroll', scheduleVp);
+  document.addEventListener('focusin', (e) => {
+    if (e.target?.matches?.(inputSel)) scheduleVp();
+  });
+  document.addEventListener('focusout', () => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(updateVp);
+  });
+
+  // Prevent outer single-finger rubber-band page scroll on mobile while preserving inner scrollers & pinch-zoom
+  document.addEventListener('touchmove', (event) => {
+    if (window.innerWidth > 920 || event.touches.length !== 1) return;
+    for (let el = event.target instanceof Element ? event.target : null; el && el !== document.body; el = el.parentElement) {
+      const st = getComputedStyle(el);
+      const scrollsY = /auto|scroll/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;
+      const scrollsX = /auto|scroll/.test(st.overflowX) && el.scrollWidth > el.clientWidth + 1;
+      if (scrollsY || scrollsX) return;
+    }
+    event.preventDefault();
+  }, { passive: false });
+})();
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 window.PRTSVoice?.init();

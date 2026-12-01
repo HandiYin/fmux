@@ -247,6 +247,41 @@ function runAsr({ asrDir, wavBase64, language = 'auto' }) {
   };
 }
 
+function splitTtsChunks(text) {
+  const s = String(text || '').trim();
+  if (!s) return [];
+  const rawParts = s.split(/(?<=[。！？!?；;\n])|(?<=\.\s)/).map((p) => p.trim()).filter(Boolean);
+  const chunks = [];
+  let buf = '';
+  for (const part of rawParts) {
+    // Keep the very first chunk short (~55 chars) so streaming TTS starts speaking in ~250ms!
+    const target = chunks.length === 0 ? 55 : 135;
+    if (buf && (buf.length + part.length > target)) {
+      chunks.push(buf);
+      buf = part;
+    } else {
+      buf = buf ? `${buf} ${part}` : part;
+    }
+    while (buf.length > 180) {
+      let cut = Math.max(buf.lastIndexOf('，', 160), buf.lastIndexOf(',', 160), buf.lastIndexOf(' ', 160));
+      if (cut < 40) cut = 160;
+      chunks.push(buf.slice(0, cut + 1).trim());
+      buf = buf.slice(cut + 1).trim();
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+function samplesToPcm16Buffer(samples) {
+  const buf = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    buf.writeInt16LE(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), i * 2);
+  }
+  return buf;
+}
+
 function runTts({ ttsDir, text, speed = 1.05, sid = 0 }) {
   ensureTts(ttsDir);
   const started = performance.now();
@@ -265,6 +300,37 @@ function runTts({ ttsDir, text, speed = 1.05, sid = 0 }) {
   };
 }
 
+function runTtsStream(id, { ttsDir, text, speed = 1.05, sid = 0 }) {
+  ensureTts(ttsDir);
+  const started = performance.now();
+  const safeSpeed = Math.max(0.6, Math.min(1.8, Number(speed) || 1.05));
+  const safeSid = Math.max(0, Math.min(Math.max(0, (tts.numSpeakers || 1) - 1), Number(sid) || 0));
+  const sr = tts.sampleRate || 44100;
+  const chunks = splitTtsChunks(text);
+  let totalSamples = 0;
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const audio = tts.generate({ text: chunks[idx], sid: safeSid, speed: safeSpeed });
+    const samples = audio?.samples || new Float32Array(0);
+    if (!samples.length) continue;
+    totalSamples += samples.length;
+    const pcmBuf = samplesToPcm16Buffer(samples);
+    process.send?.({
+      id,
+      chunk: true,
+      pcmBase64: pcmBuf.toString('base64'),
+      sampleRate: audio?.sampleRate || sr,
+      index: idx,
+    });
+  }
+  return {
+    sampleRate: sr,
+    durationSec: Number((totalSamples / sr).toFixed(2)),
+    elapsedMs: Math.round(performance.now() - started),
+    chunks: chunks.length,
+    engine: 'melo-tts-zh_en',
+  };
+}
+
 bumpIdle();
 process.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
@@ -274,6 +340,7 @@ process.on('message', (msg) => {
     let result;
     if (op === 'asr') result = runAsr(payload);
     else if (op === 'tts') result = runTts(payload);
+    else if (op === 'tts_stream') result = runTtsStream(id, payload);
     else if (op === 'ping') result = { ok: true };
     else throw new Error(`unknown voice op: ${op}`);
     process.send?.({ id, ok: true, result });

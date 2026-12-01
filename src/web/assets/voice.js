@@ -1,29 +1,52 @@
-// PRTS // WebMUX Voice Engine (DeepSeek SenseVoice ASR + MeloTTS OfflineTts + Browser Fallback)
+// PRTS // WebMUX Voice Engine
+// Absorbs deepseek-ai/chat-demo's logarithmic vocal Spectrum, WebKit-safe 16kHz WAV recorder,
+// streaming PCM16 AudioBufferSourceNode scheduler, and animated 4-bar ReadingBars SVG.
 (() => {
   const TARGET_SR = 16000;
+  const MAX_REC_SEC = 120;
+  const START_DELAY = 0.1;
   const LANGS = ['auto', 'zh', 'en', 'ja', 'ko'];
   const SPEEDS = [1.0, 1.15, 1.3, 0.9];
+
+  // Logarithmic vocal-band spectrum constants (from deepseek-ai/chat-demo Spectrum.tsx)
+  const BAR_W = 2;
+  const BAR_GAP = 3;
+  const BAR_MIN = 4;
+  const BAR_MAX = 22;
+  const MAX_BARS = 44;
+  const FREQ_LOW = 100;
+  const FREQ_HIGH = 4000;
+  const DB_FLOOR = -80;
+  const DB_CEIL = -25;
+  const TILT_DB_PER_OCTAVE = 4;
 
   const voice = {
     serverStatus: null,
     lang: (() => { try { return localStorage.getItem('fmux_asr_lang') || 'auto'; } catch { return 'auto'; } })(),
     autoSpeak: (() => { try { return localStorage.getItem('fmux_tts_auto') === '1'; } catch { return false; } })(),
     speed: (() => { try { const v = Number(localStorage.getItem('fmux_tts_speed')); return Number.isFinite(v) && v >= 0.7 && v <= 1.6 ? v : 1.05; } catch { return 1.05; } })(),
+    // ASR state
     recording: false,
     transcribing: false,
+    opSeq: 0,
+    asrAbort: null,
     recStartAt: 0,
     recTimer: null,
     rafId: null,
+    specObserver: null,
     stream: null,
     audioCtx: null,
     sourceNode: null,
     procNode: null,
     analyser: null,
     pcmChunks: [],
-    inputSampleRate: 48000,
+    pcmSamples: 0,
+    inputSampleRate: TARGET_SR,
     mediaRecorder: null,
     mediaChunks: [],
-    // TTS playback state
+    // TTS streaming playback state
+    ttsCtrl: null,
+    ttsCtx: null,
     audioEl: null,
     audioUrl: null,
     playingBtn: null,
@@ -34,16 +57,118 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // 4-bar animated SVG icon inspired by chat-demo ReadingBars.tsx
+  function readingBarsSvg(mode) {
+    const cls = mode === 'playing' ? 'rb-svg playing' : 'rb-svg loading';
+    return `<svg class="${cls}" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">`
+      + '<rect class="rb-bar rb-1" x="1" y="5" width="2" height="6" rx="1"/>'
+      + '<rect class="rb-bar rb-2" x="5" y="3" width="2" height="10" rx="1"/>'
+      + '<rect class="rb-bar rb-3" x="9" y="5" width="2" height="6" rx="1"/>'
+      + '<rect class="rb-bar rb-4" x="13" y="4" width="2" height="8" rx="1"/>'
+      + '</svg>';
+  }
+
+  function buildLogRanges(n, binWidth, binCount) {
+    const ranges = [];
+    const ratio = FREQ_HIGH / FREQ_LOW;
+    for (let i = 0; i < n; i++) {
+      const low = FREQ_LOW * (ratio ** (i / n));
+      const high = FREQ_LOW * (ratio ** ((i + 1) / n));
+      const from = Math.min(binCount - 1, Math.floor(low / binWidth));
+      const to = Math.min(binCount, Math.max(from + 1, Math.ceil(high / binWidth)));
+      ranges.push({ from, to, center: Math.sqrt(low * high) / binWidth });
+    }
+    return ranges;
+  }
+
+  function startSpectrum(container) {
+    if (!container || !voice.analyser) return;
+    const setupBars = () => {
+      const w = container.clientWidth || 120;
+      const count = Math.max(8, Math.min(MAX_BARS, Math.floor((w + BAR_GAP) / (BAR_W + BAR_GAP))));
+      if (container.children.length !== count) {
+        container.innerHTML = '<i></i>'.repeat(count);
+      }
+      return Array.from(container.children);
+    };
+
+    let bars = setupBars();
+    let levels = new Float32Array(bars.length);
+    let targets = new Float32Array(bars.length);
+    let tilts = new Float32Array(bars.length);
+    const rebuildTilts = () => {
+      levels = new Float32Array(bars.length);
+      targets = new Float32Array(bars.length);
+      tilts = new Float32Array(bars.length);
+      for (let i = 0; i < bars.length; i++) {
+        tilts[i] = TILT_DB_PER_OCTAVE * Math.log2(FREQ_HIGH / FREQ_LOW) * (i / Math.max(1, bars.length));
+      }
+    };
+    rebuildTilts();
+
+    if (typeof ResizeObserver === 'function') {
+      try { voice.specObserver?.disconnect(); } catch {}
+      voice.specObserver = new ResizeObserver(() => {
+        if (!voice.recording) return;
+        const next = setupBars();
+        if (next.length !== bars.length) {
+          bars = next;
+          rebuildTilts();
+          rangeKey = '';
+        }
+      });
+      voice.specObserver.observe(container);
+    }
+
+    let freqData = new Float32Array(0);
+    let ranges = [];
+    let rangeKey = '';
+
+    const draw = () => {
+      if (!voice.recording || !voice.analyser) return;
+      voice.rafId = requestAnimationFrame(draw);
+      const analyser = voice.analyser;
+      if (freqData.length !== analyser.frequencyBinCount) {
+        freqData = new Float32Array(analyser.frequencyBinCount);
+      }
+      const key = `${analyser.context.sampleRate}:${analyser.fftSize}:${bars.length}`;
+      if (key !== rangeKey) {
+        rangeKey = key;
+        ranges = buildLogRanges(bars.length, analyser.context.sampleRate / analyser.fftSize, freqData.length);
+      }
+      analyser.getFloatFrequencyData(freqData);
+      for (let i = 0; i < bars.length; i++) {
+        const { from, to, center } = ranges[i];
+        let peak = -Infinity;
+        if (to - from <= 1) {
+          const base = Math.min(freqData.length - 2, Math.floor(center));
+          const weight = center - base;
+          peak = freqData[base] * (1 - weight) + freqData[base + 1] * weight;
+        } else {
+          for (let bin = from; bin < to; bin++) peak = Math.max(peak, freqData[bin]);
+        }
+        const db = peak + tilts[i];
+        targets[i] = Math.min(1, Math.max(0, (db - DB_FLOOR) / (DB_CEIL - DB_FLOOR)));
+      }
+      for (let i = 0; i < bars.length; i++) {
+        const prev = targets[Math.max(0, i - 1)];
+        const next = targets[Math.min(bars.length - 1, i + 1)];
+        const smooth = (prev + targets[i] * 2 + next) / 4;
+        levels[i] += (smooth - levels[i]) * (smooth > levels[i] ? 0.8 : 0.35);
+        const h = BAR_MIN + (BAR_MAX - BAR_MIN) * levels[i];
+        bars[i].style.transform = `scaleY(${(h / BAR_MIN).toFixed(3)})`;
+      }
+    };
+    voice.rafId = requestAnimationFrame(draw);
+  }
+
   function downsampleTo16k(chunks, inputRate) {
     let total = 0;
     for (const c of chunks) total += c.length;
     if (!total) return new Float32Array(0);
     const merged = new Float32Array(total);
     let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.length;
-    }
+    for (const c of chunks) { merged.set(c, offset); offset += c.length; }
     if (inputRate === TARGET_SR) return merged;
     const ratio = inputRate / TARGET_SR;
     const outLen = Math.max(1, Math.round(merged.length / ratio));
@@ -60,11 +185,12 @@
   }
 
   function encodeWav16k(samples) {
-    const buf = new ArrayBuffer(44 + samples.length * 2);
+    const cap = Math.min(samples.length, MAX_REC_SEC * TARGET_SR);
+    const buf = new ArrayBuffer(44 + cap * 2);
     const v = new DataView(buf);
     const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
     writeStr(0, 'RIFF');
-    v.setUint32(4, 36 + samples.length * 2, true);
+    v.setUint32(4, 36 + cap * 2, true);
     writeStr(8, 'WAVE');
     writeStr(12, 'fmt ');
     v.setUint32(16, 16, true);
@@ -75,8 +201,8 @@
     v.setUint16(32, 2, true);
     v.setUint16(34, 16, true);
     writeStr(36, 'data');
-    v.setUint32(40, samples.length * 2, true);
-    for (let i = 0; i < samples.length; i++) {
+    v.setUint32(40, cap * 2, true);
+    for (let i = 0; i < cap; i++) {
       const s = Math.max(-1, Math.min(1, samples[i]));
       v.setInt16(44 + i * 2, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
     }
@@ -102,7 +228,7 @@
     const msgEl = $('voiceRecMsg');
     if (msgEl) msgEl.textContent = msg;
     const meters = $('voiceMeters');
-    if (meters) meters.style.display = mode === 'recording' ? 'inline-flex' : 'none';
+    if (meters) meters.style.display = mode === 'recording' ? 'flex' : 'none';
     const actRec = $('voiceRecActions');
     if (actRec) actRec.style.display = mode === 'recording' ? 'inline-flex' : 'none';
     const upBtn = $('voiceUploadBtn');
@@ -123,9 +249,13 @@
   function cleanupAudioCapture() {
     if (voice.recTimer) { clearInterval(voice.recTimer); voice.recTimer = null; }
     if (voice.rafId) { cancelAnimationFrame(voice.rafId); voice.rafId = null; }
-    try { voice.procNode?.disconnect(); } catch {}
-    try { voice.sourceNode?.disconnect(); } catch {}
-    try { voice.audioCtx?.close(); } catch {}
+    try { voice.specObserver?.disconnect(); } catch {}
+    voice.specObserver = null;
+    if (voice.procNode) voice.procNode.onaudioprocess = null;
+    for (const node of [voice.procNode, voice.analyser, voice.sourceNode]) {
+      try { node?.disconnect(); } catch {}
+    }
+    try { voice.audioCtx?.close().catch(() => {}); } catch {}
     if (voice.stream) {
       for (const tr of voice.stream.getTracks()) { try { tr.stop(); } catch {} }
     }
@@ -137,6 +267,16 @@
     voice.mediaRecorder = null;
     voice.recording = false;
     $('micBtn')?.classList.remove('recording');
+  }
+
+  function cancelVoiceInput() {
+    voice.opSeq += 1;
+    try { voice.asrAbort?.abort(); } catch {}
+    voice.asrAbort = null;
+    cleanupAudioCapture();
+    voice.transcribing = false;
+    $('micBtn')?.classList.remove('busy');
+    showRecBar({ mode: 'hidden' });
   }
 
   function insertTextIntoDraft(text) {
@@ -158,17 +298,21 @@
     inp.focus();
   }
 
-  async function sendAudioToAsr(blob, mimeType = 'audio/wav') {
+  async function sendAudioToAsr(blob, mimeType = 'audio/wav', op = voice.opSeq) {
     voice.transcribing = true;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    voice.asrAbort = ctrl;
     $('micBtn')?.classList.add('busy');
-    showRecBar({ mode: 'busy', msg: '⏳ SenseVoice 本地识别中…' });
+    showRecBar({ mode: 'busy', msg: '⏳ SenseVoice 本地识别中（再点麦克风可取消）…' });
     try {
       const url = `/api/voice/asr?lang=${encodeURIComponent(voice.lang)}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': mimeType || 'audio/wav' },
         body: blob,
+        signal: ctrl?.signal,
       });
+      if (op !== voice.opSeq) return;
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `ASR HTTP ${res.status}`);
       if (!data.text) {
@@ -176,75 +320,86 @@
         return;
       }
       insertTextIntoDraft(data.text);
-      flashVoiceStatus(`✓ SenseVoice · ${data.elapsedMs || 0}ms（已填入草稿，可编辑后发送）`, 2800);
+      flashVoiceStatus(`✓ SenseVoice · ${data.elapsedMs || 0}ms（已填入草稿，可编辑后发送）`, 2600);
     } catch (err) {
+      if (op !== voice.opSeq || ctrl?.signal?.aborted) return;
       flashVoiceStatus(`识别失败：${err.message}`, 3600, { isError: true });
     } finally {
-      voice.transcribing = false;
-      $('micBtn')?.classList.remove('busy');
+      if (op === voice.opSeq) {
+        voice.asrAbort = null;
+        voice.transcribing = false;
+        $('micBtn')?.classList.remove('busy');
+      }
     }
   }
 
   async function startRecording() {
-    if (voice.recording || voice.transcribing) return;
+    if (voice.recording) return;
+    if (voice.transcribing) {
+      cancelVoiceInput();
+      return;
+    }
+    stopTts();
     if (!navigator.mediaDevices?.getUserMedia) {
       const insecure = !window.isSecureContext;
       flashVoiceStatus(
         insecure
-          ? '非 HTTPS 地址浏览器禁止实时麦克风（可改用 Tailscale HTTPS 或点右侧上传/录音）'
+          ? '非 HTTPS 地址浏览器禁止实时麦克风（可用 tailscale serve 开启 HTTPS，或点右侧录音/上传）'
           : '当前浏览器不支持麦克风采集，可点右侧上传音频识别',
-        6000,
+        6500,
         { isError: true, showUpload: true },
       );
       return;
     }
+    const op = ++voice.opSeq;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      if (op !== voice.opSeq) {
+        for (const tr of stream.getTracks()) { try { tr.stop(); } catch {} }
+        return;
+      }
       voice.stream = stream;
       voice.recording = true;
       voice.recStartAt = Date.now();
       voice.pcmChunks = [];
+      voice.pcmSamples = 0;
       voice.mediaChunks = [];
       $('micBtn')?.classList.add('recording');
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {
-        const ctx = new AudioCtx();
+        let ctx;
+        try { ctx = new AudioCtx({ sampleRate: TARGET_SR }); } catch { ctx = new AudioCtx(); }
         voice.audioCtx = ctx;
         voice.inputSampleRate = ctx.sampleRate || 48000;
         const src = ctx.createMediaStreamSource(stream);
+        // Chain source -> analyser -> processor -> destination (required by WebKit for live spectrum!)
         const analyser = ctx.createAnalyser();
-        analyser.fftSize = 64;
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.2;
         const proc = ctx.createScriptProcessor(4096, 1, 1);
+        let limited = false;
         proc.onaudioprocess = (e) => {
-          if (!voice.recording) return;
+          if (!voice.recording || limited) return;
           const ch = e.inputBuffer.getChannelData(0);
           voice.pcmChunks.push(new Float32Array(ch));
+          voice.pcmSamples += ch.length;
+          if (voice.pcmSamples >= MAX_REC_SEC * voice.inputSampleRate) {
+            limited = true;
+            stopRecording({ submit: true });
+          }
         };
         src.connect(analyser);
-        src.connect(proc);
+        analyser.connect(proc);
         proc.connect(ctx.destination);
+        if (ctx.state === 'suspended') {
+          try { await ctx.resume(); } catch {}
+        }
         voice.sourceNode = src;
         voice.analyser = analyser;
         voice.procNode = proc;
-
-        const bins = new Uint8Array(analyser.frequencyBinCount);
-        const animateMeter = () => {
-          if (!voice.recording || !voice.analyser) return;
-          voice.analyser.getByteFrequencyData(bins);
-          const bars = $('voiceMeters')?.children;
-          if (bars) {
-            for (let i = 0; i < bars.length; i++) {
-              const v = bins[Math.min(bins.length - 1, 1 + i * 2)] || 0;
-              const h = Math.max(4, Math.min(18, Math.round((v / 255) * 18)));
-              bars[i].style.height = `${h}px`;
-            }
-          }
-          voice.rafId = requestAnimationFrame(animateMeter);
-        };
-        voice.rafId = requestAnimationFrame(animateMeter);
       } else if (typeof MediaRecorder === 'function') {
         const mr = new MediaRecorder(stream);
         mr.ondataavailable = (ev) => { if (ev.data?.size) voice.mediaChunks.push(ev.data); };
@@ -252,22 +407,28 @@
         voice.mediaRecorder = mr;
       }
 
-      showRecBar({ mode: 'recording', msg: 'REC 00:00 · 说话中…' });
+      showRecBar({ mode: 'recording', msg: 'REC 00:00' });
+      if (voice.analyser) startSpectrum($('voiceMeters'));
       voice.recTimer = setInterval(() => {
         if (!voice.recording) return;
         const elapsed = Date.now() - voice.recStartAt;
         const msgEl = $('voiceRecMsg');
-        if (msgEl) msgEl.textContent = `REC ${fmtDur(elapsed)} · 点击 ✓ 结束识别`;
-        if (elapsed >= 60000) stopRecording({ submit: true });
+        if (msgEl) msgEl.textContent = `REC ${fmtDur(elapsed)}`;
       }, 250);
     } catch (err) {
       cleanupAudioCapture();
-      flashVoiceStatus(`无法打开麦克风：${err.message}`, 4500, { isError: true, showUpload: true });
+      const friendly = err?.name === 'NotAllowedError'
+        ? '麦克风权限被拒绝，请在浏览器地址栏允许麦克风'
+        : err?.name === 'NotFoundError'
+          ? '未检测到麦克风设备'
+          : `无法打开麦克风：${err?.message || err}`;
+      flashVoiceStatus(friendly, 4500, { isError: true, showUpload: true });
     }
   }
 
   async function stopRecording({ submit = true } = {}) {
     if (!voice.recording) return;
+    const op = voice.opSeq;
     const chunks = voice.pcmChunks;
     const sr = voice.inputSampleRate;
     const mr = voice.mediaRecorder;
@@ -280,7 +441,7 @@
       });
     }
     cleanupAudioCapture();
-    if (!submit) {
+    if (!submit || op !== voice.opSeq) {
       showRecBar({ mode: 'hidden' });
       return;
     }
@@ -291,17 +452,52 @@
         return;
       }
       const wavBlob = encodeWav16k(samples);
-      await sendAudioToAsr(wavBlob, 'audio/wav');
+      await sendAudioToAsr(wavBlob, 'audio/wav', op);
     } else if (mChunks.length) {
       const blob = new Blob(mChunks, { type: mr?.mimeType || 'audio/webm' });
-      await sendAudioToAsr(blob, blob.type || 'audio/webm');
+      await sendAudioToAsr(blob, blob.type || 'audio/webm', op);
     } else {
       showRecBar({ mode: 'hidden' });
     }
   }
 
-  // ---- TTS Playback (Server MeloTTS + Web SpeechSynthesis fallback) ----
+  // ---- Streaming PCM16 TTS Playback (from chat-demo readAloud.ts) ----
+  function pcm16ToFloat32(bytes) {
+    const len = bytes.length >> 1;
+    const samples = new Float32Array(len);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, len * 2);
+    for (let i = 0; i < len; i++) {
+      samples[i] = view.getInt16(i * 2, true) / 0x8000;
+    }
+    return samples;
+  }
+
+  function setBtnState(btn, mode) {
+    if (!btn) return;
+    btn.classList.remove('loading', 'playing');
+    if (mode === 'loading') {
+      btn.classList.add('loading');
+      btn.innerHTML = readingBarsSvg('loading');
+      btn.title = 'MeloTTS 合成中（点击停止）';
+    } else if (mode === 'playing') {
+      btn.classList.add('playing');
+      btn.innerHTML = readingBarsSvg('playing');
+      btn.title = '朗读中（点击停止）';
+    } else {
+      btn.textContent = '🔊';
+      btn.title = '朗读此条回复（MeloTTS 本地语音）';
+    }
+  }
+
   function stopTts() {
+    if (voice.ttsCtrl) {
+      try { voice.ttsCtrl.abort(); } catch {}
+      voice.ttsCtrl = null;
+    }
+    if (voice.ttsCtx) {
+      try { voice.ttsCtx.close().catch(() => {}); } catch {}
+      voice.ttsCtx = null;
+    }
     if (voice.audioEl) {
       try { voice.audioEl.pause(); voice.audioEl.src = ''; } catch {}
       voice.audioEl = null;
@@ -312,9 +508,7 @@
     }
     try { window.speechSynthesis?.cancel(); } catch {}
     if (voice.playingBtn) {
-      voice.playingBtn.classList.remove('playing', 'loading');
-      voice.playingBtn.textContent = '🔊';
-      voice.playingBtn.title = '朗读此条回复（MeloTTS 本地语音）';
+      setBtnState(voice.playingBtn, 'idle');
       voice.playingBtn = null;
     }
     voice.playingText = '';
@@ -337,12 +531,7 @@
     u.rate = voice.speed;
     u.onend = () => stopTts();
     u.onerror = () => stopTts();
-    if (btn) {
-      btn.classList.remove('loading');
-      btn.classList.add('playing');
-      btn.textContent = '■';
-      btn.title = '停止朗读';
-    }
+    setBtnState(btn, 'playing');
     const stopBarBtn = $('ttsStopBtn');
     if (stopBarBtn) stopBarBtn.style.display = '';
     window.speechSynthesis.speak(u);
@@ -351,49 +540,83 @@
   async function speakText(text, btn = null) {
     const raw = String(text || '').trim();
     if (!raw) return;
-    if (voice.playingText === raw && (voice.audioEl || window.speechSynthesis?.speaking)) {
+    if (voice.playingText === raw && (voice.ttsCtrl || voice.audioEl || window.speechSynthesis?.speaking)) {
       stopTts();
       return;
     }
     stopTts();
     voice.playingBtn = btn;
     voice.playingText = raw;
-    if (btn) {
-      btn.classList.add('loading');
-      btn.textContent = '…';
-      btn.title = 'MeloTTS 合成中…';
-    }
+    setBtnState(btn, 'loading');
     const stopBarBtn = $('ttsStopBtn');
     if (stopBarBtn) stopBarBtn.style.display = '';
 
     const serverReady = voice.serverStatus ? Boolean(voice.serverStatus.tts?.ready) : true;
-    if (serverReady) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+
+    if (serverReady && AudioCtx) {
+      // Create AudioContext synchronously inside user click gesture so iOS Safari unlocks playback!
+      const ctrl = new AbortController();
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') { try { ctx.resume().catch(() => {}); } catch {} }
+      voice.ttsCtrl = ctrl;
+      voice.ttsCtx = ctx;
+
       try {
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: raw, speed: voice.speed }),
+          body: JSON.stringify({ text: raw, speed: voice.speed, format: 'pcm', stream: true }),
+          signal: ctrl.signal,
         });
-        if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
-        const blob = await res.blob();
-        if (voice.playingText !== raw) return; // cancelled while fetching
-        const url = URL.createObjectURL(blob);
-        voice.audioUrl = url;
-        const audio = new Audio(url);
-        voice.audioEl = audio;
-        audio.onended = () => stopTts();
-        audio.onerror = () => stopTts();
-        if (btn) {
-          btn.classList.remove('loading');
-          btn.classList.add('playing');
-          btn.textContent = '■';
-          btn.title = '停止朗读';
+        if (!res.ok || !res.body) throw new Error(`TTS HTTP ${res.status}`);
+        const sampleRate = Math.max(8000, Number(res.headers.get('X-Sample-Rate') || 44100));
+        const reader = res.body.getReader();
+        ctrl.signal.addEventListener('abort', () => { try { reader.cancel().catch(() => {}); } catch {} });
+
+        let nextTime = 0;
+        let lastSource = null;
+        let rest = new Uint8Array(0);
+        let startedPlaying = false;
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || ctrl.signal.aborted) break;
+          if (!value?.length) continue;
+          const bytes = new Uint8Array(rest.length + value.length);
+          bytes.set(rest);
+          bytes.set(value, rest.length);
+          const samples = pcm16ToFloat32(bytes);
+          rest = bytes.slice(samples.length * 2);
+          if (!samples.length) continue;
+
+          const audioBuf = ctx.createBuffer(1, samples.length, sampleRate);
+          audioBuf.copyToChannel(samples, 0);
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuf;
+          source.connect(ctx.destination);
+          nextTime = Math.max(nextTime, ctx.currentTime + (lastSource ? 0 : START_DELAY));
+          source.start(nextTime);
+          nextTime += audioBuf.duration;
+          lastSource = source;
+          if (!startedPlaying) {
+            startedPlaying = true;
+            setBtnState(btn, 'playing');
+          }
         }
-        await audio.play();
+        if (ctrl.signal.aborted) return;
+        if (lastSource) {
+          lastSource.onended = () => { if (voice.ttsCtrl === ctrl) stopTts(); };
+        } else {
+          stopTts();
+        }
         return;
       } catch {
-        if (voice.playingText !== raw) return;
-        // Fallback to browser SpeechSynthesis cleanly
+        if (ctrl.signal.aborted || voice.ttsCtrl !== ctrl) return;
+        try { ctx.close().catch(() => {}); } catch {}
+        voice.ttsCtx = null;
+        voice.ttsCtrl = null;
+        // Fall through to browser SpeechSynthesis cleanly
       }
     }
     try {
@@ -441,13 +664,14 @@
     if (micBtn) {
       micBtn.onclick = () => {
         if (voice.recording) stopRecording({ submit: true });
+        else if (voice.transcribing) cancelVoiceInput();
         else startRecording();
       };
     }
     const doneBtn = $('voiceRecDone');
     if (doneBtn) doneBtn.onclick = () => stopRecording({ submit: true });
     const cancelBtn = $('voiceRecCancel');
-    if (cancelBtn) cancelBtn.onclick = () => stopRecording({ submit: false });
+    if (cancelBtn) cancelBtn.onclick = () => cancelVoiceInput();
     const langBtn = $('voiceLangBtn');
     if (langBtn) {
       langBtn.textContent = voice.lang.toUpperCase();
@@ -466,7 +690,8 @@
         const file = fileInput.files?.[0];
         fileInput.value = '';
         if (!file) return;
-        await sendAudioToAsr(file, file.type || 'audio/webm');
+        const op = ++voice.opSeq;
+        await sendAudioToAsr(file, file.type || 'audio/webm', op);
       };
     }
     const autoBtn = $('ttsAutoBtn');
@@ -496,6 +721,7 @@
     setStatus(st) { voice.serverStatus = st || null; },
     speakText,
     stopTts,
+    cancelVoiceInput,
     maybeAutoSpeak,
     seedSpokenTurns,
     get state() { return voice; },

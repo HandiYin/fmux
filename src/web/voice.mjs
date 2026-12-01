@@ -174,6 +174,10 @@ export class VoiceEngine {
       if (!msg || typeof msg !== 'object') return;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
+      if (msg.chunk) {
+        try { entry.onChunk?.(msg); } catch {}
+        return;
+      }
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
       if (msg.ok) entry.resolve(msg.result);
@@ -193,7 +197,7 @@ export class VoiceEngine {
     return child;
   }
 
-  callWorker(op, payload, timeoutMs = 60000) {
+  callWorker(op, payload, timeoutMs = 60000, { onChunk = null } = {}) {
     return new Promise((resolve, reject) => {
       const child = this.ensureWorker();
       const id = ++this.reqId;
@@ -201,7 +205,7 @@ export class VoiceEngine {
         this.pending.delete(id);
         reject(new Error(`voice ${op} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, onChunk });
       child.send({ id, op, payload });
     });
   }
@@ -242,6 +246,42 @@ export class VoiceEngine {
     this.ttsCache.set(cacheKey, entry);
     if (this.ttsCache.size > 24) this.ttsCache.delete(this.ttsCache.keys().next().value);
     return { ...entry, text: cleaned, cached: false };
+  }
+
+  // Sentence-chunked streaming raw PCM16 synthesis (first sentence plays in ~250ms, zero wait!).
+  async synthesizeStream({ text, speed = 1.05, sid = 0, raw = false, onChunk } = {}) {
+    const st = this.status();
+    if (!st.tts.ready) throw new Error('本地 MeloTTS 语音合成模型尚未就绪');
+    const cleaned = raw ? String(text || '').trim().slice(0, MAX_TTS_CHARS) : cleanTextForTts(text);
+    if (!cleaned) throw new Error('没有可朗读的文本内容');
+    const safeSpeed = Math.max(0.6, Math.min(1.8, Number(speed) || 1.05));
+    const safeSid = Math.max(0, Number(sid) || 0);
+    const cacheKey = `pcm|${safeSpeed.toFixed(2)}|${safeSid}|${cleaned}`;
+    const hit = this.ttsCache.get(cacheKey);
+    if (hit) {
+      onChunk?.(hit.pcm, hit.sampleRate);
+      return { sampleRate: hit.sampleRate, durationSec: hit.durationSec, engine: hit.engine, cached: true };
+    }
+    const bufs = [];
+    let sr = 44100;
+    const result = await this.callWorker('tts_stream', {
+      ttsDir: this.ttsDir,
+      text: cleaned,
+      speed: safeSpeed,
+      sid: safeSid,
+    }, 90000, {
+      onChunk: (msg) => {
+        const pcm = Buffer.from(msg.pcmBase64, 'base64');
+        sr = msg.sampleRate || sr;
+        bufs.push(pcm);
+        onChunk?.(pcm, sr);
+      },
+    });
+    if (bufs.length) {
+      this.ttsCache.set(cacheKey, { pcm: Buffer.concat(bufs), sampleRate: sr, durationSec: result.durationSec, engine: result.engine });
+      if (this.ttsCache.size > 24) this.ttsCache.delete(this.ttsCache.keys().next().value);
+    }
+    return result;
   }
 
   close() {
