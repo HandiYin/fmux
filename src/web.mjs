@@ -265,13 +265,32 @@ export function startWebServer({
     return entry;
   }
 
+  const memHidden = new Set();
+  const sessionHideId = (s) => String(s?.tmuxSession || s?.name || s?.key || '').trim();
+  const getHiddenSet = () => {
+    const saved = router.store?.get?.('hiddenSessions');
+    if (Array.isArray(saved)) return new Set(saved.filter(Boolean));
+    return memHidden;
+  };
+  const saveHiddenSet = (nextSet) => {
+    const arr = [...nextSet].filter(Boolean);
+    memHidden.clear();
+    for (const item of arr) memHidden.add(item);
+    router.store?.set?.('hiddenSessions', arr);
+  };
+
   const snapshot = async () => {
     const rawSessions = await router.api.ls({ stable: true });
+    const hidden = getHiddenSet();
+    let visIdx = 0;
     const sessions = rawSessions.map((s) => {
       const live = router.registry.sessions.get(s.key) || s;
       const pendingQueue = queueMgr.serialize(live);
+      const isHidden = hidden.has(sessionHideId(live));
       return {
         ...s,
+        hidden: isHidden,
+        unitId: isHidden ? 0 : ++visIdx,
         dialog: live.dialog || null,
         transcriptRev: readTranscriptRev(live.transcript),
         pendingQueue,
@@ -736,8 +755,17 @@ export function startWebServer({
           yolo: body.yolo !== false,
           attach: body.attach !== false,
         });
+        const hid = getHiddenSet();
+        const cid = sessionHideId(created);
+        if (cid && hid.delete(cid)) saveHiddenSet(hid);
         broadcast({ immediate: true });
-        sendJson(res, 200, created);
+        sendJson(res, 200, { ...created, hidden: false });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/unhide') {
+        saveHiddenSet(new Set());
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, hiddenCount: 0 });
         return;
       }
 
@@ -1056,9 +1084,26 @@ export function startWebServer({
           }
           return;
         }
+        if (req.method === 'POST' && action === 'hide') {
+          const body = await readJsonBody(req);
+          const id = sessionHideId(session);
+          const hid = getHiddenSet();
+          const nextHidden = body.hidden === undefined ? !hid.has(id) : Boolean(body.hidden);
+          if (id) {
+            if (nextHidden) hid.add(id);
+            else hid.delete(id);
+            saveHiddenSet(hid);
+          }
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, key: session.key, name: session.name, hidden: nextHidden });
+          return;
+        }
         if (req.method === 'POST' && action === 'kill') {
           await router.tmux.killSession(session.tmuxSession, { key: session.key });
           queueMgr.delete(session.key);
+          const hid = getHiddenSet();
+          const id = sessionHideId(session);
+          if (id && hid.delete(id)) saveHiddenSet(hid);
           await router.registry.poll().catch(() => {});
           broadcast({ immediate: true });
           sendJson(res, 200, { killed: session.tmuxSession });

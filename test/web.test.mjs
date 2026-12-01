@@ -1119,3 +1119,52 @@ test('POST /api/session/:key/btw streams side-talk replies with read-only sessio
     await web.close();
   }
 });
+
+test('POST /api/session/:key/hide hides sessions without killing tmux, compacts visible unitIds, and supports unhide / unhide-all', async () => {
+  const s1 = session({ key: '%1', name: 'alpha', tmuxSession: 'alpha', kind: 'agy', unitId: 1 });
+  const s2 = session({ key: '%2', name: 'daemon', tmuxSession: 'daemon', kind: 'shell', unitId: 2 });
+  const s3 = session({ key: '%3', name: 'beta', tmuxSession: 'beta', kind: 'codex', unitId: 3 });
+  const h = harness({ sessions: [s1, s2, s3] });
+  let killed = false;
+  h.router.tmux.killSession = async () => { killed = true; };
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'hide-tok' };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer hide-tok', 'Content-Type': 'application/json' };
+  try {
+    // UI exposes hide controls and hidden tray
+    const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer hide-tok' } })).text();
+    assert.match(html, /id="hideBtn"/);
+    assert.match(html, /id="hiddenBar"/);
+    assert.match(html, /id="hiddenPopover"/);
+
+    // Hide middle session 'daemon' without killing tmux
+    const rHide = await (await fetch(`${base}/api/session/${encodeURIComponent(s2.key)}/hide`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ hidden: true }),
+    })).json();
+    assert.equal(rHide.ok, true);
+    assert.equal(rHide.hidden, true);
+    assert.equal(killed, false);
+
+    // Snapshot marks daemon hidden=true (unitId=0) and compacts visible sessions alpha=1, beta=2
+    const st1 = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer hide-tok' } })).json();
+    assert.deepEqual(
+      st1.sessions.map((x) => [x.name, Boolean(x.hidden), x.unitId]),
+      [['alpha', false, 1], ['daemon', true, 0], ['beta', false, 2]],
+    );
+
+    // Unhide restores all 3 visible sessions in order (1, 2, 3)
+    const rShowAll = await (await fetch(`${base}/api/sessions/unhide`, { method: 'POST', headers })).json();
+    assert.equal(rShowAll.ok, true);
+    const st2 = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer hide-tok' } })).json();
+    assert.deepEqual(
+      st2.sessions.map((x) => [x.name, Boolean(x.hidden), x.unitId]),
+      [['alpha', false, 1], ['daemon', false, 2], ['beta', false, 3]],
+    );
+  } finally {
+    await web.close();
+  }
+});

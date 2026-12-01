@@ -2201,6 +2201,138 @@ html[data-theme="day"].has-wallpaper .btw-pane {
   #btwInput { font-size: 16px; }
 }
 
+/* ---- Hidden Sessions Bar & Popover ---- */
+.hidden-bar {
+  border-top: 1px solid var(--line);
+  background: var(--bg-rail);
+  padding: 6px 10px;
+  flex-shrink: 0;
+}
+.hidden-toggle-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.hidden-toggle-btn:hover,
+.hidden-toggle-btn.open {
+  color: var(--cyan);
+  border-color: var(--cyan);
+  background: var(--cyan-dim);
+}
+.hidden-toggle-btn .hb-ico { color: var(--amber); font-size: 11px; }
+.hidden-toggle-btn .hb-cnt {
+  padding: 1px 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-size: 9.5px;
+}
+.hidden-toggle-btn .hb-caret { margin-left: auto; opacity: 0.7; }
+.hidden-popover {
+  right: auto;
+  width: min(320px, calc(100vw - 20px));
+}
+.hidden-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.hidden-row:hover {
+  border-color: var(--cyan);
+  background: var(--cyan-dim);
+}
+.hidden-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.hidden-row-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hidden-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+}
+
+@media (min-width: 921px) {
+  html.sidebar-collapsed .hidden-bar {
+    padding: 6px;
+    display: flex;
+    justify-content: center;
+  }
+  html.sidebar-collapsed .hidden-toggle-btn {
+    width: 40px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+    gap: 2px;
+  }
+  html.sidebar-collapsed .hidden-toggle-btn .hb-lbl,
+  html.sidebar-collapsed .hidden-toggle-btn .hb-caret {
+    display: none;
+  }
+  html.sidebar-collapsed .hidden-toggle-btn .hb-cnt {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-size: 10px;
+    color: var(--cyan);
+  }
+}
+
+@media (max-width: 920px) {
+  aside {
+    flex-direction: row;
+    align-items: center;
+  }
+  .hidden-bar {
+    border-top: 0;
+    border-left: 1px solid var(--line);
+    padding: 4px 6px;
+    background: var(--bg-aside);
+  }
+  .hidden-toggle-btn {
+    width: auto;
+    height: 28px;
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 9.5px;
+    white-space: nowrap;
+  }
+  .hidden-toggle-btn .hb-lbl,
+  .hidden-toggle-btn .hb-caret {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

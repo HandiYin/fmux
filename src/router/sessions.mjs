@@ -175,6 +175,10 @@ export async function renameSessionBoth(router, session, { tmuxName = '', sessio
     if (attached && attached.name === oldName) {
       router.store.set('attached', { ...attached, name: session.name });
     }
+    const hidden = router.store?.get?.('hiddenSessions');
+    if (Array.isArray(hidden) && hidden.includes(oldTmux)) {
+      router.store.set('hiddenSessions', hidden.map((h) => (h === oldTmux ? nextTmux : h)));
+    }
     router.ops?.renameSessionRef?.(oldName, session.name);
     router.gpu?.renameSessionRef?.(oldName, session.name);
     renamedTmux = true;

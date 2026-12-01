@@ -565,7 +565,9 @@ function renderHeader() {
 
 function renderSessions() {
   renderHeader();
-  const sessions = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
+  const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
+  const sessions = allLive.filter((s) => !s.hidden);
+  const hiddenSessions = allLive.filter((s) => s.hidden);
   const total = sessions.length;
   const activeCount = sessions.filter((s) => s.status === 'working').length;
   const bgCount = sessions.reduce((sum, s) => sum + (s.runningTasks || 0), 0);
@@ -573,9 +575,26 @@ function renderSessions() {
   $('statActive').textContent = pad2(activeCount);
   $('statBg').textContent = pad2(bgCount);
 
+  const hiddenBar = $('hiddenBar');
+  if (hiddenBar) {
+    hiddenBar.style.display = hiddenSessions.length ? '' : 'none';
+    if ($('hiddenCount')) $('hiddenCount').textContent = String(hiddenSessions.length);
+  }
+  if ($('hiddenPopover') && $('hiddenPopover').style.display !== 'none') {
+    if (!hiddenSessions.length) closeHiddenPopover();
+    else renderHiddenList(hiddenSessions);
+  }
+
   const list = $('sessionList');
   if (!total && !state.killingKeys.size) {
-    list.innerHTML = '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>';
+    if (state.selectedKey) {
+      state.selectedKey = null;
+      loadSessionDraft(null);
+      loadBtwDraft?.(null);
+    }
+    list.innerHTML = hiddenSessions.length
+      ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
+      : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>';
     return;
   }
   if (total && (!state.selectedKey || !sessions.some((s) => s.key === state.selectedKey))) {
@@ -583,6 +602,9 @@ function renderSessions() {
     if (prevKey && sessions.some((s) => s.key === prevKey)) saveSessionDraft(prevKey);
     state.selectedKey = sessions[0].key;
     loadSessionDraft(state.selectedKey);
+    loadBtwDraft?.(state.selectedKey);
+    closeOutlinePopover?.();
+    closeWsMenu?.();
   }
 
   // Patch .unit-card DOM nodes in-place in fixed unitId order so cards never float, jump scroll, or drop clicks.
@@ -2098,9 +2120,9 @@ async function executeKillSession(s) {
       window.PRTSVoice?.cancelVoiceInput();
       closeOutlinePopover?.();
       closeWsMenu?.();
-      const nextSel = neighbor && state.sessions.some((x) => x.key === neighbor.key)
+      const nextSel = neighbor && state.sessions.some((x) => x.key === neighbor.key && !x.hidden)
         ? neighbor.key
-        : (orderedSessions()[0]?.key || null);
+        : (orderedSessions().find((x) => !x.hidden)?.key || null);
       state.selectedKey = nextSel;
       state.lastChatSig = '';
       loadSessionDraft(nextSel);
@@ -2245,6 +2267,7 @@ $('input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('input').value && !$('stopBtn').disabled) {
     const anyPopover = state.quotaOpen
       || ($('outlinePopover') && $('outlinePopover').style.display !== 'none')
+      || ($('hiddenPopover') && $('hiddenPopover').style.display !== 'none')
       || ($('wsMenuPopover') && $('wsMenuPopover').style.display !== 'none');
     if (anyPopover) return;
     e.preventDefault();
@@ -2310,6 +2333,7 @@ if ($('wsMenuBtn')) {
     closeWsMenu();
   };
   $('wsmRename').onclick = () => { closeWsMenu(); $('renameBtn')?.click(); };
+  if ($('wsmHide')) $('wsmHide').onclick = () => { closeWsMenu(); hideCurrentSession(); };
   $('wsmEsc').onclick = () => { closeWsMenu(); $('escBtn')?.click(); };
   $('wsmKill').onclick = () => { closeWsMenu(); $('killBtn')?.click(); };
   document.addEventListener('click', (e) => {
@@ -3143,7 +3167,155 @@ document.addEventListener('click', (e) => {
   if (!pop.contains(e.target) && !$('outlineBtn')?.contains(e.target) && !$('wsmOutline')?.contains(e.target)) closeOutlinePopover();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeOutlinePopover();
+  if (e.key === 'Escape') {
+    closeOutlinePopover();
+    closeHiddenPopover();
+  }
+});
+
+// ---- Hide / Unhide tmux sessions (keep running in background without taking sidebar space) ----
+function closeHiddenPopover() {
+  const pop = $('hiddenPopover');
+  if (pop) pop.style.display = 'none';
+  $('hiddenToggleBtn')?.classList.remove('open');
+}
+
+function renderHiddenList(hiddenSessions) {
+  const listEl = $('hiddenList');
+  if (!listEl) return;
+  if (!hiddenSessions.length) {
+    listEl.innerHTML = '<div class="ol-empty">暂无已隐藏的会话</div>';
+    return;
+  }
+  listEl.innerHTML = hiddenSessions.map((s) => {
+    const kind = (KIND_LABEL[s.kind] || s.kind || 'SHELL').toUpperCase();
+    const st = STATUS_LABEL[s.status] || s.status || 'READY';
+    return `<div class="hidden-row" data-hide-key="${esc(s.key)}" title="点击恢复显示并切换到该会话">`
+      + `<div class="hidden-row-main">`
+      + `<div class="hidden-row-name">${esc(s.name)}</div>`
+      + `<div class="hidden-row-meta"><span class="u-chip">${esc(kind)}</span><span class="u-chip st-${esc(s.status || 'idle')}">${esc(st)}</span></div>`
+      + `</div>`
+      + `<button type="button" class="btn xs cyan hidden-show-btn" data-show-key="${esc(s.key)}">SHOW ↗</button>`
+      + `</div>`;
+  }).join('');
+  listEl.querySelectorAll('.hidden-row').forEach((row) => {
+    row.onclick = () => {
+      const target = state.sessions.find((x) => x.key === row.dataset.hideKey);
+      if (target) unhideSession(target);
+    };
+  });
+}
+
+function openHiddenPopover() {
+  const pop = $('hiddenPopover');
+  const btn = $('hiddenToggleBtn');
+  if (!pop || !btn) return;
+  const hiddenSessions = orderedSessions().filter((s) => s.hidden && !state.killingKeys.has(s.key));
+  renderHiddenList(hiddenSessions);
+  pop.style.display = 'flex';
+  btn.classList.add('open');
+  const r = btn.getBoundingClientRect();
+  if (window.innerWidth <= 920) {
+    pop.style.left = '';
+    pop.style.right = '10px';
+    pop.style.top = `${Math.max(8, Math.round(r.bottom + 6))}px`;
+    pop.style.bottom = '';
+  } else {
+    pop.style.left = `${Math.max(10, Math.round(r.left))}px`;
+    pop.style.right = '';
+    pop.style.top = '';
+    pop.style.bottom = `${Math.max(10, Math.round(window.innerHeight - r.top + 8))}px`;
+  }
+}
+
+async function hideCurrentSession() {
+  const s = selectedSession();
+  if (!s) return;
+  const visible = orderedSessions().filter((x) => !x.hidden && !state.killingKeys.has(x.key));
+  const curIdx = visible.findIndex((x) => x.key === s.key);
+  const neighbor = visible[curIdx + 1] || visible[curIdx - 1] || null;
+  saveSessionDraft(s.key);
+  saveBtwDraft?.(s.key);
+  window.PRTSVoice?.stopTts();
+  window.PRTSVoice?.cancelVoiceInput();
+  closeOutlinePopover();
+  closeWsMenu();
+  s.hidden = true;
+  state.selectedKey = neighbor ? neighbor.key : null;
+  state.lastChatSig = '';
+  loadSessionDraft(state.selectedKey);
+  loadBtwDraft?.(state.selectedKey);
+  renderSessions();
+  renderWorkspace({ forceScroll: true });
+  renderBtwPane?.({ forceScroll: true });
+  try {
+    await api(`/api/session/${encodeURIComponent(s.key)}/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hidden: true }),
+    });
+  } catch (err) {
+    s.hidden = false;
+    state.selectedKey = s.key;
+    renderSessions();
+    renderWorkspace();
+    alert(err.message);
+  }
+}
+
+async function unhideSession(s) {
+  if (!s) return;
+  closeHiddenPopover();
+  saveSessionDraft(state.selectedKey);
+  saveBtwDraft?.(state.selectedKey);
+  s.hidden = false;
+  state.selectedKey = s.key;
+  state.lastChatSig = '';
+  loadSessionDraft(s.key);
+  loadBtwDraft?.(s.key);
+  renderSessions();
+  renderWorkspace({ forceScroll: true });
+  renderBtwPane?.({ forceScroll: true });
+  const card = $('sessionList')?.querySelector(`.unit-card[data-key="${CSS.escape(s.key)}"]`);
+  if (card) card.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  try {
+    await api(`/api/session/${encodeURIComponent(s.key)}/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hidden: false }),
+    });
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+if ($('hideBtn')) $('hideBtn').onclick = () => hideCurrentSession();
+if ($('hiddenToggleBtn')) {
+  $('hiddenToggleBtn').onclick = (e) => {
+    e.stopPropagation();
+    const pop = $('hiddenPopover');
+    if (pop && pop.style.display !== 'none') closeHiddenPopover();
+    else openHiddenPopover();
+  };
+}
+if ($('hiddenCloseBtn')) $('hiddenCloseBtn').onclick = () => closeHiddenPopover();
+if ($('unhideAllBtn')) {
+  $('unhideAllBtn').onclick = async () => {
+    closeHiddenPopover();
+    for (const s of state.sessions) s.hidden = false;
+    renderSessions();
+    renderWorkspace();
+    try {
+      await api('/api/sessions/unhide', { method: 'POST' });
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+}
+document.addEventListener('click', (e) => {
+  const pop = $('hiddenPopover');
+  if (!pop || pop.style.display === 'none') return;
+  if (!pop.contains(e.target) && !$('hiddenToggleBtn')?.contains(e.target)) closeHiddenPopover();
 });
 
 // ---- Clipboard Image Paste, Drag-and-Drop, & File Attachment Upload (from chat-demo ChatInput + DragMask) ----

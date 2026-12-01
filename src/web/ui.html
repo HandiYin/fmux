@@ -101,6 +101,14 @@
       </button>
     </div>
     <div id="sessionList" class="session-list"></div>
+    <div id="hiddenBar" class="hidden-bar" style="display:none">
+      <button id="hiddenToggleBtn" type="button" class="hidden-toggle-btn" title="查看 / 恢复已隐藏的 tmux 会话（运行中，未关闭）">
+        <span class="hb-ico" aria-hidden="true">◇</span>
+        <span class="hb-lbl">HIDDEN</span>
+        <span id="hiddenCount" class="hb-cnt">0</span>
+        <span class="hb-caret" aria-hidden="true">▴</span>
+      </button>
+    </div>
   </aside>
 
   <section id="workspaceEl" class="workspace">
@@ -141,6 +149,7 @@
       <div class="ws-actions">
         <button id="outlineBtn" class="btn ghost" title="查看本会话轮次目录并快速跳转">OUTLINE</button>
         <button id="renameBtn" class="btn ghost" title="重命名 tmux 会话与内部 Agent 对话标题">RENAME</button>
+        <button id="hideBtn" class="btn ghost" title="隐藏到左侧折叠区（不关闭 tmux 会话）">HIDE</button>
         <button id="escBtn" class="btn ghost" title="向终端发送 ESC">ESC</button>
         <button id="killBtn" class="btn danger" title="销毁整个 tmux 会话">KILL</button>
       </div>
@@ -707,6 +716,7 @@
     <button id="wsmOutline" type="button" class="wsm-item"><span>OUTLINE // 轮次目录跳转</span><span id="wsmOutlineCnt" class="wsm-tag">0</span></button>
     <button id="wsmHlToggle" type="button" class="wsm-item"><span>HIGHLIGHTS // 高亮栏</span><span id="wsmHlState" class="wsm-tag">OFF</span></button>
     <button id="wsmRename" type="button" class="wsm-item"><span>RENAME // 重命名会话</span><span class="wsm-tag">EDIT</span></button>
+    <button id="wsmHide" type="button" class="wsm-item"><span>HIDE // 隐藏会话（不关闭）</span><span class="wsm-tag">◇</span></button>
     <button id="wsmEsc" type="button" class="wsm-item"><span>ESC // 发送中断键</span><span class="wsm-tag">KEY</span></button>
     <button id="wsmKill" type="button" class="wsm-item danger"><span>KILL // 销毁 tmux 会话</span><span class="wsm-tag">⚠</span></button>
   </div>
@@ -718,6 +728,16 @@
     <button id="outlineCloseBtn" type="button" class="btn xs ghost">✕</button>
   </div>
   <div id="outlineList" class="ol-list"></div>
+</div>
+<div id="hiddenPopover" class="outline-popover hidden-popover" style="display:none">
+  <div class="ol-head">
+    <span>HIDDEN UNITS // 已隐藏（仍在运行）</span>
+    <div style="display:flex;gap:4px">
+      <button id="unhideAllBtn" type="button" class="btn xs cyan">SHOW ALL</button>
+      <button id="hiddenCloseBtn" type="button" class="btn xs ghost">✕</button>
+    </div>
+  </div>
+  <div id="hiddenList" class="ol-list"></div>
 </div>
 <script src="/assets/markdown.js"></script>
 <script src="/assets/wallpaper.js"></script>
