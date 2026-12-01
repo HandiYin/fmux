@@ -134,6 +134,7 @@ export function startWebServer({
     redirectUri: oidcCfg.redirectUri || '',
     publicUrl: webCfg.publicUrl || '',
     sessionTtlMs: Math.max(1, Number(oidcCfg.sessionHours || 24)) * 3600 * 1000,
+    sessionsFile: cfg.stateDir && cfg.stateDir !== '/nonexistent' ? path.join(cfg.stateDir, 'oidc-sessions.json') : '',
     fetchImpl,
   }) : null);
 

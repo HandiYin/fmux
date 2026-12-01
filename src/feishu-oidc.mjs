@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { log } from './util.mjs';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -14,11 +16,28 @@ function safeEqual(a, b) {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
+function safeDecode(v) {
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
+}
+
 export function parseCookies(header) {
   const out = {};
   for (const part of String(header || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) out[part.slice(0, i).trim()] = safeDecode(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function parseCookieValues(header, name) {
+  const out = [];
+  for (const part of String(header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) out.push(safeDecode(part.slice(i + 1).trim()));
   }
   return out;
 }
@@ -50,6 +69,7 @@ export function createFeishuOidc({
   redirectUri = '',
   publicUrl = '',
   sessionTtlMs = DEFAULT_SESSION_TTL_MS,
+  sessionsFile = '',
   fetchImpl = globalThis.fetch,
 }) {
   const hosts = hostsForTenant(tenant);
@@ -57,10 +77,43 @@ export function createFeishuOidc({
   const pendingStates = new Map(); // state -> { expiresAt, returnTo }
   const sessions = new Map(); // sessionId -> { openId, unionId, name, enName, avatarUrl, expiresAt }
 
+  // Restore unexpired OIDC sessions across fmux restarts (mode 0600) so updates never log operators out.
+  if (sessionsFile) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
+      const now = Date.now();
+      for (const [sid, s] of Object.entries(saved || {})) {
+        if (sid && s && Number(s.expiresAt) > now && s.openId) sessions.set(sid, s);
+      }
+    } catch {
+      // no persisted sessions yet
+    }
+  }
+
+  function persistSessions() {
+    if (!sessionsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(sessionsFile), { recursive: true, mode: 0o700 });
+      const obj = Object.fromEntries(sessions.entries());
+      const tmp = `${sessionsFile}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+      fs.renameSync(tmp, sessionsFile);
+    } catch {
+      // non-fatal
+    }
+  }
+
   function prune() {
     const now = Date.now();
     for (const [k, v] of pendingStates) if (v.expiresAt <= now) pendingStates.delete(k);
-    for (const [k, v] of sessions) if (v.expiresAt <= now) sessions.delete(k);
+    let dropped = false;
+    for (const [k, v] of sessions) {
+      if (v.expiresAt <= now) {
+        sessions.delete(k);
+        dropped = true;
+      }
+    }
+    if (dropped) persistSessions();
   }
 
   function resolveRedirectUri(req) {
@@ -129,14 +182,17 @@ export function createFeishuOidc({
   return {
     getSession(req) {
       prune();
-      const sid = parseCookies(req.headers.cookie).fmux_session;
-      if (!sid) return null;
-      const sess = sessions.get(sid);
-      if (!sess || sess.expiresAt <= Date.now()) {
-        sessions.delete(sid);
-        return null;
+      const sids = parseCookieValues(req.headers.cookie, 'fmux_session');
+      for (const sid of sids) {
+        if (!sid) continue;
+        const sess = sessions.get(sid);
+        if (!sess || sess.expiresAt <= Date.now()) {
+          sessions.delete(sid);
+          continue;
+        }
+        return { sid, ...sess };
       }
-      return { sid, ...sess };
+      return null;
     },
 
     startLogin(req, res, returnTo = '/') {
@@ -163,14 +219,37 @@ export function createFeishuOidc({
       prune();
       const code = url.searchParams.get('code') || '';
       const state = url.searchParams.get('state') || '';
-      const cookieState = parseCookies(req.headers.cookie).fmux_oidc_state || '';
+      const cookieStates = parseCookieValues(req.headers.cookie, 'fmux_oidc_state').filter(Boolean);
       const entry = pendingStates.get(state);
       pendingStates.delete(state);
       const secure = isSecureRequest(req, publicUrl);
 
-      if (!code || !state || !entry || !safeEqual(state, cookieState)) {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('PRTS AUTH ERROR: invalid or expired Feishu OIDC state. Please retry login.');
+      // If the browser already holds a valid session (e.g., refreshed/prefetched callback URL), go straight home.
+      if ((!entry || !code) && this.getSession(req)) {
+        res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+
+      // Accept callbacks where the 192-bit one-time server state nonce matches even if mobile browsers
+      // or HTTPS->HTTP Schemeful SameSite (Tailscale / WireGuard / Feishu app handoff) stripped the
+      // temporary state cookie; still strictly reject any mismatched state cookie or unknown/expired state.
+      const cookieMismatch = cookieStates.length > 0 && !cookieStates.some((c) => safeEqual(state, c));
+      if (!code || !state || !entry || cookieMismatch) {
+        log('warn', 'oidc.state_invalid', {
+          host: req.headers.host || '',
+          hasCode: Boolean(code),
+          hasState: Boolean(state),
+          hasEntry: Boolean(entry),
+          hasCookie: cookieStates.length > 0,
+          cookieMismatch,
+        });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(`<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#0b0d10;color:#f2f5f8;font-family:monospace;padding:36px 24px;max-width:520px;margin:0 auto">
+          <h2 style="color:#f59e0b;letter-spacing:0.08em">PRTS AUTH ERROR</h2>
+          <p style="color:#cbd5e1;line-height:1.6">PRTS AUTH ERROR: invalid or expired Feishu OIDC state. Please retry login.</p>
+          <p style="margin-top:20px"><a href="/auth/login" style="display:inline-block;padding:10px 18px;background:#22bbff;color:#081018;font-weight:800;text-decoration:none;letter-spacing:0.08em">↻ RETRY FEISHU LOGIN</a></p>
+        </body>`);
         return;
       }
 
@@ -188,7 +267,8 @@ export function createFeishuOidc({
 
       const sid = randomToken(32);
       sessions.set(sid, { ...user, expiresAt: Date.now() + sessionTtlMs });
-      log('info', 'oidc.login', { openId: user.openId, name: user.name });
+      persistSessions();
+      log('info', 'oidc.login', { openId: user.openId, name: user.name, host: req.headers.host || '', noStateCookie: cookieStates.length === 0 });
       res.writeHead(302, {
         Location: entry.returnTo || '/',
         'Set-Cookie': [
@@ -201,8 +281,11 @@ export function createFeishuOidc({
     },
 
     logout(req, res) {
-      const sid = parseCookies(req.headers.cookie).fmux_session;
-      if (sid) sessions.delete(sid);
+      const sids = parseCookieValues(req.headers.cookie, 'fmux_session').filter(Boolean);
+      if (sids.length > 0) {
+        for (const sid of sids) sessions.delete(sid);
+        persistSessions();
+      }
       const secure = isSecureRequest(req, publicUrl);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',

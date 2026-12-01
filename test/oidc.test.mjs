@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { startWebServer } from '../src/web.mjs';
 import { harness, session } from './helpers.mjs';
@@ -124,5 +127,103 @@ test('Feishu OIDC uses request Host for direct multi-interface HTTP access (Tail
     assert.equal(loc.searchParams.get('redirect_uri'), `http://127.0.0.1:${web.port}/auth/callback`);
   } finally {
     await web.close();
+  }
+});
+
+test('Feishu OIDC handles missing state cookie (Tailscale/WireGuard HTTPS->HTTP handoff), duplicate callback refresh, and session persistence across restart', async () => {
+  const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-oidc-test-'));
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/app_access_token/internal')) {
+      return new Response(JSON.stringify({ code: 0, app_access_token: 'app_tok_123' }), { status: 200 });
+    }
+    if (s.includes('/authen/v1/oidc/access_token')) {
+      return new Response(JSON.stringify({ code: 0, data: { access_token: 'user_tok_456' } }), { status: 200 });
+    }
+    if (s.includes('/authen/v1/user_info')) {
+      return new Response(JSON.stringify({ code: 0, data: { open_id: 'ou_owner_001', union_id: 'on_1', name: 'Doctor' } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const makeHarness = () => {
+    const h = harness({ sessions: [session({ kind: 'agy', name: 'dev' })] });
+    h.cfg.stateDir = tmpStateDir;
+    h.cfg.app = { id: 'cli_test_app', tenant: 'feishu', secret: null };
+    h.cfg.owner = { openId: 'ou_owner_001', chatId: 'oc_owner' };
+    h.cfg.highlight = { enabled: false };
+    h.cfg.web = {
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      publicUrl: 'http://100.64.0.6:18790',
+      oidc: { enabled: true, sessionHours: 12 },
+    };
+    return h;
+  };
+
+  let sessionCookie = '';
+  const h1 = makeHarness();
+  const web1 = await startWebServer({ router: h1.router, cfg: h1.cfg, getAppSecret: async () => 'sec', fetchImpl: mockFetch });
+  const base1 = `http://127.0.0.1:${web1.port}`;
+  try {
+    // 1) Mismatched state cookie is still strictly rejected with 400 and a retry button.
+    const lBad = await fetch(`${base1}/auth/login`, { redirect: 'manual' });
+    const badState = new URL(lBad.headers.get('location')).searchParams.get('state');
+    const mismatchRes = await fetch(`${base1}/auth/callback?code=c_bad&state=${encodeURIComponent(badState)}`, {
+      headers: { Cookie: 'fmux_oidc_state=completely_different' },
+      redirect: 'manual',
+    });
+    assert.equal(mismatchRes.status, 400);
+    const mismatchHtml = await mismatchRes.text();
+    assert.match(mismatchHtml, /PRTS AUTH ERROR: invalid or expired Feishu OIDC state/);
+    assert.match(mismatchHtml, /href="\/auth\/login"/);
+
+    // 2) Valid single-use server state nonce succeeds even when browser/Feishu app strips fmux_oidc_state cookie.
+    const lOk = await fetch(`${base1}/auth/login`, { redirect: 'manual' });
+    const okState = new URL(lOk.headers.get('location')).searchParams.get('state');
+    const cbNoCookie = await fetch(`${base1}/auth/callback?code=c_ok&state=${encodeURIComponent(okState)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(cbNoCookie.status, 302);
+    assert.equal(cbNoCookie.headers.get('location'), '/');
+    const setCookies = cbNoCookie.headers.getSetCookie ? cbNoCookie.headers.getSetCookie() : [cbNoCookie.headers.get('set-cookie')];
+    sessionCookie = setCookies.find((c) => c.startsWith('fmux_session=')).split(';')[0];
+    assert.ok(sessionCookie);
+
+    // 3) Replaying the already-consumed state without a session fails with 400.
+    const replay = await fetch(`${base1}/auth/callback?code=c_ok&state=${encodeURIComponent(okState)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(replay.status, 400);
+
+    // 4) Refreshing an already-consumed callback URL while holding a valid session redirects cleanly to '/'.
+    const refreshLoggedIn = await fetch(`${base1}/auth/callback?code=c_ok&state=${encodeURIComponent(okState)}`, {
+      headers: { Cookie: sessionCookie },
+      redirect: 'manual',
+    });
+    assert.equal(refreshLoggedIn.status, 302);
+    assert.equal(refreshLoggedIn.headers.get('location'), '/');
+  } finally {
+    await web1.close();
+  }
+
+  // 5) Restarting the web server restores the persisted OIDC session seamlessly.
+  const h2 = makeHarness();
+  const web2 = await startWebServer({ router: h2.router, cfg: h2.cfg, getAppSecret: async () => 'sec', fetchImpl: mockFetch });
+  const base2 = `http://127.0.0.1:${web2.port}`;
+  try {
+    const me = await (await fetch(`${base2}/auth/me`, { headers: { Cookie: sessionCookie } })).json();
+    assert.equal(me.authenticated, true);
+    assert.equal(me.user.openId, 'ou_owner_001');
+
+    // Logout removes the persisted session so it is gone after logout.
+    const out = await fetch(`${base2}/auth/logout`, { method: 'POST', headers: { Cookie: sessionCookie } });
+    assert.equal(out.status, 200);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpStateDir, 'oidc-sessions.json'), 'utf8'));
+    assert.deepEqual(persisted, {});
+  } finally {
+    await web2.close();
+    fs.rmSync(tmpStateDir, { recursive: true, force: true });
   }
 });
