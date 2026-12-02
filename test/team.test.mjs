@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { TeamCoordinator } from '../src/team.mjs';
+import { DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { harness, session } from './helpers.mjs';
@@ -421,4 +421,219 @@ test('Ephemeral Lead-spawned workers auto-retire on done, auto-resume history on
   assert.equal(explicitRevive.ok, true);
   assert.equal(explicitRevive.resumedHistory, true);
   assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), true);
+});
+
+test('Supervised agy subordinate sessions default to gemini-4-neon-high (never xhigh) on launch, revive, fork, handoff, and idle auto-downgrade', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-neon-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoDir = path.join(tmp, 'neon-proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  // Verify draft detection helper
+  const emptyPromptScreen = [
+    '────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini 4 Neon · xhigh',
+  ].join('\n');
+  const draftPromptScreen = [
+    '────────────────────────────────────────',
+    '> 正在输入草稿不要打断',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini 4 Neon · xhigh',
+  ].join('\n');
+  assert.equal(hasAgyPromptDraft(emptyPromptScreen), false);
+  assert.equal(hasAgyPromptDraft(draftPromptScreen), true);
+
+  // Pre-existing idle xhigh worker, working xhigh worker, and draft-typing xhigh worker
+  const idleWorker = session({
+    key: '%1',
+    name: 'worker-idle',
+    tmuxSession: 'worker-idle',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    model: 'Gemini 4 Neon · xhigh',
+    effort: 'xhigh',
+  });
+  const busyWorker = session({
+    key: '%2',
+    name: 'worker-busy',
+    tmuxSession: 'worker-busy',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'working',
+    model: 'Gemini 4 Neon · xhigh',
+    effort: 'xhigh',
+  });
+  const draftWorker = session({
+    key: '%3',
+    name: 'worker-draft',
+    tmuxSession: 'worker-draft',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    model: 'Gemini 4 Neon · xhigh',
+    effort: 'xhigh',
+  });
+  const outsideSess = session({
+    key: '%4',
+    name: 'outside-agy',
+    tmuxSession: 'outside-agy',
+    kind: 'agy',
+    cwd: tmp,
+    status: 'idle',
+    model: 'Gemini 4 Neon · xhigh',
+    effort: 'xhigh',
+  });
+
+  const h = harness({ sessions: [idleWorker, busyWorker, draftWorker, outsideSess] });
+  const createdCommands = [];
+  let seqKey = 30;
+  h.router.tmux.capture = async (key) => {
+    if (key === '%3') return draftPromptScreen;
+    if (key === '%2') return 'esc to cancel           Gemini 4 Neon · xhigh';
+    return emptyPromptScreen;
+  };
+  h.router.tmux.newSession = async (opts) => {
+    createdCommands.push(opts);
+    const key = `%${++seqKey}`;
+    const resumedMatch = opts.command.match(/-r\s+([0-9a-f-]{36})/i);
+    const convId = resumedMatch ? resumedMatch[1] : `22222222-3333-4444-5555-${String(seqKey).padStart(12, '0')}`;
+    const trFile = path.join(tmp, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(trFile), { recursive: true });
+    fs.writeFileSync(trFile, '');
+    const isHigh = opts.command.includes(DEFAULT_WORKER_AGY_MODEL);
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      conversationId: convId,
+      transcript: trFile,
+      model: isHigh ? 'Gemini 4 Neon · high' : 'Gemini 4 Neon · xhigh',
+      effort: isHigh ? 'high' : 'xhigh',
+      unitId: createdCommands.length + 10,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = {
+    flags: '--dangerously-skip-permissions',
+    command: 'agy {flags}',
+    continue: 'agy {flags} -c',
+    resume: 'agy {flags} -r {id}',
+    promptFlag: '-i',
+  };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'neon-tok', quotaProbe: false, teamModelSyncDelayMs: -1, queueVerifyMs: 5000 };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer neon-tok', 'Content-Type': 'application/json' };
+
+  const pRes = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'NeonProj', rootCwd: repoDir }),
+  })).json();
+  const pid = pRes.project.id;
+
+  const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
+  // 1) Spawn Supervisor (agy) -> keeps default model (NO --model gemini-4-neon-high forced on Lead!)
+  const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ spawn: true, name: 'neon-lead', agent: 'agy', prompt: '规划并行任务' }),
+  })).json();
+  assert.equal(leadRes.ok, true);
+  assert.doesNotMatch(createdCommands[0].command, hasNeonHighFlag, 'Supervisor itself should NOT be forced off xhigh');
+
+  // Allow non-blocking syncProjectWorkerModels to complete
+  await sleep(40);
+  // Pre-existing idle worker (`%1`) MUST automatically switch to gemini-4-neon-high!
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+  assert.equal(idleWorker.effort, 'high');
+  // Working worker (`%2`), draft-typing worker (`%3`), outside session (`%4`), and Supervisor MUST NOT be touched!
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt.startsWith('/model ')), false);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%3' && txt.startsWith('/model ')), false);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%4' && txt.startsWith('/model ')), false);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === leadRes.session.key && txt.startsWith('/model ')), false);
+
+  // 2) Once busyWorker (`%2`) finishes its turn and becomes idle, it auto-switches to gemini-4-neon-high!
+  busyWorker.status = 'idle';
+  h.router.tmux.capture = async (key) => (key === '%3' ? draftPromptScreen : emptyPromptScreen);
+  h.router.registry.emit('turn_end', busyWorker, { text: 'done' });
+  await sleep(40);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+  assert.equal(busyWorker.effort, 'high');
+
+  // 3) `team.spawn` agy worker -> launched directly with `--model gemini-4-neon-high`
+  const spawned = await h.router.api['team.spawn']({
+    cwd: repoDir, name: 'neon-w1', agent: 'agy', role: '实验', prompt: '跑实验',
+  });
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.equal(spawned.session.effort, 'high');
+
+  // 4) Retire + auto-revive via `team.assign` -> resumed with `--model gemini-4-neon-high`
+  await h.router.api['team.retire']({ cwd: repoDir, workerRef: 'neon-w1', reason: 'done' });
+  await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'neon-w1', instruction: '继续第二批' });
+  assert.match(createdCommands.at(-1).command, /-r\s+[0-9a-f-]{36}/i);
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  // 5) Project Hub `POST /api/projects/:id/session` & `POST /api/sessions` (with project cwd) -> auto `--model gemini-4-neon-high`
+  const hubNew = await (await fetch(`${base}/api/projects/${pid}/session`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'hub-w', agent: 'agy', prompt: '测试' }),
+  })).json();
+  assert.equal(hubNew.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  const globalNew = await (await fetch(`${base}/api/sessions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'cwd-w', agent: 'agy', cwd: repoDir, prompt: '测试' }),
+  })).json();
+  assert.equal(globalNew.name, 'cwd-w');
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  // 6) BTW fork under supervised project -> launches with `--model gemini-4-neon-high`
+  const btwRes = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/btw`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'fork', prompt: '顺便查个问题' }),
+  })).json();
+  assert.equal(btwRes.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  // 7) Handoff of a worker -> `--model gemini-4-neon-high`; handoff of Supervisor -> keeps default (NOT downgraded)
+  const wHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/handoff`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'worker handoff', name: 'worker-v2', agent: 'agy', projectId: pid }),
+  })).json();
+  assert.equal(wHandoff.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  const sHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/handoff`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'lead handoff', name: 'neon-lead-v2', agent: 'agy', projectId: pid }),
+  })).json();
+  assert.equal(sHandoff.ok, true);
+  assert.doesNotMatch(createdCommands.at(-1).command, hasNeonHighFlag);
+
+  // 8) Moving an outside xhigh session into the supervised project automatically switches it to gemini-4-neon-high
+  const moveRes = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/project`, {
+    method: 'PUT', headers, body: JSON.stringify({ projectId: pid }),
+  })).json();
+  assert.equal(moveRes.ok, true);
+  await sleep(40);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%4' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+
+  // 9) Manual UI override to xhigh (`POST /api/session/:key/model`) is respected by subsequent status events
+  const manualRes = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/model`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-neon-xhigh' }),
+  })).json();
+  assert.equal(manualRes.ok, true);
+  const sendsAfterManual = h.tmux.sent.filter(([k]) => k === '%1').length;
+  h.router.registry.emit('status', idleWorker, 'working');
+  await sleep(40);
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, sendsAfterManual, 'manual xhigh override should not be fought');
 });

@@ -54,7 +54,25 @@ export async function createSession(router, options) {
 // resume: 'new', 'last' (latest conversation of the directory), '<agent>:<conversation id>',
 // or words from a conversation's title. yolo: start the agent with its `flags` (-d, --yolo).
 // exactResume: when true and resume is '<agent>:<id>', allow direct ID resume even if history cache has not indexed it yet.
-async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', prompt = '', resume = 'new', yolo = true, exactResume = false }) {
+async function createSessionOnce(router, {
+  name,
+  agent = 'claude',
+  cwd = '~',
+  prompt = '',
+  resume = 'new',
+  yolo = true,
+  exactResume = false,
+  model = '',
+  effort = '',
+}) {
+  const cleanModel = String(model || '').trim();
+  const cleanEffort = String(effort || '').trim().toLowerCase();
+  if (cleanModel && !/^[A-Za-z0-9._:/-]+$/.test(cleanModel)) {
+    throw new Error(`无效的模型标识：${cleanModel}`);
+  }
+  if (cleanEffort && !/^(low|medium|high|xhigh|max)$/.test(cleanEffort)) {
+    throw new Error(`无效的思考档位：${cleanEffort}`);
+  }
   let template;
   if (resume && resume !== 'new' && resume !== 'last') {
     const tagged = resume.match(/^(claude|codex|agy|dsh):(.+)$/);
@@ -99,7 +117,14 @@ async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', pr
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`目录不存在：${cwd}`);
   const exists = router.registry.list().some((s) => s.tmuxSession === name);
   if (exists && router.cfg.sessions?.onConflict !== 'replace-idle') throw new Error(`已有叫 ${name} 的会话`);
-  const base = template.replace('{flags}', yolo ? spec.flags || '' : '').replace('{name}', name).replace(/\s+/g, ' ').trim();
+  const baseRaw = template.replace('{flags}', yolo ? spec.flags || '' : '').replace('{name}', name).replace(/\s+/g, ' ').trim();
+  const modelFlags = [];
+  if (agent === 'agy') {
+    if (cleanModel) modelFlags.push('--model', quoteArg(cleanModel));
+    const modelAlreadyHasEffort = cleanModel && cleanEffort && cleanModel.toLowerCase().endsWith(`-${cleanEffort}`);
+    if (cleanEffort && !modelAlreadyHasEffort) modelFlags.push('--effort', quoteArg(cleanEffort));
+  }
+  const base = [baseRaw, ...modelFlags].filter(Boolean).join(' ').trim();
   const promptPart = prompt ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(prompt)}` : quoteArg(prompt)) : '';
   const command = base ? (promptPart ? `${base} ${promptPart}` : base) : prompt;
   if (exists) {
@@ -111,8 +136,14 @@ async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', pr
   await router.registry.poll();
   const session = router.registry.list().find((s) => s.tmuxSession === name);
   if (!session) throw new Error('会话创建后没有出现在 tmux 里');
+  if (agent === 'agy') {
+    if (cleanModel && !session.model) {
+      session.model = cleanModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : cleanModel;
+    }
+    if (cleanEffort && !session.effort) session.effort = cleanEffort;
+  }
   router.registry.setLaunchPolicy?.(session, { agent, yolo });
-  log('info', 'session.new', { name, agent, cwd: dir, resume, yolo });
+  log('info', 'session.new', { name, agent, cwd: dir, resume, yolo, ...(cleanModel ? { model: cleanModel } : {}), ...(cleanEffort ? { effort: cleanEffort } : {}) });
   if (spec.autoTrust) autoTrust(router, session.key).catch((err) => log('warn', 'autotrust', { message: err.message }));
   return session;
 }

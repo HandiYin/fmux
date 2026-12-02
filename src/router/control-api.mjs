@@ -102,8 +102,14 @@ export function createControlApi(router) {
       return router.history.recentConversations();
     },
     form: async () => ({ messageId: await router.post(router.newSessionForm()) }),
-    new: async ({ name, agent, cwd, prompt, resume, exactResume = false, yolo = true, attach = true }) => {
-      const session = await router.createSession({ name, agent, cwd, prompt, resume, exactResume, yolo });
+    new: async ({ name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true }) => {
+      const normAgent = String(agent || '').trim();
+      const autoModel = (!keepDefaultModel && !model && normAgent === 'agy' && router.team?.defaultWorkerAgyModel)
+        ? router.team.defaultWorkerAgyModel({ cwd })
+        : '';
+      const finalModel = model || autoModel;
+      const finalEffort = effort || (autoModel ? 'high' : '');
+      const session = await router.createSession({ name, agent, cwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, yolo });
       if (attach) await router.attach(session);
       const stable = router.registry.listStable ? router.registry.listStable() : router.registry.list();
       const idx = stable.findIndex((s) => s.key === session.key);
@@ -172,10 +178,10 @@ export function createControlApi(router) {
       if (spawn) return router.team.spawnSupervisor(p.id, { name, agent, prompt });
       return router.team.setSupervisor(p.id, sessionRef, { injectProtocol });
     },
-    'team.spawn': async ({ project = '', cwd = '', name = '', agent = 'codex', role = '', prompt = '', taskId = '', taskTitle = '', useWorktree = false, injectContext = true, spawnedBy = 'supervisor' } = {}) => {
+    'team.spawn': async ({ project = '', cwd = '', name = '', agent = 'codex', role = '', prompt = '', taskId = '', taskTitle = '', model = '', effort = '', useWorktree = false, injectContext = true, spawnedBy = 'supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, cwd });
-      return router.team.spawnWorker(p.id, { name, agent, role, prompt, taskId, taskTitle, useWorktree, injectContext, spawnedBy });
+      return router.team.spawnWorker(p.id, { name, agent, role, prompt, taskId, taskTitle, model, effort, useWorktree, injectContext, spawnedBy });
     },
     'team.retire': async ({ project = '', cwd = '', workerRef = '', reason = '', force = false, actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');

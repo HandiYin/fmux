@@ -143,7 +143,16 @@ async function main() {
     case 'new': {
       if (!args.length) return console.log(JSON.stringify(await call('form')));
       const resume = take(args, '--resume') || (has(args, '--continue') ? 'last' : 'new');
-      const params = { agent: take(args, '--agent') || 'claude', cwd: take(args, '--cwd') || '~', prompt: take(args, '--prompt') || '', attach: !has(args, '--no-attach'), yolo: !has(args, '--no-yolo'), resume };
+      const params = {
+        agent: take(args, '--agent') || 'claude',
+        cwd: take(args, '--cwd') || '~',
+        prompt: take(args, '--prompt') || '',
+        model: take(args, '--model') || '',
+        effort: take(args, '--effort') || '',
+        attach: !has(args, '--no-attach'),
+        yolo: !has(args, '--no-yolo'),
+        resume,
+      };
       return console.log(JSON.stringify(await call('new', { name: args[0], ...params }), null, 2));
     }
     case 'rename': {
@@ -275,11 +284,13 @@ async function main() {
         const taskId = take(args, '--task') || '';
         const taskTitle = take(args, '--title') || '';
         const prompt = take(args, '--prompt') || '';
+        const model = take(args, '--model') || '';
+        const effort = take(args, '--effort') || '';
         const useWorktree = has(args, '--worktree');
         const injectContext = !has(args, '--no-context');
         const name = args.shift() || '';
         const finalPrompt = prompt || args.join(' ');
-        return console.log(JSON.stringify(await call('team.spawn', { project, cwd, name, agent, role, taskId, taskTitle, prompt: finalPrompt, useWorktree, injectContext }), null, 2));
+        return console.log(JSON.stringify(await call('team.spawn', { project, cwd, name, agent, role, taskId, taskTitle, prompt: finalPrompt, model, effort, useWorktree, injectContext }), null, 2));
       }
       if (sub === 'assign') {
         const taskId = take(args, '--task') || '';

@@ -112,7 +112,7 @@ function makeBranchTmuxName(parentName, takenNames) {
   return `btw-${Date.now().toString(36)}`;
 }
 
-export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = defaultAgyHome() } = {}) {
+export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = defaultAgyHome(), model = '' } = {}) {
   const kind = String(parent?.kind || '');
   if (!kind || kind === 'shell') {
     throw new Error('Shell 会话没有 Agent 对话上下文，无法分叉 BTW 分支会话');
@@ -127,12 +127,16 @@ export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = de
   const promptPart = trimmedPrompt
     ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(trimmedPrompt)}` : quoteArg(trimmedPrompt))
     : '';
+  const cleanModel = String(model || '').trim();
+  const agyModelFlag = (kind === 'agy' && cleanModel && /^[A-Za-z0-9._:/-]+$/.test(cleanModel))
+    ? `--model ${quoteArg(cleanModel)}`
+    : '';
 
   if (kind === 'agy') {
     if (parentConvId) {
       const cloned = await cloneAgyConversationDb(parentConvId, { agyHome });
       if (cloned) {
-        const base = `agy ${flags} -r ${cloned.branchConvId}`.replace(/\s+/g, ' ').trim();
+        const base = `agy ${flags} ${agyModelFlag} -r ${cloned.branchConvId}`.replace(/\s+/g, ' ').trim();
         return {
           command: promptPart ? `${base} ${promptPart}` : base,
           forked: true,
@@ -141,7 +145,7 @@ export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = de
         };
       }
     }
-    const base = `agy ${flags}`.replace(/\s+/g, ' ').trim();
+    const base = `agy ${flags} ${agyModelFlag}`.replace(/\s+/g, ' ').trim();
     return { command: promptPart ? `${base} ${promptPart}` : base, forked: false, branchConvId: '', copiesOldTranscript: false };
   }
 
@@ -260,7 +264,7 @@ export class BtwBranchManager {
     return this.liveState().byParent.get(parentKey) || null;
   }
 
-  async openOrFork(parent, { fresh = false, keepExisting = false, prompt = '' } = {}) {
+  async openOrFork(parent, { fresh = false, keepExisting = false, prompt = '', model = '' } = {}) {
     if (!parent) throw new Error('session not found');
     const existing = this.getBranchForParent(parent.key);
     if (existing && !fresh) {
@@ -277,7 +281,7 @@ export class BtwBranchManager {
       const taken = new Set(this.router.registry.list().map((s) => s.tmuxSession));
       const branchTmux = makeBranchTmuxName(parent.tmuxSession || parent.name, taken);
       const baseTurnCount = this.getTurnCount(parent);
-      const launch = await buildBranchLaunch(parent, this.cfg, { prompt, agyHome: this.agyHome });
+      const launch = await buildBranchLaunch(parent, this.cfg, { prompt, agyHome: this.agyHome, model });
       await this.router.tmux.newSession({ name: branchTmux, cwd, command: launch.command });
       await this.router.registry.poll();
       const branch = this.router.registry.list().find((s) => s.tmuxSession === branchTmux);
