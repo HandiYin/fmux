@@ -1,0 +1,447 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { expandHome, log } from '../util.mjs';
+
+const VALID_COLORS = new Set(['cyan', 'amber', 'green', 'violet', 'rose', 'slate']);
+const MAX_CONTEXT_BYTES = 256 * 1024;
+const DETACHED_MARK = '__none__';
+
+export class ProjectError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// Persistent session key for project assignments: never rely on volatile tmux paneId (`%1`)!
+export function sessionProjectIdentity(session) {
+  if (!session) return '';
+  return String(session.logicalId || session.tmuxSession || session.name || session.key || '').trim();
+}
+
+function normAbsPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const expanded = expandHome(s);
+  if (!path.isAbsolute(expanded)) return '';
+  try {
+    return fs.realpathSync(expanded);
+  } catch {
+    return path.resolve(expanded);
+  }
+}
+
+function isSameOrInside(childPath, rootPath) {
+  if (!childPath || !rootPath) return false;
+  if (childPath === rootPath) return true;
+  const rel = path.relative(rootPath, childPath);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+// If `dir` is a linked git worktree, resolve its main repository root by reading `.git` ("gitdir: <repo>/.git/worktrees/<name>").
+function resolveGitCommonRoot(dir) {
+  if (!dir) return '';
+  let cur = dir;
+  for (let i = 0; i < 6; i++) {
+    const dotGit = path.join(cur, '.git');
+    try {
+      const st = fs.lstatSync(dotGit);
+      if (st.isFile()) {
+        const txt = fs.readFileSync(dotGit, 'utf8');
+        const m = txt.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+        if (m) {
+          const gitDir = path.resolve(cur, m[1]);
+          const wtMatch = gitDir.match(/^(.+?)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
+          if (wtMatch) return normAbsPath(wtMatch[1]);
+        }
+        return '';
+      }
+      if (st.isDirectory()) return normAbsPath(cur);
+    } catch {
+      // walk up
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return '';
+}
+
+function runGit(args, cwd, timeout = 2500) {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd, timeout, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) return reject(Object.assign(err, { stdout, stderr }));
+      resolve(String(stdout || ''));
+    });
+  });
+}
+
+// Fast, bounded git repository snapshot for Project Hub (branch, dirty count, active worktrees).
+export async function readProjectGitInfo(rootCwd) {
+  const dir = normAbsPath(rootCwd);
+  if (!dir || !fs.existsSync(dir)) return { isGit: false, branch: '', dirty: 0, worktrees: [] };
+  try {
+    const top = (await runGit(['rev-parse', '--show-toplevel'], dir, 1500)).trim();
+    if (!top) return { isGit: false, branch: '', dirty: 0, worktrees: [] };
+    const [branchRaw, statusRaw, wtRaw] = await Promise.all([
+      runGit(['rev-parse', '--abbrev-ref', 'HEAD'], dir, 1500).catch(() => ''),
+      runGit(['status', '--porcelain'], dir, 1500).catch(() => ''),
+      runGit(['worktree', 'list', '--porcelain'], dir, 1500).catch(() => ''),
+    ]);
+    const branch = branchRaw.trim();
+    const dirty = statusRaw ? statusRaw.split('\n').filter((l) => l.trim()).length : 0;
+    const worktrees = [];
+    let cur = null;
+    for (const line of wtRaw.split('\n')) {
+      if (line.startsWith('worktree ')) {
+        if (cur) worktrees.push(cur);
+        cur = { path: line.slice(9).trim(), branch: '', head: '' };
+      } else if (cur && line.startsWith('HEAD ')) {
+        cur.head = line.slice(5).trim().slice(0, 8);
+      } else if (cur && line.startsWith('branch ')) {
+        cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+      } else if (cur && line.trim() === 'detached') {
+        cur.branch = 'detached';
+      }
+    }
+    if (cur) worktrees.push(cur);
+    return { isGit: true, topLevel: top, branch, dirty, worktrees };
+  } catch {
+    return { isGit: false, branch: '', dirty: 0, worktrees: [] };
+  }
+}
+
+// Create an isolated git worktree sibling to the repository for parallel multi-session editing.
+export async function createProjectWorktree(rootCwd, rawSlug = '') {
+  const dir = normAbsPath(rootCwd);
+  if (!dir || !fs.existsSync(dir)) throw new ProjectError(400, 'Project 目录不存在，无法创建 Git Worktree。');
+  let top;
+  try {
+    top = (await runGit(['rev-parse', '--show-toplevel'], dir, 2500)).trim();
+  } catch {
+    throw new ProjectError(400, '当前 Project 目录不是 Git 仓库，无法创建独立 Worktree。');
+  }
+  const repoName = path.basename(top).replace(/[^A-Za-z0-9._-]+/g, '-') || 'repo';
+  const cleanSlug = String(rawSlug || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28) || `wt-${Date.now().toString(36).slice(-5)}`;
+  const wtRoot = path.join(path.dirname(top), '.fmux-worktrees');
+  fs.mkdirSync(wtRoot, { recursive: true });
+
+  let wtPath = path.join(wtRoot, `${repoName}-${cleanSlug}`);
+  let branch = `fmux/${cleanSlug}`;
+  for (let i = 2; fs.existsSync(wtPath); i++) {
+    wtPath = path.join(wtRoot, `${repoName}-${cleanSlug}-${i}`);
+    branch = `fmux/${cleanSlug}-${i}`;
+  }
+  try {
+    await runGit(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, 8000);
+  } catch (err) {
+    // Fallback to detached HEAD if branch name already exists.
+    try {
+      await runGit(['worktree', 'add', '--detach', wtPath, 'HEAD'], top, 8000);
+      branch = 'detached';
+    } catch (err2) {
+      throw new ProjectError(500, `创建 Git Worktree 失败：${err2.stderr || err2.message || err.message}`);
+    }
+  }
+  return { path: wtPath, branch };
+}
+
+export function buildProjectInjectPrompt({ project, contextText = '', userPrompt = '', siblings = [] }) {
+  const sections = [];
+  if (project) {
+    const header = [`# Project: ${project.name}`];
+    if (project.rootCwd) header.push(`- Root: \`${project.rootCwd}\``);
+    if (project.description) header.push(`- Goal: ${project.description}`);
+    if (project.instructions?.trim()) header.push(`\n## Project Instructions\n${project.instructions.trim()}`);
+    sections.push(header.join('\n'));
+  }
+  const trimmedCtx = String(contextText || '').trim();
+  if (trimmedCtx) {
+    sections.push(`## Shared Project Memory (PROJECT.md)\n${trimmedCtx.slice(0, 6000)}`);
+  }
+  const activeSibs = (siblings || []).filter((s) => s && !s.hidden && !s.isBtwBranch).slice(0, 6);
+  if (activeSibs.length) {
+    const lines = activeSibs.map((s) => `- ${s.name} [${s.status}]${s.title ? `: ${s.title}` : ''}${s.note ? ` (${s.note})` : ''}`);
+    sections.push(`## Active Sibling Sessions in This Project\n${lines.join('\n')}`);
+  }
+  const lead = String(userPrompt || '').trim();
+  if (!sections.length) return lead;
+  const ctxBlock = `<PROJECT_CONTEXT>\n${sections.join('\n\n')}\n</PROJECT_CONTEXT>`;
+  return lead ? `${ctxBlock}\n\n${lead}` : `${ctxBlock}\n\n已进入项目 ${project?.name || ''}，请先了解以上共享上下文并待命。`;
+}
+
+export function createProjectStore(stateDir) {
+  const file = stateDir && stateDir !== '/nonexistent' ? path.join(stateDir, 'projects.json') : '';
+  const fallbackCtxDir = stateDir && stateDir !== '/nonexistent' ? path.join(stateDir, 'projects') : '';
+  let state = { projects: [], assignments: {} };
+  let readFailed = false;
+
+  if (file) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(saved?.projects) || !saved.assignments || typeof saved.assignments !== 'object' || Array.isArray(saved.assignments)) {
+        throw new Error('invalid projects store');
+      }
+      state = saved;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        readFailed = true;
+        log('warn', 'web.projects.read', { message: err.message });
+      }
+    }
+  }
+
+  function save(next) {
+    if (readFailed) throw new ProjectError(503, '无法读取项目配置，暂时无法保存。');
+    if (file) {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    }
+    state = next;
+  }
+
+  function requireProject(id) {
+    const found = state.projects.find((p) => p.id === id);
+    if (!found) throw new ProjectError(404, '找不到该项目。');
+    return found;
+  }
+
+  function validateName(raw, ignoreId = '') {
+    const name = typeof raw === 'string' ? raw.trim() : '';
+    if (!name || name.length > 48 || /[\x00-\x1f\x7f]/.test(name)) {
+      throw new ProjectError(400, '项目名称须为 1 到 48 个字符。');
+    }
+    if (state.projects.some((p) => p.id !== ignoreId && p.name.toLowerCase() === name.toLowerCase())) {
+      throw new ProjectError(409, '已有同名项目。');
+    }
+    return name;
+  }
+
+  function validateRootCwd(raw) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return '';
+    const expanded = expandHome(trimmed);
+    if (!path.isAbsolute(expanded) || expanded.includes('\0')) {
+      throw new ProjectError(400, '项目路径必须是有效的绝对路径或 ~ 开头路径。');
+    }
+    try {
+      const st = fs.statSync(expanded);
+      if (!st.isDirectory()) throw new ProjectError(400, `项目路径不是文件夹：${trimmed}`);
+      return fs.realpathSync(expanded);
+    } catch (err) {
+      if (err instanceof ProjectError) throw err;
+      throw new ProjectError(400, `项目目录不存在：${trimmed}`);
+    }
+  }
+
+  function validateColor(raw) {
+    const c = String(raw || 'cyan').trim().toLowerCase();
+    return VALID_COLORS.has(c) ? c : 'cyan';
+  }
+
+  function contextPathFor(project) {
+    if (!project) return '';
+    if (project.rootCwd && fs.existsSync(project.rootCwd)) {
+      return path.join(project.rootCwd, '.fmux', 'PROJECT.md');
+    }
+    if (fallbackCtxDir) {
+      return path.join(fallbackCtxDir, `${project.id}.md`);
+    }
+    return '';
+  }
+
+  function readContext(id) {
+    const project = requireProject(id);
+    const ctxPath = contextPathFor(project);
+    let content = '';
+    let updatedAt = 0;
+    if (ctxPath && fs.existsSync(ctxPath)) {
+      try {
+        const st = fs.statSync(ctxPath);
+        updatedAt = Math.round(st.mtimeMs);
+        content = fs.readFileSync(ctxPath, 'utf8');
+      } catch (err) {
+        log('warn', 'web.projects.read_context', { project: project.name, message: err.message });
+      }
+    }
+    return { path: ctxPath, content, updatedAt };
+  }
+
+  function writeContext(id, rawContent) {
+    const project = requireProject(id);
+    const content = typeof rawContent === 'string' ? rawContent : '';
+    if (Buffer.byteLength(content, 'utf8') > MAX_CONTEXT_BYTES) {
+      throw new ProjectError(400, 'PROJECT.md 内容超过 256KB 上限。');
+    }
+    const ctxPath = contextPathFor(project);
+    if (ctxPath) {
+      fs.mkdirSync(path.dirname(ctxPath), { recursive: true, mode: 0o755 });
+      const tmp = `${ctxPath}.tmp`;
+      fs.writeFileSync(tmp, content, { mode: 0o644 });
+      fs.renameSync(tmp, ctxPath);
+    }
+    const now = Date.now();
+    save({
+      ...state,
+      projects: state.projects.map((p) => (p.id === id ? { ...p, updatedAt: now } : p)),
+    });
+    return { path: ctxPath, content, updatedAt: now };
+  }
+
+  function appendMilestone(id, entryMarkdown) {
+    const block = String(entryMarkdown || '').trim();
+    if (!block) return null;
+    const project = requireProject(id);
+    const cur = readContext(id);
+    const base = cur.content.trim()
+      ? cur.content.trimEnd()
+      : `# ${project.name}\n${project.description ? `\n> ${project.description}\n` : ''}\n## Shared Context & Milestones`;
+    const next = `${base}\n\n${block}\n`;
+    return writeContext(id, next);
+  }
+
+  // Resolve a session's project: explicit assignment wins; otherwise deepest rootCwd / git-worktree match.
+  function resolveForSession(session) {
+    if (!session || !state.projects.length) return { projectId: null, auto: false };
+    const id = sessionProjectIdentity(session);
+    const assigned = id ? state.assignments[id] : undefined;
+    if (assigned === DETACHED_MARK) return { projectId: null, auto: false };
+    if (assigned && state.projects.some((p) => p.id === assigned)) {
+      return { projectId: assigned, auto: false };
+    }
+    const cwd = normAbsPath(session.cwd);
+    if (!cwd) return { projectId: null, auto: false };
+    const gitCommon = resolveGitCommonRoot(cwd);
+
+    let best = null;
+    let bestLen = -1;
+    for (const p of state.projects) {
+      if (!p.rootCwd) continue;
+      if (isSameOrInside(cwd, p.rootCwd) && p.rootCwd.length > bestLen) {
+        best = p;
+        bestLen = p.rootCwd.length;
+      } else if (gitCommon && isSameOrInside(gitCommon, p.rootCwd) && p.rootCwd.length > bestLen) {
+        best = p;
+        bestLen = p.rootCwd.length;
+      }
+    }
+    return best ? { projectId: best.id, auto: true } : { projectId: null, auto: false };
+  }
+
+  function assign(session, projectId) {
+    const id = typeof session === 'string' ? session.trim() : sessionProjectIdentity(session);
+    if (!id) throw new ProjectError(400, '无效的会话标识。');
+    if (projectId !== null && projectId !== '' && projectId !== DETACHED_MARK) {
+      requireProject(projectId);
+    }
+    const assignments = { ...state.assignments };
+    if (projectId === null || projectId === '') {
+      // If the session would otherwise auto-match by cwd, store DETACHED_MARK so "移出项目" sticks!
+      const autoWouldMatch = typeof session === 'object' && session
+        ? (() => {
+          const prev = assignments[id];
+          delete assignments[id];
+          const prevState = state.assignments;
+          state.assignments = assignments;
+          const res = resolveForSession(session);
+          state.assignments = prevState;
+          if (prev !== undefined) assignments[id] = prev;
+          return Boolean(res.projectId);
+        })()
+        : false;
+      if (autoWouldMatch) assignments[id] = DETACHED_MARK;
+      else delete assignments[id];
+    } else {
+      assignments[id] = projectId;
+    }
+    save({ ...state, assignments });
+    return assignments[id] === DETACHED_MARK ? null : (assignments[id] || null);
+  }
+
+  function renameSession(oldIdentity, newIdentity) {
+    const oldId = String(oldIdentity || '').trim();
+    const newId = String(newIdentity || '').trim();
+    if (!oldId || !newId || oldId === newId) return;
+    if (!Object.hasOwn(state.assignments, oldId)) return;
+    const assignments = { ...state.assignments };
+    assignments[newId] = assignments[oldId];
+    delete assignments[oldId];
+    save({ ...state, assignments });
+  }
+
+  return {
+    snapshot() {
+      return {
+        projects: state.projects.map((p) => {
+          const ctxPath = contextPathFor(p);
+          return {
+            ...p,
+            contextPath: ctxPath,
+            hasContextFile: Boolean(ctxPath && fs.existsSync(ctxPath)),
+          };
+        }),
+        assignments: { ...state.assignments },
+      };
+    },
+    get(id) {
+      return state.projects.find((p) => p.id === id) || null;
+    },
+    add({ name, rootCwd = '', description = '', color = 'cyan', instructions = '' } = {}) {
+      const now = Date.now();
+      const project = {
+        id: randomUUID(),
+        name: validateName(name),
+        rootCwd: validateRootCwd(rootCwd),
+        description: String(description || '').trim().slice(0, 200),
+        color: validateColor(color),
+        instructions: String(instructions || '').trim().slice(0, 8000),
+        createdAt: now,
+        updatedAt: now,
+      };
+      save({ ...state, projects: [...state.projects, project] });
+      return project;
+    },
+    update(id, patch = {}) {
+      const cur = requireProject(id);
+      const next = {
+        ...cur,
+        name: patch.name !== undefined ? validateName(patch.name, id) : cur.name,
+        rootCwd: patch.rootCwd !== undefined ? validateRootCwd(patch.rootCwd) : cur.rootCwd,
+        description: patch.description !== undefined ? String(patch.description || '').trim().slice(0, 200) : cur.description,
+        color: patch.color !== undefined ? validateColor(patch.color) : cur.color,
+        instructions: patch.instructions !== undefined ? String(patch.instructions || '').trim().slice(0, 8000) : cur.instructions,
+        updatedAt: Date.now(),
+      };
+      save({
+        ...state,
+        projects: state.projects.map((p) => (p.id === id ? next : p)),
+      });
+      return next;
+    },
+    remove(id) {
+      requireProject(id);
+      const assignments = Object.fromEntries(
+        Object.entries(state.assignments).filter(([, pid]) => pid !== id),
+      );
+      save({
+        projects: state.projects.filter((p) => p.id !== id),
+        assignments,
+      });
+    },
+    assign,
+    renameSession,
+    resolveForSession,
+    readContext,
+    writeContext,
+    appendMilestone,
+    contextPathFor,
+  };
+}

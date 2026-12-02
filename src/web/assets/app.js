@@ -7,11 +7,11 @@ const LS = {
 };
 
 const state = {
-  sessions: [], status: null, agents: [], user: null, authMode: 'local',
+  sessions: [], projects: [], status: null, agents: [], user: null, authMode: 'local',
   ops: { heartbeats: [], goals: [] },
   gpu: { hostName: 'local', localGpus: [], leases: [], summary: {} },
   quota: null, quotaOpen: false,
-  selectedKey: null, mode: 'sessions', tab: 'chat', lastTab: 'chat', gpuClusterFilter: 'all', selectedTaskId: null,
+  selectedKey: null, selectedProjectId: null, rosterFilter: '', mode: 'sessions', tab: 'chat', lastTab: 'chat', gpuClusterFilter: 'all', selectedTaskId: null,
   lastChatSig: '', lastChatKey: '', boostPollUntil: 0, pendingSend: null, stopNotice: null,
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, renameTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
@@ -376,7 +376,9 @@ function loadSessionDraft(key = state.selectedKey) {
 }
 
 function selectSessionKey(key, { animDir = '' } = {}) {
-  if (!key || state.selectedKey === key || state.killingKeys.has(key)) return;
+  const leavingHub = Boolean(state.selectedProjectId);
+  if (!key || (!leavingHub && state.selectedKey === key) || state.killingKeys.has(key)) return;
+  projectWs?.closeProjectHub();
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();
   closeOutlinePopover?.();
@@ -586,7 +588,7 @@ function renderSessions() {
   }
 
   const list = $('sessionList');
-  if (!total && !state.killingKeys.size) {
+  if (!total && !state.killingKeys.size && !(state.projects || []).length) {
     if (state.selectedKey) {
       state.selectedKey = null;
       loadSessionDraft(null);
@@ -605,6 +607,10 @@ function renderSessions() {
     loadBtwDraft?.(state.selectedKey);
     closeOutlinePopover?.();
     closeWsMenu?.();
+  }
+  if (typeof projectWs !== 'undefined' && projectWs?.renderRoster) {
+    projectWs.renderRoster(list, sessions, hiddenSessions);
+    return;
   }
 
   // Patch .unit-card DOM nodes in-place in fixed unitId order so cards never float, jump scroll, or drop clicks.
@@ -1564,6 +1570,20 @@ function scheduleSessionPrefetch() {
 
 async function renderWorkspace({ forceScroll = false, forceFetch = false } = {}) {
   if (state.mode !== 'sessions') return;
+  if (state.selectedProjectId && (state.projects || []).some((p) => p.id === state.selectedProjectId)) {
+    $('wsBar').style.display = 'none';
+    if ($('wsSplit')) $('wsSplit').style.display = 'none';
+    $('composer').style.display = 'none';
+    $('queueTray').style.display = 'none';
+    $('modelBar').style.display = 'none';
+    $('hlBar').style.display = 'none';
+    $('cornerBg').style.display = 'none';
+    projectWs?.renderProjectHub();
+    syncHeaderRestoreNeed?.();
+    return;
+  }
+  if ($('projectHub')) $('projectHub').style.display = 'none';
+  if ($('wsSplit')) $('wsSplit').style.display = '';
   const s = selectedSession();
   $('wsBar').style.display = s ? '' : 'none';
   $('composer').style.display = s ? '' : 'none';
@@ -1579,6 +1599,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     renderBtwPane?.({ syncOnly: true });
     return;
   }
+  projectWs?.syncSessionProjectControls(s);
   renderBtwPane?.({ syncOnly: true });
   const fixedId = s.unitId ? `${pad2(s.unitId)} // ` : '';
   $('wsWatermark').textContent = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
@@ -1669,6 +1690,10 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
       if (Array.isArray(turnsRes.pendingQueue)) {
         live.pendingQueue = turnsRes.pendingQueue;
         live.queuePaused = Boolean(turnsRes.queuePaused);
+      }
+      if (turnsRes.health) {
+        live.health = turnsRes.health;
+        projectWs?.syncSessionProjectControls(live);
       }
       if (!turnsRes.unchanged && Array.isArray(turnsRes.turns)) {
         cache.turns = turnsRes.turns;
@@ -2184,6 +2209,14 @@ $('composer').onsubmit = async (e) => {
     else $('btwInput')?.focus();
     return;
   }
+  // Local /handoff slash shortcut: open Long-Session Handoff modal without polluting main transcript!
+  if (/^\/handoff(?:\s|$)/i.test(text)) {
+    state.drafts.delete(s.key);
+    $('input').value = '';
+    resizeComposerInput($('input'));
+    projectWs?.openHandoffDialog(s);
+    return;
+  }
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();
   state.drafts.delete(s.key);
@@ -2330,6 +2363,8 @@ if ($('wsMenuBtn')) {
       closeWsMenu();
     }
   };
+  if ($('wsmHandoff')) $('wsmHandoff').onclick = () => { closeWsMenu(); const s = selectedSession(); if (s) projectWs?.openHandoffDialog(s); };
+  if ($('wsmMoveProject')) $('wsmMoveProject').onclick = () => { closeWsMenu(); const s = selectedSession(); if (s) projectWs?.openMoveProjectDialog(s); };
   if ($('wsmOutline')) $('wsmOutline').onclick = (e) => { e.stopPropagation(); closeWsMenu(); openOutlinePopover($('wsMenuBtn')); };
   $('wsmHlToggle').onclick = () => {
     document.documentElement.classList.toggle('mobile-hl-open');
@@ -2815,6 +2850,7 @@ function connectSSE() {
       }
     }
     state.sessions = merged;
+    if (Array.isArray(data.projects)) state.projects = data.projects;
     state.status = data.status || null;
     state.agents = data.agents || [];
     if (data.ops) state.ops = data.ops;
@@ -3494,6 +3530,7 @@ function setSidebarCollapsed(collapsed) {
     btn.title = on ? '展开左侧会话栏 (Ctrl+B)' : '折叠左侧会话栏 (Ctrl+B)';
     btn.setAttribute('aria-label', btn.title);
   }
+  if (typeof renderSessions === 'function' && state.sessions.length) renderSessions();
 }
 setSidebarCollapsed(LS.get('fmux_sidebar_collapsed', false));
 if ($('sidebarToggleBtn')) {
@@ -4108,5 +4145,52 @@ if ($('btwResizer')) {
 }
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
+const projectWs = typeof window.initProjectWorkspace === 'function' ? window.initProjectWorkspace({
+  state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
+  getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
+  openBtwWithQuestion: (q) => {
+    setBtwOpen(true);
+    if (q) sendBtwQuestion(q);
+    else $('btwInput')?.focus();
+  },
+  openRenameDialog,
+  openModelDialog,
+  hideSessionByKey: async (key) => {
+    const s = state.sessions.find((x) => x.key === key);
+    if (!s) return;
+    s.hidden = true;
+    renderSessions();
+    renderWorkspace();
+    try {
+      await api(`/api/session/${encodeURIComponent(key)}/hide`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hidden: true }),
+      });
+    } catch (err) { s.hidden = false; renderSessions(); renderWorkspace(); alert(err.message); }
+  },
+  unhideSessionByKey: async (key, { openAfter = false } = {}) => {
+    const s = state.sessions.find((x) => x.key === key);
+    if (!s) return;
+    if (openAfter) {
+      projectWs?.closeProjectHub();
+      await unhideSession(s);
+    } else {
+      s.hidden = false;
+      renderSessions();
+      renderWorkspace();
+      try {
+        await api(`/api/session/${encodeURIComponent(key)}/hide`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hidden: false }),
+        });
+      } catch (err) { alert(err.message); }
+    }
+  },
+  registerRecentlyCreated: (sess) => {
+    if (!sess?.key) return;
+    state.recentlyCreated.set(sess.key, { session: sess, until: Date.now() + 5000 });
+    const idx = state.sessions.findIndex((x) => x.key === sess.key);
+    if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...sess };
+    else state.sessions = [...state.sessions, sess];
+  },
+}) : null;
 window.PRTSVoice?.init();
 connectSSE();

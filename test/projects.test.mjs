@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { hasAgyActiveDb } from '../src/agy.mjs';
+import { startWebServer } from '../src/web.mjs';
+import { clearMentionsCache, findWorkspaceMentions } from '../src/web/mentions.mjs';
+import { createProjectStore } from '../src/web/projects.mjs';
+import { harness, session } from './helpers.mjs';
+
+test('Project store persists by session identity, auto-matches rootCwd & git worktrees, and supports explicit detach', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-proj-store-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoDir = path.join(tmp, 'hand_fusion');
+  const subDir = path.join(repoDir, 'pipelines', 'track');
+  const wtDir = path.join(tmp, '.fmux-worktrees', 'hand_fusion-exp');
+  fs.mkdirSync(subDir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# hand_fusion\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'fmux/exp', wtDir, 'HEAD'], { cwd: repoDir });
+
+  const stateDir = path.join(tmp, 'state');
+  const store = createProjectStore(stateDir);
+  const proj = store.add({ name: 'hand_fusion', rootCwd: repoDir, description: 'Bimanual tracking', color: 'cyan' });
+
+  // Nested subdir and linked git worktree both auto-resolve to the same Project!
+  const sSub = { key: '%1', tmuxSession: 's_sub', cwd: subDir };
+  const sWt = { key: '%2', tmuxSession: 's_wt', cwd: wtDir };
+  const sOther = { key: '%3', tmuxSession: 's_other', cwd: tmp };
+  assert.deepEqual(store.resolveForSession(sSub), { projectId: proj.id, auto: true });
+  assert.deepEqual(store.resolveForSession(sWt), { projectId: proj.id, auto: true });
+  assert.deepEqual(store.resolveForSession(sOther), { projectId: null, auto: false });
+
+  // Explicit assignment persists across store reload and tmux rename (NOT tied to volatile paneId %3)
+  store.assign(sOther, proj.id);
+  store.renameSession('s_other', 's_other_renamed');
+  const reloaded = createProjectStore(stateDir);
+  assert.deepEqual(reloaded.resolveForSession({ key: '%99', tmuxSession: 's_other_renamed', cwd: tmp }), { projectId: proj.id, auto: false });
+
+  // Explicit detach from an auto-matched subdir sticks even after reload
+  reloaded.assign(sSub, null);
+  assert.deepEqual(reloaded.resolveForSession(sSub), { projectId: null, auto: false });
+
+  // Shared PROJECT.md lives under <rootCwd>/.fmux/PROJECT.md
+  const saved = reloaded.writeContext(proj.id, '# Hand Fusion\n- Rule 1\n');
+  assert.equal(saved.path, path.join(fs.realpathSync(repoDir), '.fmux', 'PROJECT.md'));
+  assert.equal(reloaded.readContext(proj.id).content, '# Hand Fusion\n- Rule 1\n');
+});
+
+test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ workspace mentions work end-to-end', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-proj-web-'));
+  t.after(() => {
+    clearMentionsCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // Verify projects.js asset syntax cleanly
+  const projAsset = fs.readFileSync(path.resolve('src/web/assets/projects.js'), 'utf8');
+  assert.doesNotThrow(() => new vm.Script(projAsset, { filename: 'projects.js' }));
+
+  const repoDir = path.join(tmp, 'demo-proj');
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'src', 'pipeline.py'), 'print("ok")\n');
+  fs.writeFileSync(path.join(repoDir, '.env'), 'SECRET=1\n');
+  fs.symlinkSync(os.tmpdir(), path.join(repoDir, 'ext_link'), 'dir');
+
+  const trFile = path.join(tmp, 'transcript_full.jsonl');
+  fs.writeFileSync(trFile, [
+    JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n重构 tracking 管线并加速\n</USER_REQUEST>' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: '已完成 src/pipeline.py 的第一步重构，剩余 GPU 批处理优化待做。' }),
+  ].join('\n') + '\n');
+
+  const s1 = session({ key: '%1', name: 'track_main', tmuxSession: 'track_main', kind: 'agy', cwd: repoDir, transcript: trFile, unitId: 1 });
+  const h = harness({ sessions: [s1] });
+  const createdCommands = [];
+  h.router.tmux.newSession = async (opts) => {
+    createdCommands.push(opts);
+    const next = session({
+      key: `%${createdCommands.length + 20}`,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      unitId: createdCommands.length + 1,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'proj-tok', quotaProbe: false };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer proj-tok', 'Content-Type': 'application/json' };
+
+  // 1) UI serves projects.js and Project Hub / Handoff DOM
+  const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer proj-tok' } })).text();
+  assert.match(html, /\/assets\/projects\.js/);
+  assert.match(html, /id="projectHub"/);
+  assert.match(html, /id="handoffDialog"/);
+  assert.match(html, /id="mentionMenu"/);
+
+  // 2) Create Project bound to repoDir -> s1 auto-matches it in /api/state
+  const pRes = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'DemoProj', rootCwd: repoDir, instructions: 'Always run pytest' }),
+  })).json();
+  assert.equal(pRes.ok, true);
+  const pid = pRes.project.id;
+
+  const st1 = await (await fetch(`${base}/api/state`, { headers })).json();
+  assert.equal(st1.projects.length, 1);
+  assert.equal(st1.sessions.find((x) => x.key === '%1').projectId, pid);
+  assert.equal(st1.sessions.find((x) => x.key === '%1').projectAuto, true);
+
+  // 3) Save shared PROJECT.md & launch a new session from Project Hub with context injection
+  await fetch(`${base}/api/projects/${pid}/context`, {
+    method: 'PUT', headers, body: JSON.stringify({ content: '# DemoProj\n- Target: 30fps tracking' }),
+  });
+  const ctxRes = await (await fetch(`${base}/api/projects/${pid}/context`, { headers })).json();
+  assert.match(ctxRes.content, /30fps tracking/);
+
+  const launchRes = await (await fetch(`${base}/api/projects/${pid}/session`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'track_worker', agent: 'claude', prompt: '加一个 benchmark', injectContext: true }),
+  })).json();
+  assert.equal(launchRes.ok, true);
+  assert.equal(launchRes.session.projectId, pid);
+  assert.match(createdCommands[0].command, /30fps tracking/);
+  assert.match(createdCommands[0].command, /Always run pytest/);
+
+  // 4) Long-Session Handoff: draft -> launch successor, write PROJECT.md milestone, and archive old session!
+  const draft = await (await fetch(`${base}/api/session/%251/handoff`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'draft' }),
+  })).json();
+  assert.equal(draft.ok, true);
+  assert.equal(draft.suggestedName, 'track_main-v2');
+  assert.match(draft.brief, /src\/pipeline\.py/);
+
+  const ho = await (await fetch(`${base}/api/session/%251/handoff`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      action: 'launch',
+      brief: draft.brief,
+      name: draft.suggestedName,
+      agent: 'claude',
+      projectId: pid,
+      saveToProjectContext: true,
+      archiveOld: true,
+    }),
+  })).json();
+  assert.equal(ho.ok, true);
+  assert.equal(ho.archivedOld, true);
+  assert.equal(ho.session.name, 'track_main-v2');
+  assert.equal(ho.session.projectId, pid);
+
+  const st2 = await (await fetch(`${base}/api/state`, { headers })).json();
+  assert.equal(st2.sessions.find((x) => x.key === '%1').hidden, true);
+  const ctxAfter = await (await fetch(`${base}/api/projects/${pid}/context`, { headers })).json();
+  assert.match(ctxAfter.content, /Handoff: `track_main` → `track_main-v2`/);
+
+  // 5) @ Workspace mentions search finds nested files while skipping hidden files and symlinks
+  const mRes = await (await fetch(`${base}/api/session/%251/mentions?q=pipe`, { headers })).json();
+  assert.equal(mRes.matches.length, 1);
+  assert.equal(mRes.matches[0].path, 'src/pipeline.py');
+  assert.deepEqual(await findWorkspaceMentions(repoDir, '.env'), []);
+  assert.deepEqual(await findWorkspaceMentions(repoDir, 'ext_link'), []);
+
+  // 6) hasAgyActiveDb excludes native /btw child DB when primary presence lock is open
+  const primary = '11111111-aaaa-bbbb-cccc-000000000001';
+  const child = '22222222-aaaa-bbbb-cccc-000000000002';
+  assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${child}.db`] }), false);
+  assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${primary}.db`] }), true);
+});

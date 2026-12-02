@@ -1,0 +1,1153 @@
+// Project-Based WebMUX Workspace Controller:
+// - ChatGPT Projects inspired: Collapsible Project groups, Project Hub (Overview + Quick Launch + Shared PROJECT.md + Git/Worktrees)
+// - DeepSeek inspired: Instant roster filter (Ctrl+K), @ file mentions & / command palette, Long-session HANDOFF ↪
+window.initProjectWorkspace = function initProjectWorkspace(ctx) {
+  const {
+    state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
+    getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
+    openBtwWithQuestion, openRenameDialog, openModelDialog,
+    hideSessionByKey, unhideSessionByKey, registerRecentlyCreated,
+  } = ctx;
+
+  const COLLAPSE_KEY = 'fmux_proj_collapsed';
+  const savedCollapsed = LS.get(COLLAPSE_KEY, []);
+  const collapsedProjects = new Set(Array.isArray(savedCollapsed) ? savedCollapsed : []);
+  const hubCache = new Map(); // projectId -> { content, path, updatedAt, gitInfo, fetchedAt }
+  let hubEditMode = false;
+  let hubAgent = LS.get('fmux_deploy_agent', 'agy') || 'agy';
+  let hubFetchSeq = 0;
+
+  function saveCollapsed() {
+    LS.set(COLLAPSE_KEY, [...collapsedProjects]);
+  }
+
+  function toggleProjectCollapsed(projectId) {
+    if (collapsedProjects.has(projectId)) collapsedProjects.delete(projectId);
+    else collapsedProjects.add(projectId);
+    saveCollapsed();
+    renderSessions();
+  }
+
+  function fmtBytesShort(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return `${n}B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+  }
+
+  function projectColorVar(color) {
+    const map = {
+      cyan: 'var(--cyan)',
+      amber: 'var(--amber)',
+      green: 'var(--green)',
+      violet: '#a78bfa',
+      rose: '#fb7185',
+      slate: 'var(--muted)',
+    };
+    return map[color] || 'var(--cyan)';
+  }
+
+  // ---- Sidebar Resize (Desktop, compatible with 54px collapsed rail) ----
+  function initSidebarResize() {
+    const handle = $('rosterResizeHandle');
+    const roster = $('sessionRoster');
+    const view = $('viewSessions');
+    if (!handle || !roster || !view) return;
+    const saved = LS.get('fmux_roster_width', null);
+    if (Number.isFinite(saved) && saved >= 230 && saved <= 520) {
+      view.style.setProperty('--roster-width', `${Math.round(saved)}px`);
+    }
+    let drag = null;
+    handle.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth <= 920 || document.documentElement.classList.contains('sidebar-collapsed')) return;
+      if (!e.isPrimary || e.button !== 0) return;
+      e.preventDefault();
+      drag = { id: e.pointerId, startX: e.clientX, startW: roster.offsetWidth };
+      handle.setPointerCapture?.(e.pointerId);
+      handle.classList.add('dragging');
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      const next = Math.max(230, Math.min(520, Math.round(drag.startW + (e.clientX - drag.startX))));
+      view.style.setProperty('--roster-width', `${next}px`);
+    });
+    const finish = (e) => {
+      if (!drag || (e && drag.id !== e.pointerId && e.pointerId !== undefined)) return;
+      drag = null;
+      handle.classList.remove('dragging');
+      const w = roster.offsetWidth;
+      if (w >= 230 && w <= 520) LS.set('fmux_roster_width', w);
+    };
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
+    handle.addEventListener('lostpointercapture', finish);
+  }
+
+  // ---- Sidebar Quick Search (DeepSeek-style Ctrl+K filter) ----
+  function setRosterSearchOpen(open) {
+    const wrap = $('rosterSearchWrap');
+    const btn = $('rosterSearchBtn');
+    const inp = $('rosterSearchInput');
+    if (!wrap || !inp) return;
+    wrap.style.display = open ? '' : 'none';
+    if (btn) btn.classList.toggle('active', open);
+    if (open) {
+      inp.focus();
+      inp.select();
+    } else if (state.rosterFilter) {
+      state.rosterFilter = '';
+      inp.value = '';
+      renderSessions();
+    }
+  }
+  if ($('rosterSearchBtn')) {
+    $('rosterSearchBtn').onclick = () => {
+      const isOpen = $('rosterSearchWrap')?.style.display !== 'none';
+      setRosterSearchOpen(!isOpen);
+    };
+  }
+  if ($('rosterSearchInput')) {
+    $('rosterSearchInput').addEventListener('input', () => {
+      state.rosterFilter = $('rosterSearchInput').value.trim().toLowerCase();
+      renderSessions();
+    });
+    $('rosterSearchInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setRosterSearchOpen(false);
+      }
+    });
+  }
+  if ($('rosterSearchClear')) {
+    $('rosterSearchClear').onclick = () => setRosterSearchOpen(false);
+  }
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.shiftKey) {
+      if (state.mode === 'sessions') {
+        e.preventDefault();
+        if (document.documentElement.classList.contains('sidebar-collapsed')) {
+          $('sidebarToggleBtn')?.click();
+        }
+        setRosterSearchOpen(true);
+      }
+    }
+  });
+
+  // ---- Unit Card Builder / Patcher (shared across projects & ungrouped) ----
+  function upsertUnitCard(parentEl, position, existingCards, s, globalIdx, shouldAnimateDeploy, hasProjects) {
+    let card = existingCards.get(s.key);
+    const isBrandNew = !state.knownUnitKeys.has(s.key);
+    state.knownUnitKeys.add(s.key);
+    if (!card) {
+      card = document.createElement('div');
+      card.dataset.key = s.key;
+      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-name"></span></div><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div><div class="u-meta"></div><div class="u-preview"></div>`;
+      card.onclick = () => selectSessionKey(s.key);
+      card.querySelector('.u-move-btn').onclick = (ev) => {
+        ev.stopPropagation();
+        const live = state.sessions.find((x) => x.key === s.key) || s;
+        openMoveProjectDialog(live);
+      };
+      if (isBrandNew && shouldAnimateDeploy) {
+        card.classList.add('deploy-enter');
+        setTimeout(() => card.classList.remove('deploy-enter'), 400);
+      }
+    }
+    if (card.parentElement !== parentEl || (!state.killingKeys.size && parentEl.children[position] !== card)) {
+      parentEl.insertBefore(card, state.killingKeys.size ? null : parentEl.children[position] || null);
+    }
+    card.style.setProperty('--u-idx', String(globalIdx));
+    const isActive = !state.selectedProjectId && s.key === state.selectedKey;
+    const active = isActive ? ' active' : '';
+    const keepExtra = ['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)).map((c) => ` ${c}`).join('');
+    const nextCls = `unit-card st-${s.status}${active}${keepExtra}`;
+    if (card.className !== nextCls) card.className = nextCls;
+
+    const fixedId = pad2(globalIdx + 1);
+    const idxEl = card.querySelector('.u-idx');
+    if (idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
+    const nameEl = card.querySelector('.u-name');
+    if (nameEl.textContent !== s.name) nameEl.textContent = s.name;
+    const moveBtn = card.querySelector('.u-move-btn');
+    if (moveBtn) moveBtn.style.display = hasProjects ? '' : 'none';
+
+    const stEl = card.querySelector('.u-st');
+    const stText = STATUS_LABEL[s.status] || s.status;
+    const stCls = `u-chip u-st st-${s.status}`;
+    if (stEl.className !== stCls) stEl.className = stCls;
+    if (stEl.textContent !== stText) stEl.textContent = stText;
+
+    const tipText = `${fixedId} // ${s.name} · ${stText}`;
+    if (card.title !== tipText) card.title = tipText;
+    card.classList.toggle('has-draft', state.drafts.has(s.key));
+
+    const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
+    const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
+    const qTag = qLen > 0 ? `<span class="u-chip st-blocked">QUEUE:${qLen}</span>` : '';
+    const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
+    const pressureTag = s.health?.pressure === 'high' ? '<span class="u-chip st-blocked" title="长会话建议交接 (HANDOFF)">LONG</span>' : '';
+    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
+    const metaEl = card.querySelector('.u-meta');
+    if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
+
+    const prevText = s.note || s.lastText || s.title || s.cwd || '';
+    const prevEl = card.querySelector('.u-preview');
+    if (prevEl.textContent !== prevText) prevEl.textContent = prevText;
+  }
+
+  // ---- Project-Grouped Left Roster Renderer ----
+  function renderRoster(list, sessions, hiddenSessions) {
+    const projects = Array.isArray(state.projects) ? state.projects : [];
+    const q = (state.rosterFilter || '').trim().toLowerCase();
+    const matchesQuery = (s, projName = '') => {
+      if (!q) return true;
+      const hay = `${s.name || ''} ${s.title || ''} ${s.cwd || ''} ${s.kind || ''} ${projName}`.toLowerCase();
+      return hay.includes(q);
+    };
+    const filtered = q
+      ? sessions.filter((s) => {
+        const p = projects.find((x) => x.id === s.projectId);
+        return matchesQuery(s, p?.name || '');
+      })
+      : sessions;
+
+    const existingCards = new Map([...list.querySelectorAll('.unit-card')].map((el) => [el.dataset.key, el]));
+    const keepKeys = new Set(filtered.map((s) => s.key));
+    for (const [k, el] of existingCards) {
+      if (!keepKeys.has(k) && !state.killingKeys.has(k)) {
+        el.remove();
+        existingCards.delete(k);
+      }
+    }
+
+    const emptyEl = list.querySelector(':scope > .empty');
+    if (!filtered.length && !projects.length && !state.killingKeys.size) {
+      list.querySelectorAll(':scope > .proj-group, :scope > .proj-ungrouped').forEach((el) => el.remove());
+      const msg = q
+        ? `<div class="empty"><strong>NO MATCHES</strong>未找到匹配「${esc(q)}」的会话或项目</div>`
+        : (hiddenSessions.length
+          ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
+          : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>');
+      if (!emptyEl || emptyEl.outerHTML !== msg) list.innerHTML = msg;
+      return;
+    }
+    if (emptyEl) emptyEl.remove();
+
+    // Collapsed 54px rail: keep flat unit cards directly in list so vertical rail stays super compact!
+    const isCollapsedRail = window.innerWidth > 920 && document.documentElement.classList.contains('sidebar-collapsed');
+    if (!projects.length || isCollapsedRail) {
+      list.querySelectorAll(':scope > .proj-group, :scope > .proj-ungrouped').forEach((el) => el.remove());
+      const shouldAnimateDeploy = state.rosterSeeded;
+      filtered.forEach((s, idx) => {
+        const globalIdx = sessions.indexOf(s);
+        upsertUnitCard(list, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, projects.length > 0);
+      });
+      if (sessions.length) state.rosterSeeded = true;
+      return;
+    }
+
+    // Remove stray top-level cards before placing into project groups / ungrouped container
+    const oldGroups = new Map([...list.querySelectorAll(':scope > .proj-group')].map((el) => [el.dataset.pid, el]));
+    let ungroupedWrap = list.querySelector(':scope > .proj-ungrouped');
+    if (!ungroupedWrap) {
+      ungroupedWrap = document.createElement('div');
+      ungroupedWrap.className = 'proj-ungrouped';
+      ungroupedWrap.innerHTML = '<div class="proj-ungrouped-head"><span>UNASSIGNED // 独立会话</span><span class="proj-u-cnt">0</span></div><div class="proj-group-items"></div>';
+      list.appendChild(ungroupedWrap);
+    }
+
+    const byProject = new Map();
+    const ungrouped = [];
+    for (const s of filtered) {
+      if (s.projectId && projects.some((p) => p.id === s.projectId)) {
+        if (!byProject.has(s.projectId)) byProject.set(s.projectId, []);
+        byProject.get(s.projectId).push(s);
+      } else {
+        ungrouped.push(s);
+      }
+    }
+
+    const shouldAnimateDeploy = state.rosterSeeded;
+    const activeProjIds = new Set();
+
+    for (const p of projects) {
+      const pSessions = byProject.get(p.id) || [];
+      if (q && !pSessions.length && !p.name.toLowerCase().includes(q) && !(p.description || '').toLowerCase().includes(q)) {
+        continue;
+      }
+      activeProjIds.add(p.id);
+      let grp = oldGroups.get(p.id);
+      oldGroups.delete(p.id);
+      if (!grp) {
+        grp = document.createElement('div');
+        grp.className = 'proj-group';
+        grp.dataset.pid = p.id;
+        grp.innerHTML = `<div class="proj-head">
+          <button type="button" class="proj-caret-btn" title="展开 / 收起项目会话" aria-label="展开或收起"><span class="proj-caret">▸</span></button>
+          <button type="button" class="proj-title-btn" title="打开项目总览 (Project Hub)">
+            <span class="proj-dot"></span>
+            <span class="proj-name"></span>
+          </button>
+          <span class="proj-pills"></span>
+          <div class="proj-actions">
+            <button type="button" class="proj-act-btn proj-add-btn" title="在此项目下新建会话">+</button>
+            <button type="button" class="proj-act-btn proj-edit-btn" title="编辑 / 删除项目">⋯</button>
+          </div>
+        </div>
+        <div class="proj-group-items"></div>`;
+        grp.querySelector('.proj-caret-btn').onclick = (e) => {
+          e.stopPropagation();
+          toggleProjectCollapsed(p.id);
+        };
+        grp.querySelector('.proj-title-btn').onclick = () => openProjectHub(p.id);
+        grp.querySelector('.proj-add-btn').onclick = (e) => {
+          e.stopPropagation();
+          openProjectHub(p.id, { focusLaunch: true });
+        };
+        grp.querySelector('.proj-edit-btn').onclick = (e) => {
+          e.stopPropagation();
+          const liveP = (state.projects || []).find((x) => x.id === p.id) || p;
+          openProjectDialog(liveP);
+        };
+        list.insertBefore(grp, ungroupedWrap);
+      } else if (grp.nextElementSibling !== ungroupedWrap) {
+        list.insertBefore(grp, ungroupedWrap);
+      }
+
+      const isCollapsed = !q && collapsedProjects.has(p.id);
+      const isHubActive = state.selectedProjectId === p.id;
+      const hasSelectedSess = !state.selectedProjectId && pSessions.some((x) => x.key === state.selectedKey);
+      grp.classList.toggle('collapsed', isCollapsed);
+      grp.classList.toggle('hub-active', isHubActive);
+      grp.classList.toggle('has-active', hasSelectedSess);
+
+      const dot = grp.querySelector('.proj-dot');
+      if (dot) dot.style.background = projectColorVar(p.color);
+      const nameEl = grp.querySelector('.proj-name');
+      if (nameEl && nameEl.textContent !== p.name) nameEl.textContent = p.name;
+
+      // Live aggregate status pills (ChatGPT/PRTS hybrid)
+      const nRun = pSessions.filter((x) => x.status === 'working').length;
+      const nBlk = pSessions.filter((x) => x.status === 'blocked').length;
+      const nAsync = pSessions.filter((x) => x.status === 'background').length;
+      const pillParts = [];
+      if (nBlk) pillParts.push(`<span class="proj-pill blk" title="${nBlk} 个等待确认">!${nBlk}</span>`);
+      if (nRun) pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
+      if (nAsync) pillParts.push(`<span class="proj-pill async" title="${nAsync} 个后台异步任务">${nAsync}</span>`);
+      pillParts.push(`<span class="proj-pill cnt">${pSessions.length}</span>`);
+      const pillsHtml = pillParts.join('');
+      const pillsEl = grp.querySelector('.proj-pills');
+      if (pillsEl && pillsEl.dataset.sig !== pillsHtml) {
+        pillsEl.dataset.sig = pillsHtml;
+        pillsEl.innerHTML = pillsHtml;
+      }
+
+      const itemsEl = grp.querySelector('.proj-group-items');
+      itemsEl.style.display = isCollapsed ? 'none' : '';
+      const emptyHint = itemsEl.querySelector(':scope > .proj-empty-hint');
+      if (!pSessions.length) {
+        if (!emptyHint) {
+          const hint = document.createElement('div');
+          hint.className = 'proj-empty-hint';
+          hint.textContent = '暂无活跃会话 · 点 + 新建';
+          hint.onclick = () => openProjectHub(p.id, { focusLaunch: true });
+          itemsEl.appendChild(hint);
+        }
+      } else {
+        if (emptyHint) emptyHint.remove();
+        pSessions.forEach((s, idx) => {
+          const globalIdx = sessions.indexOf(s);
+          upsertUnitCard(itemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true);
+        });
+      }
+    }
+
+    for (const stale of oldGroups.values()) stale.remove();
+
+    const unItemsEl = ungroupedWrap.querySelector('.proj-group-items');
+    ungroupedWrap.style.display = ungrouped.length ? '' : 'none';
+    const uCnt = ungroupedWrap.querySelector('.proj-u-cnt');
+    if (uCnt) uCnt.textContent = String(ungrouped.length);
+    ungrouped.forEach((s, idx) => {
+      const globalIdx = sessions.indexOf(s);
+      upsertUnitCard(unItemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true);
+    });
+    if (sessions.length) state.rosterSeeded = true;
+  }
+
+  // ---- ChatGPT Projects-style Right-Hand Project Hub ----
+  function openProjectHub(projectId, { focusLaunch = false } = {}) {
+    if (!projectId) return;
+    state.selectedProjectId = projectId;
+    hubEditMode = false;
+    renderSessions();
+    renderWorkspace();
+    fetchProjectHubContext(projectId, { force: true });
+    if (focusLaunch) {
+      setTimeout(() => $('projLaunchPrompt')?.focus(), 40);
+    }
+  }
+
+  function closeProjectHub() {
+    if (!state.selectedProjectId) return;
+    state.selectedProjectId = null;
+    hubEditMode = false;
+  }
+
+  async function fetchProjectHubContext(projectId, { force = false } = {}) {
+    if (!projectId) return;
+    const cached = hubCache.get(projectId);
+    if (!force && cached && Date.now() - cached.fetchedAt < 10000) return;
+    const seq = ++hubFetchSeq;
+    try {
+      const data = await api(`/api/projects/${encodeURIComponent(projectId)}/context`);
+      if (seq !== hubFetchSeq) return;
+      hubCache.set(projectId, {
+        content: data.content || '',
+        path: data.path || '',
+        updatedAt: data.updatedAt || 0,
+        gitInfo: data.gitInfo || null,
+        fetchedAt: Date.now(),
+      });
+      if (state.selectedProjectId === projectId) renderProjectHub();
+    } catch {}
+  }
+
+  function renderProjectHub() {
+    const hub = $('projectHub');
+    if (!hub) return;
+    const projId = state.selectedProjectId;
+    const project = projId ? (state.projects || []).find((p) => p.id === projId) : null;
+    if (!project) {
+      hub.style.display = 'none';
+      return;
+    }
+    hub.style.display = 'flex';
+    const ctxData = hubCache.get(projId) || null;
+    if (!ctxData) fetchProjectHubContext(projId);
+
+    const allSessions = (state.sessions || []).filter((s) => !s.isBtwBranch && s.projectId === projId);
+    const activeSessions = allSessions.filter((s) => !s.hidden);
+    const archivedSessions = allSessions.filter((s) => s.hidden);
+    const git = ctxData?.gitInfo;
+
+    const agents = (state.agents || ['agy', 'claude', 'codex', 'dsh']).filter((a) => a !== 'shell');
+    if (!agents.includes(hubAgent) && agents.length) hubAgent = agents[0];
+
+    const headDot = $('projHubDot');
+    if (headDot) headDot.style.background = projectColorVar(project.color);
+    if ($('projHubName')) $('projHubName').textContent = project.name;
+    if ($('projHubDesc')) {
+      $('projHubDesc').textContent = project.description || (project.rootCwd ? `Workspace: ${project.rootCwd}` : '多会话协同项目空间');
+    }
+
+    const metaChips = [];
+    if (project.rootCwd) metaChips.push(`<span class="u-chip" title="${esc(project.rootCwd)}">📁 ${esc(project.rootCwd.replace(/^\/home\/[^/]+/, '~'))}</span>`);
+    if (git?.isGit && git.branch) {
+      metaChips.push(`<span class="u-chip st-background">⎇ ${esc(git.branch)}${git.dirty ? ` · ${git.dirty} 变更` : ''}</span>`);
+      if ((git.worktrees || []).length > 1) {
+        metaChips.push(`<span class="u-chip">WORKTREES: ${git.worktrees.length}</span>`);
+      }
+    }
+    metaChips.push(`<span class="u-chip">${activeSessions.length} ACTIVE${archivedSessions.length ? ` · ${archivedSessions.length} ARCHIVED` : ''}</span>`);
+    const metaEl = $('projHubMeta');
+    const metaHtml = metaChips.join('');
+    if (metaEl && metaEl.dataset.sig !== metaHtml) {
+      metaEl.dataset.sig = metaHtml;
+      metaEl.innerHTML = metaHtml;
+    }
+
+    // Agent selector bar inside Quick Launch
+    const agentBar = $('projLaunchAgents');
+    if (agentBar) {
+      const aHtml = agents.map((a) => `<button type="button" class="proj-agent-pill${a === hubAgent ? ' active' : ''}" data-pa="${esc(a)}">${esc((KIND_LABEL[a] || a).toUpperCase())}</button>`).join('');
+      if (agentBar.dataset.sig !== aHtml) {
+        agentBar.dataset.sig = aHtml;
+        agentBar.innerHTML = aHtml;
+        agentBar.querySelectorAll('[data-pa]').forEach((b) => {
+          b.onclick = () => { hubAgent = b.dataset.pa; renderProjectHub(); };
+        });
+      }
+    }
+    const wtWrap = $('projLaunchWtWrap');
+    if (wtWrap) wtWrap.style.display = git?.isGit ? '' : 'none';
+
+    // Active sessions grid
+    const sessWrap = $('projHubSessions');
+    if (sessWrap) {
+      const sessSig = JSON.stringify(activeSessions.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.health?.turnCount, s.health?.fileBytes, s.runningTasks]));
+      if (sessWrap.dataset.sig !== sessSig) {
+        sessWrap.dataset.sig = sessSig;
+        if (!activeSessions.length) {
+          sessWrap.innerHTML = '<div class="proj-hub-empty">该项目暂无活跃会话。直接在上方输入任务，或将已有会话移入此项目。</div>';
+        } else {
+          sessWrap.innerHTML = activeSessions.map((s) => {
+            const stLbl = STATUS_LABEL[s.status] || s.status;
+            const healthTxt = s.health?.turnCount
+              ? `${s.health.turnCount}T · ${fmtBytesShort(s.health.fileBytes)}`
+              : (s.health?.fileBytes ? fmtBytesShort(s.health.fileBytes) : '');
+            const healthCls = s.health?.pressure === 'high' ? 'st-blocked' : (s.health?.pressure === 'warm' ? 'st-background' : '');
+            const prev = s.note || s.lastText || s.title || s.cwd || '';
+            return `<div class="proj-sess-card st-${esc(s.status)}" data-pskey="${esc(s.key)}">
+              <div class="proj-sess-top">
+                <div class="proj-sess-name-wrap">
+                  <span class="proj-sess-name">${esc(s.name)}</span>
+                  <span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>
+                  ${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}
+                  ${healthTxt ? `<span class="u-chip ${healthCls}">${esc(healthTxt)}</span>` : ''}
+                </div>
+                <span class="u-chip st-${esc(s.status)}">${esc(stLbl)}</span>
+              </div>
+              <div class="proj-sess-prev">${esc(prev.slice(0, 140))}</div>
+              <div class="proj-sess-foot">
+                <span class="proj-sess-cwd">${esc((s.cwd || '').replace(/^\/home\/[^/]+/, '~'))}</span>
+                <div class="proj-sess-btns">
+                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="handoff" data-key="${esc(s.key)}" title="提纯总结并开启全新接力会话">HANDOFF ↪</button>` : ''}
+                  <button type="button" class="btn xs ghost" data-psact="hide" data-key="${esc(s.key)}" title="归档隐藏（不杀 tmux）">ARCHIVE</button>
+                  <button type="button" class="btn xs cyan" data-psact="open" data-key="${esc(s.key)}">OPEN →</button>
+                </div>
+              </div>
+            </div>`;
+          }).join('');
+          sessWrap.querySelectorAll('.proj-sess-card').forEach((card) => {
+            card.onclick = (e) => {
+              if (e.target.closest('button')) return;
+              selectSessionKey(card.dataset.pskey);
+            };
+          });
+          sessWrap.querySelectorAll('[data-psact]').forEach((btn) => {
+            btn.onclick = (e) => {
+              e.stopPropagation();
+              const k = btn.dataset.key;
+              const act = btn.dataset.psact;
+              if (act === 'open') selectSessionKey(k);
+              else if (act === 'hide') hideSessionByKey(k);
+              else if (act === 'handoff') {
+                const sess = state.sessions.find((x) => x.key === k);
+                if (sess) openHandoffDialog(sess);
+              }
+            };
+          });
+        }
+      }
+    }
+
+    // Archived / Hidden sessions belonging to this Project
+    const archSection = $('projHubArchivedWrap');
+    const archList = $('projHubArchived');
+    if (archSection && archList) {
+      archSection.style.display = archivedSessions.length ? '' : 'none';
+      const archSig = JSON.stringify(archivedSessions.map((s) => [s.key, s.name, s.status, s.title]));
+      if (archList.dataset.sig !== archSig) {
+        archList.dataset.sig = archSig;
+        archList.innerHTML = archivedSessions.map((s) => `<div class="proj-arch-row">
+          <div class="proj-arch-info">
+            <strong>${esc(s.name)}</strong>
+            <span>${esc(KIND_LABEL[s.kind] || s.kind)} · ${esc(STATUS_LABEL[s.status] || s.status)}${s.title ? ` · ${esc(s.title)}` : ''}</span>
+          </div>
+          <button type="button" class="btn xs cyan" data-prestore="${esc(s.key)}">RESTORE ↗</button>
+        </div>`).join('');
+        archList.querySelectorAll('[data-prestore]').forEach((b) => {
+          b.onclick = () => unhideSessionByKey(b.dataset.prestore, { openAfter: true });
+        });
+      }
+    }
+
+    // Shared Project Context (`PROJECT.md`) Viewer / Editor
+    const ctxPathEl = $('projCtxPath');
+    if (ctxPathEl) {
+      ctxPathEl.textContent = (ctxData?.path || project.contextPath || 'PROJECT.md').replace(/^\/home\/[^/]+/, '~');
+    }
+    const viewEl = $('projCtxPreview');
+    const editWrap = $('projCtxEditWrap');
+    const editBtn = $('projCtxEditBtn');
+    if (viewEl && editWrap && editBtn) {
+      viewEl.style.display = hubEditMode ? 'none' : '';
+      editWrap.style.display = hubEditMode ? 'flex' : 'none';
+      editBtn.textContent = hubEditMode ? 'PREVIEW' : 'EDIT';
+      if (!hubEditMode) {
+        const md = ctxData?.content || '';
+        const mdSig = `${projId}:${ctxData?.updatedAt || 0}:${md.length}`;
+        if (viewEl.dataset.sig !== mdSig) {
+          viewEl.dataset.sig = mdSig;
+          viewEl.innerHTML = md.trim()
+            ? (typeof renderMarkdown === 'function' ? renderMarkdown(md, 0, { cwd: project.rootCwd || '' }) : `<pre>${esc(md)}</pre>`)
+            : '<div class="proj-ctx-empty"><strong>PROJECT.md 尚未创建</strong><p>点击右上角 <code>EDIT</code> 记录项目目标、关键架构决策、当前分工或避坑记录；或对任意长会话执行 <code>HANDOFF ↪</code> 时自动沉淀交接里程碑。</p></div>';
+        }
+      }
+    }
+  }
+
+  // Wire Project Hub buttons
+  if ($('projHubEditBtn')) {
+    $('projHubEditBtn').onclick = () => {
+      const p = (state.projects || []).find((x) => x.id === state.selectedProjectId);
+      if (p) openProjectDialog(p);
+    };
+  }
+  if ($('projCtxEditBtn')) {
+    $('projCtxEditBtn').onclick = () => {
+      const projId = state.selectedProjectId;
+      if (!projId) return;
+      hubEditMode = !hubEditMode;
+      if (hubEditMode && $('projCtxTextarea')) {
+        $('projCtxTextarea').value = hubCache.get(projId)?.content || '';
+        setTimeout(() => $('projCtxTextarea')?.focus(), 20);
+      }
+      renderProjectHub();
+    };
+  }
+  async function saveProjectContext() {
+    const projId = state.selectedProjectId;
+    if (!projId || !$('projCtxTextarea')) return;
+    const btn = $('projCtxSaveBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'SAVING…'; }
+    try {
+      const content = $('projCtxTextarea').value;
+      const res = await api(`/api/projects/${encodeURIComponent(projId)}/context`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      });
+      const prev = hubCache.get(projId) || {};
+      hubCache.set(projId, { ...prev, content: res.content, path: res.path, updatedAt: res.updatedAt, fetchedAt: Date.now() });
+      hubEditMode = false;
+      renderProjectHub();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'SAVE PROJECT.md'; }
+    }
+  }
+  if ($('projCtxSaveBtn')) $('projCtxSaveBtn').onclick = saveProjectContext;
+  if ($('projCtxTextarea')) {
+    $('projCtxTextarea').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveProjectContext();
+      }
+    });
+  }
+  if ($('projLaunchForm')) {
+    $('projLaunchForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const projId = state.selectedProjectId;
+      if (!projId) return;
+      const btn = $('projLaunchSubmit');
+      const promptEl = $('projLaunchPrompt');
+      const nameEl = $('projLaunchName');
+      const injectEl = $('projLaunchInject');
+      const wtEl = $('projLaunchWt');
+      if (btn) { btn.disabled = true; btn.textContent = 'LAUNCHING…'; }
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(projId)}/session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: nameEl?.value.trim() || '',
+            agent: hubAgent,
+            prompt: promptEl?.value.trim() || '',
+            injectContext: injectEl ? injectEl.checked : true,
+            useWorktree: wtEl ? wtEl.checked : false,
+          }),
+        });
+        if (promptEl) promptEl.value = '';
+        if (nameEl) nameEl.value = '';
+        if (wtEl) wtEl.checked = false;
+        if (res.session?.key) {
+          registerRecentlyCreated?.(res.session);
+          selectSessionKey(res.session.key);
+        }
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'LAUNCH SESSION ↗'; }
+      }
+    };
+  }
+  if ($('projLaunchPrompt')) {
+    $('projLaunchPrompt').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        $('projLaunchForm')?.requestSubmit();
+      }
+    });
+  }
+
+  // ---- Project CRUD Dialog ----
+  function openProjectDialog(project = null) {
+    const dlg = $('projectDialog');
+    if (!dlg) return;
+    dlg.dataset.projId = project?.id || '';
+    $('projDlgTitle').textContent = project ? `EDIT PROJECT // ${project.name}` : 'NEW PROJECT // 新建协同项目';
+    $('projNameInput').value = project?.name || '';
+    $('projCwdInput').value = project?.rootCwd || '';
+    $('projDescInput').value = project?.description || '';
+    $('projInstInput').value = project?.instructions || '';
+    const color = project?.color || 'cyan';
+    $('projColorInput').value = color;
+    dlg.querySelectorAll('.proj-color-swatch').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.color === color);
+    });
+    $('projDelBtn').style.display = project ? '' : 'none';
+    $('projDlgErr').style.display = 'none';
+    dlg.showModal();
+    setTimeout(() => { $('projNameInput')?.focus(); $('projNameInput')?.select(); }, 30);
+  }
+  if ($('newProjectBtn')) $('newProjectBtn').onclick = () => openProjectDialog(null);
+  $('projectDialog')?.querySelectorAll('.proj-color-swatch').forEach((sw) => {
+    sw.onclick = () => {
+      $('projColorInput').value = sw.dataset.color;
+      $('projectDialog').querySelectorAll('.proj-color-swatch').forEach((x) => x.classList.toggle('active', x === sw));
+    };
+  });
+  if ($('projForm')) {
+    $('projForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const dlg = $('projectDialog');
+      const id = dlg.dataset.projId || '';
+      const errEl = $('projDlgErr');
+      const btn = $('projSaveBtn');
+      errEl.style.display = 'none';
+      btn.disabled = true;
+      try {
+        const payload = {
+          name: $('projNameInput').value.trim(),
+          rootCwd: $('projCwdInput').value.trim(),
+          description: $('projDescInput').value.trim(),
+          color: $('projColorInput').value || 'cyan',
+          instructions: $('projInstInput').value.trim(),
+        };
+        const res = await api(id ? `/api/projects/${encodeURIComponent(id)}` : '/api/projects', {
+          method: id ? 'PATCH' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        dlg.close();
+        if (res.project?.id) {
+          hubCache.delete(res.project.id);
+          if (!id) openProjectHub(res.project.id);
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.style.display = '';
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  if ($('projDelBtn')) {
+    $('projDelBtn').onclick = async () => {
+      const dlg = $('projectDialog');
+      const id = dlg.dataset.projId || '';
+      if (!id || !confirm('确认删除该项目分组？（不会关闭任何 tmux 会话，仅解除项目归属）')) return;
+      try {
+        await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (state.selectedProjectId === id) closeProjectHub();
+        hubCache.delete(id);
+        dlg.close();
+      } catch (err) {
+        $('projDlgErr').textContent = err.message;
+        $('projDlgErr').style.display = '';
+      }
+    };
+  }
+
+  // ---- Move Session to Project Dialog ----
+  function openMoveProjectDialog(session) {
+    const dlg = $('moveProjectDialog');
+    if (!dlg || !session) return;
+    dlg.dataset.sessionKey = session.key;
+    $('moveProjSessionName').textContent = `${session.name} (${(KIND_LABEL[session.kind] || session.kind).toUpperCase()})`;
+    const sel = $('moveProjSelect');
+    sel.replaceChildren(
+      new Option('未分组（独立会话）', ''),
+      ...(state.projects || []).map((p) => new Option(`${p.name}${p.rootCwd ? ` · ${p.rootCwd.replace(/^\/home\/[^/]+/, '~')}` : ''}`, p.id)),
+    );
+    sel.value = session.projectId || '';
+    $('moveProjErr').style.display = 'none';
+    dlg.showModal();
+    sel.focus();
+  }
+  if ($('moveProjectForm')) {
+    $('moveProjectForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const dlg = $('moveProjectDialog');
+      const key = dlg.dataset.sessionKey;
+      const projectId = $('moveProjSelect').value || null;
+      try {
+        await api(`/api/session/${encodeURIComponent(key)}/project`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ projectId }),
+        });
+        if (projectId && collapsedProjects.has(projectId)) {
+          collapsedProjects.delete(projectId);
+          saveCollapsed();
+        }
+        dlg.close();
+      } catch (err) {
+        $('moveProjErr').textContent = err.message;
+        $('moveProjErr').style.display = '';
+      }
+    };
+  }
+
+  // ---- Long-Session One-Click HANDOFF ↪ Dialog ----
+  let handoffTargetKey = '';
+  let handoffDraftSeq = 0;
+
+  async function openHandoffDialog(session) {
+    const dlg = $('handoffDialog');
+    if (!dlg || !session) return;
+    if (session.kind === 'shell') {
+      alert('Shell 会话没有 Agent 对话上下文，不支持交接。');
+      return;
+    }
+    handoffTargetKey = session.key;
+    const seq = ++handoffDraftSeq;
+    $('handoffSourceTitle').textContent = `HANDOFF // ${session.name} → 新干净会话`;
+    $('handoffStatus').textContent = '正在提纯长会话核心进度与关键文件（DeepSeek / 本地摘要）…';
+    $('handoffStatus').className = 'handoff-status loading';
+    $('handoffBrief').value = '';
+    $('handoffBrief').disabled = true;
+    $('handoffName').value = '';
+    $('handoffUserNote').value = '';
+    $('handoffLaunchBtn').disabled = true;
+    $('handoffErr').style.display = 'none';
+
+    const projSel = $('handoffProject');
+    projSel.replaceChildren(
+      new Option('不绑定项目', ''),
+      ...(state.projects || []).map((p) => new Option(p.name, p.id)),
+    );
+    projSel.value = session.projectId || '';
+    $('handoffSaveCtxWrap').style.display = session.projectId ? '' : 'none';
+    projSel.onchange = () => { $('handoffSaveCtxWrap').style.display = projSel.value ? '' : 'none'; };
+
+    const agentSel = $('handoffAgent');
+    const agents = (state.agents || ['agy', 'claude', 'codex', 'dsh']).filter((a) => a !== 'shell');
+    agentSel.replaceChildren(...agents.map((a) => new Option((KIND_LABEL[a] || a).toUpperCase(), a)));
+    agentSel.value = agents.includes(session.kind) ? session.kind : (agents[0] || 'agy');
+    $('handoffArchiveOld').checked = true;
+    $('handoffKillOld').checked = false;
+    $('handoffUseWt').checked = false;
+
+    dlg.showModal();
+    try {
+      const res = await api(`/api/session/${encodeURIComponent(session.key)}/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'draft' }),
+      });
+      if (seq !== handoffDraftSeq || !dlg.open) return;
+      $('handoffBrief').value = res.brief || '';
+      $('handoffBrief').disabled = false;
+      $('handoffName').value = res.suggestedName || '';
+      if (res.projectId) {
+        projSel.value = res.projectId;
+        $('handoffSaveCtxWrap').style.display = '';
+      }
+      $('handoffWtWrap').style.display = res.isGit ? '' : 'none';
+      const srcTag = res.source === 'deepseek' ? 'DeepSeek 提纯完成' : '本地结构化摘要完成';
+      const hTxt = res.health?.turnCount ? `${res.health.turnCount} 轮 · ${fmtBytesShort(res.health.fileBytes)}` : '';
+      $('handoffStatus').textContent = `${srcTag}${hTxt ? `（原会话 ${hTxt}）` : ''} — 可在下方直接微调后再启动接力会话`;
+      $('handoffStatus').className = 'handoff-status ready';
+      $('handoffLaunchBtn').disabled = false;
+    } catch (err) {
+      if (seq !== handoffDraftSeq) return;
+      $('handoffStatus').textContent = '生成摘要失败，请手动输入交接要点或重试';
+      $('handoffStatus').className = 'handoff-status error';
+      $('handoffBrief').disabled = false;
+      $('handoffLaunchBtn').disabled = false;
+      $('handoffErr').textContent = err.message;
+      $('handoffErr').style.display = '';
+    }
+  }
+  if ($('handoffKillOld')) {
+    $('handoffKillOld').onchange = () => {
+      if ($('handoffKillOld').checked) $('handoffArchiveOld').checked = false;
+    };
+  }
+  if ($('handoffForm')) {
+    $('handoffForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const dlg = $('handoffDialog');
+      const brief = $('handoffBrief').value.trim();
+      if (!brief) return;
+      const btn = $('handoffLaunchBtn');
+      const errEl = $('handoffErr');
+      errEl.style.display = 'none';
+      btn.disabled = true;
+      btn.textContent = 'LAUNCHING…';
+      try {
+        const res = await api(`/api/session/${encodeURIComponent(handoffTargetKey)}/handoff`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'launch',
+            brief,
+            name: $('handoffName').value.trim(),
+            agent: $('handoffAgent').value,
+            projectId: $('handoffProject').value || null,
+            userNote: $('handoffUserNote').value.trim(),
+            saveToProjectContext: $('handoffSaveCtx').checked,
+            archiveOld: $('handoffArchiveOld').checked,
+            killOld: $('handoffKillOld').checked,
+            useWorktree: $('handoffUseWt').checked,
+          }),
+        });
+        dlg.close();
+        if (res.session?.projectId) hubCache.delete(res.session.projectId);
+        if (res.session?.key) {
+          registerRecentlyCreated?.(res.session);
+          selectSessionKey(res.session.key);
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.style.display = '';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'LAUNCH HANDOFF ↪';
+      }
+    };
+  }
+
+  // ---- Composer `@` File Mentions & `/` Slash Command Autocomplete ----
+  function initComposerAutocomplete() {
+    const input = $('input');
+    const menu = $('mentionMenu');
+    if (!input || !menu) return;
+
+    const SLASH_COMMANDS = [
+      { cmd: 'btw', desc: '分屏打开原生 BTW 分支对话（不打断主会话）', immediate: false },
+      { cmd: 'handoff', desc: '提纯当前长会话上下文并无缝开启干净接力会话', immediate: true },
+      { cmd: 'compact', desc: '让当前 Agent 压缩上下文窗口', immediate: false },
+      { cmd: 'model', desc: '打开模型与思考强度选择器', immediate: true },
+      { cmd: 'rename', desc: '重命名当前会话与内部标题', immediate: true },
+      { cmd: 'tasks', desc: '查看后台异步任务与实时日志', immediate: true },
+    ];
+
+    let items = [];
+    let activeIdx = 0;
+    let tokenRange = null;
+    let reqSeq = 0;
+    let debounceTimer = null;
+    let fetchCtrl = null;
+
+    function close() {
+      clearTimeout(debounceTimer);
+      fetchCtrl?.abort();
+      reqSeq++;
+      menu.style.display = 'none';
+      menu.innerHTML = '';
+      items = [];
+      tokenRange = null;
+    }
+
+    function paintSelection() {
+      menu.querySelectorAll('.mention-row').forEach((row, i) => {
+        row.classList.toggle('active', i === activeIdx);
+        if (i === activeIdx) row.scrollIntoView({ block: 'nearest' });
+      });
+    }
+
+    function paint(nextItems, emptyMsg = '') {
+      items = nextItems;
+      activeIdx = 0;
+      if (!items.length) {
+        menu.innerHTML = emptyMsg ? `<div class="mention-empty">${esc(emptyMsg)}</div>` : '';
+        menu.style.display = emptyMsg ? '' : 'none';
+        return;
+      }
+      menu.innerHTML = items.map((it, i) => `<div class="mention-row${i === 0 ? ' active' : ''}" data-mi="${i}">
+        <span class="mention-label">${esc(it.label)}</span>
+        <span class="mention-desc">${esc(it.desc || '')}</span>
+      </div>`).join('');
+      menu.style.display = '';
+      menu.querySelectorAll('.mention-row').forEach((row) => {
+        row.addEventListener('mousedown', (ev) => ev.preventDefault());
+        row.addEventListener('click', () => pick(Number(row.dataset.mi)));
+      });
+    }
+
+    function pick(index) {
+      const entry = items[index];
+      if (!entry || !tokenRange) return;
+      const { start, end } = tokenRange;
+      close();
+      if (entry.action) {
+        input.setRangeText('', start, end, 'end');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        entry.action();
+        return;
+      }
+      input.setRangeText(entry.insert, start, end, 'end');
+      input.focus();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function refresh() {
+      const s = state.sessions.find((x) => x.key === state.selectedKey);
+      if (!s || s.kind === 'shell' || document.activeElement !== input || input.selectionStart !== input.selectionEnd) {
+        close();
+        return;
+      }
+      const pos = input.selectionStart;
+      const before = input.value.slice(0, pos);
+      const after = input.value.slice(pos);
+
+      // 1) Leading `/` command palette
+      const slash = /^\s*\/([a-z][\w-]*)?$/i.exec(before);
+      if (slash && !after.trim()) {
+        const pfx = (slash[1] || '').toLowerCase();
+        const hits = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(pfx)).map((c) => {
+          let action = null;
+          if (c.cmd === 'handoff') action = () => openHandoffDialog(s);
+          else if (c.cmd === 'model') action = () => openModelDialog?.(false);
+          else if (c.cmd === 'rename') action = () => openRenameDialog?.();
+          else if (c.cmd === 'tasks') action = () => document.querySelector('#wsSubtabs [data-tab="tasks"]')?.click();
+          else if (c.cmd === 'btw') action = () => openBtwWithQuestion?.('');
+          return {
+            label: `/${c.cmd}`,
+            desc: c.desc,
+            insert: `/${c.cmd} `,
+            action: c.immediate ? action : (c.cmd === 'btw' ? action : null),
+          };
+        });
+        if (!hits.length) { close(); return; }
+        tokenRange = { start: before.indexOf('/'), end: input.value.length };
+        paint(hits);
+        return;
+      }
+
+      // 2) `@` workspace file & directory mention search
+      const mention = /(?:^|\s)@([^\s@"']*)$/.exec(before);
+      if (!mention) { close(); return; }
+      const q = mention[1];
+      const end = pos + (/^[^\s@"']*/.exec(after)?.[0].length || 0);
+      tokenRange = { start: pos - q.length - 1, end };
+      const seq = ++reqSeq;
+      clearTimeout(debounceTimer);
+      fetchCtrl?.abort();
+      paint([], '搜索工作区文件…');
+      debounceTimer = setTimeout(async () => {
+        fetchCtrl = new AbortController();
+        try {
+          const data = await api(`/api/session/${encodeURIComponent(s.key)}/mentions?q=${encodeURIComponent(q)}`, { signal: fetchCtrl.signal });
+          if (seq !== reqSeq) return;
+          const matches = Array.isArray(data.matches) ? data.matches : [];
+          paint(matches.map((m) => ({
+            label: `${m.directory ? '📁 ' : '📄 '}${m.path}${m.directory ? '/' : ''}`,
+            desc: m.directory ? '目录' : '文件',
+            insert: `@${/[\s"'\\]/.test(m.absolute) ? JSON.stringify(m.absolute) : m.absolute} `,
+          })), '当前工作目录无匹配文件');
+        } catch (err) {
+          if (seq === reqSeq && err?.name !== 'AbortError') paint([], err.message);
+        }
+      }, 110);
+    }
+
+    input.addEventListener('input', (e) => { if (!e.isComposing) refresh(); });
+    input.addEventListener('compositionend', refresh);
+    input.addEventListener('click', refresh);
+    input.addEventListener('blur', () => setTimeout(close, 120));
+    input.addEventListener('keydown', (e) => {
+      if (menu.style.display === 'none' || !items.length || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        close();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeIdx = (activeIdx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        paintSelection();
+      } else if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        pick(activeIdx);
+      }
+    });
+  }
+
+  // ---- Sync Session Header Project Pill & Context Health / Handoff Badge ----
+  function syncSessionProjectControls(s) {
+    const projPill = $('wsProjectPill');
+    const healthPill = $('wsHealthPill');
+    const handoffBtn = $('handoffBtn');
+    const wsmHandoff = $('wsmHandoff');
+    const wsmMove = $('wsmMoveProject');
+    if (!s) return;
+
+    if (projPill) {
+      const proj = s.projectId ? (state.projects || []).find((p) => p.id === s.projectId) : null;
+      if (proj) {
+        projPill.style.display = '';
+        projPill.innerHTML = `<span class="ws-proj-dot" style="background:${projectColorVar(proj.color)}"></span><span>${esc(proj.name)}</span>`;
+        projPill.title = `点击打开「${proj.name}」项目总览 (Project Hub)`;
+        projPill.onclick = () => openProjectHub(proj.id);
+      } else if ((state.projects || []).length) {
+        projPill.style.display = '';
+        projPill.innerHTML = '<span>+ PROJECT</span>';
+        projPill.title = '将该会话归入某个项目';
+        projPill.onclick = () => openMoveProjectDialog(s);
+      } else {
+        projPill.style.display = 'none';
+      }
+    }
+
+    if (healthPill) {
+      const h = s.health;
+      if (s.kind !== 'shell' && h && (h.turnCount >= 10 || h.fileBytes >= 2 * 1024 * 1024)) {
+        const lbl = h.turnCount ? `${h.turnCount}T · ${fmtBytesShort(h.fileBytes)}` : fmtBytesShort(h.fileBytes);
+        healthPill.textContent = h.pressure === 'high' ? `${lbl} · 建议交接` : lbl;
+        healthPill.className = `u-chip ws-health-pill${h.pressure === 'high' ? ' st-blocked' : (h.pressure === 'warm' ? ' st-background' : '')}`;
+        healthPill.style.display = '';
+        healthPill.title = '点击发起一键长会话交接 (HANDOFF ↪)';
+        healthPill.onclick = () => openHandoffDialog(s);
+      } else {
+        healthPill.style.display = 'none';
+      }
+    }
+
+    if (handoffBtn) {
+      handoffBtn.style.display = s.kind === 'shell' ? 'none' : '';
+      handoffBtn.classList.toggle('handoff-warn', s.health?.pressure === 'high');
+    }
+    if (wsmHandoff) wsmHandoff.style.display = s.kind === 'shell' ? 'none' : '';
+    if (wsmMove) wsmMove.style.display = (state.projects || []).length ? '' : 'none';
+  }
+
+  if ($('handoffBtn')) {
+    $('handoffBtn').onclick = () => {
+      const s = state.sessions.find((x) => x.key === state.selectedKey);
+      if (s) openHandoffDialog(s);
+    };
+  }
+  if ($('wsmHandoff')) {
+    $('wsmHandoff').onclick = () => {
+      const s = state.sessions.find((x) => x.key === state.selectedKey);
+      if (s) openHandoffDialog(s);
+    };
+  }
+  if ($('wsmMoveProject')) {
+    $('wsmMoveProject').onclick = () => {
+      const s = state.sessions.find((x) => x.key === state.selectedKey);
+      if (s) openMoveProjectDialog(s);
+    };
+  }
+
+  initSidebarResize();
+  initComposerAutocomplete();
+
+  return {
+    renderRoster,
+    openProjectHub,
+    closeProjectHub,
+    renderProjectHub,
+    openProjectDialog,
+    openMoveProjectDialog,
+    openHandoffDialog,
+    syncSessionProjectControls,
+  };
+};

@@ -297,12 +297,17 @@ export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, a
 }
 
 // While an `agy` turn is actively executing (including long thinking pauses and tool calls),
-// `agy` holds `conversations/<uuid>.db` open and closes it as soon as the turn finishes or cancels.
+// `agy` holds `conversations/<uuid>.db` open. Exclude native `/btw` child DBs when a primary
+// presence lock exists so side-question activity never masquerades as primary turn activity.
 export async function hasAgyActiveDb(pid, { files = openFiles } = {}) {
   if (!pid) return false;
   try {
     const opened = await files(pid);
-    return opened.some((f) => CONV_DB_RE.test(f));
+    const primary = opened.map((file) => PRESENCE_RE.exec(file)?.[1]).find(Boolean);
+    return opened.some((file) => {
+      const id = CONV_DB_RE.exec(file)?.[1];
+      return Boolean(id && (!primary || id.toLowerCase() === primary.toLowerCase()));
+    });
   } catch {
     return false;
   }

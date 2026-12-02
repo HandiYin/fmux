@@ -400,14 +400,16 @@ export class Registry extends EventEmitter {
       return { status, note, dialog };
     }
     const screen = await this.tmux.capture(pane.paneId);
-    const dialog = findDialog(screen);
+    // Strip native in-pane `/btw` side-card rows (`┃ ...`) so side questions never distort primary status.
+    const mainScreen = kind === 'agy' ? screen.replace(/^[ \t]*┃[^\n]*(?:\n|$)/gm, '') : screen;
+    const dialog = findDialog(mainScreen);
     const statusBar = kind === 'agy' ? parseAgyStatusBar(screen) : null;
     const footer = statusBar?.family ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display } : null;
     let status;
     if (dialog) status = 'blocked';
     else if (kind === 'agy' && statusBar?.state === 'working') status = 'working';
     else if (kind === 'agy' && statusBar?.state === 'ready') status = 'idle';
-    else status = looksWorking(screen) ? 'working' : 'idle';
+    else status = looksWorking(mainScreen) ? 'working' : 'idle';
     return { status, note: '', dialog, footer, statusBar };
   }
 

@@ -16,7 +16,10 @@ import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
+import { buildHandoffLaunchPrompt, buildHandoffMilestoneEntry, computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
+import { findWorkspaceMentions } from './web/mentions.mjs';
+import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
 import { ensureLocalTlsCerts } from './web/tls.mjs';
@@ -30,6 +33,7 @@ const STATIC_ASSETS = new Map([
   ['/assets/markdown.js', { file: path.join(WEB_DIR, 'assets', 'markdown.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/wallpaper.js', { file: path.join(WEB_DIR, 'assets', 'wallpaper.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/voice.js', { file: path.join(WEB_DIR, 'assets', 'voice.js'), mime: 'application/javascript; charset=utf-8' }],
+  ['/assets/projects.js', { file: path.join(WEB_DIR, 'assets', 'projects.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/app.js', { file: path.join(WEB_DIR, 'assets', 'app.js'), mime: 'application/javascript; charset=utf-8' }],
 ]);
 
@@ -283,11 +287,13 @@ export function startWebServer({
     getTurnCount: (s) => getCachedTurns(s).turns.length,
     agyHome: webCfg.agyHome || undefined,
   });
+  const projectStore = createProjectStore(cfg.stateDir);
 
   const snapshot = async () => {
     const rawSessions = await router.api.ls({ stable: true });
     const hidden = getHiddenSet();
     const { byParent, byBranch } = btwMgr.liveState();
+    const projectSnap = projectStore.snapshot();
     let visIdx = 0;
     const sessions = rawSessions.map((s) => {
       const live = router.registry.sessions.get(s.key) || s;
@@ -296,10 +302,16 @@ export function startWebServer({
       const childRec = byParent.get(s.key) || null;
       const isBtwBranch = Boolean(branchRec);
       const isHidden = !isBtwBranch && hidden.has(sessionHideId(live));
+      const proj = isBtwBranch ? { projectId: null, auto: false } : projectStore.resolveForSession(live);
+      const cachedTurns = live.transcript ? (turnsCache.get(live.transcript) || null) : null;
+      const health = computeSessionHealth(live, cachedTurns);
       return {
         ...s,
         hidden: isHidden,
         isBtwBranch,
+        projectId: proj.projectId,
+        projectAuto: proj.auto,
+        health,
         btwParentKey: branchRec?.parentKey || '',
         btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
         btwBaseTurnCount: Number(branchRec?.baseTurnCount || 0),
@@ -315,6 +327,7 @@ export function startWebServer({
     });
     return {
       sessions,
+      projects: projectSnap.projects,
       status: await router.api.status(),
       agents: Object.keys(cfg.agents || {}),
       ops: opsEngine.snapshot(),
@@ -839,6 +852,95 @@ export function startWebServer({
         return;
       }
 
+      // ---- Project-Based Multi-Session Management APIs ----
+      if (req.method === 'GET' && url.pathname === '/api/projects') {
+        sendJson(res, 200, { projects: projectStore.snapshot().projects }, req);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/projects') {
+        const body = await readJsonBody(req);
+        const project = projectStore.add(body || {});
+        broadcast({ immediate: true });
+        sendJson(res, 201, { ok: true, project });
+        return;
+      }
+      const projMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/(context|session))?$/);
+      if (projMatch) {
+        const projId = projMatch[1];
+        const sub = projMatch[2] || '';
+        if (!sub && req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const project = projectStore.update(projId, body || {});
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, project });
+          return;
+        }
+        if (!sub && req.method === 'DELETE') {
+          projectStore.remove(projId);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (sub === 'context' && req.method === 'GET') {
+          const project = projectStore.get(projId);
+          if (!project) return sendJson(res, 404, { error: '找不到该项目。' });
+          const ctx = projectStore.readContext(projId);
+          const gitInfo = project.rootCwd ? await readProjectGitInfo(project.rootCwd) : { isGit: false, branch: '', dirty: 0, worktrees: [] };
+          sendJson(res, 200, { ok: true, project, ...ctx, gitInfo }, req);
+          return;
+        }
+        if (sub === 'context' && req.method === 'PUT') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const ctx = projectStore.writeContext(projId, body?.content ?? '');
+          broadcast();
+          sendJson(res, 200, { ok: true, ...ctx });
+          return;
+        }
+        if (sub === 'session' && req.method === 'POST') {
+          const project = projectStore.get(projId);
+          if (!project) return sendJson(res, 404, { error: '找不到该项目。' });
+          const body = await readJsonBody(req, 512 * 1024);
+          const agent = String(body.agent || 'agy').trim() || 'agy';
+          let targetCwd = String(body.cwd || project.rootCwd || '~').trim() || '~';
+          let worktree = null;
+          if (body.useWorktree && project.rootCwd) {
+            worktree = await createProjectWorktree(project.rootCwd, body.worktreeSlug || body.name || '');
+            targetCwd = worktree.path;
+          }
+          const injectContext = body.injectContext !== false;
+          const rawPrompt = String(body.prompt || '').trim();
+          let finalPrompt = rawPrompt;
+          if (injectContext && agent !== 'shell') {
+            const ctx = projectStore.readContext(projId);
+            const snapNow = await snapshot();
+            const siblings = snapNow.sessions.filter((x) => x.projectId === projId);
+            if (ctx.content.trim() || project.instructions?.trim() || rawPrompt) {
+              finalPrompt = buildProjectInjectPrompt({
+                project,
+                contextText: ctx.content,
+                userPrompt: rawPrompt,
+                siblings,
+              });
+            }
+          }
+          const created = await router.api.new({
+            name: String(body.name || '').trim(),
+            agent,
+            cwd: targetCwd,
+            prompt: finalPrompt,
+            resume: String(body.resume || 'new'),
+            yolo: true,
+          });
+          const live = router.registry.sessions.get(created.key) || created;
+          projectStore.assign(live, projId);
+          broadcast({ immediate: true });
+          const nextSnap = await snapshot();
+          const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
+          sendJson(res, 200, { ok: true, session: enriched, worktree });
+          return;
+        }
+      }
+
       // ---- Session-specific APIs ----
       const sessionMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/([a-z]+)$/);
       if (sessionMatch) {
@@ -853,11 +955,133 @@ export function startWebServer({
           const queuePaused = queueMgr.isPaused(session);
           const rev = readTranscriptRev(session.transcript);
           if (since && rev && since === rev) {
-            sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, unchanged: true, pendingQueue, queuePaused }, req);
+            const cached = session.transcript ? turnsCache.get(session.transcript) : null;
+            sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, unchanged: true, health: computeSessionHealth(session, cached), pendingQueue, queuePaused }, req);
             return;
           }
-          const { turns, omittedTurns, truncatedByBytes } = getCachedTurns(session);
-          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, turns, omittedTurns, truncatedByBytes, pendingQueue, queuePaused }, req);
+          const entry = getCachedTurns(session);
+          const { turns, omittedTurns, truncatedByBytes } = entry;
+          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, turns, omittedTurns, truncatedByBytes, health: computeSessionHealth(session, entry), pendingQueue, queuePaused }, req);
+          return;
+        }
+        if (req.method === 'GET' && action === 'mentions') {
+          if (session.kind === 'shell') return sendJson(res, 200, { matches: [] }, req);
+          const matches = await findWorkspaceMentions(session.cwd, url.searchParams.get('q') || '');
+          sendJson(res, 200, { matches }, req);
+          return;
+        }
+        if (req.method === 'PUT' && action === 'project') {
+          const body = await readJsonBody(req);
+          const rawPid = body?.projectId;
+          if (rawPid !== null && rawPid !== '' && typeof rawPid !== 'string') {
+            return sendJson(res, 400, { error: '请选择目标项目。' });
+          }
+          const assigned = projectStore.assign(session, rawPid || null);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, projectId: assigned });
+          return;
+        }
+        if (req.method === 'POST' && action === 'handoff') {
+          if (session.kind === 'shell') return sendJson(res, 400, { error: 'Shell 会话没有 Agent 对话上下文，不支持交接。' });
+          const body = await readJsonBody(req, 512 * 1024);
+          const op = String(body?.action || 'draft').trim().toLowerCase();
+          const projRes = projectStore.resolveForSession(session);
+          const project = projRes.projectId ? projectStore.get(projRes.projectId) : null;
+          if (op === 'draft') {
+            const entry = getCachedTurns(session);
+            const health = computeSessionHealth(session, entry);
+            const ctx = project ? projectStore.readContext(project.id) : { content: '' };
+            const gitInfo = session.cwd ? await readProjectGitInfo(session.cwd) : null;
+            const { brief, source } = await generateHandoffBrief(session, {
+              project,
+              projectContext: ctx.content,
+              turns: entry.turns,
+              gitInfo,
+              cfg,
+              fetchImpl,
+            });
+            const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
+            sendJson(res, 200, {
+              ok: true,
+              brief,
+              source,
+              health,
+              suggestedName: suggestSuccessorName(session.tmuxSession || session.name, taken),
+              agent: session.kind,
+              cwd: session.cwd || project?.rootCwd || '~',
+              projectId: project?.id || null,
+              projectName: project?.name || '',
+              isGit: Boolean(gitInfo?.isGit),
+            }, req);
+            return;
+          }
+          if (op === 'launch') {
+            const brief = String(body?.brief || '').trim();
+            if (!brief) return sendJson(res, 400, { error: '交接简报内容不能为空。' });
+            const targetProjectId = body.projectId === undefined ? (project?.id || null) : (body.projectId || null);
+            const targetProject = targetProjectId ? projectStore.get(targetProjectId) : null;
+            const agent = String(body.agent || session.kind || 'agy').trim();
+            let targetCwd = String(body.cwd || session.cwd || targetProject?.rootCwd || '~').trim() || '~';
+            let worktree = null;
+            if (body.useWorktree) {
+              const wtBase = targetProject?.rootCwd || session.cwd;
+              worktree = await createProjectWorktree(wtBase, body.name || session.name);
+              targetCwd = worktree.path;
+            }
+            const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
+            const nextName = String(body.name || '').trim() || suggestSuccessorName(session.tmuxSession || session.name, taken);
+            const launchPrompt = buildHandoffLaunchPrompt({
+              sourceName: session.name,
+              project: targetProject,
+              brief,
+              projectInstructions: targetProject?.instructions || '',
+              userNote: body.userNote || '',
+            });
+            const created = await router.api.new({
+              name: nextName,
+              agent,
+              cwd: targetCwd,
+              prompt: launchPrompt,
+              resume: 'new',
+              yolo: true,
+            });
+            const liveNew = router.registry.sessions.get(created.key) || created;
+            if (targetProject) {
+              projectStore.assign(liveNew, targetProject.id);
+              if (body.saveToProjectContext !== false) {
+                projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
+                  sourceName: session.name,
+                  successorName: liveNew.name,
+                  brief,
+                }));
+              }
+            }
+            let archivedOld = false;
+            if (body.killOld) {
+              await btwMgr.closeBranch(session.key).catch(() => {});
+              await router.tmux.killSession(session.tmuxSession, { key: session.key });
+              queueMgr.delete(session.key);
+              const hid = getHiddenSet();
+              const id = sessionHideId(session);
+              if (id && hid.delete(id)) saveHiddenSet(hid);
+              await router.registry.poll().catch(() => {});
+              archivedOld = true;
+            } else if (body.archiveOld !== false) {
+              const hid = getHiddenSet();
+              const id = sessionHideId(session);
+              if (id) {
+                hid.add(id);
+                saveHiddenSet(hid);
+                archivedOld = true;
+              }
+            }
+            broadcast({ immediate: true });
+            const nextSnap = await snapshot();
+            const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
+            sendJson(res, 200, { ok: true, session: enriched, worktree, archivedOld });
+            return;
+          }
+          sendJson(res, 400, { error: `unknown handoff action: ${op}` });
           return;
         }
         if (req.method === 'GET' && action === 'screen') {
@@ -1107,11 +1331,16 @@ export function startWebServer({
         }
         if (req.method === 'POST' && action === 'rename') {
           const body = await readJsonBody(req);
+          const prevProjId = sessionProjectIdentity(session);
           try {
             const out = await router.renameSession(session, {
               tmuxName: body.tmuxName ?? '',
               sessionTitle: body.sessionTitle ?? '',
             });
+            const nextProjId = sessionProjectIdentity(session);
+            if (prevProjId && nextProjId && prevProjId !== nextProjId) {
+              projectStore.renameSession(prevProjId, nextProjId);
+            }
             broadcast();
             sendJson(res, 200, out);
           } catch (err) {
@@ -1149,6 +1378,10 @@ export function startWebServer({
 
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
+      if (err instanceof ProjectError) {
+        if (!res.headersSent) sendJson(res, err.status, { error: err.message });
+        return;
+      }
       log('warn', 'web.request', { url: req.url, message: err.message });
       if (!res.headersSent) sendJson(res, 500, { error: err.message });
     }
