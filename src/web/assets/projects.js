@@ -2076,7 +2076,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/spawn`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent: hubAgent || 'codex', role: role.trim(), prompt: task.trim(), useWorktree }),
+          body: JSON.stringify({ agent: hubAgent || 'codex', role: role.trim(), prompt: task.trim(), useWorktree, spawnedBy: 'user' }),
         });
         if (res.team) state.teams = { ...(state.teams || {}), [projId]: res.team };
         if (res.session?.key) registerRecentlyCreated?.(res.session);

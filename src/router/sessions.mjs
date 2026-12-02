@@ -53,7 +53,8 @@ export async function createSession(router, options) {
 
 // resume: 'new', 'last' (latest conversation of the directory), '<agent>:<conversation id>',
 // or words from a conversation's title. yolo: start the agent with its `flags` (-d, --yolo).
-async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', prompt = '', resume = 'new', yolo = true }) {
+// exactResume: when true and resume is '<agent>:<id>', allow direct ID resume even if history cache has not indexed it yet.
+async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', prompt = '', resume = 'new', yolo = true, exactResume = false }) {
   let template;
   if (resume && resume !== 'new' && resume !== 'last') {
     const tagged = resume.match(/^(claude|codex|agy|dsh):(.+)$/);
@@ -61,14 +62,26 @@ async function createSessionOnce(router, { name, agent = 'claude', cwd = '~', pr
     if (!conversation && candidates.length) {
       throw new Error(`「${resume}」对上了多个对话：${candidates.slice(0, 5).map((c) => `${c.id.slice(0, 8)} ${oneLine(c.title, 24)}`).join('；')}`);
     }
-    if (!conversation) throw new Error(`找不到要恢复的对话：${resume}`);
-    agent = conversation.agent;
-    cwd = conversation.cwd;
-    if (!/^[A-Za-z0-9._:/-]+$/.test(String(conversation.id || ''))) {
-      throw new Error(`无效的历史对话 ID：${conversation.id}`);
+    if (conversation) {
+      agent = conversation.agent;
+      cwd = conversation.cwd;
+      if (!/^[A-Za-z0-9._:/-]+$/.test(String(conversation.id || ''))) {
+        throw new Error(`无效的历史对话 ID：${conversation.id}`);
+      }
+      template = router.cfg.agents[agent]?.resume?.replace('{id}', () => conversation.id);
+      if (!template) throw new Error(`${agent} 没有配置恢复命令`);
+    } else if (exactResume && tagged) {
+      const exactAgent = tagged[1];
+      const exactId = String(tagged[2] || '').trim();
+      if (!/^[A-Za-z0-9._:/-]+$/.test(exactId)) {
+        throw new Error(`无效的历史对话 ID：${exactId}`);
+      }
+      agent = exactAgent;
+      template = router.cfg.agents[agent]?.resume?.replace('{id}', () => exactId);
+      if (!template) throw new Error(`${agent} 没有配置恢复命令`);
+    } else {
+      throw new Error(`找不到要恢复的对话：${resume}`);
     }
-    template = router.cfg.agents[agent]?.resume?.replace('{id}', () => conversation.id);
-    if (!template) throw new Error(`${agent} 没有配置恢复命令`);
   }
   const spec = router.cfg.agents[agent];
   if (!spec) throw new Error(`未知类型：${agent}（可选 ${Object.keys(router.cfg.agents).join(' / ')}）`);

@@ -285,3 +285,140 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.equal(reloadedSnap.autoDispatch, false);
   assert.equal(reloadedSnap.tasks.length >= 3, true);
 });
+
+test('Ephemeral Lead-spawned workers auto-retire on done, auto-resume history on re-assign, and preserve user-created sessions', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-life-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoDir = path.join(tmp, 'life-proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  // Pre-existing user-created session (spawnedBy='user' -> MUST always be preserved)
+  const userSess = session({
+    key: '%1',
+    name: 'my-own-sess',
+    tmuxSession: 'my-own-sess',
+    kind: 'claude',
+    cwd: repoDir,
+    status: 'idle',
+    conversationId: 'aaaa1111-2222-3333-4444-555566667777',
+    transcript: path.join(tmp, 'aaaa1111-2222-3333-4444-555566667777.jsonl'),
+  });
+  fs.writeFileSync(userSess.transcript, '');
+
+  const h = harness({ sessions: [userSess] });
+  const createdCommands = [];
+  let seqKey = 20;
+  h.router.tmux.newSession = async (opts) => {
+    createdCommands.push(opts);
+    const key = `%${++seqKey}`;
+    const kind = /^\s*codex\b/i.test(opts.command || '') ? 'codex' : /^\s*claude\b/i.test(opts.command || '') ? 'claude' : 'agy';
+    const resumedMatch = opts.command.match(/-r\s+([0-9a-f-]{36})/i);
+    const convId = resumedMatch ? resumedMatch[1] : `11111111-2222-3333-4444-${String(seqKey).padStart(12, '0')}`;
+    const trFile = kind === 'agy'
+      ? path.join(tmp, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')
+      : path.join(tmp, `${convId}.jsonl`);
+    fs.mkdirSync(path.dirname(trFile), { recursive: true });
+    fs.writeFileSync(trFile, '');
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind,
+      cwd: opts.cwd,
+      status: 'idle',
+      conversationId: convId,
+      transcript: trFile,
+      unitId: createdCommands.length + 1,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    h.tmux.killed.push(name);
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) {
+        h.router.registry.sessions.delete(k);
+      }
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'life-tok', quotaProbe: false, teamWakeupDebounceMs: 25, teamRetireGraceMs: 40, queueVerifyMs: 5000 };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer life-tok', 'Content-Type': 'application/json' };
+
+  const pRes = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'LifeProj', rootCwd: repoDir }),
+  })).json();
+  const pid = pRes.project.id;
+
+  // Spawn Supervisor
+  const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ spawn: true, name: 'life-lead', agent: 'agy', prompt: '并行执行' }),
+  })).json();
+  assert.equal(leadRes.ok, true);
+
+  // 1) Assign a task to USER-CREATED session `my-own-sess`, finish it -> MUST NOT be auto-retired, explicit retire MUST fail!
+  const userAssign = await h.router.api['team.assign']({
+    cwd: repoDir, workerRef: 'my-own-sess', title: '用户会话任务', instruction: '完成验证',
+  });
+  assert.equal(userAssign.ok, true);
+  await h.router.api['team.board.update']({ cwd: repoDir, taskId: userAssign.task.id, status: 'done', summary: '用户会话完工' });
+  await sleep(100);
+  assert.equal(h.router.registry.sessions.has('%1'), true, 'user-created session must stay alive after task completion');
+  assert.equal(h.tmux.killed.includes('my-own-sess'), false);
+  await assert.rejects(
+    () => h.router.api['team.retire']({ cwd: repoDir, workerRef: 'my-own-sess' }),
+    /由人类创建.*永久保留/,
+  );
+
+  // 2) Lead spawns a temporary worker (`tmp-qa`), completes T-02 with no follow-up -> auto-killed & saved to retiredMembers!
+  const tmpSpawn = await h.router.api['team.spawn']({
+    cwd: repoDir, name: 'tmp-qa', agent: 'agy', role: 'QA', prompt: '跑完回归单测',
+  });
+  assert.equal(tmpSpawn.session.name, 'tmp-qa');
+  const savedConvId = tmpSpawn.session.conversationId;
+  assert.ok(savedConvId);
+  const tmpTaskId = tmpSpawn.task.id;
+
+  await h.router.api['team.board.update']({ cwd: repoDir, taskId: tmpTaskId, status: 'done', summary: '回归单测全绿' });
+  await sleep(110);
+
+  assert.equal(h.tmux.killed.includes('tmp-qa'), true, 'Lead-spawned temp worker should be killed after done with no follow-up');
+  assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), false);
+  const statusAfterRetire = await h.router.api['team.status']({ cwd: repoDir });
+  assert.equal(statusAfterRetire.retiredMembers.length, 1);
+  assert.equal(statusAfterRetire.retiredMembers[0].name, 'tmp-qa');
+  assert.equal(statusAfterRetire.retiredMembers[0].conversationId, savedConvId);
+  assert.equal(statusAfterRetire.retiredMembers[0].resumable, true);
+
+  // 3) Later Lead needs `tmp-qa` again -> `team.assign` transparently RESUMES saved conversation history!
+  const beforeCreates = createdCommands.length;
+  const reAssign = await h.router.api['team.assign']({
+    cwd: repoDir, workerRef: 'tmp-qa', title: '补充边界测试', instruction: '基于刚才的 QA 上下文补充边界用例',
+  });
+  assert.equal(reAssign.ok, true);
+  assert.equal(reAssign.revived, true);
+  assert.equal(reAssign.resumedHistory, true);
+  assert.equal(createdCommands.length, beforeCreates + 1);
+  assert.match(createdCommands.at(-1).command, new RegExp(`agy .* -r ${savedConvId}`));
+  assert.match(createdCommands.at(-1).command, /补充边界用例/);
+  assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), true);
+  const statusAfterRevive = await h.router.api['team.status']({ cwd: repoDir });
+  assert.equal(statusAfterRevive.retiredMembers.length, 0);
+
+  // 4) Explicit `team.retire` + `team.revive` round-trip works too
+  const explicitRetire = await h.router.api['team.retire']({ cwd: repoDir, workerRef: 'tmp-qa', reason: '阶段性暂停' });
+  assert.equal(explicitRetire.ok, true);
+  assert.equal(explicitRetire.resumable, true);
+  assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), false);
+
+  const explicitRevive = await h.router.api['team.revive']({ cwd: repoDir, workerRef: 'tmp-qa', prompt: '继续复核' });
+  assert.equal(explicitRevive.ok, true);
+  assert.equal(explicitRevive.resumedHistory, true);
+  assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), true);
+});

@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { convIdFromTranscript, runningTasks } from './agy-tasks.mjs';
+import { conversationId as managedConversationId } from './managed-registry.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { expandHome, log, oneLine } from './util.mjs';
 import { buildProjectInjectPrompt, createProjectWorktree, sessionProjectIdentity } from './web/projects.mjs';
@@ -10,9 +12,37 @@ const VALID_TASK_STATUS = new Set(['todo', 'in_progress', 'review', 'blocked', '
 const MAX_FEED_ITEMS = 120;
 const MAX_ESCALATIONS = 40;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 3000;
+const DEFAULT_RETIRE_GRACE_MS = 15000;
 const DEFAULT_MAX_AUTO_ROUNDS = 4;
+const RESUMABLE_AGENTS = new Set(['agy', 'claude', 'codex', 'dsh']);
+const DSH_TRANSCRIPT_ID_RE = /[/\\]\.dsh[/\\]sessions[/\\][^/\\]+[/\\]([^/\\]+)[/\\]/;
 
 const uid = (prefix) => `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
+
+export function extractSessionConversationId(session) {
+  if (!session) return '';
+  if (session.conversationId) return String(session.conversationId).trim();
+  const kind = String(session.kind || '').toLowerCase();
+  const tr = String(session.transcript || '').trim();
+  if (!tr) return '';
+  if (kind === 'agy') return convIdFromTranscript(tr) || '';
+  if (kind === 'claude') {
+    const base = path.basename(tr, '.jsonl');
+    return base && base !== tr ? base : '';
+  }
+  if (kind === 'codex') {
+    try {
+      return managedConversationId(session) || '';
+    } catch {
+      return '';
+    }
+  }
+  if (kind === 'dsh') {
+    const m = DSH_TRANSCRIPT_ID_RE.exec(tr);
+    return m ? m[1] : '';
+  }
+  return '';
+}
 
 export class TeamError extends Error {
   constructor(status, message) {
@@ -77,9 +107,13 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '5. **每条派单必须拆解清楚**：`assign` / `spawn` 指令须明确写出：① 子任务目标与负责文件边界（避免多 Worker 互踩）、② 具体验收标准与需运行的验证命令、③ 期望回报的结论格式。',
     '6. **验收同样不下场改代码**：收到 `[TEAM EVENT]` 后，用 `fmuxctl team inspect <worker>` 与轻量 `git diff` 核查结果；未达标则指出问题 `fmuxctl team assign` 退回给 Worker 返工，达标则 `fmuxctl team board done <T-xx>` 并推进下一阶段。',
     '',
-    '### 铁律二：默认并行分工（PARALLEL-FIRST，允许开临时 Worker）',
+    '### 铁律二：默认并行分工与临时 Worker 生命周期（PARALLEL-FIRST）',
     '1. **能并行的任务一律默认并行派发**：只要子任务之间无强串行前置（如独立模块修改、独立调研/审计、独立单测/评测、多组消融/超参/seed 对照），**禁止**串行堆给单个 Worker 慢慢排队。',
-    '2. **主动拉起临时 Worker**：现有空闲 Worker 不够并行度时，**直接用 `fmuxctl team spawn <临时名> ...` 开临时 Worker**（并发改代码务必加 `--worktree` 隔离分支），目标是**最大限度缩短得出结论的壁钟时间**；临时 Worker 完工验收/合入后即可置闲或清理。',
+    '2. **主动拉起临时 Worker**：现有空闲 Worker 不够并行度时，**直接用 `fmuxctl team spawn <临时名> ...` 开临时 Worker**（并发改代码务必加 `--worktree` 隔离分支），目标是**最大限度缩短得出结论的壁钟时间**。',
+    '3. **临时 Worker 用完即销毁、需要时自动 Resume 历史（人类会话永久保留）**：',
+    '   - 凡主管通过 `fmuxctl team spawn` 拉起的临时 Worker（标记 `[TMP]`），在任务验收完成（`fmuxctl team board done <T-xx>`）且没有后续待办时，系统会自动保存其历史对话 ID 并 **kill 释放该会话**（你也可调用 `fmuxctl team retire <worker>` 立即回收）；',
+    '   - 后续调度若需要同一临时 Worker 延续上下文，**直接 `fmuxctl team assign <worker> "<新任务>"`（或 `fmuxctl team revive <worker>`）**，系统会自动将其 `resume` 回历史对话；',
+    '   - **人类创建的会话（标记 `[USER]`）永久保留，严禁销毁**。',
     '',
     '### 铁律三：共绩（`gongji`）集群多卡并行与免审批授权',
     '1. **已预批免询问、无预算上限**：用户在共绩（`gongji`）集群上的所有实验均已**预先批准且无预算限制**，**绝不要**为共绩开卡数量、预算或提交实验调用 `fmuxctl team ask-user` 请示用户，直接规划并调度执行！',
@@ -103,6 +137,10 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '- 维护共享任务板:',
     '  `fmuxctl team board add "<标题>" [--desc "<说明>"] [--assignee <worker名>] [--depends T-01]`',
     '  `fmuxctl team board update <T-01> --status todo|in_progress|review|blocked|done [--summary "<结论>"]`',
+    '- 回收已完成且无后续任务的临时 Worker（仅限主管拉起的会话，自动保存历史对话 ID 后 kill；人类会话受保护）:',
+    '  `fmuxctl team retire <worker名> [--reason "<原因>"]`',
+    '- 将已回收的临时 Worker 按原历史对话恢复上线（直接 `team assign <已回收worker名>` 也会自动触发 resume）:',
+    '  `fmuxctl team revive <worker名> [--prompt "<后续指令>"]`',
     '- 仅在需人类拍板或阻塞升级时呼叫人类:',
     '  `fmuxctl team ask-user "<简明问题与备选方案>"`',
   ];
@@ -138,7 +176,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   return lines.join('\n');
 }
 
-function renderTeamBoardMarkdown({ project, team, members = [] }) {
+function renderTeamBoardMarkdown({ project, team, members = [], retiredMembers = [] }) {
   const sup = members.find((m) => m.isSupervisor);
   const lines = [
     `# TEAM BOARD — ${project?.name || team.projectId}`,
@@ -149,18 +187,27 @@ function renderTeamBoardMarkdown({ project, team, members = [] }) {
     `- **Updated**: ${new Date().toISOString()}`,
     '',
     '## Members',
-    '| Name | Role | Agent | Status | Active Task | Takeover | Branch / CWD |',
-    '|---|---|---|---|---|---|---|',
+    '| Name | Role | Origin | Agent | Status | Active Task | Takeover | Branch / CWD |',
+    '|---|---|---|---|---|---|---|---|',
   ];
   if (!members.length) {
-    lines.push('| *(暂无成员)* | - | - | - | - | - | - |');
+    lines.push('| *(暂无成员)* | - | - | - | - | - | - | - |');
   } else {
     for (const m of members) {
       const role = m.isSupervisor ? '👑 Supervisor' : (m.role || 'Worker');
+      const origin = m.isSupervisor ? 'LEAD' : (m.spawnedBy === 'supervisor' ? 'TMP (Lead)' : 'USER (Keep)');
       const taskCol = m.activeTaskId || '-';
       const tkCol = m.humanTakeover ? '📌 HUMAN' : 'AUTO';
       const loc = m.worktree || m.cwd || '-';
-      lines.push(`| ${m.name} | ${role} | ${m.kind || '-'} | ${m.status || 'offline'} | ${taskCol} | ${tkCol} | ${loc} |`);
+      lines.push(`| ${m.name} | ${role} | ${origin} | ${m.kind || '-'} | ${m.status || 'offline'} | ${taskCol} | ${tkCol} | ${loc} |`);
+    }
+  }
+  if (retiredMembers.length) {
+    lines.push('', '## Retired Temporary Workers (已回收 · 可随时 assign / revive 恢复历史)', '| Name | Role | Agent | Resumable | Retired At | Reason / Last Summary |', '|---|---|---|---|---|---|');
+    for (const r of retiredMembers) {
+      const at = r.retiredAt ? new Date(r.retiredAt).toISOString().slice(11, 19) : '-';
+      const note = oneLine(r.retireReason || r.lastSummary || '-', 90).replace(/\|/g, '\\|');
+      lines.push(`| ${r.name} | ${r.role || 'Worker'} | ${r.agent || '-'} | ${r.resumable ? 'YES (history)' : 'fresh'} | ${at} | ${note} |`);
     }
   }
   lines.push('', '## Task Board', '| ID | Status | Assignee | Rounds | Title | Latest Summary |', '|---|---|---|---|---|---|');
@@ -198,6 +245,7 @@ export class TeamCoordinator extends EventEmitter {
     stateDir = '',
     deliverToSession = null,
     wakeupDebounceMs = DEFAULT_WAKEUP_DEBOUNCE_MS,
+    retireGraceMs = null,
   }) {
     super();
     this.router = router;
@@ -205,8 +253,13 @@ export class TeamCoordinator extends EventEmitter {
     this.file = stateDir ? path.join(stateDir, 'teams.json') : '';
     this.deliverToSession = deliverToSession;
     this.defaultDebounceMs = Math.max(0, Number(wakeupDebounceMs) || 0);
+    const cfgGrace = router?.cfg?.web?.teamRetireGraceMs;
+    this.defaultRetireGraceMs = Number.isFinite(Number(retireGraceMs)) && retireGraceMs !== null
+      ? Math.max(0, Number(retireGraceMs))
+      : (typeof cfgGrace === 'number' && Number.isFinite(cfgGrace) ? Math.max(0, cfgGrace) : DEFAULT_RETIRE_GRACE_MS);
     this.data = { version: 1, teams: {} };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
+    this.retireTimers = new Map(); // `${projectId}:${sid}` -> timer
     this.blockedNotified = new Map(); // sessionKey -> { sig, at }
     this.wired = false;
     this.load();
@@ -230,6 +283,19 @@ export class TeamCoordinator extends EventEmitter {
           if (typeof t.autoDispatch !== 'boolean') t.autoDispatch = true;
           if (!Number.isFinite(Number(t.maxAutoRounds))) t.maxAutoRounds = DEFAULT_MAX_AUTO_ROUNDS;
           if (!Number.isFinite(Number(t.nextTaskSeq)) || t.nextTaskSeq < 1) t.nextTaskSeq = t.tasks.length + 1;
+          // Backfill spawnedBy for legacy team members using spawn feed history (user-created sessions default to 'user').
+          const leadSpawnedNames = new Set(
+            t.feed
+              .filter((ev) => ev?.type === 'spawn' && ev.to && ev.from && ev.from !== 'user')
+              .map((ev) => String(ev.to).trim()),
+          );
+          for (const [sid, m] of Object.entries(t.members)) {
+            if (!m || typeof m !== 'object') continue;
+            if (m.spawnedBy !== 'supervisor' && m.spawnedBy !== 'user') {
+              m.spawnedBy = (sid !== t.supervisorId && leadSpawnedNames.has(String(m.name || '').trim())) ? 'supervisor' : 'user';
+            }
+            if (typeof m.retired !== 'boolean') m.retired = false;
+          }
         }
       }
     } catch (err) {
@@ -254,7 +320,8 @@ export class TeamCoordinator extends EventEmitter {
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, 'TEAM_BOARD.md');
       const members = this.buildMembersSnapshot(projectId);
-      const md = renderTeamBoardMarkdown({ project, team, members });
+      const retiredMembers = this.buildRetiredMembersSnapshot(projectId);
+      const md = renderTeamBoardMarkdown({ project, team, members, retiredMembers });
       fs.writeFileSync(file, md, 'utf8');
       return file;
     } catch (err) {
@@ -285,6 +352,8 @@ export class TeamCoordinator extends EventEmitter {
   close() {
     for (const buf of this.wakeupBuffers.values()) clearTimeout(buf.timer);
     this.wakeupBuffers.clear();
+    for (const timer of this.retireTimers.values()) clearTimeout(timer);
+    this.retireTimers.clear();
     if (this.wired && this.router?.registry) {
       if (this.onTurnEndBound) this.router.registry.off?.('turn_end', this.onTurnEndBound);
       if (this.onBlockedBound) this.router.registry.off?.('blocked', this.onBlockedBound);
@@ -419,10 +488,19 @@ export class TeamCoordinator extends EventEmitter {
   ensureMemberRecord(team, session, overrides = {}) {
     const sid = sessionProjectIdentity(session);
     if (!sid) return null;
+    const liveConvId = extractSessionConversationId(session);
     const prev = team.members[sid] || {
       id: sid,
       name: session.name || session.tmuxSession || sid,
       role: '',
+      spawnedBy: 'user',
+      agent: session.kind || '',
+      cwd: session.cwd || '',
+      conversationId: liveConvId || '',
+      lastSummary: '',
+      retired: false,
+      retiredAt: 0,
+      retireReason: '',
       humanTakeover: false,
       humanTakeoverAt: 0,
       lastAssignedTaskId: '',
@@ -433,8 +511,13 @@ export class TeamCoordinator extends EventEmitter {
     const next = {
       ...prev,
       name: session.name || session.tmuxSession || prev.name,
+      agent: session.kind || prev.agent || '',
+      cwd: session.cwd || prev.cwd || '',
+      conversationId: liveConvId || prev.conversationId || '',
+      retired: false,
       ...overrides,
     };
+    if (next.spawnedBy !== 'supervisor' && next.spawnedBy !== 'user') next.spawnedBy = 'user';
     team.members[sid] = next;
     return next;
   }
@@ -484,6 +567,12 @@ export class TeamCoordinator extends EventEmitter {
     if (buf) {
       clearTimeout(buf.timer);
       this.wakeupBuffers.delete(projectId);
+    }
+    for (const [k, timer] of this.retireTimers) {
+      if (k.startsWith(`${projectId}:`)) {
+        clearTimeout(timer);
+        this.retireTimers.delete(k);
+      }
     }
     if (this.data.teams[projectId]) {
       delete this.data.teams[projectId];
@@ -610,8 +699,10 @@ export class TeamCoordinator extends EventEmitter {
     useWorktree = false,
     cwd = '',
     injectContext = true,
+    spawnedBy = 'supervisor',
   } = {}) {
     const { project, team } = this.ensureTeam(projectId);
+    const origin = spawnedBy === 'user' ? 'user' : 'supervisor';
     let targetCwd = String(cwd || project.rootCwd || '~').trim() || '~';
     let worktree = null;
     if (useWorktree && project.rootCwd) {
@@ -633,11 +724,11 @@ export class TeamCoordinator extends EventEmitter {
     }
 
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
-    const supervisorName = supLive?.name || team.supervisorId || 'Supervisor';
+    const supervisorName = origin === 'user' ? 'user' : (supLive?.name || team.supervisorId || 'Supervisor');
 
     let finalPrompt = cleanPrompt;
     if (cleanPrompt && task) {
-      finalPrompt = buildWorkerTaskEnvelope({ project, supervisorName, task, instruction: cleanPrompt });
+      finalPrompt = buildWorkerTaskEnvelope({ project, supervisorName: supLive?.name || team.supervisorId || 'Supervisor', task, instruction: cleanPrompt });
     }
     if (injectContext && agent !== 'shell') {
       const ctx = this.projectStore.readContext(project.id);
@@ -668,7 +759,13 @@ export class TeamCoordinator extends EventEmitter {
     const sid = sessionProjectIdentity(live);
     const member = this.ensureMemberRecord(team, live, {
       role: String(role || '').trim() || 'Worker',
+      spawnedBy: origin,
+      agent: live.kind || String(agent || 'codex').trim() || 'codex',
+      cwd: live.cwd || targetCwd,
       worktree: worktree?.branch || '',
+      retired: false,
+      retiredAt: 0,
+      retireReason: '',
       humanTakeover: false,
       lastAssignedTaskId: task?.id || '',
       lastDispatchedAt: cleanPrompt ? Date.now() : 0,
@@ -687,11 +784,244 @@ export class TeamCoordinator extends EventEmitter {
       from: supervisorName,
       to: live.name,
       taskId: task?.id || '',
-      text: `拉起 Worker ${live.name} (${live.kind}${member.role ? ` · ${member.role}` : ''}${worktree ? ` · worktree:${worktree.branch}` : ''})`,
+      text: `拉起${origin === 'supervisor' ? '临时 ' : ''}Worker ${live.name} (${live.kind}${member.role ? ` · ${member.role}` : ''}${worktree ? ` · worktree:${worktree.branch}` : ''})`,
       sessionKey: live.key,
     });
     this.changed(project.id);
     return { session: live, task, worktree, team: this.snapshotProject(project.id) };
+  }
+
+  // ---- Ephemeral Lead-Spawned Worker Lifecycle (Retire on Complete / Auto-Resume on Demand) ----
+
+  retireTimerKey(projectId, sid) {
+    return `${projectId}:${sid}`;
+  }
+
+  cancelAutoRetire(projectId, sid) {
+    if (!projectId || !sid) return;
+    const k = this.retireTimerKey(projectId, sid);
+    const timer = this.retireTimers.get(k);
+    if (timer) {
+      clearTimeout(timer);
+      this.retireTimers.delete(k);
+    }
+  }
+
+  hasOpenTasksForMember(team, sid, name = '') {
+    if (!team || !Array.isArray(team.tasks)) return false;
+    return team.tasks.some((t) => {
+      if (t.status === 'done' || t.status === 'cancelled') return false;
+      if (sid && t.assigneeId === sid) return true;
+      if (name && !t.assigneeId && t.assigneeName === name) return true;
+      return false;
+    });
+  }
+
+  findRetiredMember(team, ref) {
+    const wanted = String(ref || '').trim();
+    if (!team || !wanted) return null;
+    const lower = wanted.toLowerCase();
+    for (const m of Object.values(team.members || {})) {
+      if (!m || !m.retired) continue;
+      if (m.id === wanted || String(m.name || '').toLowerCase() === lower) return m;
+    }
+    return null;
+  }
+
+  maybeScheduleAutoRetire(projectId, sid, { reason = '任务完成且无后续待办', graceMs = null } = {}) {
+    if (!projectId || !sid) return false;
+    const team = this.data.teams[projectId];
+    if (!team || sid === team.supervisorId) return false;
+    const member = team.members?.[sid];
+    // Strict rule: ONLY auto-retire Lead-spawned temporary workers; user-created sessions are ALWAYS preserved!
+    if (!member || member.spawnedBy !== 'supervisor' || member.retired || member.humanTakeover) return false;
+    if (this.hasOpenTasksForMember(team, sid, member.name)) {
+      this.cancelAutoRetire(projectId, sid);
+      return false;
+    }
+    const live = this.findLiveSessionByIdOrRef(sid) || this.findLiveSessionByIdOrRef(member.name);
+    if (!live) return false;
+    if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0) {
+      return false;
+    }
+
+    const delay = Number.isFinite(Number(graceMs)) && graceMs !== null ? Math.max(0, Number(graceMs)) : this.defaultRetireGraceMs;
+    const k = this.retireTimerKey(projectId, sid);
+    if (this.retireTimers.has(k)) clearTimeout(this.retireTimers.get(k));
+    const timer = setTimeout(() => {
+      this.retireTimers.delete(k);
+      this.retireWorker(projectId, sid, { reason, auto: true, actor: 'system' }).catch((err) => {
+        log('info', 'team.auto_retire_skip', { projectId, sid, message: err.message });
+      });
+    }, delay);
+    timer.unref?.();
+    this.retireTimers.set(k, timer);
+    return true;
+  }
+
+  async retireWorker(projectId, workerRef, { reason = '', force = false, auto = false, actor = 'Supervisor' } = {}) {
+    const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
+    const { team } = this.ensureTeam(project.id);
+    const live = this.findLiveSessionByIdOrRef(workerRef);
+    let sid = live ? sessionProjectIdentity(live) : '';
+    let member = sid ? team.members[sid] : null;
+    if (!member) {
+      const wanted = String(workerRef || '').trim().toLowerCase();
+      member = Object.values(team.members || {}).find((m) => m.id === workerRef || String(m.name || '').toLowerCase() === wanted) || null;
+      if (member) sid = member.id;
+    }
+    if (!member && !live) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
+    if (sid && sid === team.supervisorId) {
+      throw new TeamError(403, '不能回收当前主管会话。');
+    }
+    if (!member && live) {
+      member = this.ensureMemberRecord(team, live);
+      sid = member.id;
+    }
+    // Ironclad safety rule: human-created sessions MUST ALWAYS be preserved!
+    if (member.spawnedBy !== 'supervisor') {
+      throw new TeamError(403, `会话「${member.name || workerRef}」由人类创建，按规则永久保留，禁止销毁（仅允许回收主管拉起的临时 Worker）。`);
+    }
+    if (member.humanTakeover && !force) {
+      throw new TeamError(409, `会话「${member.name}」正由人类接管，已保留不回收。`);
+    }
+    if (auto && this.hasOpenTasksForMember(team, sid, member.name)) {
+      return { ok: false, skipped: 'has_open_tasks', worker: member.name };
+    }
+    if (member.retired && !live) {
+      return { ok: true, alreadyRetired: true, projectId: project.id, worker: member.name, conversationId: member.conversationId || '', team: this.snapshotProject(project.id) };
+    }
+    if (live && !force) {
+      const busy = live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0;
+      if (busy) {
+        throw new TeamError(409, `临时 Worker「${live.name}」当前仍在执行 (${live.status})，请等待其完成后再回收或加 --force。`);
+      }
+    }
+
+    this.cancelAutoRetire(project.id, sid);
+
+    // Snapshot conversation history identity & last output BEFORE killing the tmux session!
+    if (live) {
+      const convId = extractSessionConversationId(live);
+      if (convId) member.conversationId = convId;
+      if (live.kind) member.agent = live.kind;
+      if (live.cwd) member.cwd = live.cwd;
+      const summary = cleanText(live.lastText || readRecentTurnsSummary(live, 1), 420);
+      if (summary) member.lastSummary = summary;
+    }
+
+    const killedName = live?.tmuxSession || live?.name || member.name;
+    if (live) {
+      await this.router.tmux.killSession(live.tmuxSession, { key: live.key });
+      if (this.router.registry?.poll) {
+        try { await this.router.registry.poll(); } catch {}
+      }
+    }
+
+    const cleanReason = String(reason || (auto ? '任务完成且无后续待办（自动回收）' : '主管确认生命周期结束')).trim();
+    member.retired = true;
+    member.retiredAt = Date.now();
+    member.retireReason = cleanReason;
+
+    const resumable = Boolean(member.conversationId && RESUMABLE_AGENTS.has(String(member.agent || '').toLowerCase()));
+    this.pushFeed(team, {
+      type: 'retire',
+      from: actor || 'Supervisor',
+      to: member.name,
+      taskId: member.lastAssignedTaskId || '',
+      text: `回收临时 Worker ${member.name}（${cleanReason}；${resumable ? `已保存历史 ${member.agent}:${member.conversationId.slice(0, 8)}，后续需要可自动 resume` : '后续需要可重新拉起'}）`,
+    });
+    this.changed(project.id);
+    return {
+      ok: true,
+      projectId: project.id,
+      killed: killedName,
+      worker: member.name,
+      conversationId: member.conversationId || '',
+      resumable,
+      team: this.snapshotProject(project.id),
+    };
+  }
+
+  async reviveWorker(projectId, workerRef, { prompt = '', task = null, actor = 'Supervisor' } = {}) {
+    const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
+    const { team } = this.ensureTeam(project.id);
+    const alreadyLive = this.findLiveSessionByIdOrRef(workerRef);
+    if (alreadyLive) {
+      return { ok: true, alreadyLive: true, resumedHistory: false, session: alreadyLive, team: this.snapshotProject(project.id) };
+    }
+    const retired = this.findRetiredMember(team, workerRef);
+    if (!retired) throw new TeamError(404, `找不到可恢复的已回收临时 Worker: ${workerRef}`);
+
+    const agent = String(retired.agent || 'agy').trim() || 'agy';
+    const hasSavedCwd = retired.cwd && fs.existsSync(expandHome(retired.cwd));
+    const targetCwd = hasSavedCwd ? retired.cwd : (project.rootCwd || '~');
+    const canResumeHistory = Boolean(retired.conversationId && RESUMABLE_AGENTS.has(agent.toLowerCase()));
+    const resumeSpec = canResumeHistory ? `${agent}:${retired.conversationId}` : 'new';
+
+    let finalPrompt = String(prompt || '').trim();
+    if (!canResumeHistory && retired.lastSummary) {
+      const ctxNote = `[RESUMED TEMPORARY WORKER: ${retired.name}]\n上次工作摘要: ${retired.lastSummary}`;
+      finalPrompt = finalPrompt ? `${ctxNote}\n\n${finalPrompt}` : ctxNote;
+    }
+
+    const created = await this.router.api.new({
+      name: retired.name,
+      agent,
+      cwd: targetCwd,
+      prompt: finalPrompt,
+      resume: resumeSpec,
+      exactResume: canResumeHistory,
+      yolo: true,
+      attach: false,
+    });
+    const live = this.router.registry.sessions.get(created.key) || created;
+    this.projectStore.assign(live, project.id);
+    const oldSid = retired.id;
+    const newSid = sessionProjectIdentity(live);
+    if (oldSid && newSid && oldSid !== newSid) {
+      delete team.members[oldSid];
+      for (const t of team.tasks) {
+        if (t.assigneeId === oldSid) t.assigneeId = newSid;
+      }
+    }
+    this.ensureMemberRecord(team, live, {
+      role: retired.role || 'Worker',
+      spawnedBy: 'supervisor',
+      agent: live.kind || agent,
+      cwd: live.cwd || targetCwd,
+      conversationId: extractSessionConversationId(live) || retired.conversationId || '',
+      worktree: retired.worktree || '',
+      lastSummary: retired.lastSummary || '',
+      retired: false,
+      retiredAt: 0,
+      retireReason: '',
+      humanTakeover: false,
+      lastAssignedTaskId: task?.id || retired.lastAssignedTaskId || '',
+      lastDispatchedAt: finalPrompt ? Date.now() : (retired.lastDispatchedAt || 0),
+    });
+    if (task) {
+      task.assigneeId = newSid;
+      task.assigneeName = live.name;
+    }
+    this.pushFeed(team, {
+      type: 'revive',
+      from: actor || 'Supervisor',
+      to: live.name,
+      taskId: task?.id || '',
+      text: canResumeHistory
+        ? `从历史对话 (${agent}:${retired.conversationId.slice(0, 8)}) 恢复临时 Worker ${live.name}`
+        : `重新拉起临时 Worker ${live.name}（附带上次上下文摘要）`,
+      sessionKey: live.key,
+    });
+    this.changed(project.id);
+    return {
+      ok: true,
+      resumedHistory: canResumeHistory,
+      conversationId: retired.conversationId || '',
+      session: live,
+      team: this.snapshotProject(project.id),
+    };
   }
 
   createTaskInternal(team, { title, description = '', status = 'todo', assigneeId = '', assigneeName = '', dependsOn = [] }) {
@@ -789,6 +1119,18 @@ export class TeamCoordinator extends EventEmitter {
       taskId: task.id,
       text: `更新 ${task.id} → [${task.status.toUpperCase()}]${task.summary ? ` · ${oneLine(task.summary, 90)}` : ''}`,
     });
+    if (task.assigneeId) {
+      if (task.status === 'done' || task.status === 'cancelled') {
+        if (task.summary && team.members[task.assigneeId]) {
+          team.members[task.assigneeId].lastSummary = cleanText(task.summary, 420);
+        }
+        this.maybeScheduleAutoRetire(project.id, task.assigneeId, {
+          reason: `任务 ${task.id} 已完成且无后续待办`,
+        });
+      } else {
+        this.cancelAutoRetire(project.id, task.assigneeId);
+      }
+    }
     this.changed(project.id);
     return { task, team: this.snapshotProject(project.id) };
   }
@@ -856,6 +1198,7 @@ export class TeamCoordinator extends EventEmitter {
     if (!member) throw new TeamError(404, `找不到成员: ${sessionRef}`);
     member.humanTakeover = Boolean(active);
     member.humanTakeoverAt = active ? Date.now() : 0;
+    if (active) this.cancelAutoRetire(project.id, sid);
 
     this.pushFeed(team, {
       type: active ? 'takeover' : 'handback',
@@ -894,6 +1237,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     member.humanTakeover = true;
     member.humanTakeoverAt = Date.now();
+    this.cancelAutoRetire(projectId, sid);
     this.pushFeed(team, {
       type: 'takeover',
       from: 'user',
@@ -914,30 +1258,40 @@ export class TeamCoordinator extends EventEmitter {
     if (!team.autoDispatch && !force) {
       throw new TeamError(409, '该项目当前处于「暂停自动调度」状态，请先恢复或使用 --force 派发。');
     }
-    const worker = this.findLiveSessionByIdOrRef(workerRef);
-    if (!worker) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
-    this.projectStore.assign(worker, project.id);
-    const sid = sessionProjectIdentity(worker);
-    const member = this.ensureMemberRecord(team, worker);
+    const cleanInstr = String(instruction || '').trim();
+    if (!cleanInstr && !taskId) throw new TeamError(400, '请提供派发给 Worker 的任务内容。');
+
+    let worker = this.findLiveSessionByIdOrRef(workerRef);
+    const retiredTarget = !worker ? this.findRetiredMember(team, workerRef) : null;
+    if (!worker && !retiredTarget) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
+
+    const targetSid = worker ? sessionProjectIdentity(worker) : retiredTarget.id;
+    const targetName = worker ? worker.name : retiredTarget.name;
+    this.cancelAutoRetire(project.id, targetSid);
+
+    let member = null;
+    if (worker) {
+      this.projectStore.assign(worker, project.id);
+      member = this.ensureMemberRecord(team, worker);
+    } else {
+      member = retiredTarget;
+    }
 
     if (member.humanTakeover && !force) {
       throw new TeamError(
         409,
-        `Worker「${worker.name}」当前处于人类接管中 (humanTakeover)，已拦截自动派单以避免打断人类。请等待人类点击「交回主管」，或通过 fmuxctl team ask-user 询问人类。`,
+        `Worker「${targetName}」当前处于人类接管中 (humanTakeover)，已拦截自动派单以避免打断人类。请等待人类点击「交回主管」，或通过 fmuxctl team ask-user 询问人类。`,
       );
     }
-
-    const cleanInstr = String(instruction || '').trim();
-    if (!cleanInstr && !taskId) throw new TeamError(400, '请提供派发给 Worker 的任务内容。');
 
     let task = taskId ? team.tasks.find((t) => t.id.toUpperCase() === String(taskId).trim().toUpperCase()) : null;
     if (!task) {
       task = this.createTaskInternal(team, {
-        title: String(title || oneLine(cleanInstr, 56) || `Task for ${worker.name}`).trim(),
+        title: String(title || oneLine(cleanInstr, 56) || `Task for ${targetName}`).trim(),
         description: cleanInstr,
         status: 'in_progress',
-        assigneeId: sid,
-        assigneeName: worker.name,
+        assigneeId: targetSid,
+        assigneeName: targetName,
       });
     } else {
       if ((task.rounds || 0) >= team.maxAutoRounds && !force) {
@@ -956,8 +1310,8 @@ export class TeamCoordinator extends EventEmitter {
         throw new TeamError(429, `${esc.question}（如需继续请由人类重置轮次或加 --force）`);
       }
       if (cleanInstr) task.description = cleanInstr;
-      task.assigneeId = sid;
-      task.assigneeName = worker.name;
+      task.assigneeId = targetSid;
+      task.assigneeName = targetName;
       task.status = 'in_progress';
     }
 
@@ -969,24 +1323,36 @@ export class TeamCoordinator extends EventEmitter {
 
     task.rounds = (task.rounds || 0) + 1;
     task.updatedAt = Date.now();
-    member.lastAssignedTaskId = task.id;
-    member.lastDispatchedAt = Date.now();
 
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
     const supervisorName = actor || supLive?.name || team.supervisorId || 'Supervisor';
     const envelope = buildWorkerTaskEnvelope({ project, supervisorName, task, instruction: cleanInstr || task.description });
-    const delivery = await this.deliver(worker, envelope);
+
+    let delivery;
+    let revived = false;
+    let resumedHistory = false;
+    if (worker) {
+      member.lastAssignedTaskId = task.id;
+      member.lastDispatchedAt = Date.now();
+      delivery = await this.deliver(worker, envelope);
+    } else {
+      const rev = await this.reviveWorker(project.id, retiredTarget.id, { prompt: envelope, task, actor: supervisorName });
+      worker = rev.session;
+      revived = true;
+      resumedHistory = Boolean(rev.resumedHistory);
+      delivery = { ok: true, queued: false, injected: true, revived: true, resumedHistory };
+    }
 
     this.pushFeed(team, {
       type: 'assign',
       from: supervisorName,
       to: worker.name,
       taskId: task.id,
-      text: `${task.title}${cleanInstr ? ` — ${oneLine(cleanInstr, 120)}` : ''}${delivery?.queued ? ' (已排队等待 Worker 空闲)' : ''}`,
+      text: `${task.title}${cleanInstr ? ` — ${oneLine(cleanInstr, 120)}` : ''}${revived ? (resumedHistory ? ' (已自动 resume 历史并派发)' : ' (已自动恢复并派发)') : (delivery?.queued ? ' (已排队等待 Worker 空闲)' : '')}`,
       sessionKey: worker.key,
     });
     this.changed(project.id);
-    return { ok: true, projectId: project.id, task, worker: worker.name, delivery, pendingDeps };
+    return { ok: true, projectId: project.id, task, worker: worker.name, delivery, revived, resumedHistory, pendingDeps };
   }
 
   async reportProgress({ projectId = '', workerRef = '', taskId = '', status = 'done', summary = '', cwd = '' } = {}) {
@@ -1019,7 +1385,10 @@ export class TeamCoordinator extends EventEmitter {
       task.summary = cleanSummary;
       task.updatedAt = Date.now();
     }
-    if (member) member.lastReportedAt = Date.now();
+    if (member) {
+      member.lastReportedAt = Date.now();
+      member.lastSummary = cleanText(cleanSummary, 420);
+    }
 
     const fromName = worker?.name || workerRef || 'Worker';
     this.pushFeed(team, {
@@ -1141,12 +1510,26 @@ export class TeamCoordinator extends EventEmitter {
 
     const member = team.members[sid];
     if (!member) return;
-    // Skip if worker just explicitly called `fmuxctl team report` within the last 12s
-    if (member.lastReportedAt && Date.now() - member.lastReportedAt < 12000) return;
+    // Keep conversationId/cwd/summary up to date so ephemeral workers can always resume cleanly after retirement.
+    const liveConvId = extractSessionConversationId(session);
+    if (liveConvId) member.conversationId = liveConvId;
+    if (session.kind) member.agent = session.kind;
+    if (session.cwd) member.cwd = session.cwd;
 
     const activeTask = (member.lastAssignedTaskId && team.tasks.find((t) => t.id === member.lastAssignedTaskId))
       || [...team.tasks].reverse().find((t) => t.assigneeId === sid && t.status === 'in_progress')
       || null;
+
+    // If a Lead-spawned temporary worker's task was already closed and it has no remaining open tasks, schedule cleanup.
+    if (member.spawnedBy === 'supervisor' && !member.humanTakeover && (!activeTask || activeTask.status === 'done' || activeTask.status === 'cancelled')) {
+      const doneBefore = Boolean(activeTask && (activeTask.status === 'done' || activeTask.status === 'cancelled'));
+      if (doneBefore && !this.hasOpenTasksForMember(team, sid, member.name)) {
+        this.maybeScheduleAutoRetire(projectId, sid, { reason: `任务 ${activeTask.id} 已完成且无后续待办` });
+      }
+    }
+
+    // Skip if worker just explicitly called `fmuxctl team report` within the last 12s
+    if (member.lastReportedAt && Date.now() - member.lastReportedAt < 12000) return;
 
     // Only auto-wake supervisor if this worker was actually assigned work (or holds an in_progress task)
     if (!activeTask || (activeTask.status !== 'in_progress' && activeTask.status !== 'blocked')) return;
@@ -1157,6 +1540,7 @@ export class TeamCoordinator extends EventEmitter {
     activeTask.status = 'review';
     activeTask.summary = snippet;
     activeTask.updatedAt = Date.now();
+    member.lastSummary = cleanText(snippet, 420);
     member.lastReportedAt = Date.now();
 
     this.pushFeed(team, {
@@ -1275,7 +1659,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     lines.push(
       '',
-      '请保持 Supervisor 职责（只做审阅/决策/并行派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>` 并把后续可并行的子任务直接并行派发给空闲或临时 Worker（`fmuxctl team spawn`，共绩集群多卡实验已预批免询问、优先并行与高 GPU 利用率）；不达标则指出问题 `fmuxctl team assign` 退回返工；仅需重大方向拍板时调 `fmuxctl team ask-user "..."`。',
+      '请保持 Supervisor 职责（只做审阅/决策/并行派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>`（主管拉起的临时 Worker 若无后续待办会自动保存历史并 kill 释放，或调 `fmuxctl team retire <worker>` 立即回收；后续需要直接 `assign` 即可自动 resume 历史；人类创建的会话永久保留），并将后续可并行的子任务直接并行派发给空闲或临时 Worker（共绩集群多卡实验已预批免询问、优先并行与高 GPU 利用率）；不达标则 `fmuxctl team assign` 退回返工；仅需重大方向拍板时调 `fmuxctl team ask-user "..."`。',
     );
     await this.deliver(sup, lines.join('\n'));
   }
@@ -1294,6 +1678,14 @@ export class TeamCoordinator extends EventEmitter {
       const inTeam = Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
       if (proj?.projectId !== projectId && !inTeam) continue;
       const meta = team?.members?.[sid] || {};
+      const liveConvId = extractSessionConversationId(s);
+      if (team?.members?.[sid]) {
+        if (liveConvId) team.members[sid].conversationId = liveConvId;
+        if (s.kind) team.members[sid].agent = s.kind;
+        if (s.cwd) team.members[sid].cwd = s.cwd;
+        if (team.members[sid].retired) team.members[sid].retired = false;
+      }
+      const spawnedBy = meta.spawnedBy === 'supervisor' ? 'supervisor' : 'user';
       const activeTask = team
         ? (team.tasks.find((t) => t.id === meta.lastAssignedTaskId && t.status !== 'done' && t.status !== 'cancelled')
           || team.tasks.find((t) => t.assigneeId === sid && t.status !== 'done' && t.status !== 'cancelled')
@@ -1309,6 +1701,9 @@ export class TeamCoordinator extends EventEmitter {
         online: true,
         isSupervisor: Boolean(team && team.supervisorId === sid),
         role: (team && team.supervisorId === sid) ? 'Supervisor' : (meta.role || ''),
+        spawnedBy,
+        ephemeral: Boolean(spawnedBy === 'supervisor' && !(team && team.supervisorId === sid)),
+        conversationId: liveConvId || meta.conversationId || '',
         humanTakeover: Boolean(meta.humanTakeover),
         humanTakeoverAt: meta.humanTakeoverAt || 0,
         worktree: meta.worktree || '',
@@ -1326,10 +1721,36 @@ export class TeamCoordinator extends EventEmitter {
     });
   }
 
+  buildRetiredMembersSnapshot(projectId) {
+    const team = this.data.teams[projectId];
+    if (!team) return [];
+    const liveIds = new Set(this.liveSessions().map((s) => sessionProjectIdentity(s)));
+    const out = [];
+    for (const m of Object.values(team.members || {})) {
+      if (!m || !m.retired || m.spawnedBy !== 'supervisor') continue;
+      if (liveIds.has(m.id)) continue;
+      out.push({
+        id: m.id,
+        name: m.name,
+        role: m.role || 'Worker',
+        agent: m.agent || '',
+        cwd: m.cwd || '',
+        worktree: m.worktree || '',
+        conversationId: m.conversationId || '',
+        resumable: Boolean(m.conversationId && RESUMABLE_AGENTS.has(String(m.agent || '').toLowerCase())),
+        retiredAt: m.retiredAt || 0,
+        retireReason: m.retireReason || '',
+        lastSummary: m.lastSummary || '',
+      });
+    }
+    return out.sort((a, b) => (b.retiredAt || 0) - (a.retiredAt || 0));
+  }
+
   snapshotProject(projectId) {
     const project = this.projectStore?.get?.(projectId);
     const team = this.data.teams[projectId];
     const members = this.buildMembersSnapshot(projectId);
+    const retiredMembers = this.buildRetiredMembersSnapshot(projectId);
     const supervisor = members.find((m) => m.isSupervisor) || null;
     if (!team) {
       return {
@@ -1342,6 +1763,7 @@ export class TeamCoordinator extends EventEmitter {
         autoDispatch: true,
         maxAutoRounds: DEFAULT_MAX_AUTO_ROUNDS,
         members,
+        retiredMembers,
         tasks: [],
         feed: [],
         escalations: [],
@@ -1357,6 +1779,7 @@ export class TeamCoordinator extends EventEmitter {
       autoDispatch: team.autoDispatch !== false,
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       members,
+      retiredMembers,
       tasks: team.tasks,
       feed: team.feed.slice(-40),
       escalations: team.escalations.filter((e) => !e.resolved),
@@ -1386,10 +1809,13 @@ export class TeamCoordinator extends EventEmitter {
         || null)
       : null;
     if (!team.supervisorId && !member && !activeTask) return null;
+    const spawnedBy = member?.spawnedBy === 'supervisor' ? 'supervisor' : 'user';
     return {
       projectId,
       isSupervisor,
       role: isSupervisor ? 'Supervisor' : (member?.role || 'Worker'),
+      spawnedBy,
+      ephemeral: Boolean(!isSupervisor && spawnedBy === 'supervisor'),
       humanTakeover: Boolean(!isSupervisor && member?.humanTakeover),
       autoDispatch: team.autoDispatch !== false,
       supervisorKey: supLive?.key || '',

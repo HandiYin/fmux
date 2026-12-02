@@ -31,9 +31,13 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team init <session> [--project P] [--no-inject]
                                           designate an existing session as project Supervisor
   fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--task T-01] [--prompt TEXT]
-                                          launch a worker session inside the project team
+                                          launch a temporary worker session (auto-retired when done, resumable on demand)
+  fmuxctl team retire <worker> [--project P] [--reason TEXT] [--force]
+                                          kill a Lead-spawned temporary worker & save its conversation ID (user sessions protected)
+  fmuxctl team revive <worker> [--project P] [--prompt TEXT]
+                                          resume a retired temporary worker back to its saved conversation history
   fmuxctl team assign <worker> [--project P] [--task T-01] [--title T] [--force] <instruction…>
-                                          assign a task to a worker via the reliable delivery queue
+                                          assign a task to a worker (auto-resumes retired temporary workers from history)
   fmuxctl team report [--project P] [--worker W] [--task T-01] [--status done|review|blocked|in_progress] <summary…>
                                           report task progress back to the project Supervisor
   fmuxctl team inspect <worker> [--turns N] [--screen] [-n LINES] [--json]
@@ -231,7 +235,14 @@ async function main() {
         console.log(`Members (${snap.members.length}):`);
         for (const m of snap.members) {
           const badge = m.isSupervisor ? '👑 LEAD' : (m.humanTakeover ? '📌 HUMAN' : 'AUTO');
-          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(m.status || '-').padEnd(10)} [${badge}]${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
+          const origin = m.isSupervisor ? '' : (m.spawnedBy === 'supervisor' ? ' [TMP]' : ' [USER]');
+          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(m.status || '-').padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
+        }
+        if (snap.retiredMembers?.length) {
+          console.log(`Retired Temporary Workers (${snap.retiredMembers.length}, resumable via assign/revive):`);
+          for (const r of snap.retiredMembers) {
+            console.log(`  - ${r.name.padEnd(18)} ${String(r.agent || '-').padEnd(6)} ${r.resumable ? 'RESUMABLE ' : 'FRESH     '} (${r.role || 'Worker'})${r.retireReason ? ` — ${r.retireReason}` : ''}`);
+          }
         }
         console.log(`Tasks (${snap.tasks.length}):`);
         for (const t of snap.tasks) {
@@ -345,13 +356,26 @@ async function main() {
         if (!workerRef) throw new Error('usage: fmuxctl team takeover <worker> [--release]');
         return console.log(JSON.stringify(await call('team.takeover', { project, cwd, workerRef, active: !release }), null, 2));
       }
+      if (sub === 'retire') {
+        const reason = take(args, '--reason') || '';
+        const force = has(args, '--force');
+        const workerRef = args.shift();
+        if (!workerRef) throw new Error('usage: fmuxctl team retire <worker> [--reason TEXT] [--force]');
+        return console.log(JSON.stringify(await call('team.retire', { project, cwd, workerRef, reason: reason || args.join(' '), force }), null, 2));
+      }
+      if (sub === 'revive') {
+        const prompt = take(args, '--prompt') || '';
+        const workerRef = args.shift();
+        if (!workerRef) throw new Error('usage: fmuxctl team revive <worker> [--prompt TEXT]');
+        return console.log(JSON.stringify(await call('team.revive', { project, cwd, workerRef, prompt: prompt || args.join(' ') }), null, 2));
+      }
       if (sub === 'role') {
         const workerRef = args.shift();
         const role = args.join(' ');
         if (!workerRef) throw new Error('usage: fmuxctl team role <worker> <role…>');
         return console.log(JSON.stringify(await call('team.role', { project, cwd, workerRef, role }), null, 2));
       }
-      throw new Error('usage: fmuxctl team status|init|spawn|assign|report|inspect|board|ask-user|pause|resume|takeover|role');
+      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|inspect|board|ask-user|pause|resume|takeover|role');
     }
     case 'dev': {
       const sub = args.shift();
