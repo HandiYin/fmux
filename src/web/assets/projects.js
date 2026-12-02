@@ -157,7 +157,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-name"></span></div><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div><div class="u-meta"></div><div class="u-preview"></div>`;
+      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div><div class="u-meta"></div><div class="u-preview"></div>`;
       card.onclick = () => selectSessionKey(s.key);
       card.querySelector('.u-move-btn').onclick = (ev) => {
         ev.stopPropagation();

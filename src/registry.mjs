@@ -26,7 +26,7 @@ function cleanTitle(title, sessionName) {
 }
 
 function newTurn(session) {
-  return { startedAt: Date.now(), texts: [], tools: 0, lastTool: null, prompt: session.lastPrompt || null };
+  return { startedAt: Date.now(), texts: [], tools: 0, lastTool: null, prompt: session.lastPrompt || null, inProgress: false, ended: false };
 }
 
 function paneNum(paneId) {
@@ -278,22 +278,21 @@ export class Registry extends EventEmitter {
       status = 'working';
     }
     const agyFooterReady = kind === 'agy' && statusBar?.state === 'ready';
-    const turnInFlight = Boolean(s.turn && (s.turn.inProgress || s.turn.tools > 0 || s.turn.thinking));
-    const quietAtReadyPrompt = agyFooterReady && s.lastActivityAt && (Date.now() - s.lastActivityAt >= 15000);
+    const turnInFlight = Boolean(s.turn && !s.turn.ended && (s.turn.inProgress || s.turn.tools > 0 || s.turn.thinking));
     // 2) For `agy`, an open `conversations/<uuid>.db` FD bridges transient TUI redraws ONLY while a turn
-    //    is genuinely in flight (`turnInFlight` && `!sawTurnEnd`). `agy` keeps `.db` open after turns end
-    //    (especially with background tasks), so a lingering FD must NEVER trap READY/ASYNC in RUNNING!
-    if (status === 'idle' && kind === 'agy' && s.agentPid && !sawTurnEnd && turnInFlight && activeSinceStop && !quietAtReadyPrompt && (!s.stoppedAt || Date.now() - s.stoppedAt > 4000)) {
+    //    is genuinely in flight AND the live footer does NOT explicitly show `? for shortcuts` (`!agyFooterReady`).
+    //    `agy` keeps `.db` open after turns end, so a lingering FD must NEVER trap READY/ASYNC in RUNNING!
+    if (status === 'idle' && kind === 'agy' && !agyFooterReady && s.agentPid && !sawTurnEnd && turnInFlight && activeSinceStop && (!s.stoppedAt || Date.now() - s.stoppedAt > 4000)) {
       if (await this.probe.hasAgyActiveDb?.(s.agentPid)) {
         status = 'working';
         if (!note && s.turn?.lastTool) note = s.turn.lastTool;
       }
     }
     // 3) Transcript-activity bridge: hold `working` across multi-step tool calls & long reasoning (up to 120s,
-    //    or 15s if agy's footer already returned to `? for shortcuts` after an aborted/errored turn)
+    //    or 5s if agy's footer already returned to `? for shortcuts` after an aborted/errored turn)
     //    until `turn_end` arrives, unless an explicit status file (`claude` idle) or `markStopped` says otherwise.
     const claudeExplicitIdle = kind === 'claude' && meta?.status === 'idle';
-    const maxBridgeMs = agyFooterReady ? 15000 : 120000;
+    const maxBridgeMs = agyFooterReady ? 5000 : 120000;
     if (status === 'idle' && !claudeExplicitIdle && !sawTurnEnd && turnInFlight && s.lastActivityAt && activeSinceStop && Date.now() - s.lastActivityAt < maxBridgeMs) {
       status = 'working';
       if (!note && s.turn.lastTool) note = s.turn.lastTool;
@@ -330,7 +329,7 @@ export class Registry extends EventEmitter {
     // A reply that started and finished between two polls never showed as "working".
     if (s.turn && (s.status === 'idle' || s.status === 'background') && !s.pending) {
       s.turn.quietPolls = events.length ? 0 : (s.turn.quietPolls || 0) + 1;
-      if (sawTurnEnd || s.turn.quietPolls >= 2) this.endTurn(s);
+      if (sawTurnEnd || s.turn.ended || s.turn.quietPolls >= 2) this.endTurn(s);
     }
     this.codexBindings.checkpoint(s);
   }
@@ -341,9 +340,10 @@ export class Registry extends EventEmitter {
       if (ev.type === 'user') {
         s.lastPrompt = ev.text;
         s.stoppedAt = 0;
-        s.turn ??= newTurn(s);
+        if (!s.turn || s.turn.ended) s.turn = newTurn(s);
         s.turn.prompt = ev.text;
         s.turn.inProgress = true;
+        s.turn.ended = false;
         s.lastActivityAt = Date.now();
         continue;
       }
@@ -358,12 +358,17 @@ export class Registry extends EventEmitter {
       }
       if (ev.type === 'turn_end') {
         sawTurnEnd = true;
-        if (s.turn) s.turn.inProgress = false;
+        if (s.turn) {
+          s.turn.inProgress = false;
+          s.turn.ended = true;
+        }
         s.sentAt = 0;
         s.lastActivityAt = 0;
         continue;
       }
-      s.turn ??= newTurn(s);
+      if (!s.turn || s.turn.ended) s.turn = newTurn(s);
+      s.turn.inProgress = true;
+      s.turn.ended = false;
       s.lastActivityAt = Date.now();
       if (ev.type === 'text') {
         s.lastText = ev.text;

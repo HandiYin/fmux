@@ -1297,6 +1297,35 @@ test('READY / ASYNC / RUNNING classification handles open agy DB after turn_end,
     await reg.poll();
     assert.equal(s.status, 'idle');
     assert.equal(s.tasks.get('ghost/task-1').status, 'done');
+
+    // Regression (live daemon minHoldMs=1500 + tools/thinking + open DB FD):
+    // A multi-step turn with thinking + tools finishes with `turn_end` while TUI takes 1 poll to redraw `? for shortcuts`.
+    // Previously `s.turn.tools > 0 || s.turn.thinking` + `s.lastActivityAt = 0` caused `hasAgyActiveDb` on Poll 2
+    // to overwrite `idle` back to `working`, trapping finished sessions in RUNNING forever!
+    reg.timer = {}; // simulate live daemon (`minHoldMs = 1500`)
+    screen = 'esc to cancel                                   Gemini 4 Neon · xhigh';
+    append({ type: 'USER_INPUT', content: '<USER_REQUEST>\n诊断项目问题\n</USER_REQUEST>' });
+    append({ type: 'PLANNER_RESPONSE', status: 'DONE', thinking: 'inspecting repo', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.py' } }] });
+    await reg.poll();
+    assert.equal(s.status, 'working');
+    assert.equal(s.turn.tools, 1);
+    assert.equal(s.turn.thinking, true);
+
+    // Final reply with `turn_end` arrives while TUI is still redrawing `esc to cancel` on Poll 1:
+    append({ type: 'PLANNER_RESPONSE', status: 'DONE', thinking: 'done', content: '已完成诊断报告。' });
+    await reg.poll();
+    assert.equal(s.turn.ended, true);
+
+    // Poll 2 & 3 (crossing live daemon minHoldMs=1500): footer switches to `? for shortcuts` while `.db` FD stays open
+    // (`hasAgyActiveDb === true`)! MUST NOT get overridden back to `working`, and MUST commit `idle` (READY) cleanly!
+    screen = '已完成诊断报告。\n────\n>\n────\n? for shortcuts    Gemini 4 Neon · xhigh';
+    await reg.poll();
+    assert.equal(s.pending, 'idle', 'first ready poll after turn_end should arm pending=idle (NOT be forced back to working)');
+    s.pendingAt -= 2000;
+    await reg.poll();
+    assert.equal(s.status, 'idle', 'finished turn with tools/thinking must NOT be trapped in RUNNING by open agy DB FD');
+    assert.equal(s.turn, null, 'completed turn should be finalized after reaching idle');
+    reg.timer = null;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
