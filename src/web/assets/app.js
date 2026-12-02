@@ -10,14 +10,19 @@ function getDisplayStatusLabel(s, { withRound = false } = {}) {
   const st = getDisplayStatus(s);
   if (st === 'discussing') {
     const d = s?.team?.discussing;
-    return (withRound && d?.round && d?.maxRounds) ? `DISCUSSING · R${d.round}/${d.maxRounds}` : 'DISCUSSING';
+    if (withRound && d?.round && d?.maxRounds) {
+      const pTag = d.phase === 'accept' ? '验收 ' : (d.phase === 'plan' ? '实现 ' : '');
+      return `DISCUSSING · ${pTag}R${d.round}/${d.maxRounds}`;
+    }
+    return 'DISCUSSING';
   }
   return STATUS_LABEL[st] || st;
 }
 function getDiscussingTitle(d) {
   if (!d) return '';
+  const pTxt = d.phase === 'accept' ? '验收评审' : (d.phase === 'plan' ? '实现评审' : '双 Leader 商议');
   const waitTxt = d.waitingOn === 'lead' ? '等主 Leader 回应' : '等独立 Reviewer 审查';
-  return `双 Leader 商议 ${d.id}「${d.topic || ''}」· R${d.round}/${d.maxRounds} · ${waitTxt}（点击查看商议详情）`;
+  return `${pTxt} ${d.id}「${d.topic || ''}」· R${d.round}/${d.maxRounds} · ${waitTxt}（点击查看商议详情）`;
 }
 const LS = {
   get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },

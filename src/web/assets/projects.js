@@ -2399,7 +2399,9 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           ? (n.resumable ? 'RETIRED' : 'OFFLINE')
           : (n.virtual
             ? 'QUEUE'
-            : (isDiscussing ? `DISCUSSING R${n.discussing.round}/${n.discussing.maxRounds}` : (STATUS_LABEL[n.status] || n.status || 'READY')));
+            : (isDiscussing
+              ? `DISCUSSING ${n.discussing.phase === 'accept' ? '验收 ' : (n.discussing.phase === 'plan' ? '实现 ' : '')}R${n.discussing.round}/${n.discussing.maxRounds}`
+              : (STATUS_LABEL[n.status] || n.status || 'READY')));
         const topTask = n.openTasks?.[0] || null;
         const bodyTxt = topTask
           ? `<span class="pfn-tid">${esc(topTask.id)}</span> ${esc(topTask.deliverable || topTask.title)}`
@@ -2916,15 +2918,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const cBanner = $('projTeamCouncilBanner');
     if (cBanner) {
       cBanner.style.display = openCouncils.length ? 'flex' : 'none';
-      const cbSig = JSON.stringify([projId, openCouncils.map((c) => [c.id, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel])]);
+      const cbSig = JSON.stringify([projId, openCouncils.map((c) => [c.id, c.phase, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel])]);
       if (cBanner.dataset.sig !== cbSig) {
         cBanner.dataset.sig = cbSig;
         cBanner.innerHTML = openCouncils.map((c) => {
           const isEsc = c.status === 'escalated';
+          const pTag = c.phase === 'accept' ? '验收 · ' : (c.phase === 'plan' ? '实现 · ' : '');
           const whoWait = isEsc ? '待人类拍板' : (c.waitingOn === 'lead' ? '等主 Leader 回应' : '等独立 Reviewer 审查');
           return `<div class="council-banner-row${isEsc ? ' is-esc' : ''}">
             <div class="cbr-main">
-              <span class="u-chip ${isEsc ? 'st-blocked' : 'st-council'}">◎ ${esc(c.id)} · R${c.round}/${c.maxRounds}</span>
+              <span class="u-chip ${isEsc ? 'st-blocked' : 'st-council'}">◎ ${esc(c.id)} · ${esc(pTag)}R${c.round}/${c.maxRounds}</span>
               <strong>${esc(c.topic)}</strong>
               <span class="cbr-meta">${esc(whoWait)} · ${esc(c.reviewerModel || '')}</span>
             </div>
@@ -3017,19 +3020,43 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       };
     }
 
+    const autoChk = $('projCouncilAutoChk');
+    if (autoChk) {
+      const wantAuto = team.autoCouncil !== false;
+      if (autoChk.checked !== wantAuto) autoChk.checked = wantAuto;
+      autoChk.onchange = async () => {
+        const nextVal = autoChk.checked;
+        try {
+          const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/config`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ autoCouncil: nextVal }),
+          });
+          if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; }
+        } catch (err) {
+          autoChk.checked = !nextVal;
+          alert(err.message);
+        }
+      };
+    }
+
     const councilWrap = $('projTeamCouncils');
     if (councilWrap) {
-      const cSig = JSON.stringify([projId, councils.map((c) => [c.id, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel, resolveLiveRevKey(c), c.taskIds, c.gateProject, c.turns?.length || 0, c.turns?.at(-1)?.ts || 0, c.decisionNote])]);
+      const cSig = JSON.stringify([projId, team.activeProposition?.id || '', team.activeProposition?.stage || '', councils.map((c) => [c.id, c.phase, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel, resolveLiveRevKey(c), c.taskIds, c.gateProject, c.turns?.length || 0, c.turns?.at(-1)?.ts || 0, c.decisionNote])]);
       if (councilWrap.dataset.sig !== cSig) {
         councilWrap.dataset.sig = cSig;
+        const propStageLbl = { planning: '方案制定中（待评审）', plan_council: '实现方案商议中', executing: '方案已审定 · 执行中', accept_council: '最终验收商议中', accepted: '已验收闭环', rejected: '方案已驳回' };
+        const propBar = team.activeProposition
+          ? `<div class="council-banner-row"><div class="cbr-main"><span class="u-chip st-council">命题 ${esc(team.activeProposition.id)}</span><strong>${esc(propStageLbl[team.activeProposition.stage] || team.activeProposition.stage)}</strong><span class="cbr-meta">${esc(String(team.activeProposition.prompt || '').slice(0, 90))}</span></div></div>`
+          : '';
         if (!councils.length) {
-          councilWrap.innerHTML = '<div class="team-empty">暂无双 Leader 商议记录 · 重大规划/实验前点右上角「+ 发起双 Leader 商议」或由主管调 <code>fmuxctl team council open</code></div>';
+          councilWrap.innerHTML = `${propBar}<div class="team-empty">暂无双 Leader 商议记录 · 给主管下达新命题将自动触发实现评审与验收评审，或点右上角手动发起</div>`;
         } else {
           const cStCls = (st) => (st === 'approved' ? 'st-working' : st === 'escalated' ? 'st-blocked' : st === 'rejected' ? 'st-error' : 'st-council');
           const cStLbl = { open: '商议中', approved: '已通过', escalated: '待人类拍板', rejected: '已驳回' };
-          councilWrap.innerHTML = councils.map((c) => {
+          councilWrap.innerHTML = propBar + councils.map((c) => {
             const isOpen = c.status === 'open' || c.status === 'escalated';
             const liveRevKey = resolveLiveRevKey(c);
+            const phaseChip = c.phase === 'accept' ? '<span class="u-chip st-council">验收评审</span>' : (c.phase === 'plan' ? '<span class="u-chip st-background">实现评审</span>' : '');
             const turnsHtml = (c.turns || []).map((t) => {
               const roleLbl = t.role === 'lead' ? `◆ ${t.actor || 'Lead'}` : t.role === 'reviewer' ? `◎ ${t.actor || 'Reviewer'}` : `★ ${t.actor || 'User'}`;
               const vTag = String(t.verdict || '').toUpperCase();
@@ -3045,6 +3072,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               <div class="council-head">
                 <div class="council-head-l">
                   <span class="team-task-id">${esc(c.id)}</span>
+                  ${phaseChip}
                   <span class="u-chip ${cStCls(c.status)}">${esc(cStLbl[c.status] || c.status)} · R${c.round}/${c.maxRounds}</span>
                   <span class="u-chip">${esc(c.reviewerModel || '')}</span>
                   ${c.taskIds?.length ? `<span class="u-chip">🔒 ${esc(c.taskIds.join(','))}</span>` : (c.gateProject ? '<span class="u-chip">🔒 全项目门控</span>' : '')}

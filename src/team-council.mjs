@@ -12,9 +12,79 @@ export const REVIEWER_MODEL_CHOICES = [
 
 export const VALID_COUNCIL_VERDICTS = new Set(['approve', 'revise', 'escalate']);
 export const VALID_COUNCIL_STATUS = new Set(['open', 'approved', 'escalated', 'rejected']);
+export const VALID_COUNCIL_PHASES = new Set(['plan', 'accept', 'general']);
 
 const VERDICT_LINE_RE = /^(?:>\s*)?(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
 const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?![A-Za-z0-9_])/gim;
+
+const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RESUMED)[\s:|]|<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE))/i;
+const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
+const ACTION_VERB_RE = /(?:实现|开发|重构|修复|修一下|修理|修改|新增|添加|加上|接入|跑|运行|训练|实验|消融|评测|测试|部署|优化|改进|改成|改一下|做|写|建|搭建|升级|迁移|清理|合并|验收|排查|定位|解决|设计|规划|梳理|对比|分析|implement|build|fix|refactor|train|eval|deploy|add|create|design|migrate|optimize|debug|verify)/i;
+const PURE_QUESTION_RE = /(?:吗|么|怎么样|是什么|为什么|多少|哪个|哪里|几个|有没有|是否|啥情况|在哪|what|why|how|which|where)\s*[？?]*$/i;
+
+export function isSubstantiveProposition(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return false;
+  if (/\[no-council\]|#quick\b/i.test(text)) return false;
+  if (/\[council\]/i.test(text)) return true;
+  if (text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) return false;
+  if (TRIVIAL_ACK_RE.test(text)) return false;
+  const compact = text.replace(/\s+/g, '');
+  if (compact.length < 6) return false;
+  if (compact.length < 40 && /[？?]$/.test(text) && PURE_QUESTION_RE.test(text) && !ACTION_VERB_RE.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+export function isLeadClarifyingQuestion(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return true;
+  if (text.length < 30) return true;
+  if (text.length < 220 && /[？?]\s*$/.test(text) && /(?:请问|请确认|需要您确认|您希望|还是|哪一种|是否需要|要不要)/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+export function buildAutoCouncilPlanDirective({ project, proposition }) {
+  const projFlag = project?.id ? ` --project ${project.id}` : '';
+  return [
+    `<AUTO_COUNCIL_GATE proposition="${proposition.id}" phase="plan" project="${project?.name || ''}">`,
+    `本命题 (${proposition.id}) 已自动开启 **双 Leader 两阶段商议门控（实现方案评审 → 最终验收评审）**：`,
+    '1. **当前阶段 — 实现方案制定（已锁定 Worker 派发）**：请先基于现状给出清晰、可执行的实现方案（目标拆解、关键文件/接口/实验设计、并行分工、风险与验收标准）。',
+    `2. 本轮你输出方案结束后，系统将**自动拉起独立低上下文 Reviewer** 进入实现评审（你也可以主动运行 \`fmuxctl team council open${projFlag} --gate-project --brief "<方案>" "<议题>"\`）；最多商议 ${project?.councilMaxRounds || DEFAULT_COUNCIL_MAX_ROUNDS} 轮，一致通过后自动解锁并派发 Worker 并行执行。`,
+    '3. 所有子任务完成并汇报后，系统将**自动拉起独立验收 Reviewer** 对照原始命题逐项审计实现与验证证据，验收通过后方为闭环。',
+    '</AUTO_COUNCIL_GATE>',
+  ].join('\n');
+}
+
+export function buildAcceptanceBrief({ proposition, planCouncil = null, tasks = [], supervisorSummary = '' } = {}) {
+  const lines = [
+    '### 1. 用户原始命题（必须逐项核对达成情况）',
+    proposition?.prompt || '(无)',
+  ];
+  if (planCouncil) {
+    const approvedNote = planCouncil.decisionNote || [...(planCouncil.turns || [])].reverse().find((t) => t.role === 'lead')?.content || planCouncil.brief || '';
+    lines.push('', `### 2. 已通过的实现方案（${planCouncil.id} · ${String(planCouncil.status || '').toUpperCase()}）`, oneLine(approvedNote, 900));
+  }
+  lines.push('', '### 3. 已完成任务、交付物与验证证据');
+  if (!tasks.length) {
+    lines.push('- *(无独立子任务卡片，由主 Leader 直接完成并提交以下总结)*');
+  } else {
+    for (const t of tasks) {
+      lines.push(`- **${t.id}** [${String(t.status || '').toUpperCase()}] ${t.title}${t.assigneeName ? ` (@${t.assigneeName})` : ''}`);
+      if (t.deliverable && t.deliverable !== t.title) lines.push(`  - 交付物: ${t.deliverable}`);
+      if (Array.isArray(t.artifacts) && t.artifacts.length) lines.push(`  - Artifacts: ${t.artifacts.join(' , ')}`);
+      if (t.evidence) lines.push(`  - 验证证据: ${oneLine(t.evidence, 300)}`);
+      if (t.summary) lines.push(`  - 完工摘要: ${oneLine(t.summary, 300)}`);
+    }
+  }
+  if (supervisorSummary) {
+    lines.push('', '### 4. 主 Leader 完工与验收说明', String(supervisorSummary).trim().slice(0, 2000));
+  }
+  return lines.join('\n').slice(0, 6000);
+}
 
 export function parseVerdictFromText(rawText) {
   const text = String(rawText || '').trim();
@@ -48,22 +118,28 @@ export function buildReviewerCouncilPrompt({
 } = {}) {
   const pName = project?.name || 'Project';
   const projFlag = project?.id ? ` --project ${project.id}` : '';
+  const phase = council.phase === 'accept' ? 'accept' : (council.phase === 'plan' ? 'plan' : 'general');
+  const phaseTitle = phase === 'accept' ? '最终验收审查（Acceptance Audit）' : phase === 'plan' ? '实现方案审查（Implementation Plan Review）' : '双 Leader 联合审查';
+  const reviewFocus = phase === 'accept'
+    ? '3. **验收审查重点（每轮最多指出 3 条 P0/P1 阻塞级缺陷）**：① 是否逐项满足用户原始命题、有无偷工减料或遗漏边界条件；② 验证证据/测试日志/实验指标是否真实运行且可复核（请按需只读抽查关键改动、Artifact 或测试输出）；③ 是否引入明显回归、死代码、安全/稳定性隐患。纯风格小事直接忽略。'
+    : '3. **每轮最多指出 3 条 P0/P1 阻塞级问题**：重点检查 ① 隐含假设漏洞、② 实验对照/评测指标缺陷、③ 算力或工程范围浪费、④ 架构风险/回滚缺失、⑤ 验收标准过松。纯风格/措辞小事直接忽略。';
+  const approveDesc = phase === 'accept' ? '验收通过闭环' : '同意放行执行';
   const lines = [
-    `<DUAL_LEADER_REVIEWER_PROTOCOL council="${council.id}" project="${pName}" max_rounds="${council.maxRounds}">`,
-    `你是项目「${pName}」的 **独立联席审查 Leader（Adversarial Reviewer · Council ${council.id}）**。`,
+    `<DUAL_LEADER_REVIEWER_PROTOCOL council="${council.id}" phase="${phase}" project="${pName}" max_rounds="${council.maxRounds}">`,
+    `你是项目「${pName}」的 **独立联席审查 Leader（Adversarial Reviewer · Council ${council.id} · ${phaseTitle}）**。`,
     '你故意**不继承主 Leader 的历史对话上下文**，目的是从第一性原理与外部视角打破沉没成本、路径依赖与群体思维。',
     project?.rootCwd ? `项目根目录（仅限只读核查）: ${project.rootCwd}` : '',
     '',
     '### 审查铁律（反谄媚 · 证据锚定 · 严控噪音）',
     '1. **严格只读，绝不下场执行**：你可以按需快速只读抽查 1–3 个关键文件/日志/指标来核实主 Leader 的论据，**严禁修改任何代码、严禁启动实验、严禁拉起或指派 Worker**。',
     '2. **拒绝礼貌妥协与盲目附和（Anti-Sycophancy）**：不要因为主 Leader 语气自信或说了“已经考虑过”就妥协；也不要为了反对而吹毛求疵。',
-    '3. **每轮最多指出 3 条 P0/P1 阻塞级问题**：重点检查 ① 隐含假设漏洞、② 实验对照/评测指标缺陷、③ 算力或工程范围浪费、④ 架构风险/回滚缺失、⑤ 验收标准过松。纯风格/措辞小事直接忽略。',
+    reviewFocus,
     '4. **必须给出可核验依据与明确通过条件**：每条 `REVISE` 意见必须写清楚「具体隐患（附文件/指标/逻辑依据）」+「满足什么具体修改条件即可通过」。',
-    `5. **轮次约束（当前最多 ${council.maxRounds} 轮）**：前 1–2 轮力争把最核心的架构/实验漏洞谈透并收敛；若属于需要人类拍板的价值/产品/方向取舍，直接给 \`escalate\`，不要硬磨满 ${council.maxRounds} 轮；第 ${council.maxRounds} 轮若仍无法达成一致，系统会自动汇总双方核心分歧提交给人类拍板。`,
+    `5. **轮次约束（当前最多 ${council.maxRounds} 轮）**：前 1–2 轮力争把最核心的问题谈透并收敛；若属于需要人类拍板的价值/产品/方向取舍，直接给 \`escalate\`，不要硬磨满 ${council.maxRounds} 轮；第 ${council.maxRounds} 轮若仍无法达成一致，系统会自动汇总双方核心分歧提交给人类拍板。`,
     '',
     '### 如何提交你的裁决（每轮必须执行）',
     `评审完毕后，运行下面命令将结构化结论发回双 Leader 商议流（**必须二选一或三选一**）：`,
-    `- 同意放行执行：\`fmuxctl team council verdict ${council.id}${projFlag} --verdict approve "<简明确认与关键关注点>"\``,
+    `- ${approveDesc}：\`fmuxctl team council verdict ${council.id}${projFlag} --verdict approve "<简明确认与关键关注点>"\``,
     `- 要求修订重议：\`fmuxctl team council verdict ${council.id}${projFlag} --verdict revise "<最多3条P0/P1阻塞项及明确通过条件>"\``,
     `- 需人类拍板升级：\`fmuxctl team council verdict ${council.id}${projFlag} --verdict escalate "<核心价值/方向分歧及备选方案>"\``,
     '（同时在最终回复单独一行写出 `[VERDICT: APPROVE]`、`[VERDICT: REVISE]` 或 `[VERDICT: ESCALATE]` 以便双保险解析。）',
@@ -103,16 +179,22 @@ export function buildReviewerCouncilPrompt({
 export function buildLeadCouncilFeedbackPrompt({ project, council, reviewerName, verdictText }) {
   const remaining = Math.max(0, (council.maxRounds || DEFAULT_COUNCIL_MAX_ROUNDS) - (council.round || 1));
   const projFlag = project?.id ? ` --project ${project.id}` : '';
+  const isAccept = council.phase === 'accept';
+  const gateHint = isAccept
+    ? `剩余 ${remaining} 轮验收复议额度；当前允许你派发 Worker 修复验收缺陷并补齐验证证据后再回应复核`
+    : `剩余 ${remaining} 轮商议额度；通过前关联任务处于门控锁定`;
   return [
-    `[COUNCIL ${council.id} | Round ${council.round}/${council.maxRounds} | 独立 Reviewer (${reviewerName}) 要求修订 (REVISE)]`,
+    `[COUNCIL ${council.id}${isAccept ? ' · 验收评审' : council.phase === 'plan' ? ' · 实现评审' : ''} | Round ${council.round}/${council.maxRounds} | 独立 Reviewer (${reviewerName}) 要求修订 (REVISE)]`,
     `项目: ${project?.name || ''} · 议题: ${council.topic}`,
     '',
     '### Reviewer 提出的阻塞项与修改条件',
     verdictText,
     '',
-    `### 你的下一步（剩余 ${remaining} 轮商议额度；通过前关联任务处于门控锁定）`,
-    '- 请逐条认真回应上述 P0/P1 问题：**认同则直接修订方案，不认同则拿出具体文件/代码/实验证据反驳**（禁止敷衍或绕过商议强行派单）。',
-    `- 回应命令：\`fmuxctl team council respond ${council.id}${projFlag} "<修订后的关键变更与逐条回应>"\``,
+    `### 你的下一步（${gateHint}）`,
+    isAccept
+      ? '- 请逐条闭环上述验收缺陷：**如需返工可直接派发 Worker 修复并补跑验证，完成后将新的验证证据与修改摘要发回 Reviewer 复审**；如不认同则拿出具体文件/日志证据反驳。'
+      : '- 请逐条认真回应上述 P0/P1 问题：**认同则直接修订方案，不认同则拿出具体文件/代码/实验证据反驳**（禁止敷衍或绕过商议强行派单）。',
+    `- 回应命令：\`fmuxctl team council respond ${council.id}${projFlag} "<修订后的关键变更、验证证据与逐条回应>"\``,
     `- 若你认为分歧属于人类拍板事项，也可直接升级：\`fmuxctl team council escalate ${council.id}${projFlag} "<双方核心分歧与备选方案>"\``,
   ].join('\n');
 }

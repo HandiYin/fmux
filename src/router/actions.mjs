@@ -156,7 +156,8 @@ async function dispatchAction(router, v, evt) {
           await router.feishu.updater.flush(evt.messageId, await liveCards.redraw(session, evt, 'term'));
           return;
         }
-        if (!(await router.deliver(session, text))) return;
+        const hook = router.team?.onHumanMessage?.(session, text);
+        if (!(await router.deliver(session, hook?.augmentedText || text))) return;
         const finished = router.finished.get(evt.messageId);
         if (finished) await router.feishu.updater.flush(evt.messageId, cards.finishedCard({ session, turn: finished.turn, replied: text }));
       };

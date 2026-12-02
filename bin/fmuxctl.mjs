@@ -259,8 +259,12 @@ async function main() {
         const all = has(args, '--all');
         const snap = await call('team.status', { project, cwd, all });
         if (json || all) return console.log(JSON.stringify(snap, null, 2));
-        console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'}) ===`);
+        console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'} · Auto-Council: ${snap.autoCouncil !== false ? 'ON' : 'OFF'}) ===`);
         console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'} · Reviewer: ${snap.reviewerModel || 'gemini-4-carbon-high'} (max ${snap.councilMaxRounds || 5}R)`);
+        if (snap.activeProposition) {
+          const pr = snap.activeProposition;
+          console.log(`Proposition: ${pr.id} [${String(pr.stage || '').toUpperCase()}] ${String(pr.prompt || '').replace(/\s+/g, ' ').slice(0, 88)}`);
+        }
         const activeCouncils = (snap.councils || []).filter((c) => c.status === 'open' || c.status === 'escalated');
         if (activeCouncils.length) {
           console.log(`Active Councils (${activeCouncils.length}):`);
@@ -364,6 +368,7 @@ async function main() {
         if (op === 'open') {
           const brief = take(args, '--brief') || '';
           const tasksRaw = take(args, '--tasks') || '';
+          const phase = take(args, '--phase') || '';
           const model = take(args, '--model') || '';
           const maxRounds = parsePositiveInt(take(args, '--max-rounds'), '--max-rounds');
           const gateProject = has(args, '--gate-project');
@@ -372,7 +377,7 @@ async function main() {
           const topic = args.join(' ');
           const taskIds = tasksRaw ? tasksRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
           return console.log(JSON.stringify(await call('team.council.open', {
-            project, cwd, sessionRef: envSession, topic, brief, taskIds, gateProject, hardGate, model, actor,
+            project, cwd, sessionRef: envSession, topic, brief, taskIds, gateProject, hardGate, phase, model, actor,
             maxRounds: maxRounds ?? null,
           }), null, 2));
         }
@@ -423,11 +428,20 @@ async function main() {
         const reviewerModel = take(args, '--reviewer-model');
         const councilMaxRounds = parsePositiveInt(take(args, '--council-max-rounds'), '--council-max-rounds');
         const maxAutoRounds = parsePositiveInt(take(args, '--max-auto-rounds'), '--max-auto-rounds');
+        const autoCouncilRaw = take(args, '--auto-council');
+        let autoCouncil;
+        if (autoCouncilRaw !== undefined) {
+          const low = String(autoCouncilRaw).trim().toLowerCase();
+          if (['on', 'true', '1', 'yes'].includes(low)) autoCouncil = true;
+          else if (['off', 'false', '0', 'no'].includes(low)) autoCouncil = false;
+          else throw new Error(`invalid --auto-council value: ${autoCouncilRaw} (use on|off)`);
+        }
         return console.log(JSON.stringify(await call('team.config', {
           project, cwd, sessionRef: envSession,
           ...(reviewerModel ? { reviewerModel } : {}),
           ...(councilMaxRounds !== undefined ? { councilMaxRounds } : {}),
           ...(maxAutoRounds !== undefined ? { maxAutoRounds } : {}),
+          ...(autoCouncil !== undefined ? { autoCouncil } : {}),
         }), null, 2));
       }
       if (sub === 'inspect') {

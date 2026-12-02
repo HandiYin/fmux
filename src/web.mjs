@@ -1126,6 +1126,7 @@ export function startWebServer({
             maxAutoRounds: body.maxAutoRounds,
             reviewerModel: body.reviewerModel,
             councilMaxRounds: body.councilMaxRounds,
+            autoCouncil: typeof body.autoCouncil === 'boolean' ? body.autoCouncil : undefined,
           });
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, team });
@@ -1139,6 +1140,7 @@ export function startWebServer({
             taskIds: body.taskIds || [],
             gateProject: Boolean(body.gateProject),
             hardGate: body.hardGate !== false,
+            phase: body.phase || '',
             model: body.model || '',
             maxRounds: body.maxRounds || null,
             actor: body.actor || 'user',
@@ -1451,9 +1453,14 @@ export function startWebServer({
           const body = await readJsonBody(req);
           const trimmed = String(body.text || '').trim();
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });
-          const takeoverInfo = teamCoordinator.onHumanMessage(session);
-          const result = await queueMgr.enqueueOrSend(session, trimmed, { immediate: Boolean(body.immediate) });
-          sendJson(res, 200, { ...result, ...(takeoverInfo ? { humanTakeover: true } : {}) });
+          const humanHook = teamCoordinator.onHumanMessage(session, trimmed);
+          const payloadText = humanHook?.augmentedText || trimmed;
+          const result = await queueMgr.enqueueOrSend(session, payloadText, { immediate: Boolean(body.immediate) });
+          sendJson(res, 200, {
+            ...result,
+            ...(humanHook?.takeover ? { humanTakeover: true } : {}),
+            ...(humanHook?.proposition ? { proposition: humanHook.proposition } : {}),
+          });
           return;
         }
         if (req.method === 'POST' && action === 'btw') {

@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
-import { parseVerdictFromText } from '../src/team-council.mjs';
+import { isSubstantiveProposition, parseVerdictFromText } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { harness, session } from './helpers.mjs';
@@ -91,6 +91,9 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   })).json();
   assert.equal(pRes.ok, true);
   const pid = pRes.project.id;
+  await fetch(`${base}/api/projects/${pid}/team/config`, {
+    method: 'POST', headers, body: JSON.stringify({ autoCouncil: false }),
+  });
 
   // 2) Spawn Supervisor with Team Protocol
   const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
@@ -551,6 +554,9 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     method: 'POST', headers, body: JSON.stringify({ name: 'NeonProj', rootCwd: repoDir }),
   })).json();
   const pid = pRes.project.id;
+  await fetch(`${base}/api/projects/${pid}/team/config`, {
+    method: 'POST', headers, body: JSON.stringify({ autoCouncil: false }),
+  });
 
   const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
   // 1) Spawn Supervisor (agy) -> keeps default model (NO --model gemini-4-neon-high forced on Lead!)
@@ -1083,4 +1089,145 @@ test('Team 2.0 adversarial guards: verdict parser, state machine races, xhigh ad
   assert.equal(fs.existsSync(ledPath), true);
   await h.router.api['team.ledger.rm']({ project: pA, entryId: addedLed.entry.id });
   assert.equal(fs.existsSync(ledPath), false, 'removing last ledger entry must clean up stale .fmux/LEDGER.md');
+});
+
+test('Auto-Council zero-touch lifecycle: substantive user proposition auto-triggers Plan Council (hard gate) and auto-triggers Acceptance Council (with rework allowance) upon completion', async (t) => {
+  // 1) Proposition classifier precision
+  assert.equal(isSubstantiveProposition('好的'), false);
+  assert.equal(isSubstantiveProposition('/status'), false);
+  assert.equal(isSubstantiveProposition('现在进度怎么样？'), false);
+  assert.equal(isSubstantiveProposition('[no-council] 顺手改一下注释'), false);
+  assert.equal(isSubstantiveProposition('帮我把 S0 双手抓取奖励函数改成接触力引导并跑 8 卡消融'), true);
+  assert.equal(isSubstantiveProposition('修一下吞消息 bug'), true);
+  assert.equal(isSubstantiveProposition('[council] 核对配置'), true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-autocouncil-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'auto-proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({ key: '%1', name: 'auto-lead', tmuxSession: 'auto-lead', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const worker = session({ key: '%2', name: 'auto-w1', tmuxSession: 'auto-w1', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const h = harness({ sessions: [lead, worker] });
+  const createdCommands = [];
+  let seqKey = 90;
+  h.router.tmux.newSession = async (opts) => {
+    createdCommands.push(opts);
+    const key = `%${++seqKey}`;
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      model: 'Gemini 4 Carbon · high',
+      effort: 'high',
+      unitId: seqKey,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = {
+    enabled: true, host: '127.0.0.1', port: 0, token: 'auto-tok', quotaProbe: false,
+    teamWakeupDebounceMs: 20, teamRetireGraceMs: 40, teamModelSyncDelayMs: -1, teamWatchdogIntervalMs: -1, queueVerifyMs: 5000,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer auto-tok', 'Content-Type': 'application/json' };
+
+  const pid = (await (await fetch(`${base}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ name: 'AutoProj', rootCwd: repoDir }) })).json()).project.id;
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
+  });
+
+  // 2) Trivial status query does NOT trigger Auto-Council
+  const trivRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '现在进度怎么样？' }),
+  })).json();
+  assert.equal(trivRes.proposition, undefined);
+  assert.equal((await h.router.api['team.status']({ project: pid })).activeProposition, null);
+
+  // 3) Substantive user proposition engages PLANNING gate & appends <AUTO_COUNCIL_GATE>
+  const propText = '实现接触力引导奖励函数，并在 4 卡上跑对比消融给出量化指标';
+  const sendRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: propText, immediate: true }),
+  })).json();
+  assert.equal(sendRes.proposition?.id, 'P-01');
+  assert.equal(sendRes.proposition?.stage, 'planning');
+  assert.match(h.tmux.sent.filter(([k]) => k === '%1').at(-1)[1], /AUTO_COUNCIL_GATE/);
+
+  // Hard Plan Gate blocks assigning/spawning worker before Plan Council passes!
+  await assert.rejects(
+    () => h.router.api['team.assign']({ project: pid, workerRef: 'auto-w1', title: '抢跑实现', instruction: '直接写代码' }),
+    /命题 P-01 尚未完成实现方案双 Leader 评审/,
+  );
+
+  // 4) Lead finishes drafting implementation plan -> Phase 1 Plan Council opens AUTOMATICALLY!
+  h.router.registry.emit('turn_end', lead, {
+    text: '实现方案：1. 在 reward.py 中新增 contact_force_term 权重 0.35；2. 4 卡并行跑 baseline vs contact_force 两个 seed；3. 验收指标为成功率 >= 85% 且单测全过。',
+    startedAt: Date.now() + 10,
+  });
+  await sleep(80);
+  const snapPlan = await h.router.api['team.status']({ project: pid });
+  assert.equal(snapPlan.activeProposition.stage, 'plan_council');
+  assert.equal(snapPlan.councils.length, 1);
+  assert.equal(snapPlan.councils[0].phase, 'plan');
+  assert.equal(snapPlan.councils[0].id, 'C-01');
+  assert.match(createdCommands.at(-1).command, /phase="plan"/);
+
+  // Both Lead and Plan Reviewer report DISCUSSING with phase='plan'
+  const stPlan = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer auto-tok' } })).json();
+  assert.equal(stPlan.sessions.find((x) => x.key === '%1')?.team?.discussing?.phase, 'plan');
+  assert.equal(stPlan.sessions.find((x) => x.key === snapPlan.councils[0].reviewerKey)?.team?.discussing?.phase, 'plan');
+
+  // 5) Plan Reviewer approves -> stage transitions to 'executing', hard gate unlocks, Lead dispatches T-01
+  await h.router.api['team.council.verdict']({ project: pid, councilId: 'C-01', verdict: 'approve', summary: '实验设计与验收指标清晰，同意放行。' });
+  const snapExec = await h.router.api['team.status']({ project: pid });
+  assert.equal(snapExec.activeProposition.stage, 'executing');
+
+  const assignRes = await h.router.api['team.assign']({ project: pid, workerRef: 'auto-w1', title: '实现接触力奖励并跑消融', instruction: '按审定方案实施' });
+  assert.equal(assignRes.ok, true);
+  assert.deepEqual((await h.router.api['team.status']({ project: pid })).activeProposition.taskIds, ['T-01']);
+
+  // 6) Worker completes T-01 with artifact + evidence -> Phase 2 Acceptance Council opens AUTOMATICALLY!
+  const repRes = await h.router.api['team.report']({
+    project: pid, workerRef: 'auto-w1', taskId: 'T-01', status: 'done',
+    artifacts: ['/tmp/s0/ablation_report.json'], evidence: 'success_rate=89.2% (baseline 78.4%), pytest 14/14 PASS', summary: '接触力引导奖励与 4 卡对比消融全部完成',
+  });
+  assert.equal(repRes.acceptanceCouncilOpened, true);
+  const snapAccept = await h.router.api['team.status']({ project: pid });
+  assert.equal(snapAccept.activeProposition.stage, 'accept_council');
+  assert.equal(snapAccept.councils.length, 2);
+  const acceptC = snapAccept.councils.find((c) => c.id === 'C-02');
+  assert.equal(acceptC?.phase, 'accept');
+  assert.match(createdCommands.at(-1).command, /phase="accept"/);
+  assert.match(createdCommands.at(-1).command, /ablation_report\.json/);
+  assert.match(createdCommands.at(-1).command, /89\.2%/);
+
+  // While Acceptance Reviewer is auditing (waitingOn='reviewer'), dispatch is gated; once Reviewer returns REVISE (waitingOn='lead'), rework dispatch is ALLOWED!
+  await assert.rejects(
+    () => h.router.api['team.assign']({ project: pid, workerRef: 'auto-w1', title: '中途改文件', instruction: '改一下' }),
+    /双 Leader 商议 C-02/,
+  );
+  await h.router.api['team.council.verdict']({ project: pid, councilId: 'C-02', verdict: 'revise', summary: 'P1: 补充种子2方差统计' });
+  const reworkAssign = await h.router.api['team.assign']({ project: pid, workerRef: 'auto-w1', title: '补跑种子2方差', instruction: '补齐方差统计' });
+  assert.equal(reworkAssign.ok, true, 'Acceptance Council REVISE must allow Lead to dispatch rework Workers');
+
+  // Lead responds R2 -> Acceptance Reviewer approves -> Proposition transitions to 'accepted' and DISCUSSING clears!
+  await h.router.api['team.council.respond']({ project: pid, councilId: 'C-02', response: '已补齐 3-seed 方差统计 (89.2% ± 1.1%)' });
+  await h.router.api['team.council.verdict']({ project: pid, councilId: 'C-02', verdict: 'approve', summary: '全部命题要求与验证证据均已核验达标，验收通过。' });
+  const snapFinal = await h.router.api['team.status']({ project: pid });
+  assert.equal(snapFinal.activeProposition.stage, 'accepted');
+  const stFinal = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer auto-tok' } })).json();
+  assert.equal(stFinal.sessions.find((x) => x.key === '%1')?.team?.discussing ?? null, null);
 });

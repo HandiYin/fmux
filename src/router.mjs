@@ -225,7 +225,8 @@ export class Router {
           while (bindings.size > 400) bindings.delete(bindings.keys().next().value);
           this.store.set('threadSessions', Object.fromEntries(bindings));
         }
-        await this.deliver(quoted, text, msg);
+        const hook = this.team?.onHumanMessage?.(quoted, text);
+        await this.deliver(quoted, hook?.augmentedText || text, msg);
         return;
       }
       if (msg.threadId || msg.rootId || msg.replyToMessageId) {
@@ -236,7 +237,8 @@ export class Router {
       if (attached) {
         const session = this.attachedSession();
         if (session) {
-          await this.deliver(session, text, msg);
+          const hook = this.team?.onHumanMessage?.(session, text);
+          await this.deliver(session, hook?.augmentedText || text, msg);
           return;
         }
         this.store.set('attached', null);

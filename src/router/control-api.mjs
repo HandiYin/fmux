@@ -229,10 +229,10 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       return router.team.askPeer({ projectId: project, cwd, fromRef, toRef, taskId, question, force });
     },
-    'team.council.open': async ({ project = '', cwd = '', sessionRef = '', topic = '', brief = '', taskIds = [], gateProject = false, hardGate = true, model = '', maxRounds = null, actor = 'Supervisor' } = {}) => {
+    'team.council.open': async ({ project = '', cwd = '', sessionRef = '', topic = '', brief = '', taskIds = [], gateProject = false, hardGate = true, phase = '', model = '', maxRounds = null, actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef: sessionRef || actor, cwd });
-      return router.team.openCouncil(p.id, { topic, brief, taskIds, gateProject, hardGate, model, maxRounds, actor });
+      return router.team.openCouncil(p.id, { topic, brief, taskIds, gateProject, hardGate, phase, model, maxRounds, actor });
     },
     'team.council.verdict': async ({ project = '', cwd = '', sessionRef = '', councilId = '', verdict = '', summary = '', actor = 'Reviewer' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
@@ -263,10 +263,10 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       return { ok: true, alerts: await router.team.runWatchdog(stallIdleMs ? { stallIdleMs } : {}) };
     },
-    'team.config': async ({ project = '', cwd = '', sessionRef = '', autoDispatch, maxAutoRounds, reviewerModel, councilMaxRounds } = {}) => {
+    'team.config': async ({ project = '', cwd = '', sessionRef = '', autoDispatch, autoCouncil, maxAutoRounds, reviewerModel, councilMaxRounds } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef, cwd });
-      return router.team.setAutoDispatch(p.id, autoDispatch, { maxAutoRounds, reviewerModel, councilMaxRounds });
+      return router.team.setAutoDispatch(p.id, autoDispatch, { maxAutoRounds, reviewerModel, councilMaxRounds, autoCouncil });
     },
     'team.takeover': async ({ project = '', cwd = '', workerRef = '', active = true, notifySupervisor = true } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
