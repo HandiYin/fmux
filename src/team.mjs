@@ -2109,6 +2109,23 @@ export class TeamCoordinator extends EventEmitter {
     return (team.councils || []).some((c) => c.reviewerId === sid && (c.status === 'open' || c.status === 'escalated'));
   }
 
+  findActiveCouncilForSession(team, sid) {
+    if (!team || !sid || !Array.isArray(team.councils)) return null;
+    const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
+    const active = [...team.councils].reverse().find(
+      (c) => c.status === 'open' && (c.reviewerId === sid || isSup),
+    );
+    if (!active) return null;
+    return {
+      id: active.id,
+      topic: active.topic,
+      round: active.round || 1,
+      maxRounds: active.maxRounds || DEFAULT_COUNCIL_MAX_ROUNDS,
+      waitingOn: active.waitingOn || 'reviewer',
+      role: active.reviewerId === sid ? 'reviewer' : 'lead',
+    };
+  }
+
   findBlockingCouncil(team, taskId = '') {
     if (!team || !Array.isArray(team.councils)) return null;
     const tid = String(taskId || '').trim().toUpperCase();
@@ -2904,6 +2921,7 @@ export class TeamCoordinator extends EventEmitter {
           || team.tasks.find((t) => t.assigneeId === sid && t.status !== 'done' && t.status !== 'cancelled')
           || null)
         : null;
+      const discussing = this.findActiveCouncilForSession(team, sid);
       byId.set(sid, {
         id: sid,
         key: s.key,
@@ -2914,6 +2932,7 @@ export class TeamCoordinator extends EventEmitter {
         online: true,
         isSupervisor: Boolean(team && team.supervisorId === sid),
         isReviewer: Boolean(meta.isReviewer),
+        discussing,
         role: (team && team.supervisorId === sid) ? 'Supervisor' : (meta.role || ''),
         spawnedBy,
         ephemeral: Boolean(spawnedBy === 'supervisor' && !(team && team.supervisorId === sid)),
@@ -2981,6 +3000,7 @@ export class TeamCoordinator extends EventEmitter {
           virtual: Boolean(node.virtual),
           isSupervisor: Boolean(node.isSupervisor),
           isReviewer: Boolean(node.isReviewer),
+          discussing: node.discussing || null,
           ephemeral: Boolean(node.ephemeral),
           humanTakeover: Boolean(node.humanTakeover),
           openTasks: [],
@@ -3336,10 +3356,12 @@ export class TeamCoordinator extends EventEmitter {
       : null;
     if (!team.supervisorId && !member && !activeTask) return null;
     const spawnedBy = member?.spawnedBy === 'supervisor' ? 'supervisor' : 'user';
+    const discussing = this.findActiveCouncilForSession(team, sid);
     return {
       projectId,
       isSupervisor,
       isReviewer: Boolean(!isSupervisor && member?.isReviewer),
+      discussing,
       role: isSupervisor ? 'Supervisor' : (member?.role || 'Worker'),
       spawnedBy,
       ephemeral: Boolean(!isSupervisor && spawnedBy === 'supervisor'),

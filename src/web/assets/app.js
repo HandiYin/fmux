@@ -1,6 +1,24 @@
 // PRTS // WebMUX Console Core Application
-const STATUS_LABEL = { working: 'RUNNING', background: 'ASYNC', blocked: 'CONFIRM', idle: 'READY', shell: 'SHELL' };
+const STATUS_LABEL = { working: 'RUNNING', background: 'ASYNC', blocked: 'CONFIRM', discussing: 'DISCUSSING', idle: 'READY', shell: 'SHELL' };
 const KIND_LABEL = { agy: 'AGY', dsh: 'DSH', claude: 'CLAUDE', codex: 'CODEX', pi: 'PI', shell: 'SHELL' };
+function getDisplayStatus(s) {
+  if (!s) return 'idle';
+  if (s.status !== 'blocked' && s.team?.discussing) return 'discussing';
+  return s.status || 'idle';
+}
+function getDisplayStatusLabel(s, { withRound = false } = {}) {
+  const st = getDisplayStatus(s);
+  if (st === 'discussing') {
+    const d = s?.team?.discussing;
+    return (withRound && d?.round && d?.maxRounds) ? `DISCUSSING · R${d.round}/${d.maxRounds}` : 'DISCUSSING';
+  }
+  return STATUS_LABEL[st] || st;
+}
+function getDiscussingTitle(d) {
+  if (!d) return '';
+  const waitTxt = d.waitingOn === 'lead' ? '等主 Leader 回应' : '等独立 Reviewer 审查';
+  return `双 Leader 商议 ${d.id}「${d.topic || ''}」· R${d.round}/${d.maxRounds} · ${waitTxt}（点击查看商议详情）`;
+}
 const LS = {
   get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
@@ -658,7 +676,8 @@ function renderSessions() {
     card.style.setProperty('--u-idx', String(idx));
     const active = s.key === state.selectedKey ? ' active' : '';
     const keepExtra = ['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)).map((c) => ` ${c}`).join('');
-    const nextCls = `unit-card st-${s.status}${active}${state.drafts.has(s.key) ? ' has-draft' : ''}${keepExtra}`;
+    const dispSt = getDisplayStatus(s);
+    const nextCls = `unit-card st-${dispSt}${active}${state.drafts.has(s.key) ? ' has-draft' : ''}${keepExtra}`;
     if (card.className !== nextCls) card.className = nextCls;
     const fixedId = pad2(idx + 1);
     const idxEl = card.querySelector('.u-idx');
@@ -666,11 +685,12 @@ function renderSessions() {
     const nameEl = card.querySelector('.u-name');
     if (nameEl && nameEl.textContent !== s.name) nameEl.textContent = s.name;
     const stEl = card.querySelector('.u-st');
-    const stText = STATUS_LABEL[s.status] || s.status;
-    const stCls = `u-chip u-st st-${s.status}`;
+    const stText = getDisplayStatusLabel(s);
+    const stCls = `u-chip u-st st-${dispSt}`;
     if (stEl.className !== stCls) stEl.className = stCls;
     if (stEl.textContent !== stText) stEl.textContent = stText;
-    const tipText = [s.name, stText, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
+    const discNote = s.team?.discussing ? `${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}` : '';
+    const tipText = [s.name, stText, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
     if (card.title !== tipText) card.title = tipText;
   });
   if (total) state.rosterSeeded = true;
@@ -1607,9 +1627,20 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   $('wsWatermark').textContent = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
   if ($('wsTitle').textContent !== s.name) $('wsTitle').textContent = s.name;
   if ($('wsKind').textContent !== (KIND_LABEL[s.kind] || s.kind)) $('wsKind').textContent = KIND_LABEL[s.kind] || s.kind;
-  const stTxt = STATUS_LABEL[s.status] || s.status;
-  if ($('wsStatus').textContent !== stTxt) $('wsStatus').textContent = stTxt;
-  if ($('wsStatus').className !== `u-chip st-${s.status}`) $('wsStatus').className = `u-chip st-${s.status}`;
+  const wsStEl = $('wsStatus');
+  const dispSt = getDisplayStatus(s);
+  const stTxt = getDisplayStatusLabel(s, { withRound: true });
+  if (wsStEl.textContent !== stTxt) wsStEl.textContent = stTxt;
+  if (wsStEl.className !== `u-chip st-${dispSt}`) wsStEl.className = `u-chip st-${dispSt}`;
+  if (dispSt === 'discussing' && s.team?.discussing) {
+    wsStEl.title = getDiscussingTitle(s.team.discussing);
+    wsStEl.style.cursor = 'pointer';
+    wsStEl.onclick = () => projectWs?.openProjectCouncil?.(s.team.projectId);
+  } else {
+    wsStEl.title = '';
+    wsStEl.style.cursor = '';
+    wsStEl.onclick = null;
+  }
   const shortModel = String(s.model || '').replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '');
   $('wsModel').textContent = shortModel;
   $('wsModel').title = s.model || '';
@@ -3318,11 +3349,12 @@ function renderHiddenList(hiddenSessions) {
   }
   listEl.innerHTML = hiddenSessions.map((s) => {
     const kind = (KIND_LABEL[s.kind] || s.kind || 'SHELL').toUpperCase();
-    const st = STATUS_LABEL[s.status] || s.status || 'READY';
+    const dispSt = getDisplayStatus(s);
+    const st = getDisplayStatusLabel(s);
     return `<div class="hidden-row" data-hide-key="${esc(s.key)}" title="点击恢复显示并切换到该会话">`
       + `<div class="hidden-row-main">`
       + `<div class="hidden-row-name">${esc(s.name)}</div>`
-      + `<div class="hidden-row-meta"><span class="u-chip">${esc(kind)}</span><span class="u-chip st-${esc(s.status || 'idle')}">${esc(st)}</span></div>`
+      + `<div class="hidden-row-meta"><span class="u-chip">${esc(kind)}</span><span class="u-chip st-${esc(dispSt)}">${esc(st)}</span></div>`
       + `</div>`
       + `<button type="button" class="btn xs cyan hidden-show-btn" data-show-key="${esc(s.key)}">SHOW ↗</button>`
       + `</div>`;
@@ -4273,7 +4305,7 @@ if ($('btwResizer')) {
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 const projectWs = typeof window.initProjectWorkspace === 'function' ? window.initProjectWorkspace({
-  state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
+  state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL, getDisplayStatus, getDisplayStatusLabel, getDiscussingTitle,
   getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
   openBtwWithQuestion: (q) => forkSessionInProject(selectedSession(), { prompt: q }),
   forkSessionInProject,

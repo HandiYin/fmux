@@ -811,6 +811,19 @@ test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict 
   assert.match(createdCommands.at(-1).command, /DUAL_LEADER_REVIEWER_PROTOCOL/);
   assert.match(createdCommands.at(-1).command, /RealGT 共 34 物体/);
 
+  // Active council marks BOTH Lead and Reviewer with `discussing` badge (non-participating workers stay null)
+  const stDuring = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer v2-tok' } })).json();
+  const leadSt = stDuring.sessions.find((x) => x.key === '%1');
+  const revSt = stDuring.sessions.find((x) => x.key === c1.reviewer.key);
+  const workerSt = stDuring.sessions.find((x) => x.key === '%2');
+  assert.equal(leadSt?.team?.discussing?.id, 'C-01');
+  assert.equal(leadSt?.team?.discussing?.role, 'lead');
+  assert.equal(revSt?.team?.discussing?.id, 'C-01');
+  assert.equal(revSt?.team?.discussing?.role, 'reviewer');
+  assert.equal(workerSt?.team?.discussing ?? null, null);
+  const graphLeadNode = c1.team.graph.nodes.find((n) => n.isSupervisor);
+  assert.equal(graphLeadNode?.discussing?.id, 'C-01');
+
   // Hard Gate blocks assigning T-01 while C-01 is open!
   await assert.rejects(
     () => h.router.api['team.assign']({ cwd: repoDir, workerRef: 'w-alpha', taskId: 'T-01', instruction: '开始构建' }),
@@ -841,6 +854,8 @@ test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict 
   const c1After = snapAfterApprove.councils.find((c) => c.id === 'C-01');
   assert.equal(c1After.status, 'approved');
   assert.equal(h.tmux.killed.includes(c1.reviewer.name), true, 'ephemeral council reviewer should auto-retire after approval');
+  const stAfter = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer v2-tok' } })).json();
+  assert.equal(stAfter.sessions.find((x) => x.key === '%1')?.team?.discussing ?? null, null, 'discussing badge must clear once council closes');
 
   // 4) Hard dependency gate blocks T-02 while T-01 is not done!
   await assert.rejects(

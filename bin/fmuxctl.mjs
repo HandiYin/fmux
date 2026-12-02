@@ -273,7 +273,9 @@ async function main() {
         for (const m of snap.members) {
           const badge = m.isSupervisor ? '👑 LEAD' : (m.isReviewer ? '◎ REV' : (m.humanTakeover ? '📌 HUMAN' : 'AUTO'));
           const origin = m.isSupervisor ? '' : (m.spawnedBy === 'supervisor' ? ' [TMP]' : ' [USER]');
-          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(m.status || '-').padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
+          const dispSt = (m.status !== 'blocked' && m.discussing) ? 'discussing' : (m.status || '-');
+          const discTag = m.discussing ? ` council=${m.discussing.id}(R${m.discussing.round}/${m.discussing.maxRounds})` : '';
+          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(dispSt).padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${discTag}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
         }
         if (snap.retiredMembers?.length) {
           console.log(`Retired Temporary Workers (${snap.retiredMembers.length}, resumable via assign/revive):`);

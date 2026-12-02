@@ -4,6 +4,9 @@
 window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const {
     state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
+    getDisplayStatus = (s) => ((s && s.status !== 'blocked' && s.team?.discussing) ? 'discussing' : (s?.status || 'idle')),
+    getDisplayStatusLabel = (s) => STATUS_LABEL[s?.status] || s?.status || 'READY',
+    getDiscussingTitle = () => '',
     getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
     openBtwWithQuestion, forkSessionInProject, openRenameDialog, openModelDialog,
     hideSessionByKey, unhideSessionByKey, registerRecentlyCreated,
@@ -268,23 +271,26 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const depth = treeMeta ? Number(treeMeta.depth || 0) : 0;
     const branch = treeMeta ? (treeMeta.branch || 'direct') : 'direct';
     const isLead = Boolean(treeMeta?.isLead || s.team?.isSupervisor);
+    const isReviewer = Boolean(!isLead && s.team?.isReviewer);
     const isFork = Boolean(treeMeta?.isFork || s.btwParentName);
     const isBranchLast = Boolean(treeMeta?.isBranchLast);
     const hasOuterRail0 = Boolean(treeMeta?.hasOuterRail0);
     if (card.dataset.depth !== String(depth)) card.dataset.depth = String(depth);
     if (card.dataset.branch !== branch) card.dataset.branch = branch;
 
+    const dispSt = getDisplayStatus(s);
     const isActive = !state.selectedProjectId && s.key === state.selectedKey;
     const active = isActive ? ' active' : '';
     const extraFlags = [
       isLead ? 'is-lead' : '',
+      isReviewer ? 'is-reviewer' : '',
       isFork ? 'is-fork' : '',
       isBranchLast ? 'is-branch-last' : '',
       hasOuterRail0 ? 'has-outer-rail-0' : '',
       state.drafts.has(s.key) ? 'has-draft' : '',
       ...['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)),
     ].filter(Boolean).map((c) => ` ${c}`).join('');
-    const nextCls = `unit-card st-${s.status}${active}${extraFlags}`;
+    const nextCls = `unit-card st-${dispSt}${active}${extraFlags}`;
     if (card.className !== nextCls) card.className = nextCls;
 
     const fixedId = pad2(globalIdx + 1);
@@ -293,8 +299,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const branchEl = card.querySelector('.u-branch');
     if (branchEl) {
-      const bTxt = isLead ? '◆' : (isFork ? '↳' : '');
-      const bCls = isLead ? 'u-branch is-lead' : (isFork ? 'u-branch is-fork' : 'u-branch');
+      const bTxt = isLead ? '◆' : (isReviewer ? '◎' : (isFork ? '↳' : ''));
+      const bCls = isLead ? 'u-branch is-lead' : (isReviewer ? 'u-branch is-reviewer' : (isFork ? 'u-branch is-fork' : 'u-branch'));
       if (branchEl.textContent !== bTxt) branchEl.textContent = bTxt;
       if (branchEl.className !== bCls) branchEl.className = bCls;
     }
@@ -306,13 +312,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (moveBtn) moveBtn.dataset.enabled = hasProjects ? '1' : '0';
 
     const stEl = card.querySelector('.u-st');
-    const stText = STATUS_LABEL[s.status] || s.status;
-    const stCls = `u-chip u-st st-${s.status}`;
+    const stText = getDisplayStatusLabel(s);
+    const stCls = `u-chip u-st st-${dispSt}`;
     if (stEl.className !== stCls) stEl.className = stCls;
     if (stEl.textContent !== stText) stEl.textContent = stText;
 
     const tipParts = [s.name, stText];
+    if (s.team?.discussing) tipParts.push(`${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}`);
     if (isLead) tipParts.push('LEAD');
+    if (isReviewer) tipParts.push('REVIEWER');
     if (s.team?.humanTakeover) tipParts.push('MANUAL');
     if (s.kind) tipParts.push(KIND_LABEL[s.kind] || s.kind);
     const mShort = shortModelName(s.model);
@@ -871,7 +879,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const orderedActive = [...activeSessions].sort((a, b) => Number(Boolean(b.team?.isSupervisor)) - Number(Boolean(a.team?.isSupervisor)));
       const sessSig = JSON.stringify([
         teamInfo?.supervisorId || '',
-        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.team?.isSupervisor, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
+        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.team?.isSupervisor, s.team?.isReviewer, s.team?.discussing?.id, s.team?.discussing?.round, s.team?.discussing?.waitingOn, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
       ]);
       if (sessWrap.dataset.sig !== sessSig) {
         sessWrap.dataset.sig = sessSig;
@@ -879,27 +887,31 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           sessWrap.innerHTML = '<div class="proj-hub-empty">该项目暂无活跃会话。直接在上方输入任务，或将已有会话移入此项目。</div>';
         } else {
           sessWrap.innerHTML = orderedActive.map((s) => {
-            const stLbl = STATUS_LABEL[s.status] || s.status;
+            const dispSt = getDisplayStatus(s);
+            const stLbl = getDisplayStatusLabel(s, { withRound: true });
+            const discTip = s.team?.discussing ? getDiscussingTitle(s.team.discussing) : '';
             const isLead = Boolean(s.team?.isSupervisor);
+            const isReviewer = Boolean(!isLead && s.team?.isReviewer);
             const isHuman = Boolean(s.team?.humanTakeover);
             const hasLead = Boolean(teamInfo?.supervisorId);
             const isLong = s.health?.pressure === 'high';
             const prev = s.note || s.lastText || s.title || '';
             const mShort = shortModelName(s.model);
-            return `<div class="proj-sess-card st-${esc(s.status)}${isLead ? ' is-lead' : ''}" data-pskey="${esc(s.key)}">
+            return `<div class="proj-sess-card st-${esc(dispSt)}${isLead ? ' is-lead' : ''}${isReviewer ? ' is-reviewer' : ''}" data-pskey="${esc(s.key)}">
               <div class="proj-sess-top">
                 <div class="proj-sess-name-wrap">
                   ${isLead ? '<span class="u-chip st-lead">◆ LEAD</span>' : ''}
+                  ${isReviewer ? '<span class="u-chip st-council">◎ REV</span>' : ''}
                   <span class="proj-sess-name">${esc(s.name)}</span>
                   <span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>
                   ${mShort ? `<span class="u-chip chip-model" title="${esc(s.model)}">${esc(mShort)}</span>` : ''}
-                  ${!isLead && s.team?.role && s.team.role !== 'Worker' ? `<span class="u-chip">${esc(s.team.role)}</span>` : ''}
+                  ${!isLead && !isReviewer && s.team?.role && s.team.role !== 'Worker' ? `<span class="u-chip">${esc(s.team.role)}</span>` : ''}
                   ${!isLead && s.team?.activeTaskId ? `<span class="u-chip st-background" title="${esc(s.team.activeTaskTitle || '')}">${esc(s.team.activeTaskId)}</span>` : ''}
                   ${isHuman ? '<span class="u-chip st-human">MANUAL</span>' : ''}
                   ${s.btwParentName ? `<span class="u-chip st-background">↳ ${esc(s.btwParentName)}</span>` : ''}
                   ${isLong ? '<span class="u-chip st-blocked" title="长会话建议 HANDOFF">LONG</span>' : ''}
                 </div>
-                <span class="u-chip st-${esc(s.status)}">${esc(stLbl)}</span>
+                <span class="u-chip st-${esc(dispSt)}"${discTip ? ` title="${esc(discTip)}"` : ''}>${esc(stLbl)}</span>
               </div>
               ${prev ? `<div class="proj-sess-prev">${esc(prev.slice(0, 120))}</div>` : ''}
               <div class="proj-sess-foot">
@@ -2359,7 +2371,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const sig = JSON.stringify({
       projId,
       scope: flowState.scope,
-      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
+      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.discussing?.id || '', n.discussing?.round || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
       bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
     });
 
@@ -2381,10 +2393,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       nodeLayer.dataset.sig = sig;
       nodeLayer.innerHTML = visibleNodes.map((n) => {
         const p = nextPos.get(n.id) || { x: FLOW_PAD_X, y: FLOW_PAD_Y };
-        const stCls = n.retired ? 'st-retired' : `st-${n.status || 'idle'}`;
+        const isDiscussing = Boolean(!n.retired && n.status !== 'blocked' && n.discussing);
+        const stCls = n.retired ? 'st-retired' : (isDiscussing ? 'st-discussing' : `st-${n.status || 'idle'}`);
         const stLabel = n.retired
           ? (n.resumable ? 'RETIRED' : 'OFFLINE')
-          : (n.virtual ? 'QUEUE' : (STATUS_LABEL[n.status] || n.status || 'READY'));
+          : (n.virtual
+            ? 'QUEUE'
+            : (isDiscussing ? `DISCUSSING R${n.discussing.round}/${n.discussing.maxRounds}` : (STATUS_LABEL[n.status] || n.status || 'READY')));
         const topTask = n.openTasks?.[0] || null;
         const bodyTxt = topTask
           ? `<span class="pfn-tid">${esc(topTask.id)}</span> ${esc(topTask.deliverable || topTask.title)}`
@@ -3319,9 +3334,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   initSidebarResize();
   initComposerAutocomplete();
 
+  function openProjectCouncil(projId) {
+    if (!projId) return;
+    teamTab = 'council';
+    openProjectHub(projId);
+  }
+
   return {
     renderRoster,
     openProjectHub,
+    openProjectCouncil,
     closeProjectHub,
     renderProjectHub,
     openProjectDialog,
