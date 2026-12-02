@@ -1117,14 +1117,15 @@ test('POST /api/session/:key/btw forks a real harness branch session (agy SQLite
     assert.notEqual(metaRow.trajectory_id, '11111111-1111-1111-1111-111111111111');
     assert.equal(stepCount, 2);
 
-    // 3) Snapshot marks branch as isBtwBranch=true (unitId=0) and links parent.btwBranchKey.
+    // 3) Snapshot keeps branch visible as a regular session (unitId=2, isBtwBranch=true, btwParentName) and links parent.btwBranchKey.
     const snap1 = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer btw-tok' } })).json();
     const pSnap = snap1.sessions.find((x) => x.key === parentSess.key);
     const bSnap = snap1.sessions.find((x) => x.key === send1.branch.key);
     assert.equal(pSnap.btwBranchKey, send1.branch.key);
     assert.equal(pSnap.unitId, 1);
     assert.equal(bSnap.isBtwBranch, true);
-    assert.equal(bSnap.unitId, 0);
+    assert.equal(bSnap.btwParentName, 'main_agent');
+    assert.equal(bSnap.unitId, 2);
 
     // 4) Follow-up BTW message delivers ONLY to the branch session, never the parent.
     const send2 = await (await fetch(`${base}/api/session/${encodeURIComponent(parentSess.key)}/btw`, {

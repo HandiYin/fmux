@@ -227,30 +227,31 @@ export class BtwBranchManager {
     const sessions = this.router.registry.sessions;
     const byParent = new Map();
     const byBranch = new Map();
+    const kept = new Map();
     let dirty = false;
-    for (const [parentKey, rec] of map) {
+    for (const [entryKey, rec] of map) {
       if (!rec?.branchKey) { dirty = true; continue; }
       const branch = sessions.get(rec.branchKey)
         || [...sessions.values()].find((s) => s.tmuxSession === rec.branchTmux);
       if (!branch) {
         // Keep brand-new entries for a brief 8s startup window while tmux polls.
         if (Date.now() - Number(rec.createdAt || 0) > 8000) dirty = true;
+        else kept.set(entryKey, rec);
         continue;
       }
       if (branch.key !== rec.branchKey) {
         rec.branchKey = branch.key;
         dirty = true;
       }
-      byParent.set(parentKey, { ...rec, branch });
+      const parentKey = rec.parentKey || (entryKey.startsWith('branch:') ? '' : entryKey);
+      kept.set(entryKey, rec);
+      if (parentKey && !entryKey.startsWith('branch:')) {
+        byParent.set(parentKey, { ...rec, parentKey, branch });
+      }
       byBranch.set(branch.key, { ...rec, parentKey });
     }
     if (dirty) {
-      const next = new Map();
-      for (const [pk, entry] of byParent) {
-        const { branch: _b, ...clean } = entry;
-        next.set(pk, clean);
-      }
-      this.writeMap(next);
+      this.writeMap(kept);
     }
     return { byParent, byBranch };
   }
@@ -259,7 +260,7 @@ export class BtwBranchManager {
     return this.liveState().byParent.get(parentKey) || null;
   }
 
-  async openOrFork(parent, { fresh = false, prompt = '' } = {}) {
+  async openOrFork(parent, { fresh = false, keepExisting = false, prompt = '' } = {}) {
     if (!parent) throw new Error('session not found');
     const existing = this.getBranchForParent(parent.key);
     if (existing && !fresh) {
@@ -269,7 +270,7 @@ export class BtwBranchManager {
       return this.inflight.get(parent.key);
     }
     const work = (async () => {
-      if (existing && fresh) {
+      if (existing && fresh && !keepExisting) {
         await this.closeBranch(parent.key).catch(() => {});
       }
       const cwd = parent.cwd && fs.existsSync(parent.cwd) ? parent.cwd : (process.env.HOME || '/tmp');
@@ -295,6 +296,10 @@ export class BtwBranchManager {
         createdAt: Date.now(),
       };
       const map = this.readMap();
+      if (existing && keepExisting) {
+        const prev = map.get(parent.key);
+        if (prev?.branchKey) map.set(`branch:${prev.branchKey}`, prev);
+      }
       map.set(parent.key, rec);
       this.writeMap(map);
       log('info', 'btw.branch_created', { parent: parent.name, branch: branchTmux, agent: parent.kind, forked: launch.forked });
@@ -308,11 +313,46 @@ export class BtwBranchManager {
     }
   }
 
+  cleanupAgyBranchDb(rec) {
+    if (rec?.forked && rec.agent === 'agy' && rec.branchConvId
+      && UUID_RE.test(rec.branchConvId) && rec.branchConvId !== rec.parentConvId) {
+      const base = path.join(this.agyHome, 'conversations', `${rec.branchConvId}.db`);
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { fs.unlinkSync(`${base}${suffix}`); } catch {}
+      }
+    }
+  }
+
+  cleanupKilledBranch(branchKey) {
+    if (!branchKey) return;
+    const map = this.readMap();
+    let changed = false;
+    for (const [k, rec] of map) {
+      if (rec?.branchKey === branchKey) {
+        this.cleanupAgyBranchDb(rec);
+        map.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) this.writeMap(map);
+  }
+
+  unlinkParent(parentKey) {
+    if (!parentKey) return;
+    const map = this.readMap();
+    const rec = map.get(parentKey);
+    if (!rec) return;
+    map.delete(parentKey);
+    if (rec.branchKey) map.set(`branch:${rec.branchKey}`, { ...rec, parentKey: '' });
+    this.writeMap(map);
+  }
+
   async promoteBranch(parentKey) {
     const existing = this.getBranchForParent(parentKey);
     if (!existing) throw new Error('当前会话没有活跃的 BTW 分支');
     const map = this.readMap();
     map.delete(parentKey);
+    map.delete(`branch:${existing.branchKey}`);
     this.writeMap(map);
     log('info', 'btw.branch_promoted', { parent: existing.parentName, branch: existing.branchTmux });
     return { branch: existing.branch, meta: existing };
@@ -322,6 +362,7 @@ export class BtwBranchManager {
     const existing = this.getBranchForParent(parentKey);
     const map = this.readMap();
     map.delete(parentKey);
+    if (existing?.branchKey) map.delete(`branch:${existing.branchKey}`);
     this.writeMap(map);
     if (!existing?.branch) return { closed: false };
     try {
@@ -330,14 +371,7 @@ export class BtwBranchManager {
     } catch (err) {
       log('warn', 'btw.branch_close', { branch: existing.branch.name, message: err.message });
     }
-    // Remove throwaway cloned agy SQLite DB after branch termination (never touches parent DB).
-    if (existing.forked && existing.agent === 'agy' && existing.branchConvId
-      && UUID_RE.test(existing.branchConvId) && existing.branchConvId !== existing.parentConvId) {
-      const base = path.join(this.agyHome, 'conversations', `${existing.branchConvId}.db`);
-      for (const suffix of ['', '-wal', '-shm']) {
-        try { fs.unlinkSync(`${base}${suffix}`); } catch {}
-      }
-    }
+    this.cleanupAgyBranchDb(existing);
     return { closed: true, branchName: existing.branch.name };
   }
 }

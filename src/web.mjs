@@ -301,8 +301,15 @@ export function startWebServer({
       const branchRec = byBranch.get(s.key) || null;
       const childRec = byParent.get(s.key) || null;
       const isBtwBranch = Boolean(branchRec);
-      const isHidden = !isBtwBranch && hidden.has(sessionHideId(live));
-      const proj = isBtwBranch ? { projectId: null, auto: false } : projectStore.resolveForSession(live);
+      const isHidden = hidden.has(sessionHideId(live));
+      let proj = projectStore.resolveForSession(live);
+      if (!proj.projectId && branchRec?.parentKey) {
+        const parentLive = router.registry.sessions.get(branchRec.parentKey);
+        if (parentLive) {
+          const pProj = projectStore.resolveForSession(parentLive);
+          if (pProj.projectId) proj = { projectId: pProj.projectId, auto: true };
+        }
+      }
       const cachedTurns = live.transcript ? (turnsCache.get(live.transcript) || null) : null;
       const health = computeSessionHealth(live, cachedTurns);
       return {
@@ -313,12 +320,13 @@ export function startWebServer({
         projectAuto: proj.auto,
         health,
         btwParentKey: branchRec?.parentKey || '',
+        btwParentName: branchRec?.parentName || '',
         btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
         btwBaseTurnCount: Number(branchRec?.baseTurnCount || 0),
         btwBranchKey: childRec?.branchKey || '',
         btwBranchStatus: childRec?.branch?.status || '',
         btwBranchName: childRec?.branch?.name || '',
-        unitId: (isHidden || isBtwBranch) ? 0 : ++visIdx,
+        unitId: isHidden ? 0 : ++visIdx,
         dialog: live.dialog || null,
         transcriptRev: readTranscriptRev(live.transcript),
         pendingQueue,
@@ -1160,7 +1168,15 @@ export function startWebServer({
           try {
             if (op === 'open' || op === 'fork') {
               const prompt = String(body.prompt || body.text || '').trim();
-              const out = await btwMgr.openOrFork(session, { fresh: op === 'fork' || Boolean(body.fresh), prompt });
+              const out = await btwMgr.openOrFork(session, {
+                fresh: op === 'fork' || Boolean(body.fresh),
+                keepExisting: Boolean(body.keepExisting),
+                prompt,
+              });
+              const parentProj = projectStore.resolveForSession(session);
+              if (parentProj.projectId && out.branch) {
+                try { projectStore.assign(out.branch, parentProj.projectId); } catch {}
+              }
               broadcast({ immediate: true });
               const branchSnap = (await snapshot()).sessions.find((x) => x.key === out.branch.key) || {
                 key: out.branch.key, name: out.branch.name, kind: out.branch.kind, status: out.branch.status, isBtwBranch: true,
@@ -1174,6 +1190,10 @@ export function startWebServer({
               const existing = btwMgr.getBranchForParent(session.key);
               if (!existing) {
                 const out = await btwMgr.openOrFork(session, { fresh: false, prompt: text });
+                const parentProj = projectStore.resolveForSession(session);
+                if (parentProj.projectId && out.branch) {
+                  try { projectStore.assign(out.branch, parentProj.projectId); } catch {}
+                }
                 broadcast({ immediate: true });
                 const branchSnap = (await snapshot()).sessions.find((x) => x.key === out.branch.key) || {
                   key: out.branch.key, name: out.branch.name, kind: out.branch.kind, status: out.branch.status, isBtwBranch: true,
@@ -1373,8 +1393,9 @@ export function startWebServer({
           return;
         }
         if (req.method === 'POST' && action === 'kill') {
-          await btwMgr.closeBranch(session.key).catch(() => {});
+          btwMgr.unlinkParent(session.key);
           await router.tmux.killSession(session.tmuxSession, { key: session.key });
+          btwMgr.cleanupKilledBranch(session.key);
           queueMgr.delete(session.key);
           const hid = getHiddenSet();
           const id = sessionHideId(session);

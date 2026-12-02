@@ -27,7 +27,7 @@ const state = {
   },
   hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cache: new Map() },
   btw: {
-    open: LS.get('fmux_btw_open', false),
+    open: false,
     view: 'chat',
     widthPct: LS.get('fmux_btw_width', 40),
     drafts: new Map(),
@@ -567,7 +567,7 @@ function renderHeader() {
 
 function renderSessions() {
   renderHeader();
-  const allLive = orderedSessions().filter((s) => !s.isBtwBranch && !state.killingKeys.has(s.key));
+  const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
   const sessions = allLive.filter((s) => !s.hidden);
   const hiddenSessions = allLive.filter((s) => s.hidden);
   const total = sessions.length;
@@ -2197,16 +2197,14 @@ $('composer').onsubmit = async (e) => {
   const s = selectedSession();
   const text = $('input').value.trim();
   if (!s || !text) return;
-  // Local /btw slash shortcut: open right-hand Side Talk split pane without touching tmux!
-  const btwCmd = text.match(/^\/btw(?:\s+([\s\S]*))?$/i);
+  // Local /btw or /fork slash shortcut: fork a native branch session directly into the same Project (no split-screen)!
+  const btwCmd = text.match(/^\/(?:btw|fork)(?:\s+([\s\S]*))?$/i);
   if (btwCmd) {
     state.drafts.delete(s.key);
     $('input').value = '';
     resizeComposerInput($('input'));
-    setBtwOpen(true);
     const q = (btwCmd[1] || '').trim();
-    if (q) sendBtwQuestion(q);
-    else $('btwInput')?.focus();
+    forkSessionInProject(s, { prompt: q });
     return;
   }
   // Local /handoff slash shortcut: open Long-Session Handoff modal without polluting main transcript!
@@ -3555,7 +3553,7 @@ document.addEventListener('keydown', (e) => {
     if (document.querySelector('dialog[open]')) return;
     if (state.mode !== 'sessions' || !selectedSession()) return;
     e.preventDefault();
-    setBtwOpen(!state.btw.open);
+    forkSessionInProject(selectedSession());
   }
 });
 
@@ -3981,8 +3979,46 @@ setInterval(() => {
   }
 }, 1800);
 
+// Fork a real native branch session directly into the same Project (full main-screen view, no split pane!).
+async function forkSessionInProject(sourceSession, { prompt = '' } = {}) {
+  const s = sourceSession || selectedSession();
+  if (!s) return null;
+  if (s.kind === 'shell') {
+    alert('Shell 会话没有 Agent 对话上下文，无法分叉分支会话。');
+    return null;
+  }
+  if (state.btw.forking.has(s.key)) return null;
+  state.btw.forking.add(s.key);
+  const btn = $('btwToggleBtn');
+  if (btn) { btn.disabled = true; btn.classList.add('is-working'); }
+  try {
+    const res = await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'fork', fresh: true, keepExisting: true, prompt }),
+    });
+    if (res.branch?.key) {
+      state.recentlyCreated.set(res.branch.key, { session: res.branch, until: Date.now() + 5000 });
+      const idx = state.sessions.findIndex((x) => x.key === res.branch.key);
+      if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.branch };
+      else state.sessions = [...state.sessions, res.branch];
+      state.btw.open = false;
+      renderSessions();
+      selectSessionKey(res.branch.key);
+      return res.branch;
+    }
+    return null;
+  } catch (err) {
+    alert(err.message);
+    return null;
+  } finally {
+    state.btw.forking.delete(s.key);
+    if (btn) { btn.disabled = false; btn.classList.remove('is-working'); }
+  }
+}
+
 if ($('btwToggleBtn')) {
-  $('btwToggleBtn').onclick = () => setBtwOpen(!state.btw.open);
+  $('btwToggleBtn').onclick = () => forkSessionInProject(selectedSession());
 }
 if ($('btwCloseBtn')) {
   $('btwCloseBtn').onclick = () => setBtwOpen(false);
@@ -4148,11 +4184,8 @@ const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 const projectWs = typeof window.initProjectWorkspace === 'function' ? window.initProjectWorkspace({
   state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
   getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
-  openBtwWithQuestion: (q) => {
-    setBtwOpen(true);
-    if (q) sendBtwQuestion(q);
-    else $('btwInput')?.focus();
-  },
+  openBtwWithQuestion: (q) => forkSessionInProject(selectedSession(), { prompt: q }),
+  forkSessionInProject,
   openRenameDialog,
   openModelDialog,
   hideSessionByKey: async (key) => {

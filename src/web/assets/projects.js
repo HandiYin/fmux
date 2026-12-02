@@ -5,7 +5,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const {
     state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
     getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
-    openBtwWithQuestion, openRenameDialog, openModelDialog,
+    openBtwWithQuestion, forkSessionInProject, openRenameDialog, openModelDialog,
     hideSessionByKey, unhideSessionByKey, registerRecentlyCreated,
   } = ctx;
 
@@ -182,11 +182,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     card.classList.toggle('has-draft', state.drafts.has(s.key));
 
     const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
+    const forkTag = s.btwParentName ? `<span class="u-chip st-background" title="从 ${esc(s.btwParentName)} 原生分叉的分支会话">↳ ${esc(s.btwParentName)}</span>` : '';
     const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
     const qTag = qLen > 0 ? `<span class="u-chip st-blocked">QUEUE:${qLen}</span>` : '';
     const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
     const pressureTag = s.health?.pressure === 'high' ? '<span class="u-chip st-blocked" title="长会话建议交接 (HANDOFF)">LONG</span>' : '';
-    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
+    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${forkTag}${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
     const metaEl = card.querySelector('.u-meta');
     if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
 
@@ -426,7 +427,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const ctxData = hubCache.get(projId) || null;
     if (!ctxData) fetchProjectHubContext(projId);
 
-    const allSessions = (state.sessions || []).filter((s) => !s.isBtwBranch && s.projectId === projId);
+    const allSessions = (state.sessions || []).filter((s) => s.projectId === projId);
     const activeSessions = allSessions.filter((s) => !s.hidden);
     const archivedSessions = allSessions.filter((s) => s.hidden);
     const git = ctxData?.gitInfo;
@@ -493,6 +494,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                 <div class="proj-sess-name-wrap">
                   <span class="proj-sess-name">${esc(s.name)}</span>
                   <span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>
+                  ${s.btwParentName ? `<span class="u-chip st-background">↳ ${esc(s.btwParentName)}</span>` : ''}
                   ${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}
                   ${healthTxt ? `<span class="u-chip ${healthCls}">${esc(healthTxt)}</span>` : ''}
                 </div>
@@ -502,6 +504,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               <div class="proj-sess-foot">
                 <span class="proj-sess-cwd">${esc((s.cwd || '').replace(/^\/home\/[^/]+/, '~'))}</span>
                 <div class="proj-sess-btns">
+                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="fork" data-key="${esc(s.key)}" title="从该会话原生分叉上下文到本项目新会话">FORK ⑂</button>` : ''}
                   ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="handoff" data-key="${esc(s.key)}" title="提纯总结并开启全新接力会话">HANDOFF ↪</button>` : ''}
                   <button type="button" class="btn xs ghost" data-psact="hide" data-key="${esc(s.key)}" title="归档隐藏（不杀 tmux）">ARCHIVE</button>
                   <button type="button" class="btn xs cyan" data-psact="open" data-key="${esc(s.key)}">OPEN →</button>
@@ -522,7 +525,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               const act = btn.dataset.psact;
               if (act === 'open') selectSessionKey(k);
               else if (act === 'hide') hideSessionByKey(k);
-              else if (act === 'handoff') {
+              else if (act === 'fork') {
+                const sess = state.sessions.find((x) => x.key === k);
+                if (sess) forkSessionInProject?.(sess);
+              } else if (act === 'handoff') {
                 const sess = state.sessions.find((x) => x.key === k);
                 if (sess) openHandoffDialog(sess);
               }
@@ -1100,7 +1106,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!input || !menu) return;
 
     const SLASH_COMMANDS = [
-      { cmd: 'btw', desc: '分屏打开原生 BTW 分支对话（不打断主会话）', immediate: false },
+      { cmd: 'fork', desc: '从当前会话原生分叉上下文到当前项目新会话', immediate: true },
+      { cmd: 'btw', desc: '同 /fork：克隆上下文在当前项目开新分支会话', immediate: false },
       { cmd: 'handoff', desc: '提纯当前长会话上下文并无缝开启干净接力会话', immediate: true },
       { cmd: 'compact', desc: '让当前 Agent 压缩上下文窗口', immediate: false },
       { cmd: 'model', desc: '打开模型与思考强度选择器', immediate: true },
@@ -1184,6 +1191,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         const hits = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(pfx)).map((c) => {
           let action = null;
           if (c.cmd === 'handoff') action = () => openHandoffDialog(s);
+          else if (c.cmd === 'fork') action = () => forkSessionInProject?.(s);
           else if (c.cmd === 'model') action = () => openModelDialog?.(false);
           else if (c.cmd === 'rename') action = () => openRenameDialog?.();
           else if (c.cmd === 'tasks') action = () => document.querySelector('#wsSubtabs [data-tab="tasks"]')?.click();
