@@ -114,29 +114,29 @@
           <div class="proj-hub-title-row">
             <span id="projHubDot" class="proj-dot lg"></span>
             <h2 id="projHubName" class="proj-hub-name"></h2>
+            <div id="projHubMeta" class="proj-hub-meta"></div>
           </div>
-          <div id="projHubDesc" class="proj-hub-desc"></div>
-          <div id="projHubMeta" class="proj-hub-meta"></div>
+          <div id="projHubDesc" class="proj-hub-desc" style="display:none"></div>
         </div>
-        <button id="projHubEditBtn" type="button" class="btn ghost xs">EDIT PROJECT</button>
+        <button id="projHubEditBtn" type="button" class="btn ghost xs">EDIT</button>
       </div>
 
       <form id="projLaunchForm" class="proj-launch-card">
         <div class="proj-launch-top">
           <div class="proj-launch-modes">
-            <button id="projModeNew" type="button" class="proj-mode-tab active" data-pmode="new">+ NEW SESSION</button>
-            <button id="projModeHist" type="button" class="proj-mode-tab" data-pmode="history">↺ RESUME HISTORY <span id="projHistBadge" class="proj-hist-badge" style="display:none">0</span></button>
+            <button id="projModeNew" type="button" class="proj-mode-tab active" data-pmode="new">+ NEW</button>
+            <button id="projModeHist" type="button" class="proj-mode-tab" data-pmode="history">HISTORY <span id="projHistBadge" class="proj-hist-badge" style="display:none">0</span></button>
           </div>
           <div id="projLaunchAgents" class="proj-launch-agents"></div>
-          <input id="projLaunchName" type="text" class="proj-launch-name" placeholder="可选会话名（留空自动生成）" maxlength="48" autocomplete="off" />
+          <input id="projLaunchName" type="text" class="proj-launch-name" placeholder="会话名（可选）" maxlength="48" autocomplete="off" />
         </div>
         <div id="projNewPanel">
-          <textarea id="projLaunchPrompt" rows="2" placeholder="在这个 Project 下直接开启一个干净的新会话并下达首条任务… (Ctrl+Enter 启动，也可留空仅拉起空会话)"></textarea>
+          <textarea id="projLaunchPrompt" rows="2" placeholder="输入首条任务 (Ctrl+Enter 启动，留空开空会话)…"></textarea>
         </div>
         <div id="projHistPanel" class="proj-hist-panel" style="display:none">
           <div class="proj-hist-search-row">
-            <input id="projHistSearch" type="search" class="proj-hist-search" placeholder="检索此项目文件夹内的历史对话（标题 / 提问内容 / ID）…" autocomplete="off" />
-            <button id="projHistScopeBtn" type="button" class="btn xs ghost" title="切换仅检索本项目文件夹内 / 检索全部目录的历史对话">📁 本目录内</button>
+            <input id="projHistSearch" type="search" class="proj-hist-search" placeholder="检索目录内历史对话（标题 / 内容 / ID）…" autocomplete="off" />
+            <button id="projHistScopeBtn" type="button" class="btn xs ghost" title="切换仅检索本项目目录 / 全部目录">本目录</button>
             <span id="projHistCount" class="proj-hist-count"></span>
           </div>
           <div id="projHistSelected" class="proj-hist-selected" style="display:none"></div>
@@ -144,39 +144,44 @@
         </div>
         <div class="proj-launch-foot">
           <div class="proj-launch-opts">
-            <label id="projLaunchInjectWrap" class="proj-check"><input id="projLaunchInject" type="checkbox" checked /><span>注入 PROJECT.md 与兄弟会话摘要</span></label>
-            <label id="projLaunchWtWrap" class="proj-check" style="display:none" title="新建独立 Git Worktree，多会话并行改代码互不冲突"><input id="projLaunchWt" type="checkbox" /><span>独立 Git Worktree</span></label>
+            <label id="projLaunchInjectWrap" class="proj-check"><input id="projLaunchInject" type="checkbox" checked /><span>注入 PROJECT.md</span></label>
+            <label id="projLaunchWtWrap" class="proj-check" style="display:none" title="新建独立 Git Worktree，多会话并行改代码互不冲突"><input id="projLaunchWt" type="checkbox" /><span>Git Worktree</span></label>
           </div>
-          <button id="projLaunchSubmit" type="submit" class="btn solid xs">LAUNCH SESSION ↗</button>
+          <button id="projLaunchSubmit" type="submit" class="btn solid xs">LAUNCH ↗</button>
         </div>
       </form>
 
-      <section id="projTeamCard" class="proj-team-card">
+      <section id="projTeamCard" class="proj-team-card collapsed">
         <div class="proj-team-head">
           <div class="proj-team-title">
-            <span class="proj-team-kicker">TEAM // 主管多智能体协同</span>
+            <span class="proj-team-kicker">TEAM</span>
             <span id="projTeamLeadChip" class="u-chip">未指定主管</span>
-            <span id="projTeamAutoChip" class="u-chip st-idle">AUTO</span>
+            <span id="projTeamAutoChip" class="u-chip st-idle" style="display:none">AUTO</span>
           </div>
           <div class="proj-team-actions">
-            <button id="projTeamSpawnLead" type="button" class="btn xs cyan" title="新建一个带团队调度协议的主管会话 (👑 Supervisor)">👑 启动主管</button>
-            <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" title="在当前项目下拉起新的 Worker 会话（可选独立 Git Worktree）">+ 启动 Worker</button>
-            <button id="projTeamToggleAuto" type="button" class="btn xs ghost" title="紧急总闸：暂停或恢复主管自动调度与事件唤醒">⏸ 暂停调度</button>
+            <div id="projTeamTabs" class="team-tabs" style="display:none">
+              <button type="button" class="team-tab active" data-ttab="tasks">TASKS <span id="projTeamTaskStat">0</span></button>
+              <button type="button" class="team-tab" data-ttab="feed">FEED <span id="projTeamFeedStat">0</span></button>
+            </div>
+            <button id="projTeamSpawnLead" type="button" class="btn xs btn-lead" title="启动带团队协同协议的主管会话">
+              <svg class="ico-lead" viewBox="0 0 12 12" fill="none" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" stroke="currentColor" stroke-width="1.3"/><rect x="4.8" y="4.8" width="2.4" height="2.4" fill="currentColor"/></svg>
+              <span>+ SUPERVISOR</span>
+            </button>
+            <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" style="display:none" title="拉起新的 Worker 会话（可选 Git Worktree）">+ WORKER</button>
+            <button id="projTeamToggleAuto" type="button" class="btn xs ghost" style="display:none" title="暂停或恢复主管自动调度">PAUSE</button>
           </div>
         </div>
         <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
-        <div class="team-grid">
-          <div class="team-col">
-            <div class="team-col-head"><span>TASK BOARD // 共享任务板</span><span id="projTeamTaskStat" class="team-col-stat"></span></div>
+        <div id="projTeamBody" class="team-body" style="display:none">
+          <div id="projTeamTasksPane" class="team-pane">
             <form id="projTeamAddTaskForm" class="team-add-task">
-              <input id="projTeamTaskTitle" type="text" placeholder="添加任务卡（如：重构数据清洗脚本）…" maxlength="120" autocomplete="off" />
+              <input id="projTeamTaskTitle" type="text" placeholder="新增任务卡…" maxlength="120" autocomplete="off" />
               <select id="projTeamTaskAssignee" title="可选指派 Worker"><option value="">待认领</option></select>
               <button type="submit" class="btn xs solid">+ ADD</button>
             </form>
             <div id="projTeamTasks" class="team-task-list"></div>
           </div>
-          <div class="team-col">
-            <div class="team-col-head"><span>TEAM FEED // 实时派单与汇报流</span><span id="projTeamFeedStat" class="team-col-stat"></span></div>
+          <div id="projTeamFeedPane" class="team-pane" style="display:none">
             <div id="projTeamFeed" class="team-feed-list"></div>
           </div>
         </div>
@@ -184,24 +189,24 @@
 
       <div class="proj-hub-grid">
         <div class="proj-hub-col">
-          <div class="proj-col-head"><span>ACTIVE SESSIONS // 活跃会话</span></div>
+          <div class="proj-col-head"><span>SESSIONS</span></div>
           <div id="projHubSessions" class="proj-sess-list"></div>
           <div id="projHubArchivedWrap" class="proj-arch-wrap" style="display:none">
-            <div class="proj-col-head"><span>ARCHIVED / HIDDEN // 已归档会话</span></div>
+            <div class="proj-col-head"><span>ARCHIVED</span></div>
             <div id="projHubArchived" class="proj-arch-list"></div>
           </div>
         </div>
         <div class="proj-hub-col proj-ctx-col">
           <div class="proj-col-head">
-            <span>SHARED MEMORY // <code id="projCtxPath">PROJECT.md</code></span>
+            <span><code id="projCtxPath">PROJECT.md</code></span>
             <button id="projCtxEditBtn" type="button" class="btn xs ghost">EDIT</button>
           </div>
           <div id="projCtxPreview" class="proj-ctx-preview msg-bot-body"></div>
           <div id="projCtxEditWrap" class="proj-ctx-edit-wrap" style="display:none">
-            <textarea id="projCtxTextarea" placeholder="# 项目共享记忆&#10;- 当前目标与分工&#10;- 关键决策与避坑记录&#10;- 里程碑进展"></textarea>
+            <textarea id="projCtxTextarea" placeholder="# 项目共享记忆&#10;- 当前目标与分工&#10;- 关键决策与进展"></textarea>
             <div class="proj-ctx-edit-bar">
-              <span class="proj-ctx-hint">Ctrl+S 保存 · 该项目下所有 Agent 均可直接读取</span>
-              <button id="projCtxSaveBtn" type="button" class="btn xs solid">SAVE PROJECT.md</button>
+              <span class="proj-ctx-hint">Ctrl+S 保存</span>
+              <button id="projCtxSaveBtn" type="button" class="btn xs solid">SAVE</button>
             </div>
           </div>
         </div>
@@ -234,26 +239,25 @@
 
       <div class="ws-tabs-group">
         <div id="wsSubtabs" class="subtabs">
-          <button class="subtab active" data-tab="chat">COMM<span class="subtab-long"> 对话</span></button>
-          <button class="subtab" data-tab="tasks">ASYNC<span class="subtab-long"> 后台任务</span> <span id="taskBadge" class="cnt" style="display:none">0</span></button>
-          <button class="subtab" data-tab="term">TTY<span class="subtab-long"> 终端</span></button>
+          <button class="subtab active" data-tab="chat">COMM</button>
+          <button class="subtab" data-tab="tasks">ASYNC <span id="taskBadge" class="cnt" style="display:none">0</span></button>
+          <button class="subtab" data-tab="term">TTY</button>
         </div>
 
-        <button id="btwToggleBtn" type="button" class="btn ghost btw-toggle-btn" title="从当前会话原生分叉上下文到当前项目新会话（不打断主会话 · 也可输入 /btw 或 /fork）" aria-label="分叉新会话 (FORK / BTW)">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.8"/><circle cx="11.5" cy="3.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M4.5 5.3v5.4M11.5 5.3c0 3-7 1.8-7 5.4"/></svg>
+        <button id="btwToggleBtn" type="button" class="btn ghost btw-toggle-btn" title="从当前会话原生分叉上下文到当前项目新会话 (/fork)" aria-label="分叉新会话 (FORK)">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.8"/><circle cx="11.5" cy="3.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M4.5 5.3v5.4M11.5 5.3c0 3-7 1.8-7 5.4"/></svg>
           <span>FORK</span>
         </button>
       </div>
 
-      <button id="wsMenuBtn" type="button" class="btn ghost ws-menu-btn" aria-label="会话操作与高亮" title="会话详情、高亮开关与操作">⋯</button>
-
       <div class="ws-actions">
-        <button id="handoffBtn" class="btn ghost" title="提纯长会话核心上下文并一键开启全新干净接力会话 (/handoff)">HANDOFF ↪</button>
+        <button id="handoffBtn" class="btn ghost" title="提纯长会话核心上下文并开启全新干净接力会话 (/handoff)">HANDOFF</button>
         <button id="outlineBtn" class="btn ghost" title="查看本会话轮次目录并快速跳转">OUTLINE</button>
-        <button id="renameBtn" class="btn ghost" title="重命名 tmux 会话与内部 Agent 对话标题">RENAME</button>
-        <button id="hideBtn" class="btn ghost" title="隐藏到左侧折叠区（不关闭 tmux 会话）">HIDE</button>
-        <button id="escBtn" class="btn ghost" title="向终端发送 ESC">ESC</button>
-        <button id="killBtn" class="btn danger" title="销毁整个 tmux 会话">KILL</button>
+        <button id="renameBtn" class="btn ghost ws-act-secondary" title="重命名 tmux 会话与内部对话标题">RENAME</button>
+        <button id="hideBtn" class="btn ghost ws-act-secondary" title="隐藏到左侧折叠区（不关闭 tmux 会话）">HIDE</button>
+        <button id="escBtn" class="btn ghost ws-act-secondary" title="向终端发送 ESC">ESC</button>
+        <button id="killBtn" class="btn danger ws-act-secondary" title="销毁整个 tmux 会话">KILL</button>
+        <button id="wsMenuBtn" type="button" class="btn ghost ws-menu-btn" aria-label="更多操作" title="重命名 / 隐藏 / ESC / 终止会话">⋯</button>
       </div>
     </div>
 
@@ -262,15 +266,9 @@
 
     <div id="hlBar" class="hl-bar" style="display:none">
       <div class="hl-controls">
-        <label class="hl-toggle"><input type="checkbox" id="chkTldr" />TL;DR 摘要</label>
-        <label class="hl-toggle"><input type="checkbox" id="chkHl" />HIGHLIGHTS (DeepSeek)</label>
-        <label class="hl-toggle"><input type="checkbox" id="chkFade" />FADE REST</label>
-      </div>
-      <div class="hl-legend">
-        <span class="hl-key hk-result">✓ RESULT</span>
-        <span class="hl-key hk-problem">! PROBLEM</span>
-        <span class="hl-key hk-action">→ ACTION</span>
-        <span class="hl-key hk-fact"># FACT</span>
+        <label class="hl-toggle"><input type="checkbox" id="chkTldr" />TL;DR</label>
+        <label class="hl-toggle"><input type="checkbox" id="chkHl" />HIGHLIGHT</label>
+        <label class="hl-toggle"><input type="checkbox" id="chkFade" />FADE</label>
       </div>
     </div>
 

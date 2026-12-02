@@ -1618,17 +1618,20 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   }
   projectWs?.syncSessionProjectControls(s);
   renderBtwPane?.({ syncOnly: true });
-  const fixedId = s.unitId ? `${pad2(s.unitId)} // ` : '';
   $('wsWatermark').textContent = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
-  if ($('wsTitle').textContent !== `${fixedId}${s.name}`) $('wsTitle').textContent = `${fixedId}${s.name}`;
+  if ($('wsTitle').textContent !== s.name) $('wsTitle').textContent = s.name;
   if ($('wsKind').textContent !== (KIND_LABEL[s.kind] || s.kind)) $('wsKind').textContent = KIND_LABEL[s.kind] || s.kind;
   const stTxt = STATUS_LABEL[s.status] || s.status;
   if ($('wsStatus').textContent !== stTxt) $('wsStatus').textContent = stTxt;
   if ($('wsStatus').className !== `u-chip st-${s.status}`) $('wsStatus').className = `u-chip st-${s.status}`;
-  $('wsModel').textContent = s.model || '';
-  $('wsModel').style.display = s.model ? '' : 'none';
-  const subTxt = [s.cwd, s.title].filter(Boolean).join('  //  ');
+  const shortModel = String(s.model || '').replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '');
+  $('wsModel').textContent = shortModel;
+  $('wsModel').title = s.model || '';
+  $('wsModel').style.display = shortModel ? '' : 'none';
+  const subTxt = s.title || '';
   if ($('wsSub').textContent !== subTxt) $('wsSub').textContent = subTxt;
+  $('wsSub').style.display = subTxt ? '' : 'none';
+  $('wsSub').title = s.cwd || '';
   const count = s.runningTasks || 0;
   $('taskBadge').textContent = String(count);
   $('taskBadge').style.display = count ? '' : 'none';

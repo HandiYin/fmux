@@ -17,6 +17,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   let hubAgent = LS.get('fmux_deploy_agent', 'agy') || 'agy';
   let hubFetchSeq = 0;
   let projLaunchBusy = false;
+  let teamTab = 'tasks'; // 'tasks' | 'feed'
+  const shortModelName = (m) => String(m || '').replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '');
   const projHist = {
     mode: 'new', // 'new' | 'history'
     scope: 'folder', // 'folder' | 'all'
@@ -198,17 +200,18 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     card.classList.toggle('has-draft', state.drafts.has(s.key));
 
     const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
-    const leadTag = s.team?.isSupervisor ? '<span class="u-chip st-lead" title="项目主管 (Supervisor)">👑 LEAD</span>' : '';
-    const humanTag = s.team?.humanTakeover ? '<span class="u-chip st-human" title="人类接管中，暂停主管自动派单">📌 人工</span>' : '';
+    const leadTag = s.team?.isSupervisor ? '<span class="u-chip st-lead" title="项目主管 (Supervisor)">◆ LEAD</span>' : '';
+    const humanTag = s.team?.humanTakeover ? '<span class="u-chip st-human" title="人类接管中，暂停主管自动派单">MANUAL</span>' : '';
     const taskTag = (!s.team?.isSupervisor && s.team?.activeTaskId)
       ? `<span class="u-chip st-background" title="${esc(s.team.activeTaskTitle || s.team.activeTaskId)}">${esc(s.team.activeTaskId)}</span>`
       : '';
     const forkTag = s.btwParentName ? `<span class="u-chip st-background" title="从 ${esc(s.btwParentName)} 原生分叉的分支会话">↳ ${esc(s.btwParentName)}</span>` : '';
     const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
-    const qTag = qLen > 0 ? `<span class="u-chip st-blocked">QUEUE:${qLen}</span>` : '';
+    const qTag = qLen > 0 ? `<span class="u-chip st-blocked">Q:${qLen}</span>` : '';
     const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
     const pressureTag = s.health?.pressure === 'high' ? '<span class="u-chip st-blocked" title="长会话建议交接 (HANDOFF)">LONG</span>' : '';
-    const metaHtml = `${leadTag}<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${humanTag}${taskTag}${forkTag}${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
+    const mShort = shortModelName(s.model);
+    const metaHtml = `${leadTag}<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${humanTag}${taskTag}${forkTag}${mShort ? `<span class="u-chip chip-model" title="${esc(s.model)}">${esc(mShort)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
     const metaEl = card.querySelector('.u-meta');
     if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
 
@@ -692,19 +695,22 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const headDot = $('projHubDot');
     if (headDot) headDot.style.background = projectColorVar(project.color);
     if ($('projHubName')) $('projHubName').textContent = project.name;
-    if ($('projHubDesc')) {
-      $('projHubDesc').textContent = project.description || (project.rootCwd ? `Workspace: ${project.rootCwd}` : '多会话协同项目空间');
+    const descEl = $('projHubDesc');
+    if (descEl) {
+      const desc = String(project.description || '').trim();
+      descEl.textContent = desc;
+      descEl.style.display = desc ? '' : 'none';
     }
 
     const metaChips = [];
-    if (project.rootCwd) metaChips.push(`<span class="u-chip" title="${esc(project.rootCwd)}">📁 ${esc(project.rootCwd.replace(/^\/home\/[^/]+/, '~'))}</span>`);
+    if (project.rootCwd) metaChips.push(`<span class="u-chip" title="${esc(project.rootCwd)}">${esc(project.rootCwd.replace(/^\/home\/[^/]+/, '~'))}</span>`);
     if (git?.isGit && git.branch) {
-      metaChips.push(`<span class="u-chip st-background">⎇ ${esc(git.branch)}${git.dirty ? ` · ${git.dirty} 变更` : ''}</span>`);
+      metaChips.push(`<span class="u-chip st-background">⎇ ${esc(git.branch)}${git.dirty ? ` · ${git.dirty}` : ''}</span>`);
       if ((git.worktrees || []).length > 1) {
-        metaChips.push(`<span class="u-chip">WORKTREES: ${git.worktrees.length}</span>`);
+        metaChips.push(`<span class="u-chip">WT:${git.worktrees.length}</span>`);
       }
     }
-    metaChips.push(`<span class="u-chip">${activeSessions.length} ACTIVE${archivedSessions.length ? ` · ${archivedSessions.length} ARCHIVED` : ''}</span>`);
+    metaChips.push(`<span class="u-chip">${activeSessions.length} LIVE${archivedSessions.length ? ` · ${archivedSessions.length} HIDDEN` : ''}</span>`);
     const metaEl = $('projHubMeta');
     const metaHtml = metaChips.join('');
     if (metaEl && metaEl.dataset.sig !== metaHtml) {
@@ -759,36 +765,33 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             const isLead = Boolean(s.team?.isSupervisor);
             const isHuman = Boolean(s.team?.humanTakeover);
             const hasLead = Boolean(teamInfo?.supervisorId);
-            const healthTxt = s.health?.turnCount
-              ? `${s.health.turnCount}T · ${fmtBytesShort(s.health.fileBytes)}`
-              : (s.health?.fileBytes ? fmtBytesShort(s.health.fileBytes) : '');
-            const healthCls = s.health?.pressure === 'high' ? 'st-blocked' : (s.health?.pressure === 'warm' ? 'st-background' : '');
-            const prev = s.note || s.lastText || s.title || s.cwd || '';
+            const isLong = s.health?.pressure === 'high';
+            const prev = s.note || s.lastText || s.title || '';
+            const mShort = shortModelName(s.model);
             return `<div class="proj-sess-card st-${esc(s.status)}${isLead ? ' is-lead' : ''}" data-pskey="${esc(s.key)}">
               <div class="proj-sess-top">
                 <div class="proj-sess-name-wrap">
-                  ${isLead ? '<span class="u-chip st-lead">👑 LEAD</span>' : ''}
+                  ${isLead ? '<span class="u-chip st-lead">◆ LEAD</span>' : ''}
                   <span class="proj-sess-name">${esc(s.name)}</span>
                   <span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>
+                  ${mShort ? `<span class="u-chip chip-model" title="${esc(s.model)}">${esc(mShort)}</span>` : ''}
                   ${!isLead && s.team?.role && s.team.role !== 'Worker' ? `<span class="u-chip">${esc(s.team.role)}</span>` : ''}
                   ${!isLead && s.team?.activeTaskId ? `<span class="u-chip st-background" title="${esc(s.team.activeTaskTitle || '')}">${esc(s.team.activeTaskId)}</span>` : ''}
-                  ${isHuman ? '<span class="u-chip st-human">📌 人工接管</span>' : ''}
+                  ${isHuman ? '<span class="u-chip st-human">MANUAL</span>' : ''}
                   ${s.btwParentName ? `<span class="u-chip st-background">↳ ${esc(s.btwParentName)}</span>` : ''}
-                  ${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}
-                  ${healthTxt ? `<span class="u-chip ${healthCls}">${esc(healthTxt)}</span>` : ''}
+                  ${isLong ? '<span class="u-chip st-blocked" title="长会话建议 HANDOFF">LONG</span>' : ''}
                 </div>
                 <span class="u-chip st-${esc(s.status)}">${esc(stLbl)}</span>
               </div>
-              <div class="proj-sess-prev">${esc(prev.slice(0, 140))}</div>
+              ${prev ? `<div class="proj-sess-prev">${esc(prev.slice(0, 120))}</div>` : ''}
               <div class="proj-sess-foot">
                 <span class="proj-sess-cwd">${esc((s.cwd || '').replace(/^\/home\/[^/]+/, '~'))}</span>
                 <div class="proj-sess-btns">
-                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="${isLead ? 'unset-lead' : 'set-lead'}" data-key="${esc(s.key)}" title="${isLead ? '取消该项目主管指定' : '设为项目主管 (👑 Supervisor) 并注入团队调度协议'}">${isLead ? '取消主管' : '👑 设主管'}</button>` : ''}
-                  ${!isLead && hasLead && s.kind !== 'shell' ? `<button type="button" class="btn xs ${isHuman ? 'cyan' : 'ghost'}" data-psact="${isHuman ? 'handback' : 'takeover'}" data-key="${esc(s.key)}" title="${isHuman ? '结束人工接管，交回主管继续调度' : '锁定人工接管，暂停主管向其自动派单'}">${isHuman ? '🤝 交回主管' : '📌 接管'}</button>` : ''}
-                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="fork" data-key="${esc(s.key)}" title="从该会话原生分叉上下文到本项目新会话">FORK ⑂</button>` : ''}
-                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="handoff" data-key="${esc(s.key)}" title="提纯总结并开启全新接力会话">HANDOFF ↪</button>` : ''}
-                  <button type="button" class="btn xs ghost" data-psact="hide" data-key="${esc(s.key)}" title="归档隐藏（不杀 tmux）">ARCHIVE</button>
-                  <button type="button" class="btn xs cyan" data-psact="open" data-key="${esc(s.key)}">OPEN →</button>
+                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ${isLead ? 'btn-lead active' : 'ghost'}" data-psact="${isLead ? 'unset-lead' : 'set-lead'}" data-key="${esc(s.key)}" title="${isLead ? '取消主管指定' : '设为项目主管 (Supervisor)'}">${isLead ? '◆ LEAD' : '设主管'}</button>` : ''}
+                  ${!isLead && hasLead && s.kind !== 'shell' ? `<button type="button" class="btn xs ${isHuman ? 'btn-lead' : 'ghost'}" data-psact="${isHuman ? 'handback' : 'takeover'}" data-key="${esc(s.key)}" title="${isHuman ? '结束人工接管，交回主管' : '人工接管，暂缓主管派单'}">${isHuman ? '交回主管' : '接管'}</button>` : ''}
+                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="fork" data-key="${esc(s.key)}" title="分叉新会话">FORK</button>` : ''}
+                  ${s.kind !== 'shell' ? `<button type="button" class="btn xs ghost" data-psact="handoff" data-key="${esc(s.key)}" title="长会话交接">HANDOFF</button>` : ''}
+                  <button type="button" class="btn xs ghost" data-psact="hide" data-key="${esc(s.key)}" title="隐藏到归档区">HIDE</button>
                 </div>
               </div>
             </div>`;
@@ -1628,7 +1631,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (wsmHandoff) wsmHandoff.style.display = s.kind === 'shell' ? 'none' : '';
     if (wsmMove) wsmMove.style.display = (state.projects || []).length ? '' : 'none';
 
-    // Team Supervisor / Worker controls in Session Header
+    // Team Supervisor / Worker controls in Session Header (PRTS tactical style, zero emoji)
     const teamBadge = $('wsTeamBadge');
     const teamActBtn = $('wsTeamActionBtn');
     const leadJumpBtn = $('wsTeamLeadJump');
@@ -1637,11 +1640,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       if (tb?.isSupervisor) {
         teamBadge.style.display = '';
         teamBadge.className = 'u-chip ws-team-pill st-lead';
-        teamBadge.textContent = tb.openEscalations ? `👑 LEAD · !${tb.openEscalations}` : '👑 LEAD';
-        teamBadge.title = '当前会话是该项目的 Supervisor 主管 Agent';
+        teamBadge.textContent = tb.openEscalations ? `◆ LEAD · !${tb.openEscalations}` : '◆ LEAD';
+        teamBadge.title = '当前会话是该项目的 Supervisor 主管';
         teamActBtn.style.display = '';
-        teamActBtn.textContent = tb.autoDispatch ? '⏸ 暂停调度' : '▶ 恢复调度';
-        teamActBtn.className = `btn xs ${tb.autoDispatch ? 'ghost' : 'cyan'} ws-team-btn`;
+        teamActBtn.textContent = tb.autoDispatch ? 'PAUSE' : 'RESUME';
+        teamActBtn.className = `btn xs ${tb.autoDispatch ? 'ghost' : 'btn-lead'} ws-team-btn`;
         teamActBtn.title = tb.autoDispatch ? '暂停主管自动调度与事件唤醒' : '恢复主管自动调度';
         teamActBtn.onclick = () => toggleProjectAutoDispatch(tb.projectId, !tb.autoDispatch);
         leadJumpBtn.style.display = 'none';
@@ -1649,27 +1652,27 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         teamBadge.style.display = '';
         if (tb.humanTakeover) {
           teamBadge.className = 'u-chip ws-team-pill st-human';
-          teamBadge.textContent = tb.activeTaskId ? `📌 人工接管 · ${tb.activeTaskId}` : '📌 人工接管中';
-          teamBadge.title = '你正在直接指导该 Worker，主管已暂缓自动派单';
+          teamBadge.textContent = tb.activeTaskId ? `MANUAL · ${tb.activeTaskId}` : 'MANUAL';
+          teamBadge.title = '人工接管中，主管已暂缓自动派单';
           teamActBtn.style.display = '';
-          teamActBtn.textContent = '🤝 交回主管';
-          teamActBtn.className = 'btn xs cyan ws-team-btn';
-          teamActBtn.title = '结束人工接管，交回主管继续统筹并通知主管';
+          teamActBtn.textContent = '交回主管';
+          teamActBtn.className = 'btn xs btn-lead ws-team-btn';
+          teamActBtn.title = '结束人工接管，交回主管继续统筹';
           teamActBtn.onclick = () => toggleWorkerTakeover(tb.projectId, s.key, false);
         } else {
           teamBadge.className = 'u-chip ws-team-pill st-background';
-          teamBadge.textContent = tb.activeTaskId ? `WORKER · ${tb.activeTaskId}` : `WORKER · ${tb.role || 'AUTO'}`;
+          teamBadge.textContent = tb.activeTaskId ? `${tb.activeTaskId}` : (tb.role || 'WORKER');
           teamBadge.title = `由主管 ${tb.supervisorName} 协同调度中`;
           teamActBtn.style.display = '';
-          teamActBtn.textContent = '📌 人工接管';
+          teamActBtn.textContent = '接管';
           teamActBtn.className = 'btn xs ghost ws-team-btn';
           teamActBtn.title = '锁定该 Worker 由你直接接管，暂缓主管自动派单';
           teamActBtn.onclick = () => toggleWorkerTakeover(tb.projectId, s.key, true);
         }
         if (tb.supervisorKey) {
           leadJumpBtn.style.display = '';
-          leadJumpBtn.textContent = `👑 ${tb.supervisorName}`;
-          leadJumpBtn.title = `切换到项目主管会话 ${tb.supervisorName}`;
+          leadJumpBtn.textContent = `◆ ${tb.supervisorName}`;
+          leadJumpBtn.title = `切换到项目主管 ${tb.supervisorName}`;
           leadJumpBtn.onclick = () => selectSessionKey(tb.supervisorKey);
         } else {
           leadJumpBtn.style.display = 'none';
@@ -1754,26 +1757,52 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const leadChip = $('projTeamLeadChip');
     const autoChip = $('projTeamAutoChip');
     const toggleBtn = $('projTeamToggleAuto');
+    const workerBtn = $('projTeamSpawnWorker');
+    const tabsEl = $('projTeamTabs');
+    const bodyEl = $('projTeamBody');
+    const tasksPane = $('projTeamTasksPane');
+    const feedPane = $('projTeamFeedPane');
+
+    const tasks = Array.isArray(team.tasks) ? team.tasks : [];
+    const feed = Array.isArray(team.feed) ? team.feed : [];
+    const escs = Array.isArray(team.escalations) ? team.escalations : [];
+    const isExpanded = Boolean(team.supervisorId || tasks.length || escs.length);
+
+    card.classList.toggle('collapsed', !isExpanded);
+    if (bodyEl) bodyEl.style.display = isExpanded ? '' : 'none';
+    if (tabsEl) tabsEl.style.display = isExpanded ? 'inline-flex' : 'none';
+    if (workerBtn) workerBtn.style.display = isExpanded ? '' : 'none';
+    if (toggleBtn) toggleBtn.style.display = isExpanded ? '' : 'none';
+    if (autoChip) autoChip.style.display = isExpanded ? '' : 'none';
+    if (tasksPane) tasksPane.style.display = teamTab === 'tasks' ? '' : 'none';
+    if (feedPane) feedPane.style.display = teamTab === 'feed' ? '' : 'none';
+    tabsEl?.querySelectorAll('.team-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.ttab === teamTab);
+      b.onclick = () => { teamTab = b.dataset.ttab; renderProjectHub(); };
+    });
+
     if (leadChip) {
       if (team.supervisorName) {
-        leadChip.textContent = `👑 主管: ${team.supervisorName}`;
+        leadChip.textContent = `◆ ${team.supervisorName}`;
         leadChip.className = 'u-chip st-lead';
         leadChip.style.cursor = team.supervisorKey ? 'pointer' : '';
+        leadChip.title = '点击进入主管会话';
         leadChip.onclick = team.supervisorKey ? () => selectSessionKey(team.supervisorKey) : null;
       } else {
-        leadChip.textContent = '未指定主管（可在下方会话点「👑 设主管」或点右侧启动）';
+        leadChip.textContent = '未启用';
         leadChip.className = 'u-chip';
         leadChip.style.cursor = '';
+        leadChip.title = '点右侧启动主管，或在下方会话卡片点「设主管」';
         leadChip.onclick = null;
       }
     }
     if (autoChip) {
-      autoChip.textContent = team.autoDispatch ? 'AUTO-DISPATCH ON' : 'PAUSED';
+      autoChip.textContent = team.autoDispatch ? 'AUTO' : 'PAUSED';
       autoChip.className = `u-chip ${team.autoDispatch ? 'st-idle' : 'st-blocked'}`;
     }
     if (toggleBtn) {
-      toggleBtn.textContent = team.autoDispatch ? '⏸ 暂停调度' : '▶ 恢复调度';
-      toggleBtn.className = `btn xs ${team.autoDispatch ? 'ghost' : 'cyan'}`;
+      toggleBtn.textContent = team.autoDispatch ? 'PAUSE' : 'RESUME';
+      toggleBtn.className = `btn xs ${team.autoDispatch ? 'ghost' : 'btn-lead'}`;
       toggleBtn.onclick = () => toggleProjectAutoDispatch(projId, !team.autoDispatch);
     }
 
@@ -1793,19 +1822,18 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     // Pending escalations (`ask-user`)
     const escWrap = $('projTeamEscalations');
     if (escWrap) {
-      const escs = Array.isArray(team.escalations) ? team.escalations : [];
       escWrap.style.display = escs.length ? 'flex' : 'none';
       const escSig = JSON.stringify(escs.map((e) => [e.id, e.question, e.from, e.taskId]));
       if (escWrap.dataset.sig !== escSig) {
         escWrap.dataset.sig = escSig;
         escWrap.innerHTML = escs.map((e) => `<div class="team-esc-item">
           <div class="team-esc-body">
-            <strong>🔔 ${esc(e.from)}${e.taskId ? ` (${esc(e.taskId)})` : ''} 请求拍板</strong>
+            <strong>[DECISION] ${esc(e.from)}${e.taskId ? ` · ${esc(e.taskId)}` : ''}</strong>
             <div>${esc(e.question)}</div>
           </div>
           <div class="team-esc-btns">
-            ${team.supervisorKey ? `<button type="button" class="btn xs cyan" data-escjump="${esc(team.supervisorKey)}">去回复主管 →</button>` : ''}
-            <button type="button" class="btn xs ghost" data-escres="${esc(e.id)}">✓ 已处理</button>
+            ${team.supervisorKey ? `<button type="button" class="btn xs btn-lead" data-escjump="${esc(team.supervisorKey)}">回复主管</button>` : ''}
+            <button type="button" class="btn xs ghost" data-escres="${esc(e.id)}">✓ 确认</button>
           </div>
         </div>`).join('');
         escWrap.querySelectorAll('[data-escjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.escjump); });
@@ -1821,16 +1849,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
 
     // Shared Task Board
-    const tasks = Array.isArray(team.tasks) ? team.tasks : [];
     const doneCnt = tasks.filter((t) => t.status === 'done').length;
-    if ($('projTeamTaskStat')) $('projTeamTaskStat').textContent = `${doneCnt}/${tasks.length} DONE`;
+    if ($('projTeamTaskStat')) $('projTeamTaskStat').textContent = tasks.length ? `${doneCnt}/${tasks.length}` : '0';
     const taskWrap = $('projTeamTasks');
     if (taskWrap) {
       const tSig = JSON.stringify(tasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary]));
       if (taskWrap.dataset.sig !== tSig) {
         taskWrap.dataset.sig = tSig;
         if (!tasks.length) {
-          taskWrap.innerHTML = '<div class="team-empty">暂无任务卡。你可以在上方直接添加，或交给 👑 主管拆解并自动派发。</div>';
+          taskWrap.innerHTML = '<div class="team-empty">暂无任务卡</div>';
         } else {
           const stCls = (st) => (st === 'done' ? 'st-idle' : st === 'blocked' ? 'st-blocked' : st === 'in_progress' ? 'st-working' : st === 'review' ? 'st-background' : '');
           taskWrap.innerHTML = [...tasks].reverse().map((t) => `<div class="team-task-row st-${esc(t.status)}">
@@ -1842,10 +1869,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                 ${t.rounds > 0 ? `<span class="team-task-rounds">R${t.rounds}</span>` : ''}
               </div>
               <div class="team-task-title">${esc(t.title)}</div>
-              ${t.summary ? `<div class="team-task-sum">${esc(t.summary.slice(0, 140))}</div>` : ''}
+              ${t.summary ? `<div class="team-task-sum">${esc(t.summary.slice(0, 120))}</div>` : ''}
             </div>
             <div class="team-task-btns">
-              ${t.status !== 'done' ? `<button type="button" class="btn xs cyan" data-tact="dispatch" data-tid="${esc(t.id)}" title="立即派发给 Worker 执行">▶ 派发</button>` : ''}
+              ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="dispatch" data-tid="${esc(t.id)}" title="派发给 Worker 执行">派发</button>` : ''}
               ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="done" data-tid="${esc(t.id)}" title="标记已完成">✓</button>` : `<button type="button" class="btn xs ghost" data-tact="reopen" data-tid="${esc(t.id)}" title="重新打开">↻</button>`}
               <button type="button" class="btn xs ghost" data-tact="del" data-tid="${esc(t.id)}" title="删除任务">×</button>
             </div>
@@ -1871,7 +1898,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                   const defName = taskObj?.assigneeName || workers[0]?.name || '';
                   const target = prompt(`派发任务 ${tid}「${taskObj?.title || ''}」给哪个 Worker？（输入会话名）`, defName);
                   if (!target || !target.trim()) return;
-                  const instr = prompt('补充执行要求（留空则直接按任务标题/描述执行）：', taskObj?.description || taskObj?.title || '');
+                  const instr = prompt('补充执行要求（留空则按任务描述执行）：', taskObj?.description || taskObj?.title || '');
                   if (instr === null) return;
                   const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
                     method: 'POST',
@@ -1887,24 +1914,23 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     }
 
-    // Live Team Feed
-    const feed = Array.isArray(team.feed) ? team.feed : [];
-    if ($('projTeamFeedStat')) $('projTeamFeedStat').textContent = `${feed.length} 条记录`;
+    // Live Team Feed (PRTS tactical log tags, zero emoji)
+    if ($('projTeamFeedStat')) $('projTeamFeedStat').textContent = String(feed.length);
     const feedWrap = $('projTeamFeed');
     if (feedWrap) {
       const fSig = JSON.stringify(feed.slice(-20).map((ev) => [ev.id, ev.ts, ev.text]));
       if (feedWrap.dataset.sig !== fSig) {
         feedWrap.dataset.sig = fSig;
         if (!feed.length) {
-          feedWrap.innerHTML = '<div class="team-empty">启动或指定 👑 主管后，所有派单、Worker 完工回报、阻塞告警与人工接管动态将实时汇总在这里。</div>';
+          feedWrap.innerHTML = '<div class="team-empty">暂无调度动态</div>';
         } else {
-          const ico = { assign: '📤', report: '📣', turn_end: '✅', blocked: '⚠️', spawn: '🚀', ask_user: '🔔', takeover: '📌', handback: '🤝', supervisor: '👑', pause: '⏸', board: '📋' };
+          const tag = { assign: 'ASSIGN', report: 'REPORT', turn_end: 'DONE', blocked: 'BLOCK', spawn: 'SPAWN', ask_user: 'ASK', takeover: 'MANUAL', handback: 'RELEASE', supervisor: 'LEAD', pause: 'MODE', board: 'BOARD' };
           feedWrap.innerHTML = [...feed].reverse().slice(0, 30).map((ev) => {
             const tm = new Date(ev.ts).toTimeString().slice(0, 8);
             const who = ev.to ? `${ev.from} → ${ev.to}` : ev.from;
             return `<div class="team-feed-row${ev.sessionKey ? ' clickable' : ''}" data-fskey="${esc(ev.sessionKey || '')}">
               <div class="team-feed-meta">
-                <span>${ico[ev.type] || '•'} <strong>${esc(who)}</strong>${ev.taskId ? ` <span class="team-task-id">${esc(ev.taskId)}</span>` : ''}</span>
+                <span><span class="team-ev-tag">[${tag[ev.type] || 'INFO'}]</span> <strong>${esc(who)}</strong>${ev.taskId ? ` <span class="team-task-id">${esc(ev.taskId)}</span>` : ''}</span>
                 <span class="team-feed-ts">${esc(tm)}</span>
               </div>
               <div class="team-feed-text">${esc(ev.text)}</div>
@@ -1922,11 +1948,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     $('projTeamSpawnLead').onclick = async () => {
       const projId = state.selectedProjectId;
       if (!projId) return;
-      const goal = prompt('输入要交给 👑 主管的初始总目标（可留空，启动后直接聊天）：', '');
+      const goal = prompt('输入交给主管的初始目标（可留空，启动后直接对话）：', '');
       if (goal === null) return;
       const btn = $('projTeamSpawnLead');
+      const lbl = btn.querySelector('span');
       btn.disabled = true;
-      btn.textContent = 'LAUNCHING…';
+      if (lbl) lbl.textContent = 'LAUNCHING…';
       try {
         const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/supervisor`, {
           method: 'POST',
@@ -1942,7 +1969,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         alert(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = '👑 启动主管';
+        if (lbl) lbl.textContent = '+ SUPERVISOR';
       }
     };
   }
@@ -1950,12 +1977,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     $('projTeamSpawnWorker').onclick = async () => {
       const projId = state.selectedProjectId;
       if (!projId) return;
-      const role = prompt('Worker 职责标签（如：数据清洗 / 评测 / 前端，可留空）：', '');
+      const role = prompt('Worker 职责标签（如：数据清洗 / 评测，可留空）：', '');
       if (role === null) return;
-      const task = prompt('可选初始任务（留空则仅拉起待命 Worker）：', '');
+      const task = prompt('可选初始任务（留空则待命）：', '');
       if (task === null) return;
       const git = hubCache.get(projId)?.gitInfo;
-      const useWorktree = git?.isGit ? confirm('是否为该 Worker 创建独立 Git Worktree 分支（推荐：并发改代码互不冲突）？') : false;
+      const useWorktree = git?.isGit ? confirm('是否为该 Worker 创建独立 Git Worktree 分支？') : false;
       const btn = $('projTeamSpawnWorker');
       btn.disabled = true;
       btn.textContent = 'SPAWNING…';
@@ -1972,7 +1999,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         alert(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = '+ 启动 Worker';
+        btn.textContent = '+ WORKER';
       }
     };
   }
