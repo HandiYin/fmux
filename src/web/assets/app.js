@@ -648,7 +648,7 @@ function renderSessions() {
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-name"></span></div><span class="u-chip u-st"></span></div><div class="u-meta"></div><div class="u-preview"></div>`;
+      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-name"></span></div><span class="u-chip u-st"></span></div>`;
       card.onclick = () => selectSessionKey(s.key);
       if (isBrandNew && shouldAnimateDeploy) {
         card.classList.add('deploy-enter');
@@ -661,31 +661,20 @@ function renderSessions() {
     card.style.setProperty('--u-idx', String(idx));
     const active = s.key === state.selectedKey ? ' active' : '';
     const keepExtra = ['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)).map((c) => ` ${c}`).join('');
-    const nextCls = `unit-card st-${s.status}${active}${keepExtra}`;
+    const nextCls = `unit-card st-${s.status}${active}${state.drafts.has(s.key) ? ' has-draft' : ''}${keepExtra}`;
     if (card.className !== nextCls) card.className = nextCls;
     const fixedId = pad2(idx + 1);
     const idxEl = card.querySelector('.u-idx');
-    if (idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
+    if (idxEl && idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
     const nameEl = card.querySelector('.u-name');
-    if (nameEl.textContent !== s.name) nameEl.textContent = s.name;
+    if (nameEl && nameEl.textContent !== s.name) nameEl.textContent = s.name;
     const stEl = card.querySelector('.u-st');
     const stText = STATUS_LABEL[s.status] || s.status;
     const stCls = `u-chip u-st st-${s.status}`;
     if (stEl.className !== stCls) stEl.className = stCls;
     if (stEl.textContent !== stText) stEl.textContent = stText;
-    const tipText = `${fixedId} // ${s.name} · ${stText}`;
+    const tipText = [s.name, stText, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
     if (card.title !== tipText) card.title = tipText;
-    card.classList.toggle('has-draft', state.drafts.has(s.key));
-    const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
-    const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
-    const qTag = qLen > 0 ? `<span class="u-chip st-blocked">QUEUE:${qLen}</span>` : '';
-    const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
-    const metaHtml = `<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${s.model ? `<span class="u-chip chip-model">${esc(s.model)}</span>` : ''}${bgTag}${qTag}${draftTag}`;
-    const metaEl = card.querySelector('.u-meta');
-    if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
-    const prevText = s.note || s.lastText || s.title || s.cwd || '';
-    const prevEl = card.querySelector('.u-preview');
-    if (prevEl.textContent !== prevText) prevEl.textContent = prevText;
   });
   if (total) state.rosterSeeded = true;
 }

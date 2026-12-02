@@ -65,14 +65,17 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     return map[color] || 'var(--cyan)';
   }
 
-  // ---- Sidebar Resize (Desktop, compatible with 54px collapsed rail) ----
+  // ---- Sidebar Resize (Desktop, compact tree default 220px, compatible with 54px collapsed rail) ----
+  const ROSTER_WIDTH_KEY = 'fmux_roster_width_v2';
+  const ROSTER_MIN_W = 176;
+  const ROSTER_MAX_W = 380;
   function initSidebarResize() {
     const handle = $('rosterResizeHandle');
     const roster = $('sessionRoster');
     const view = $('viewSessions');
     if (!handle || !roster || !view) return;
-    const saved = LS.get('fmux_roster_width', null);
-    if (Number.isFinite(saved) && saved >= 230 && saved <= 520) {
+    const saved = LS.get(ROSTER_WIDTH_KEY, null);
+    if (Number.isFinite(saved) && saved >= ROSTER_MIN_W && saved <= ROSTER_MAX_W) {
       view.style.setProperty('--roster-width', `${Math.round(saved)}px`);
     }
     let drag = null;
@@ -86,7 +89,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     });
     handle.addEventListener('pointermove', (e) => {
       if (!drag || drag.id !== e.pointerId) return;
-      const next = Math.max(230, Math.min(520, Math.round(drag.startW + (e.clientX - drag.startX))));
+      const next = Math.max(ROSTER_MIN_W, Math.min(ROSTER_MAX_W, Math.round(drag.startW + (e.clientX - drag.startX))));
       view.style.setProperty('--roster-width', `${next}px`);
     });
     const finish = (e) => {
@@ -94,7 +97,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       drag = null;
       handle.classList.remove('dragging');
       const w = roster.offsetWidth;
-      if (w >= 230 && w <= 520) LS.set('fmux_roster_width', w);
+      if (w >= ROSTER_MIN_W && w <= ROSTER_MAX_W) LS.set(ROSTER_WIDTH_KEY, w);
     };
     handle.addEventListener('pointerup', finish);
     handle.addEventListener('pointercancel', finish);
@@ -151,15 +154,79 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
   });
 
-  // ---- Unit Card Builder / Patcher (shared across projects & ungrouped) ----
-  function upsertUnitCard(parentEl, position, existingCards, s, globalIdx, shouldAnimateDeploy, hasProjects) {
+  // ---- Hierarchical Tree Ordering (Project -> Lead -> Worker -> Fork) ----
+  function buildTreeOrder(items, supervisorKey = '') {
+    if (!items || !items.length) return [];
+    const byKey = new Map(items.map((s) => [s.key, s]));
+    const isSup = (s) => Boolean(s.team?.isSupervisor || (supervisorKey && s.key === supervisorKey));
+    const forksByParent = new Map();
+    const forkChildKeys = new Set();
+    for (const s of items) {
+      if (s.btwParentKey && s.btwParentKey !== s.key && byKey.has(s.btwParentKey) && !isSup(s)) {
+        if (!forksByParent.has(s.btwParentKey)) forksByParent.set(s.btwParentKey, []);
+        forksByParent.get(s.btwParentKey).push(s);
+        forkChildKeys.add(s.key);
+      }
+    }
+    const supervisors = items.filter((s) => isSup(s));
+    const hasLead = supervisors.length > 0;
+    const out = [];
+    const visited = new Set();
+
+    const visit = (s, depth, branch) => {
+      if (!s || visited.has(s.key)) return;
+      visited.add(s.key);
+      out.push({
+        session: s,
+        depth,
+        branch,
+        isLead: isSup(s),
+        isFork: branch === 'fork' || Boolean(s.btwParentName),
+      });
+      const children = forksByParent.get(s.key) || [];
+      for (const ch of children) {
+        visit(ch, Math.min(2, depth + 1), 'fork');
+      }
+    };
+
+    for (const sup of supervisors) visit(sup, 0, 'lead');
+    for (const s of items) {
+      if (visited.has(s.key) || forkChildKeys.has(s.key)) continue;
+      visit(s, hasLead ? 1 : 0, hasLead ? 'worker' : 'direct');
+    }
+    for (const s of items) {
+      if (!visited.has(s.key)) visit(s, hasLead ? 1 : 0, hasLead ? 'worker' : 'direct');
+    }
+
+    for (let i = 0; i < out.length; i++) {
+      const d = out[i].depth;
+      let isLast = true;
+      for (let j = i + 1; j < out.length; j++) {
+        if (out[j].depth < d) break;
+        if (out[j].depth === d) { isLast = false; break; }
+      }
+      out[i].isBranchLast = isLast;
+      // Check if an outer depth=0 sibling still follows below this indented node
+      let hasOuterRail0 = false;
+      if (d >= 1) {
+        for (let j = i + 1; j < out.length; j++) {
+          if (out[j].depth === 0) { hasOuterRail0 = true; break; }
+        }
+      }
+      out[i].hasOuterRail0 = hasOuterRail0;
+    }
+    return out;
+  }
+
+  // ---- Unit Card Builder / Patcher (minimal tree row: status + name only) ----
+  function upsertUnitCard(parentEl, position, existingCards, s, globalIdx, shouldAnimateDeploy, hasProjects, treeMeta = null) {
     let card = existingCards.get(s.key);
     const isBrandNew = !state.knownUnitKeys.has(s.key);
     state.knownUnitKeys.add(s.key);
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div><div class="u-meta"></div><div class="u-preview"></div>`;
+      card.innerHTML = `<span class="u-rail-0" aria-hidden="true"></span><div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-branch" aria-hidden="true"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div>`;
       card.onclick = () => selectSessionKey(s.key);
       card.querySelector('.u-move-btn').onclick = (ev) => {
         ev.stopPropagation();
@@ -175,19 +242,45 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       parentEl.insertBefore(card, state.killingKeys.size ? null : parentEl.children[position] || null);
     }
     card.style.setProperty('--u-idx', String(globalIdx));
+    const depth = treeMeta ? Number(treeMeta.depth || 0) : 0;
+    const branch = treeMeta ? (treeMeta.branch || 'direct') : 'direct';
+    const isLead = Boolean(treeMeta?.isLead || s.team?.isSupervisor);
+    const isFork = Boolean(treeMeta?.isFork || s.btwParentName);
+    const isBranchLast = Boolean(treeMeta?.isBranchLast);
+    const hasOuterRail0 = Boolean(treeMeta?.hasOuterRail0);
+    if (card.dataset.depth !== String(depth)) card.dataset.depth = String(depth);
+    if (card.dataset.branch !== branch) card.dataset.branch = branch;
+
     const isActive = !state.selectedProjectId && s.key === state.selectedKey;
     const active = isActive ? ' active' : '';
-    const keepExtra = ['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)).map((c) => ` ${c}`).join('');
-    const nextCls = `unit-card st-${s.status}${active}${keepExtra}`;
+    const extraFlags = [
+      isLead ? 'is-lead' : '',
+      isFork ? 'is-fork' : '',
+      isBranchLast ? 'is-branch-last' : '',
+      hasOuterRail0 ? 'has-outer-rail-0' : '',
+      state.drafts.has(s.key) ? 'has-draft' : '',
+      ...['unit-lock-pulse', 'deploy-enter'].filter((c) => card.classList.contains(c)),
+    ].filter(Boolean).map((c) => ` ${c}`).join('');
+    const nextCls = `unit-card st-${s.status}${active}${extraFlags}`;
     if (card.className !== nextCls) card.className = nextCls;
 
     const fixedId = pad2(globalIdx + 1);
     const idxEl = card.querySelector('.u-idx');
-    if (idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
+    if (idxEl && idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
+
+    const branchEl = card.querySelector('.u-branch');
+    if (branchEl) {
+      const bTxt = isLead ? '◆' : (isFork ? '↳' : '');
+      const bCls = isLead ? 'u-branch is-lead' : (isFork ? 'u-branch is-fork' : 'u-branch');
+      if (branchEl.textContent !== bTxt) branchEl.textContent = bTxt;
+      if (branchEl.className !== bCls) branchEl.className = bCls;
+    }
+
     const nameEl = card.querySelector('.u-name');
-    if (nameEl.textContent !== s.name) nameEl.textContent = s.name;
+    if (nameEl && nameEl.textContent !== s.name) nameEl.textContent = s.name;
+
     const moveBtn = card.querySelector('.u-move-btn');
-    if (moveBtn) moveBtn.style.display = hasProjects ? '' : 'none';
+    if (moveBtn) moveBtn.dataset.enabled = hasProjects ? '1' : '0';
 
     const stEl = card.querySelector('.u-st');
     const stText = STATUS_LABEL[s.status] || s.status;
@@ -195,29 +288,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (stEl.className !== stCls) stEl.className = stCls;
     if (stEl.textContent !== stText) stEl.textContent = stText;
 
-    const tipText = `${fixedId} // ${s.name} · ${stText}`;
-    if (card.title !== tipText) card.title = tipText;
-    card.classList.toggle('has-draft', state.drafts.has(s.key));
-
-    const bgTag = s.runningTasks > 0 ? `<span class="u-chip st-background">BG:${s.runningTasks}</span>` : '';
-    const leadTag = s.team?.isSupervisor ? '<span class="u-chip st-lead" title="项目主管 (Supervisor)">◆ LEAD</span>' : '';
-    const humanTag = s.team?.humanTakeover ? '<span class="u-chip st-human" title="人类接管中，暂停主管自动派单">MANUAL</span>' : '';
-    const taskTag = (!s.team?.isSupervisor && s.team?.activeTaskId)
-      ? `<span class="u-chip st-background" title="${esc(s.team.activeTaskTitle || s.team.activeTaskId)}">${esc(s.team.activeTaskId)}</span>`
-      : '';
-    const forkTag = s.btwParentName ? `<span class="u-chip st-background" title="从 ${esc(s.btwParentName)} 原生分叉的分支会话">↳ ${esc(s.btwParentName)}</span>` : '';
-    const qLen = getEffectiveQueue(s).filter((x) => x.state === 'queued').length;
-    const qTag = qLen > 0 ? `<span class="u-chip st-blocked">Q:${qLen}</span>` : '';
-    const draftTag = state.drafts.has(s.key) ? '<span class="u-chip st-draft">DRAFT</span>' : '';
-    const pressureTag = s.health?.pressure === 'high' ? '<span class="u-chip st-blocked" title="长会话建议交接 (HANDOFF)">LONG</span>' : '';
+    const tipParts = [s.name, stText];
+    if (isLead) tipParts.push('LEAD');
+    if (s.team?.humanTakeover) tipParts.push('MANUAL');
+    if (s.kind) tipParts.push(KIND_LABEL[s.kind] || s.kind);
     const mShort = shortModelName(s.model);
-    const metaHtml = `${leadTag}<span class="u-chip">${esc(KIND_LABEL[s.kind] || s.kind)}</span>${humanTag}${taskTag}${forkTag}${mShort ? `<span class="u-chip chip-model" title="${esc(s.model)}">${esc(mShort)}</span>` : ''}${bgTag}${qTag}${pressureTag}${draftTag}`;
-    const metaEl = card.querySelector('.u-meta');
-    if (metaEl.dataset.sig !== metaHtml) { metaEl.dataset.sig = metaHtml; metaEl.innerHTML = metaHtml; }
-
-    const prevText = s.note || s.lastText || s.title || s.cwd || '';
-    const prevEl = card.querySelector('.u-preview');
-    if (prevEl.textContent !== prevText) prevEl.textContent = prevText;
+    if (mShort) tipParts.push(mShort);
+    if (s.btwParentName) tipParts.push(`↳ ${s.btwParentName}`);
+    if (s.team?.activeTaskId) tipParts.push(s.team.activeTaskId);
+    const tipText = tipParts.join(' · ');
+    if (card.title !== tipText) card.title = tipText;
   }
 
   // ---- Project-Grouped Left Roster Renderer ----
@@ -263,9 +343,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!projects.length || isCollapsedRail) {
       list.querySelectorAll(':scope > .proj-group, :scope > .proj-ungrouped').forEach((el) => el.remove());
       const shouldAnimateDeploy = state.rosterSeeded;
-      filtered.forEach((s, idx) => {
+      const ordered = isCollapsedRail
+        ? filtered.map((s) => ({ session: s, depth: 0, branch: 'direct', isFork: false, isBranchLast: false }))
+        : buildTreeOrder(filtered);
+      ordered.forEach((entry, idx) => {
+        const s = entry.session;
         const globalIdx = sessions.indexOf(s);
-        upsertUnitCard(list, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, projects.length > 0);
+        upsertUnitCard(list, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, projects.length > 0, entry);
       });
       if (sessions.length) state.rosterSeeded = true;
       return;
@@ -277,7 +361,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!ungroupedWrap) {
       ungroupedWrap = document.createElement('div');
       ungroupedWrap.className = 'proj-ungrouped';
-      ungroupedWrap.innerHTML = '<div class="proj-ungrouped-head"><span>UNASSIGNED // 独立会话</span><span class="proj-u-cnt">0</span></div><div class="proj-group-items"></div>';
+      ungroupedWrap.innerHTML = '<div class="proj-ungrouped-head"><span>UNASSIGNED</span><span class="proj-u-cnt">0</span></div><div class="proj-group-items"></div>';
       list.appendChild(ungroupedWrap);
     }
 
@@ -351,14 +435,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const nameEl = grp.querySelector('.proj-name');
       if (nameEl && nameEl.textContent !== p.name) nameEl.textContent = p.name;
 
-      // Live aggregate status pills (ChatGPT/PRTS hybrid)
+      // Compact aggregate counter (shows active/blocked indicator only when needed)
       const nRun = pSessions.filter((x) => x.status === 'working').length;
       const nBlk = pSessions.filter((x) => x.status === 'blocked').length;
-      const nAsync = pSessions.filter((x) => x.status === 'background').length;
       const pillParts = [];
       if (nBlk) pillParts.push(`<span class="proj-pill blk" title="${nBlk} 个等待确认">!${nBlk}</span>`);
-      if (nRun) pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
-      if (nAsync) pillParts.push(`<span class="proj-pill async" title="${nAsync} 个后台异步任务">${nAsync}</span>`);
+      else if (nRun) pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
       pillParts.push(`<span class="proj-pill cnt">${pSessions.length}</span>`);
       const pillsHtml = pillParts.join('');
       const pillsEl = grp.querySelector('.proj-pills');
@@ -374,16 +456,18 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         if (!emptyHint) {
           const hint = document.createElement('div');
           hint.className = 'proj-empty-hint';
-          hint.textContent = '暂无活跃会话 · 点 + 新建';
+          hint.textContent = '暂无会话 · + 新建';
           hint.onclick = () => openProjectHub(p.id, { focusLaunch: true });
           itemsEl.appendChild(hint);
         }
       } else {
         if (emptyHint) emptyHint.remove();
-        const ordered = [...pSessions].sort((a, b) => Number(Boolean(b.team?.isSupervisor)) - Number(Boolean(a.team?.isSupervisor)));
-        ordered.forEach((s, idx) => {
+        const supKey = state.teams?.[p.id]?.supervisorKey || '';
+        const ordered = buildTreeOrder(pSessions, supKey);
+        ordered.forEach((entry, idx) => {
+          const s = entry.session;
           const globalIdx = sessions.indexOf(s);
-          upsertUnitCard(itemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true);
+          upsertUnitCard(itemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true, entry);
         });
       }
     }
@@ -394,9 +478,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     ungroupedWrap.style.display = ungrouped.length ? '' : 'none';
     const uCnt = ungroupedWrap.querySelector('.proj-u-cnt');
     if (uCnt) uCnt.textContent = String(ungrouped.length);
-    ungrouped.forEach((s, idx) => {
+    const orderedUngrouped = buildTreeOrder(ungrouped);
+    orderedUngrouped.forEach((entry, idx) => {
+      const s = entry.session;
       const globalIdx = sessions.indexOf(s);
-      upsertUnitCard(unItemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true);
+      upsertUnitCard(unItemsEl, idx, existingCards, s, globalIdx >= 0 ? globalIdx : idx, shouldAnimateDeploy, true, entry);
     });
     if (sessions.length) state.rosterSeeded = true;
   }
