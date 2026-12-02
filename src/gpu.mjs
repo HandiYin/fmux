@@ -14,6 +14,30 @@ export const CLUSTER_META = {
   volc: { id: 'volc', label: '火山集群', en: 'VOLCANO MLP' },
 };
 
+export const DEFAULT_GPU_TASK_PREFIX = 'handi';
+
+export const DEFAULT_VOLC_QUEUES = [
+  { id: 'q-20260723185157-pwvrx', name: 'A100', model: 'A100-80G', region: 'cn-beijing' },
+  { id: 'q-20260926181759-hj7bc', name: 'A800', model: 'A800-80G', region: 'cn-beijing' },
+];
+
+const KNOWN_VOLC_FLAVOR_GPUS = {
+  'ml.hpcpni2.16xlarge': { gpus: 8, model: 'A100-80G' },
+  'ml.hpcpni2.28xlarge': { gpus: 8, model: 'A100-80G' },
+  'ml.hpcpni2.3xlarge': { gpus: 1, model: 'A100-80G' },
+  'ml.pni2.3xlarge': { gpus: 1, model: 'A100-80G' },
+  'ml.pni2.14xlarge': { gpus: 4, model: 'A100-80G' },
+  'ml.hpcpni2l.28xlarge': { gpus: 8, model: 'A800-80G' },
+  'ml.hpcpni2l.16xlarge': { gpus: 8, model: 'A800-80G' },
+};
+
+export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
+  const cleanName = String(name || '').trim().toLowerCase();
+  const cleanPrefix = String(prefix || DEFAULT_GPU_TASK_PREFIX).trim().toLowerCase();
+  if (!cleanName || !cleanPrefix) return false;
+  return cleanName.startsWith(cleanPrefix);
+}
+
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
   if (/gongji|共绩|suanli|tj1q/.test(raw)) return 'gongji';
@@ -111,19 +135,72 @@ function inferGpuSpecFromName(name) {
   return { count, model: modelM ? modelM[1].toUpperCase() : '' };
 }
 
+function findVolcBin(custom = '') {
+  const candidates = [
+    custom,
+    process.env.VOLC_BIN,
+    path.join(os.homedir(), '.local', 'bin', 'volc'),
+    path.join(os.homedir(), '.volc', 'bin', 'volc'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return '';
+}
+
+function findVolcMlpctl(custom = '') {
+  const candidates = [
+    custom,
+    process.env.VOLC_MLPCTL,
+    path.join(os.homedir(), '.codex', 'skills', 'volcengine-mlp-jobs', 'scripts', 'mlpctl.py'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return '';
+}
+
+function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
+  if (!Array.isArray(specs) || !specs.length) return { gpuCount: 0, model: fallbackModel, flavor: '' };
+  let total = 0;
+  let model = fallbackModel;
+  let flavor = '';
+  for (const role of specs) {
+    const replicas = Number(role?.RoleReplicas || 1) || 1;
+    const fid = String(role?.ResourceSpec?.FlavorID || role?.ResourceSpecId || role?.Flavor || '').trim();
+    if (fid && !flavor) flavor = fid;
+    const known = KNOWN_VOLC_FLAVOR_GPUS[fid];
+    if (known) {
+      total += replicas * known.gpus;
+      model = known.model;
+    } else if (fid) {
+      const inf = inferGpuSpecFromName(fid);
+      total += replicas * (inf.count || 8);
+      if (inf.model) model = inf.model;
+    }
+  }
+  return { gpuCount: total || 8, model, flavor };
+}
+
 // Unified 3-cluster GPU telemetry & registration hub:
 //   1. local  (本机器)  — live nvidia-smi + registered local leases
-//   2. gongji (共绩集群) — live suanli.cn Open API jobs (hash-free token auth) + registered leases
-//   3. volc   (火山集群) — registered Volcano MLP leases (via fmuxctl gpu / HTTP API)
+//   2. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
+//   3. volc   (火山集群) — live Volcano MLP A100 & A800 queue quota + active handi* jobs + registered leases
 export class GpuRegistry extends EventEmitter {
   constructor({
     registry,
     stateDir = '',
     pollMs = 5000,
     gongjiPollMs = 30000,
+    volcPollMs = 45000,
     gongjiEnabled = true,
+    volcEnabled = true,
+    taskPrefix = DEFAULT_GPU_TASK_PREFIX,
     gongjiHome = process.env.GONGJI_HOME || path.join(os.homedir(), 'gongji'),
     gongjiEnvFile = process.env.SUANLI_ENV_FILE || '',
+    volcQueues = DEFAULT_VOLC_QUEUES,
+    volcMlpctlPath = '',
+    volcBinPath = '',
     exec = sh,
     fetchImpl = globalThis.fetch,
   } = {}) {
@@ -132,17 +209,28 @@ export class GpuRegistry extends EventEmitter {
     this.file = stateDir ? path.join(stateDir, 'gpu-leases.json') : '';
     this.pollMs = pollMs;
     this.gongjiPollMs = gongjiPollMs;
+    this.volcPollMs = volcPollMs;
     this.gongjiEnabled = gongjiEnabled;
+    this.volcEnabled = volcEnabled;
+    this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
     this.gongjiHome = gongjiHome;
     this.gongjiEnvFile = gongjiEnvFile || path.join(gongjiHome, '.env');
+    this.volcQueuesConfig = Array.isArray(volcQueues) && volcQueues.length ? volcQueues : DEFAULT_VOLC_QUEUES;
+    this.volcMlpctlPath = volcMlpctlPath;
+    this.volcBinPath = volcBinPath;
     this.exec = exec;
     this.fetchImpl = fetchImpl;
     this.leases = [];
     this.localGpus = [];
     this.gongjiJobs = [];
+    this.gongjiTotalRaw = 0;
+    this.volcQueues = [];
+    this.volcJobs = [];
     this.lastPolledAt = 0;
     this.gongjiPolledAt = 0;
     this.gongjiError = '';
+    this.volcPolledAt = 0;
+    this.volcError = '';
     this.hostName = os.hostname();
     this.timer = null;
     this.load();
@@ -201,7 +289,7 @@ export class GpuRegistry extends EventEmitter {
     return '';
   }
 
-  // Poll active (Pending / Running) jobs from Gongji Open API using token header (no secrets stored).
+  // Poll active (Pending / Running) jobs from Gongji Open API, filtered strictly to `handi*` tasks.
   async pollGongji({ force = false } = {}) {
     if (!this.gongjiEnabled || !this.fetchImpl) return this.gongjiJobs;
     const now = Date.now();
@@ -223,29 +311,31 @@ export class GpuRegistry extends EventEmitter {
       if (!res.ok) throw new Error(`Gongji HTTP ${res.status}`);
       const payload = await res.json();
       if (payload.code !== '0000') throw new Error(`Gongji code=${payload.code} ${payload.message || ''}`);
-      const submittedIds = readSubmittedGongjiIds(this.gongjiHome);
+      const prefix = env.taskPrefix || this.taskPrefix || DEFAULT_GPU_TASK_PREFIX;
       const items = payload.data?.results || [];
-      this.gongjiJobs = items.map((t) => {
-        const taskId = String(t.task_id ?? '');
-        const name = String(t.task_name || '');
-        const own = submittedIds.has(taskId) || (Boolean(env.taskPrefix) && name.startsWith(env.taskPrefix));
-        const res0 = (t.resources || [])[0] || {};
-        const spec = res0.resource || {};
-        const inferred = inferGpuSpecFromName(name);
-        return {
-          taskId,
-          name,
-          own,
-          status: String(t.status || ''),
-          jobStatus: String(t.job_status?.status || ''),
-          subType: String(t.sub_type || '按需'),
-          createTime: String(t.create_time || '').slice(0, 19),
-          costYuan: Number((((t.billing_value || 0) + (t.forecast_value || 0)) / 1e6).toFixed(2)),
-          gpuCount: Number(spec.gpu_count || t.gpu_count || inferred.count || 1),
-          model: String(spec.device_name || t.gpu_name || inferred.model || 'GPU'),
-          region: String(res0.region_name || spec.region || ''),
-        };
-      });
+      this.gongjiTotalRaw = items.length;
+      this.gongjiJobs = items
+        .filter((t) => isHandiJobName(t.task_name, prefix))
+        .map((t) => {
+          const taskId = String(t.task_id ?? '');
+          const name = String(t.task_name || '');
+          const res0 = (t.resources || [])[0] || {};
+          const spec = res0.resource || {};
+          const inferred = inferGpuSpecFromName(name);
+          return {
+            taskId,
+            name,
+            own: true,
+            status: String(t.status || ''),
+            jobStatus: String(t.job_status?.status || ''),
+            subType: String(t.sub_type || '按需'),
+            createTime: String(t.create_time || '').slice(0, 19),
+            costYuan: Number((((t.billing_value || 0) + (t.forecast_value || 0)) / 1e6).toFixed(2)),
+            gpuCount: Number(spec.gpu_count || t.gpu_count || inferred.count || 1),
+            model: String(spec.device_name || t.gpu_name || inferred.model || 'GPU'),
+            region: String(res0.region_name || spec.region || ''),
+          };
+        });
       this.gongjiError = '';
       this.emit('changed');
     } catch (err) {
@@ -255,7 +345,135 @@ export class GpuRegistry extends EventEmitter {
     return this.gongjiJobs;
   }
 
-  async poll({ forceGongji = false } = {}) {
+  // Poll Volcano MLP A100 & A800 live queue quota and active `handi*` jobs.
+  async pollVolc({ force = false } = {}) {
+    if (!this.volcEnabled || !this.exec) return { queues: this.volcQueues, jobs: this.volcJobs };
+    const now = Date.now();
+    if (!force && this.volcPolledAt && now - this.volcPolledAt < this.volcPollMs) {
+      return { queues: this.volcQueues, jobs: this.volcJobs };
+    }
+    const mlpctl = this.volcMlpctlPath || findVolcMlpctl();
+    const volcBin = this.volcBinPath || findVolcBin();
+    if (!mlpctl && !volcBin) {
+      this.volcError = '';
+      return { queues: this.volcQueues, jobs: this.volcJobs };
+    }
+    this.volcPolledAt = now;
+    const prefix = this.taskPrefix || DEFAULT_GPU_TASK_PREFIX;
+    const queueById = new Map(this.volcQueuesConfig.map((q) => [q.id, q]));
+    const jobsById = new Map();
+    const queueSnaps = [];
+    const errors = [];
+
+    if (mlpctl) {
+      const results = await Promise.all(this.volcQueuesConfig.map(async (q) => {
+        try {
+          const raw = await this.exec('python3', [mlpctl, 'status', '--queue-id', q.id, '--json'], { timeout: 15000 });
+          const data = JSON.parse(raw);
+          const qObj = data.queue || {};
+          const gpu = data.gpu || {};
+          const total = Number(gpu.total ?? 0) || 0;
+          const allocated = Number(gpu.allocated ?? 0) || 0;
+          const free = gpu.available_by_quota != null ? Math.max(0, Number(gpu.available_by_quota) || 0) : Math.max(0, total - allocated);
+          const running = Array.isArray(data.running_jobs) ? data.running_jobs : [];
+          for (const j of running) {
+            const jid = String(j.Id || j.ID || j.JobId || j.JobID || '');
+            const jname = String(j.Name || j.TaskName || j.JobName || '');
+            if (!jid || !isHandiJobName(jname, prefix)) continue;
+            const roleSpecs = j.ResourceConfig?.TaskRoleSpecs || j.TaskRoleSpecs || [];
+            const specInfo = parseVolcRoleSpecs(roleSpecs, q.model || q.name);
+            jobsById.set(jid, {
+              jobId: jid,
+              name: jname,
+              own: true,
+              queueId: q.id,
+              queueName: String(qObj.Name || q.name),
+              region: String(data.region || q.region || 'cn-beijing'),
+              status: String(j.Status?.State || j.State || 'Running'),
+              gpuCount: specInfo.gpuCount,
+              model: specInfo.model,
+              flavor: specInfo.flavor,
+              createTime: String(j.CreateTime || j.CreatedAt || '').slice(0, 19).replace('T', ' '),
+              elapsedSec: 0,
+            });
+          }
+          return {
+            id: q.id,
+            name: String(qObj.Name || q.name),
+            model: q.model || q.name,
+            region: String(data.region || q.region || 'cn-beijing'),
+            gpuTotal: total,
+            gpuAllocated: allocated,
+            gpuFree: free,
+            freeWorkers8: Math.floor(free / 8),
+            totalRunningJobs: running.length,
+            handiJobs: 0,
+            handiGpus: 0,
+          };
+        } catch (err) {
+          errors.push(`${q.name}: ${err.message}`);
+          return null;
+        }
+      }));
+      for (const r of results) {
+        if (r) queueSnaps.push(r);
+      }
+    }
+
+    if (volcBin) {
+      try {
+        const raw = await this.exec(volcBin, ['ml_task', 'list', '--status', 'Queue,Staging,Running,Killing', '--output', 'json'], { timeout: 15000 });
+        const trimmed = String(raw || '').trim();
+        const list = trimmed.startsWith('[') ? JSON.parse(trimmed) : [];
+        if (Array.isArray(list)) {
+          for (const j of list) {
+            const jid = String(j.JobId || j.Id || '');
+            const jname = String(j.JobName || j.Name || '');
+            if (!jid || !isHandiJobName(jname, prefix)) continue;
+            const qid = String(j.ResourceQueueId || '');
+            const qMeta = queueById.get(qid);
+            const specInfo = parseVolcRoleSpecs(j.TaskRoleSpecs, qMeta?.model || 'GPU');
+            jobsById.set(jid, {
+              jobId: jid,
+              name: jname,
+              own: true,
+              queueId: qid,
+              queueName: qMeta?.name || (specInfo.model.includes('A800') ? 'A800' : specInfo.model.includes('A100') ? 'A100' : qid || 'MLP'),
+              region: qMeta?.region || 'cn-beijing',
+              status: String(j.Status || 'Running'),
+              gpuCount: specInfo.gpuCount,
+              model: specInfo.model,
+              flavor: specInfo.flavor,
+              createTime: String(j.Start || j.CreateTime || '').slice(0, 19).replace('T', ' '),
+              elapsedSec: Number(j.Elapsed || 0) || 0,
+            });
+          }
+        }
+      } catch (err) {
+        if (!queueSnaps.length) errors.push(`volc cli: ${err.message}`);
+      }
+    }
+
+    const volcJobs = [...jobsById.values()];
+    for (const q of queueSnaps) {
+      const qJobs = volcJobs.filter((j) => j.queueId === q.id || j.queueName.toUpperCase() === q.name.toUpperCase());
+      q.handiJobs = qJobs.length;
+      q.handiGpus = qJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+    }
+
+    if (queueSnaps.length || !errors.length) {
+      this.volcQueues = queueSnaps;
+      this.volcJobs = volcJobs;
+      this.volcError = errors.length && !queueSnaps.length ? errors.join('; ') : '';
+      this.emit('changed');
+    } else if (errors.length) {
+      this.volcError = errors.join('; ');
+      log('warn', 'gpu.volc.poll', { message: this.volcError });
+    }
+    return { queues: this.volcQueues, jobs: this.volcJobs };
+  }
+
+  async poll({ forceGongji = false, forceVolc = false } = {}) {
     try {
       const gpuCsv = await this.exec('nvidia-smi', [
         '--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit',
@@ -280,7 +498,10 @@ export class GpuRegistry extends EventEmitter {
       this.localGpus = [];
       this.lastPolledAt = Date.now();
     }
-    await this.pollGongji({ force: forceGongji });
+    await Promise.all([
+      this.pollGongji({ force: forceGongji }),
+      this.pollVolc({ force: forceVolc || forceGongji }),
+    ]);
     return this.localGpus;
   }
 
@@ -422,20 +643,32 @@ export class GpuRegistry extends EventEmitter {
       .filter((l) => !l.jobId || !gongjiLiveIds.has(l.jobId))
       .reduce((sum, l) => sum + gpuUnits(l), 0);
     const gongjiOwnGpus = gongjiOwnJobs.reduce((sum, j) => sum + (j.gpuCount || 1), 0) + gongjiExtraLeaseGpus;
-    const volcActiveGpus = active(volcLeases).reduce((sum, l) => sum + gpuUnits(l), 0);
+
+    const volcLiveIds = new Set(this.volcJobs.map((j) => j.jobId));
+    const volcExtraLeaseGpus = active(volcLeases)
+      .filter((l) => !l.jobId || !volcLiveIds.has(l.jobId))
+      .reduce((sum, l) => sum + gpuUnits(l), 0);
+    const volcActiveGpus = this.volcJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + volcExtraLeaseGpus;
+    const a100Queue = this.volcQueues.find((q) => /a100/i.test(q.name)) || null;
+    const a800Queue = this.volcQueues.find((q) => /a800/i.test(q.name)) || null;
 
     return {
       hostName: this.hostName,
+      taskPrefix: this.taskPrefix,
       lastPolledAt: this.lastPolledAt,
       gongjiPolledAt: this.gongjiPolledAt,
       gongjiError: this.gongjiError,
+      volcPolledAt: this.volcPolledAt,
+      volcError: this.volcError,
       localGpus: this.localGpus,
       gongjiJobs: this.gongjiJobs,
+      volcQueues: this.volcQueues,
+      volcJobs: this.volcJobs,
       leases,
       clusters: {
         local: { ...CLUSTER_META.local, localGpus: this.localGpus, leases: localLeases, totalGpus: this.localGpus.length, busyGpus: localBusy },
-        gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
-        volc: { ...CLUSTER_META.volc, leases: volcLeases, activeGpus: volcActiveGpus },
+        gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, totalRaw: this.gongjiTotalRaw, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
+        volc: { ...CLUSTER_META.volc, queues: this.volcQueues, liveJobs: this.volcJobs, leases: volcLeases, activeGpus: volcActiveGpus },
       },
       summary: {
         localCount: this.localGpus.length,
@@ -443,8 +676,15 @@ export class GpuRegistry extends EventEmitter {
         gongjiOwn: gongjiOwnJobs.length,
         gongjiTotal: this.gongjiJobs.length,
         gongjiGpus: gongjiOwnGpus,
+        volcHandiJobs: this.volcJobs.length,
         volcLeases: active(volcLeases).length,
         volcGpus: volcActiveGpus,
+        volcA100Total: a100Queue?.gpuTotal ?? 0,
+        volcA100Free: a100Queue?.gpuFree ?? 0,
+        volcA100Alloc: a100Queue?.gpuAllocated ?? 0,
+        volcA800Total: a800Queue?.gpuTotal ?? 0,
+        volcA800Free: a800Queue?.gpuFree ?? 0,
+        volcA800Alloc: a800Queue?.gpuAllocated ?? 0,
         activeLeases: activeLeases.length,
         registeredGpus: activeLeases.reduce((sum, l) => sum + gpuUnits(l), 0),
       },

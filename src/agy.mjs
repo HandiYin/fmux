@@ -395,18 +395,19 @@ export async function listAgyModels({ force = false, execImpl = execFile } = {})
 //   "esc to cancel                                           Gemini 4 Neon · xhigh"
 //   "? for shortcuts                                         Orchestrator (Carbon)"
 export function parseAgyStatusBar(screen) {
-  const lines = String(screen || '').split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-5);
+  const lines = String(screen || '').split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-6);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     const isReady = /^\s*\?\s+for\s+shortcuts\b/i.test(line);
-    const isWorking = /^\s*esc\s+to\s+cancel\b/i.test(line);
+    const isWorking = /^\s*esc\s+to\s+(?:cancel|interrupt)\b/i.test(line)
+      || /\besc\s+to\s+(?:cancel|interrupt)\b/i.test(line);
     const taskMatch = line.match(/·\s*(\d+)\s+task\(s\)(?:\s*·\s*\/tasks)?\s*$/i);
     const taskCount = taskMatch ? Number(taskMatch[1]) : ((isReady || isWorking) ? 0 : null);
     const stripped = taskMatch ? line.slice(0, taskMatch.index).trimEnd() : line;
-    const m = stripped.match(/(?:(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel).*?\s{2,}|\s{6,})([A-Za-z][A-Za-z0-9 .()+-]{2,48}?)(?:\s*·\s*(low|medium|high|xhigh|max))?\s*$/i);
+    const m = stripped.match(/(?:(?:\?\s+for\s+shortcuts|esc\s+to\s+(?:cancel|interrupt)).*?\s{2,}|\s{6,})([A-Za-z][A-Za-z0-9 .()+-]{2,48}?)(?:\s*·\s*(low|medium|high|xhigh|max))?\s*$/i);
     if (m) {
       const family = m[1].trim();
-      if (!/^(for shortcuts|to cancel|ctrl\+|shift\+)/i.test(family)) {
+      if (!/^(for shortcuts|to cancel|to interrupt|ctrl\+|shift\+)/i.test(family)) {
         const effort = m[2] ? m[2].toLowerCase() : '';
         return {
           family,

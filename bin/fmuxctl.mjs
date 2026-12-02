@@ -174,14 +174,20 @@ async function main() {
         for (const l of snap.clusters?.local?.leases || []) {
           console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
         }
-        console.log(`=== 共绩集群 (gongji · ${snap.gongjiJobs?.length || 0} live) ===`);
+        console.log(`=== 共绩集群 (gongji · handi* ${snap.gongjiJobs?.length || 0} live) ===`);
         for (const j of snap.gongjiJobs || []) {
-          console.log(`  [LIVE ${j.taskId}] ${j.own ? 'OUR' : 'TEAM'} ${j.status}/${j.jobStatus} ${j.subType} ${j.gpuCount}x${j.model} ¥${j.costYuan} — ${j.name}`);
+          console.log(`  [LIVE ${j.taskId}] ${j.status}/${j.jobStatus} ${j.subType} ${j.gpuCount}x${j.model} ¥${j.costYuan} — ${j.name}`);
         }
         for (const l of snap.clusters?.gongji?.leases || []) {
           console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task}`);
         }
-        console.log(`=== 火山集群 (volc · ${snap.clusters?.volc?.leases?.length || 0} leases) ===`);
+        console.log(`=== 火山集群 (volc · handi* ${snap.volcJobs?.length || 0} live · ${snap.clusters?.volc?.leases?.length || 0} leases) ===`);
+        for (const q of snap.volcQueues || []) {
+          console.log(`  [QUEUE ${q.name}] ${q.gpuAllocated}/${q.gpuTotal} alloc | ${q.gpuFree} free (${q.freeWorkers8}x8G) | handi=${q.handiJobs || 0} | cluster_running=${q.totalRunningJobs || 0} (${q.id})`);
+        }
+        for (const j of snap.volcJobs || []) {
+          console.log(`  [LIVE ${j.jobId}] ${j.queueName} ${j.status} ${j.gpuCount}x${j.model} — ${j.name}`);
+        }
         for (const l of snap.clusters?.volc?.leases || []) {
           console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
         }

@@ -312,42 +312,37 @@ function orderedSessions() {
 }
 function selectedSession() { return state.sessions.find((s) => s.key === state.selectedKey) || null; }
 
-const MODE_ORDER = { sessions: 0, heartbeat: 1, goals: 2, gpu: 3 };
+const MODE_ORDER = { sessions: 0, gpu: 1 };
 const SUBTAB_ORDER = { chat: 0, tasks: 1, term: 2 };
 const CLUSTER_ORDER = { all: 0, local: 1, gongji: 2, volc: 3 };
 
 function setMode(mode) {
+  const nextMode = mode === 'gpu' ? 'gpu' : 'sessions';
   const prev = state.mode;
-  const changed = prev !== mode;
-  state.mode = mode;
-  document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-  $('viewSessions').style.display = mode === 'sessions' ? 'grid' : 'none';
-  $('viewHeartbeat').style.display = mode === 'heartbeat' ? 'flex' : 'none';
-  $('viewGoals').style.display = mode === 'goals' ? 'flex' : 'none';
-  $('viewGpu').style.display = mode === 'gpu' ? 'flex' : 'none';
+  const changed = prev !== nextMode;
+  state.mode = nextMode;
+  document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === nextMode));
+  $('viewSessions').style.display = nextMode === 'sessions' ? 'grid' : 'none';
+  $('viewGpu').style.display = nextMode === 'gpu' ? 'flex' : 'none';
 
-  const targetEl = mode === 'sessions' ? $('viewSessions')
-    : mode === 'heartbeat' ? $('viewHeartbeat')
-    : mode === 'goals' ? $('viewGoals') : $('viewGpu');
+  const targetEl = nextMode === 'sessions' ? $('viewSessions') : $('viewGpu');
 
   if (changed) state.viewEntryAnim = true;
-  if (mode === 'sessions') {
+  if (nextMode === 'sessions') {
     renderSessions();
     renderWorkspace();
     requestAnimationFrame(() => syncSubtabGlider($('wsSubtabs'), !changed));
   }
-  if (mode === 'heartbeat') renderHeartbeats();
-  if (mode === 'goals') renderGoals();
-  if (mode === 'gpu') {
+  if (nextMode === 'gpu') {
     renderGpu();
     requestAnimationFrame(() => syncSubtabGlider($('gpuClusterTabs'), true));
   }
   state.viewEntryAnim = false;
 
   if (changed && targetEl) {
-    const dir = (MODE_ORDER[mode] ?? 0) >= (MODE_ORDER[prev] ?? 0) ? 'anim-view-right' : 'anim-view-left';
+    const dir = (MODE_ORDER[nextMode] ?? 0) >= (MODE_ORDER[prev] ?? 0) ? 'anim-view-right' : 'anim-view-left';
     triggerAnim(targetEl, dir, 290);
-    if (mode === 'sessions') flashPanelScan();
+    if (nextMode === 'sessions') flashPanelScan();
   }
   syncHeaderRestoreNeed?.();
 }
@@ -574,12 +569,14 @@ function renderHeader() {
     $('opBadge').innerHTML = `${state.user.avatarUrl ? `<img class="op-avatar" src="${esc(state.user.avatarUrl)}" alt="" />` : '<span class="op-dot"></span>'}<span>${esc(state.user.name || 'OPERATOR')}</span>`;
   }
   $('logoutBtn').style.display = state.authMode === 'oidc' ? '' : 'none';
-  const hbActive = (state.ops?.heartbeats || []).filter((h) => h.enabled).length;
-  const gActive = (state.ops?.goals || []).filter((g) => g.status === 'active').length;
-  const gpuActive = (state.gpu?.summary?.localBusy || 0) + (state.gpu?.summary?.activeLeases || 0);
-  $('navHbCnt').textContent = String(hbActive); $('navHbCnt').style.display = hbActive ? '' : 'none';
-  $('navGoalCnt').textContent = String(gActive); $('navGoalCnt').style.display = gActive ? '' : 'none';
-  $('navGpuCnt').textContent = String(gpuActive); $('navGpuCnt').style.display = gpuActive ? '' : 'none';
+  const gpuActive = (state.gpu?.summary?.localBusy || 0)
+    + (state.gpu?.summary?.gongjiOwn || 0)
+    + (state.gpu?.summary?.volcHandiJobs || 0)
+    + (state.gpu?.summary?.activeLeases || 0);
+  if ($('navGpuCnt')) {
+    $('navGpuCnt').textContent = String(gpuActive);
+    $('navGpuCnt').style.display = gpuActive ? '' : 'none';
+  }
 }
 
 function renderSessions() {
@@ -1737,110 +1734,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   }
 }
 
-// ---- 02 // HEARTBEAT VIEW ----
-function renderHeartbeats() {
-  const list = state.ops?.heartbeats || [];
-  const wrap = $('hbList');
-  if (!list.length) {
-    wrap.innerHTML = '<div class="empty"><strong>NO HEARTBEAT SCHEDULES</strong>点击右上角 + NEW HEARTBEAT 设定定时任务</div>';
-    return;
-  }
-  wrap.innerHTML = list.map((hb, idx) => {
-    const sched = hb.scheduleKind === 'cron' ? `CRON: ${hb.cron}` : `EVERY ${hb.everyMinutes}m`;
-    const target = hb.targetMode === 'spawn' ? `SPAWN ${hb.agent.toUpperCase()} (${hb.cwd})` : `SESSION: ${hb.targetRef || 'AUTO'}`;
-    const stClass = !hb.enabled ? '' : hb.lastStatus === 'error' ? 'st-error' : 'st-working';
-    const staggerCls = state.viewEntryAnim ? ' ops-stagger-item' : '';
-    const staggerSty = state.viewEntryAnim ? ` style="--card-i:${Math.min(idx, 10)}"` : '';
-    return `<div class="op-card ${hb.enabled ? 'running' : ''}${staggerCls}"${staggerSty}>
-      <div class="op-top">
-        <span class="op-code">${esc(hb.name)}</span>
-        <span class="u-chip ${stClass}">${hb.enabled ? 'ACTIVE' : 'PAUSED'}</span>
-      </div>
-      <div class="u-meta">
-        <span class="u-chip st-background">${esc(sched)}</span>
-        <span class="u-chip">${esc(target)}</span>
-      </div>
-      <div class="op-desc">${esc(hb.prompt)}</div>
-      <div class="op-foot">
-        <span>LAST: ${fmtTime(hb.lastRunAt)}${hb.lastNote ? ` · ${esc(hb.lastNote)}` : ''}</span>
-        <div style="display:flex;gap:5px">
-          <button class="btn xs cyan" data-hbrun="${esc(hb.id)}">RUN NOW</button>
-          <button class="btn xs ghost" data-hbtog="${esc(hb.id)}" data-en="${hb.enabled ? '0' : '1'}">${hb.enabled ? 'PAUSE' : 'ENABLE'}</button>
-          <button class="btn xs danger" data-hbdel="${esc(hb.id)}">DEL</button>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-  wrap.querySelectorAll('[data-hbrun]').forEach((b) => {
-    b.onclick = async () => { b.disabled = true; try { await api(`/api/heartbeats/${b.dataset.hbrun}/run`, { method: 'POST' }); } catch (e) { alert(e.message); } finally { b.disabled = false; } };
-  });
-  wrap.querySelectorAll('[data-hbtog]').forEach((b) => {
-    b.onclick = () => api(`/api/heartbeats/${b.dataset.hbtog}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: b.dataset.en === '1' }) });
-  });
-  wrap.querySelectorAll('[data-hbdel]').forEach((b) => {
-    b.onclick = () => { if (confirm('删除这个定时任务？')) api(`/api/heartbeats/${b.dataset.hbdel}`, { method: 'DELETE' }); };
-  });
-}
-
-// ---- 03 // LONG-HORIZON GOALS VIEW ----
-function renderGoals() {
-  const list = state.ops?.goals || [];
-  const wrap = $('goalList');
-  if (!list.length) {
-    wrap.innerHTML = '<div class="empty"><strong>NO LONG-HORIZON GOALS</strong>点击右上角 + NEW GOAL 设定长期目标与监督会话</div>';
-    return;
-  }
-  wrap.innerHTML = list.map((g, idx) => {
-    const stClass = g.status === 'achieved' ? 'st-working' : g.status === 'blocked' ? 'st-blocked' : g.status === 'active' ? 'st-background' : '';
-    const notesHtml = (g.notes || []).slice(0, 3).map((n) => `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px">[${fmtTime(n.at)} · ${esc(n.by)}] ${esc(n.text)}</div>`).join('');
-    const staggerCls = state.viewEntryAnim ? ' ops-stagger-item' : '';
-    const staggerSty = state.viewEntryAnim ? ` style="--card-i:${Math.min(idx, 10)}"` : '';
-    return `<div class="op-card ${g.status === 'active' ? 'running' : ''}${staggerCls}"${staggerSty}>
-      <div class="op-top">
-        <span class="op-code">${esc(g.title)}</span>
-        <span class="u-chip ${stClass}">${esc(g.status)}</span>
-      </div>
-      <div class="u-meta">
-        <span class="u-chip">WORKER: ${esc(g.workerRef || 'UNSET')}</span>
-        <span class="u-chip st-background">SUPERVISOR: ${esc(g.supervisorRef || 'UNSET')}</span>
-        ${g.checkEveryMinutes > 0 ? `<span class="u-chip">CHECK / ${g.checkEveryMinutes}m</span>` : ''}
-      </div>
-      ${g.objective ? `<div class="op-desc">${esc(g.objective)}</div>` : ''}
-      ${g.criteria ? `<div style="margin-top:6px;font-family:var(--mono);font-size:11px;color:var(--amber)">CRITERIA: ${esc(g.criteria)}</div>` : ''}
-      <div class="meter-wrap">
-        <div class="meter-head"><span>PROGRESS</span><span>${g.progress}%</span></div>
-        <div class="meter-track"><div class="meter-fill ${g.progress >= 100 ? 'green' : ''}" style="width:${g.progress}%"></div></div>
-      </div>
-      ${notesHtml}
-      <div class="op-foot">
-        <div style="display:flex;gap:5px;flex-wrap:wrap">
-          <button class="btn xs cyan" data-gsup="${esc(g.id)}">SUPERVISE CHECK →</button>
-          <button class="btn xs ghost" data-gnote="${esc(g.id)}">+ NOTE</button>
-          <button class="btn xs green" data-gprog="${esc(g.id)}" data-cur="${g.progress}">PROGRESS</button>
-          <button class="btn xs amber" data-gstat="${esc(g.id)}" data-next="${g.status === 'achieved' ? 'active' : 'achieved'}">${g.status === 'achieved' ? 'REOPEN' : 'ACHIEVE'}</button>
-          <button class="btn xs danger" data-gdel="${esc(g.id)}">DEL</button>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-  wrap.querySelectorAll('[data-gsup]').forEach((b) => {
-    b.onclick = async () => { try { const r = await api(`/api/goals/${b.dataset.gsup}/supervise`, { method: 'POST' }); alert(`已向监督会话 ${r.supervisor} 下发巡检指令`); } catch (e) { alert(e.message); } };
-  });
-  wrap.querySelectorAll('[data-gnote]').forEach((b) => {
-    b.onclick = () => { const note = prompt('添加检查点备注：'); if (note) api(`/api/goals/${b.dataset.gnote}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note }) }); };
-  });
-  wrap.querySelectorAll('[data-gprog]').forEach((b) => {
-    b.onclick = () => { const p = prompt('输入进度百分比 (0-100)：', b.dataset.cur); if (p !== null && !Number.isNaN(Number(p))) api(`/api/goals/${b.dataset.gprog}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ progress: Number(p) }) }); };
-  });
-  wrap.querySelectorAll('[data-gstat]').forEach((b) => {
-    b.onclick = () => api(`/api/goals/${b.dataset.gstat}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: b.dataset.next, ...(b.dataset.next === 'achieved' ? { progress: 100 } : {}) }) });
-  });
-  wrap.querySelectorAll('[data-gdel]').forEach((b) => {
-    b.onclick = () => { if (confirm('删除这个长期目标？')) api(`/api/goals/${b.dataset.gdel}`, { method: 'DELETE' }); };
-  });
-}
-
-// ---- 04 // GPU REGISTER VIEW (3 Clusters: 本机器 / 共绩集群 / 火山集群) ----
+// ---- 02 // GPU REGISTER VIEW (3 Clusters: 本机器 / 共绩集群 / 火山集群 A100 & A800) ----
 function renderLeaseTable(el, leases, emptyMsg) {
   if (!leases?.length) {
     el.innerHTML = emptyMsg ? `<div class="empty" style="padding:18px 14px">${emptyMsg}</div>` : '';
@@ -1867,20 +1761,22 @@ function renderLeaseTable(el, leases, emptyMsg) {
 }
 
 function renderGpu() {
-  const g = state.gpu || { localGpus: [], gongjiJobs: [], leases: [], clusters: {}, summary: {} };
+  const g = state.gpu || { localGpus: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
   const sum = g.summary || {};
   const cl = g.clusters || {};
   const localLeases = cl.local?.leases || (g.leases || []).filter((l) => (l.cluster || 'local') === 'local');
   const gongjiLeases = cl.gongji?.leases || (g.leases || []).filter((l) => l.cluster === 'gongji');
   const volcLeases = cl.volc?.leases || (g.leases || []).filter((l) => l.cluster === 'volc');
   const gongjiLive = g.gongjiJobs || cl.gongji?.liveJobs || [];
+  const volcQueues = g.volcQueues || cl.volc?.queues || [];
+  const volcLive = g.volcJobs || cl.volc?.liveJobs || [];
 
   const kpiCls = state.viewEntryAnim ? 'kpi-box ops-stagger-item' : 'kpi-box';
   $('gpuKpis').innerHTML = `
     <div class="${kpiCls}" style="--card-i:0"><div class="kpi-val" style="color:var(--green)">${pad2(sum.localBusy || 0)}/${pad2(sum.localCount || 0)}</div><div class="kpi-lbl">01 本机器 BUSY/TOTAL</div></div>
-    <div class="${kpiCls}" style="--card-i:1"><div class="kpi-val" style="color:var(--cyan)">${pad2(sum.gongjiOwn || 0)} (${pad2(sum.gongjiTotal || 0)})</div><div class="kpi-lbl">02 共绩集群 OUR (TEAM)</div></div>
-    <div class="${kpiCls}" style="--card-i:2"><div class="kpi-val" style="color:var(--amber)">${pad2(sum.volcGpus || 0)} GPU</div><div class="kpi-lbl">03 火山集群 (${sum.volcLeases || 0} JOBS)</div></div>
-    <div class="${kpiCls}" style="--card-i:3"><div class="kpi-val">${pad2(sum.activeLeases || 0)}</div><div class="kpi-lbl">ALL REGISTERED LEASES</div></div>`;
+    <div class="${kpiCls}" style="--card-i:1"><div class="kpi-val" style="color:var(--cyan)">${pad2(sum.gongjiOwn || 0)} (${sum.gongjiGpus || 0}G)</div><div class="kpi-lbl">02 共绩 HANDI* JOBS</div></div>
+    <div class="${kpiCls}" style="--card-i:2"><div class="kpi-val" style="color:${(sum.volcA100Free || 0) > 0 ? 'var(--green)' : 'var(--amber)'}">${pad2(sum.volcA100Free || 0)}/${pad2(sum.volcA100Total || 0)}</div><div class="kpi-lbl">03 火山 A100 FREE/TOTAL</div></div>
+    <div class="${kpiCls}" style="--card-i:3"><div class="kpi-val" style="color:${(sum.volcA800Free || 0) > 0 ? 'var(--green)' : 'var(--amber)'}">${pad2(sum.volcA800Free || 0)}/${pad2(sum.volcA800Total || 0)}</div><div class="kpi-lbl">04 火山 A800 FREE/TOTAL</div></div>`;
 
   const f = state.gpuClusterFilter || 'all';
   $('gpuClusterLocal').style.display = (f === 'all' || f === 'local') ? 'flex' : 'none';
@@ -1920,20 +1816,20 @@ function renderGpu() {
   }
   renderLeaseTable($('gpuLocalLeases'), localLeases, '');
 
-  // 02 // 共绩集群
+  // 02 // 共绩集群 (strictly handi* prefix)
   $('gpuGongjiMeta').textContent = g.gongjiError
     ? `SYNC ERR: ${g.gongjiError}`
-    : `LIVE ${gongjiLive.length} JOBS (${sum.gongjiOwn || 0} OUR) · ${gongjiLeases.length} REGISTERED · SYNC ${fmtTime(g.gongjiPolledAt)}`;
+    : `HANDI* ${gongjiLive.length} JOBS (${sum.gongjiGpus || 0} GPUS) · ${gongjiLeases.length} REGISTERED · SYNC ${fmtTime(g.gongjiPolledAt)}`;
   const gjWrap = $('gpuGongjiLive');
   if (!gongjiLive.length) {
-    gjWrap.innerHTML = '<div class="empty" style="padding:18px 14px"><strong>NO ACTIVE GONGJI LIVE JOBS</strong>当前共绩集群无 Pending/Running 任务</div>';
+    gjWrap.innerHTML = '<div class="empty" style="padding:18px 14px"><strong>NO ACTIVE HANDI* GONGJI JOBS</strong>当前共绩集群无 handi 前缀的 Pending/Running 任务</div>';
   } else {
     gjWrap.innerHTML = gongjiLive.map((j) => {
       const stCls = j.status === 'Running' ? 'st-working' : 'st-blocked';
-      return `<div class="op-card ${j.own ? 'running' : ''}">
+      return `<div class="op-card running">
         <div class="op-top">
           <span class="op-code">#${esc(j.taskId)} // ${esc(j.name)}</span>
-          <span class="u-chip ${j.own ? 'st-background' : ''}">${j.own ? 'OUR' : 'TEAM'}</span>
+          <span class="u-chip st-background">HANDI</span>
         </div>
         <div class="u-meta">
           <span class="u-chip ${stCls}">${esc(j.status)}${j.jobStatus && j.jobStatus !== j.status ? ` / ${esc(j.jobStatus)}` : ''}</span>
@@ -1947,9 +1843,64 @@ function renderGpu() {
   }
   renderLeaseTable($('gpuGongjiLeases'), gongjiLeases, '');
 
-  // 03 // 火山集群
-  $('gpuVolcMeta').textContent = `${volcLeases.length} REGISTERED LEASES · ${sum.volcGpus || 0} ACTIVE GPUS`;
-  renderLeaseTable($('gpuVolcLeases'), volcLeases, '<strong>NO REGISTERED VOLCANO MLP JOBS</strong>提交火山 MLP 任务后通过 <code>fmuxctl gpu register --cluster volc --gpus 8 --job-id &lt;id&gt; --task "..."</code> 登记');
+  // 03 // 火山集群 (A100 & A800 Live Queue Quota + handi* Active Jobs)
+  $('gpuVolcMeta').textContent = g.volcError
+    ? `SYNC ERR: ${g.volcError}`
+    : `A100 ${sum.volcA100Free || 0}/${sum.volcA100Total || 0} FREE · A800 ${sum.volcA800Free || 0}/${sum.volcA800Total || 0} FREE · HANDI* ${volcLive.length} JOBS · SYNC ${fmtTime(g.volcPolledAt)}`;
+
+  const vqWrap = $('gpuVolcQueues');
+  if (vqWrap) {
+    if (!volcQueues.length) {
+      vqWrap.innerHTML = '<div class="empty" style="padding:14px"><strong>VOLCANO A100/A800 TELEMETRY PENDING</strong>点击 SYNC ALL CLUSTERS 同步火山队列配额</div>';
+    } else {
+      vqWrap.innerHTML = volcQueues.map((q) => {
+        const allocPct = q.gpuTotal ? Math.round((q.gpuAllocated / q.gpuTotal) * 100) : 0;
+        const fillCls = allocPct >= 95 ? 'red' : allocPct >= 70 ? 'amber' : 'green';
+        const availCls = q.gpuFree >= 8 ? 'st-working' : q.gpuFree > 0 ? 'st-blocked' : 'st-error';
+        return `<div class="op-card ${q.gpuFree > 0 ? 'running' : ''}">
+          <div class="op-top">
+            <span class="op-code">VOLC // ${esc(q.name)} (${esc(q.model)})</span>
+            <span class="u-chip ${availCls}">${q.gpuFree} FREE · ${q.freeWorkers8}×8G</span>
+          </div>
+          <div class="meter-wrap">
+            <div class="meter-head"><span>QUEUE ALLOCATED</span><span>${q.gpuAllocated} / ${q.gpuTotal} GPUs (${allocPct}%)</span></div>
+            <div class="meter-track"><div class="meter-fill ${fillCls}" style="width:${allocPct}%"></div></div>
+          </div>
+          <div class="u-meta" style="margin-top:8px">
+            <span class="u-chip">${esc(q.region || 'cn-beijing')}</span>
+            <span class="u-chip">${esc(q.id)}</span>
+            <span class="u-chip st-background">HANDI: ${q.handiJobs || 0} (${q.handiGpus || 0}G)</span>
+            <span class="u-chip">CLUSTER RUNNING: ${q.totalRunningJobs || 0}</span>
+          </div>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  const vjWrap = $('gpuVolcLive');
+  if (vjWrap) {
+    if (!volcLive.length) {
+      vjWrap.innerHTML = '<div class="empty" style="padding:14px"><strong>NO ACTIVE HANDI* VOLCANO JOBS</strong>当前火山 A100 / A800 无 handi 前缀活动任务</div>';
+    } else {
+      vjWrap.innerHTML = volcLive.map((j) => {
+        const stCls = /running/i.test(j.status) ? 'st-working' : /queue|staging/i.test(j.status) ? 'st-blocked' : 'st-background';
+        const elapsed = j.elapsedSec > 0 ? ` · ${fmtSec(j.elapsedSec)}` : '';
+        return `<div class="op-card running">
+          <div class="op-top">
+            <span class="op-code">${esc(j.jobId)} // ${esc(j.name)}</span>
+            <span class="u-chip st-background">${esc(j.queueName || 'MLP')}</span>
+          </div>
+          <div class="u-meta">
+            <span class="u-chip ${stCls}">${esc(j.status)}${elapsed}</span>
+            <span class="u-chip">${esc(j.gpuCount || 8)}× ${esc(j.model || 'GPU')}</span>
+            ${j.flavor ? `<span class="u-chip">${esc(j.flavor)}</span>` : ''}
+          </div>
+          <div class="op-foot"><span>START ${esc(j.createTime || '-')}</span><span>VOLCANO MLP LIVE</span></div>
+        </div>`;
+      }).join('');
+    }
+  }
+  renderLeaseTable($('gpuVolcLeases'), volcLeases, '');
 }
 
 // ---- Actions & Dialog Wiring ----
@@ -2728,62 +2679,6 @@ $('newForm').onsubmit = async (e) => {
   }
 };
 
-$('hbKind').onchange = () => {
-  const isCron = $('hbKind').value === 'cron';
-  $('hbEveryWrap').style.display = isCron ? 'none' : '';
-  $('hbCronWrap').style.display = isCron ? '' : 'none';
-};
-$('hbTargetMode').onchange = () => {
-  const isSpawn = $('hbTargetMode').value === 'spawn';
-  $('hbRefWrap').style.display = isSpawn ? 'none' : '';
-  $('hbAgentWrap').style.display = isSpawn ? '' : 'none';
-  $('hbCwdWrap').style.display = isSpawn ? '' : 'none';
-};
-$('addHbBtn').onclick = () => { fillSessionSelect($('hbRef'), true); $('hbDialog').showModal(); };
-$('hbForm').onsubmit = async (e) => {
-  e.preventDefault();
-  try {
-    await api('/api/heartbeats', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: $('hbName').value.trim(),
-        scheduleKind: $('hbKind').value,
-        everyMinutes: Number($('hbEvery').value),
-        cron: $('hbCron').value.trim(),
-        targetMode: $('hbTargetMode').value,
-        targetRef: $('hbRef').value,
-        agent: $('hbAgent').value,
-        cwd: $('hbCwd').value.trim() || '~',
-        prompt: $('hbPrompt').value.trim(),
-      }),
-    });
-    $('hbForm').reset();
-    $('hbKind')?.onchange?.();
-    $('hbTargetMode')?.onchange?.();
-    $('hbDialog').close();
-  } catch (err) { alert(err.message); }
-};
-
-$('addGoalBtn').onclick = () => { fillSessionSelect($('gWorker'), true); fillSessionSelect($('gSuper'), true); $('goalDialog').showModal(); };
-$('goalForm').onsubmit = async (e) => {
-  e.preventDefault();
-  try {
-    await api('/api/goals', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: $('gTitle').value.trim(),
-        objective: $('gObj').value.trim(),
-        criteria: $('gCrit').value.trim(),
-        workerRef: $('gWorker').value,
-        supervisorRef: $('gSuper').value,
-        checkEveryMinutes: Number($('gEvery').value || 0),
-      }),
-    });
-    $('goalForm').reset();
-    $('goalDialog').close();
-  } catch (err) { alert(err.message); }
-};
-
 $('pollGpuBtn').onclick = () => api('/api/gpu/poll', { method: 'POST' });
 $('gpuClusterTabs').querySelectorAll('[data-cluster]').forEach((b) => {
   b.onclick = () => {
@@ -2872,8 +2767,6 @@ function connectSSE() {
     }
     renderSessions();
     if (state.mode === 'sessions') renderWorkspace();
-    else if (state.mode === 'heartbeat') renderHeartbeats();
-    else if (state.mode === 'goals') renderGoals();
     else if (state.mode === 'gpu') renderGpu();
     noteBootSseReady();
   });

@@ -141,26 +141,29 @@ export async function sendText(paneId, text, { enter = true, typed = '', keys = 
   } else if (text.length > 0) {
     // Not argv: tmux would read a trailing ";" as a command separator, and a long text may not fit.
     // Unique per-call buffer name prevents concurrent sends (e.g. main + BTW branch) from colliding.
+    const cleanText = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const buffer = `fmux-${process.pid}-${++pasteSeq}`;
     if (WINDOWS) {
       // psmux loads a buffer from a file. It does not say that it reads "-" as standard input.
       const file = path.join(os.tmpdir(), `fmux-paste-${process.pid}-${Date.now()}-${pasteSeq}.txt`);
-      fs.writeFileSync(file, text, { mode: 0o600 });
+      fs.writeFileSync(file, cleanText, { mode: 0o600 });
       try {
         await tmux(['load-buffer', '-b', buffer, file]);
       } finally {
         fs.rmSync(file, { force: true });
       }
     } else {
-      await tmux(['load-buffer', '-b', buffer, '-'], { input: text });
+      await tmux(['load-buffer', '-b', buffer, '-'], { input: cleanText });
     }
     await tmux(['paste-buffer', '-p', '-d', '-b', buffer, '-t', paneId]);
     pasted = true;
   }
   if (enter) {
+    // Give Ink/BubbleTea TUIs (agy/claude/codex/dsh) enough settle time after bracketed paste
+    // (`\x1b[201~`) so Enter submits cleanly instead of being dropped or turned into a newline.
     const enterDelay = pasted
-      ? (text.includes('\n') || text.length > 300 ? 450 : (text.length > 80 ? 280 : 200))
-      : 150;
+      ? (text.includes('\n') || text.length > 300 ? 520 : (text.length > 80 ? 360 : 260))
+      : 160;
     await sleep(enterDelay);
     await tmux(['send-keys', '-t', paneId, 'Enter']);
   }

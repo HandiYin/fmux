@@ -44,9 +44,7 @@
 
   <nav class="mode-nav">
     <button class="mode-btn active" data-mode="sessions"><span><b class="num">01</b>SESSIONS</span></button>
-    <button class="mode-btn" data-mode="heartbeat"><span><b class="num">02</b>HEARTBEAT<b id="navHbCnt" class="m-cnt" style="display:none">0</b></span></button>
-    <button class="mode-btn" data-mode="goals"><span><b class="num">03</b>GOALS<b id="navGoalCnt" class="m-cnt" style="display:none">0</b></span></button>
-    <button class="mode-btn" data-mode="gpu"><span><b class="num">04</b>GPU<b id="navGpuCnt" class="m-cnt" style="display:none">0</b></span></button>
+    <button class="mode-btn" data-mode="gpu"><span><b class="num">02</b>GPU<b id="navGpuCnt" class="m-cnt" style="display:none">0</b></span></button>
   </nav>
 
   <div class="header-right">
@@ -415,36 +413,12 @@
   </section>
 </main>
 
-<!-- 02 // HEARTBEAT -->
-<section id="viewHeartbeat" class="ops-view">
-  <div class="section-bar">
-    <div>
-      <div class="section-title">02 // HEARTBEAT SCHEDULER</div>
-      <div class="section-sub">定时任务调度中心 · 自动向指定会话或新建全权限（YOLO）Agent 下发周期任务</div>
-    </div>
-    <button id="addHbBtn" class="btn solid">+ NEW HEARTBEAT</button>
-  </div>
-  <div id="hbList" class="ops-grid"></div>
-</section>
-
-<!-- 03 // LONG-HORIZON GOALS -->
-<section id="viewGoals" class="ops-view">
-  <div class="section-bar">
-    <div>
-      <div class="section-title">03 // LONG-HORIZON GOALS</div>
-      <div class="section-sub">长期目标与监督中心 · 指定执行会话 + 监督对话（Supervisor）持续巡检推进</div>
-    </div>
-    <button id="addGoalBtn" class="btn solid">+ NEW GOAL</button>
-  </div>
-  <div id="goalList" class="ops-grid"></div>
-</section>
-
-<!-- 04 // GPU REGISTER -->
+<!-- 02 // GPU REGISTER -->
 <section id="viewGpu" class="ops-view">
   <div class="section-bar">
     <div>
-      <div class="section-title">04 // GPU COMPUTE REGISTER</div>
-      <div class="section-sub">统一 GPU 调度与遥测看板 · 按「本机器 / 共绩集群 / 火山集群」三类实时追踪全会话算力占用</div>
+      <div class="section-title">02 // GPU COMPUTE REGISTER</div>
+      <div class="section-sub">统一 GPU 调度与遥测看板 · 追踪「本机器 / 共绩集群 / 火山集群 A100 &amp; A800」（任务仅展示 handi 前缀）</div>
     </div>
     <div style="display:flex;gap:8px">
       <button id="pollGpuBtn" class="btn ghost">SYNC ALL CLUSTERS</button>
@@ -460,7 +434,7 @@
       <button class="subtab" data-cluster="volc">03 // 火山集群</button>
     </div>
     <div class="cli-hint" style="flex:1;min-width:280px">
-      <span>AGENT 登记：<code>fmuxctl gpu register --cluster local|gongji|volc --gpus 1 --job-id &lt;id&gt; --session &lt;会话&gt; --task "&lt;任务&gt;"</code></span>
+      <span>AGENT 登记：<code>fmuxctl gpu register --cluster local|gongji|volc --gpus 1 --job-id &lt;id&gt; --session &lt;会话&gt; --task "handi-&lt;任务&gt;"</code></span>
       <button id="copyGpuCli" class="btn xs cyan" type="button">COPY CLI</button>
     </div>
   </div>
@@ -474,7 +448,7 @@
   </div>
   <div id="gpuClusterGongji" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
     <div style="display:flex;align-items:center;justify-content:space-between;border-left:3px solid var(--cyan);padding-left:10px">
-      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">02 // 共绩集群 (GONGJI · SUANLI.CN LIVE + REGISTERED)</span>
+      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">02 // 共绩集群 (GONGJI · HANDI* LIVE + REGISTERED)</span>
       <span id="gpuGongjiMeta" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
     </div>
     <div id="gpuGongjiLive" class="ops-grid"></div>
@@ -482,9 +456,11 @@
   </div>
   <div id="gpuClusterVolc" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
     <div style="display:flex;align-items:center;justify-content:space-between;border-left:3px solid var(--amber);padding-left:10px">
-      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">03 // 火山集群 (VOLCANO MLP · REGISTERED LEASES)</span>
+      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">03 // 火山集群 (VOLCANO MLP · A100 &amp; A800 LIVE · HANDI*)</span>
       <span id="gpuVolcMeta" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
     </div>
+    <div id="gpuVolcQueues" class="ops-grid"></div>
+    <div id="gpuVolcLive" class="ops-grid"></div>
     <div id="gpuVolcLeases"></div>
   </div>
 </section>
@@ -540,59 +516,6 @@
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
       <button type="button" class="btn ghost" onclick="document.getElementById('newDialog').close()">CANCEL</button>
       <button type="submit" class="btn solid" id="deploySubmitBtn">DEPLOY &amp; LINK</button>
-    </div>
-  </form>
-</dialog>
-
-<!-- Modal: New Heartbeat -->
-<dialog id="hbDialog">
-  <div class="modal-stripe"></div>
-  <form id="hbForm" class="modal-body">
-    <div style="font-family:var(--mono);font-size:10px;letter-spacing:0.2em;color:var(--cyan);margin-bottom:4px">PRTS // CREATE HEARTBEAT</div>
-    <h3 style="margin:0 0 14px;font-size:17px">新建定时任务</h3>
-    <label class="field">TASK NAME<input id="hbName" required placeholder="例如：每30分钟巡检训练日志" /></label>
-    <div class="field-row">
-      <label class="field">SCHEDULE MODE
-        <select id="hbKind"><option value="interval">固定间隔（分钟）</option><option value="cron">Cron 表达式（5段）</option></select>
-      </label>
-      <label class="field" id="hbEveryWrap">EVERY MINUTES<input id="hbEvery" type="number" min="1" value="30" /></label>
-      <label class="field" id="hbCronWrap" style="display:none">CRON (m h dom mon dow)<input id="hbCron" placeholder="*/15 * * * *" /></label>
-    </div>
-    <div class="field-row">
-      <label class="field">TARGET MODE
-        <select id="hbTargetMode"><option value="session">发往已有会话</option><option value="spawn">自动新建 tmux 全权限会话</option></select>
-      </label>
-      <label class="field" id="hbRefWrap">TARGET SESSION<select id="hbRef"></select></label>
-      <label class="field" id="hbAgentWrap" style="display:none">AGENT (YOLO)
-        <select id="hbAgent"><option value="agy">AGY</option><option value="dsh">DSH (DeepSeek)</option><option value="claude">CLAUDE</option><option value="codex">CODEX</option><option value="pi">PI</option></select>
-      </label>
-    </div>
-    <label class="field" id="hbCwdWrap" style="display:none">WORKSPACE CWD<input id="hbCwd" value="~" /></label>
-    <label class="field">PROMPT / DIRECTIVE<textarea id="hbPrompt" rows="3" required placeholder="写明定时触发时要 Agent 执行的指令"></textarea></label>
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-      <button type="button" class="btn ghost" onclick="document.getElementById('hbDialog').close()">CANCEL</button>
-      <button type="submit" class="btn solid">ACTIVATE</button>
-    </div>
-  </form>
-</dialog>
-
-<!-- Modal: New Goal -->
-<dialog id="goalDialog">
-  <div class="modal-stripe"></div>
-  <form id="goalForm" class="modal-body">
-    <div style="font-family:var(--mono);font-size:10px;letter-spacing:0.2em;color:var(--cyan);margin-bottom:4px">PRTS // LONG-HORIZON GOAL</div>
-    <h3 style="margin:0 0 14px;font-size:17px">设定长期目标与监督会话</h3>
-    <label class="field">GOAL TITLE<input id="gTitle" required placeholder="例如：把模型测试精度提升到 92%+" /></label>
-    <label class="field">OBJECTIVE<textarea id="gObj" rows="2" placeholder="目标背景与核心任务"></textarea></label>
-    <label class="field">ACCEPTANCE CRITERIA<input id="gCrit" placeholder="验收标准 / 达成条件" /></label>
-    <div class="field-row">
-      <label class="field">WORKER SESSION<select id="gWorker"></select></label>
-      <label class="field">SUPERVISOR SESSION (监督对话)<select id="gSuper"></select></label>
-    </div>
-    <label class="field">AUTO SUPERVISION INTERVAL (MINUTES, 0=MANUAL)<input id="gEvery" type="number" min="0" value="30" /></label>
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-      <button type="button" class="btn ghost" onclick="document.getElementById('goalDialog').close()">CANCEL</button>
-      <button type="submit" class="btn solid">CREATE GOAL</button>
     </div>
   </form>
 </dialog>

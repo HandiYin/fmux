@@ -1,15 +1,25 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { parseAgyStatusBar } from '../agy.mjs';
 import { findDialog, looksWorking } from '../screen.mjs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { log } from '../util.mjs';
+import { sessionProjectIdentity } from './projects.mjs';
 
 const MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const VERIFY_DELAY_MS = 4500;
+const FLUSH_COOLDOWN_MS = 4000;
+const HR_RE = /^[\s─━═]{4,}$/;
+const FOOTER_HINT_RE = /^\s*(?:\?\s+for\s+shortcuts|esc\s+to\s+(?:cancel|interrupt)|↑\s+to\s+edit)/i;
+const PASTED_TOKEN_RE = /\[(?:pasted(?:\s+text)?(?:\s+#\d+)?|image\s+#\d+)[^\]]*\]/i;
+const BRAILLE_BUSY_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S/;
+const QUEUED_BANNER_RE = /\b\d+\s+queued\b|queued\s+message|↑\s+to\s+edit\s+queued|press\s+↑\s+to\s+edit/i;
+
 const normPrompt = (s) => String(s || '')
   .replace(/[\u0000-\u001F\u007F\u200B-\u200D\uFEFF\u2060\u00AD]/g, ' ')
   .replace(/\s+/g, ' ')
   .trim();
+const compactPrompt = (s) => normPrompt(s).replace(/\s+/g, '');
 
 // Matches interactive slash commands (/compact, /rename foo, /model bar) while NOT matching
 // Unix file paths like `/home/ubuntu/...` or `/tmp/foo.png`.
@@ -17,25 +27,90 @@ function isSlashCommand(text) {
   return /^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/.test(String(text || '').trim());
 }
 
-// Detect whether an injected prompt is visibly sitting unsubmitted inside the agent's `>` input box.
-function promptVisibleInInputBox(screen, text) {
-  const needle = normPrompt(text).slice(0, 20);
-  if (!needle || needle.length < 3) return false;
-  const tail = String(screen || '').split('\n').slice(-12);
-  let collecting = false;
-  const boxLines = [];
-  for (const line of tail) {
-    if (/^\s*[>›❯]\s+\S/.test(line)) {
-      collecting = true;
-      boxLines.push(line.replace(/^\s*[>›❯]\s+/, ''));
-    } else if (collecting) {
-      if (/^[\s─━═]*$/.test(line) || /^\s*(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel)/i.test(line)) break;
-      boxLines.push(line);
+// Isolate the bottom TUI prompt input box (strictly between the last two horizontal rules above
+// the footer, or fallback to the trailing `> / › / ❯` input block) so earlier scrollback lines
+// starting with `> ` are never mistaken for unsubmitted input.
+function extractInputBox(screen) {
+  const lines = String(screen || '').split('\n');
+  let end = lines.length - 1;
+  while (end >= 0 && (!lines[end].trim() || FOOTER_HINT_RE.test(lines[end]))) end--;
+  if (end < 0) return { text: '', startLine: lines.length };
+
+  // Pattern A: boxed input framed by two horizontal rules (`──── ... ────`) at bottom.
+  if (HR_RE.test(lines[end])) {
+    for (let i = end - 1; i >= Math.max(0, end - 18); i--) {
+      if (HR_RE.test(lines[i])) {
+        const inner = lines.slice(i + 1, end);
+        const promptIdx = inner.findIndex((l) => /^\s*[>›❯](?:\s|$)/.test(l));
+        if (promptIdx >= 0) {
+          const boxLines = inner.slice(promptIdx).map((l, idx) => (idx === 0 ? l.replace(/^\s*[>›❯]\s*/, '') : l));
+          return { text: boxLines.join(' ').trim(), startLine: i };
+        }
+        break;
+      }
     }
   }
-  if (!boxLines.length) return false;
-  const boxNorm = normPrompt(boxLines.join(' '));
-  return boxNorm.includes(needle) || (needle.length >= 10 && boxNorm.includes(needle.slice(0, 10)));
+
+  // Pattern B: unboxed prompt (`> ...` / `❯ ...` / `› ...`) in bottom 10 lines.
+  const startScan = Math.max(0, end - 10);
+  let lastPrompt = -1;
+  for (let i = end; i >= startScan; i--) {
+    if (/^\s*[>›❯](?:\s|$)/.test(lines[i])) {
+      lastPrompt = i;
+      break;
+    }
+  }
+  if (lastPrompt < 0) return { text: '', startLine: lines.length };
+  const boxLines = [];
+  for (let i = lastPrompt; i <= end; i++) {
+    const line = lines[i];
+    if (i > lastPrompt && (HR_RE.test(line) || FOOTER_HINT_RE.test(line))) break;
+    boxLines.push(i === lastPrompt ? line.replace(/^\s*[>›❯]\s*/, '') : line);
+  }
+  return { text: boxLines.join(' ').trim(), startLine: lastPrompt };
+}
+
+// Detect whether an injected prompt is visibly sitting unsubmitted inside the bottom `>` input box
+// (including Ink/Claude/AGY collapsed paste tokens like `[Pasted text #1 +5 lines]`).
+function promptVisibleInInputBox(screen, text) {
+  const { text: rawBox } = extractInputBox(screen);
+  if (!rawBox) return false;
+  if (PASTED_TOKEN_RE.test(rawBox)) return true;
+  const needle = normPrompt(text).slice(0, 24);
+  if (!needle || needle.length < 2) return false;
+  const boxNorm = normPrompt(rawBox);
+  if (boxNorm.includes(needle) || (needle.length >= 10 && boxNorm.includes(needle.slice(0, 10)))) return true;
+  // Handle CJK / wrapped lines where terminal soft-wrap inserted spaces inside the sentence.
+  const cNeedle = compactPrompt(text).slice(0, 18);
+  const cBox = compactPrompt(rawBox);
+  return Boolean(cNeedle.length >= 6 && (cBox.includes(cNeedle) || cBox.includes(cNeedle.slice(0, 8))));
+}
+
+// Detect whether the prompt already landed in the pane scrollback or AGY's native queued-message area
+// above the bottom input box (proves the TUI received it even before transcript.jsonl flushes).
+function promptAlreadyVisibleInPane(screen, text) {
+  const cNeedle = compactPrompt(text).slice(0, 20);
+  if (cNeedle.length < 6) return false;
+  const lines = String(screen || '').split('\n');
+  const { startLine } = extractInputBox(screen);
+  const above = lines.slice(Math.max(0, startLine - 28), startLine).join('\n');
+  const cAbove = compactPrompt(above);
+  return cAbove.includes(cNeedle) || (cNeedle.length >= 12 && cAbove.includes(cNeedle.slice(0, 12)));
+}
+
+// Detect whether the TUI is actively working or holding user-queued messages internally.
+function isScreenBusyOrQueued(session, screen) {
+  const statusBar = session.kind === 'agy' ? parseAgyStatusBar(screen) : null;
+  if (session.kind === 'agy' && statusBar?.state === 'working') return true;
+  if (session.kind !== 'agy' && looksWorking(screen)) return true;
+  if (session.kind === 'agy' && !statusBar && looksWorking(screen)) return true;
+  const lines = String(screen || '').split('\n');
+  const { startLine } = extractInputBox(screen);
+  const tailAbove = lines.slice(Math.max(0, startLine - 10), startLine).join('\n');
+  const bottom = lines.slice(-8).join('\n');
+  if (BRAILLE_BUSY_RE.test(tailAbove)) return true;
+  if (QUEUED_BANNER_RE.test(bottom) || QUEUED_BANNER_RE.test(tailAbove)) return true;
+  return false;
 }
 
 function safeFileSize(file) {
@@ -155,15 +230,101 @@ function currentTranscriptMarker(session) {
 }
 
 // Per-session FIFO candidate message queue: holds prompts while a session is busy/blocked,
-// auto-dispatches on turn completion, pauses on manual STOP, and reconciles injected prompts
-// against newly appended transcript bytes (or zstd turn count) with zero full-file hashing.
+// persists queued items across daemon restarts, auto-dispatches on turn completion, pauses on
+// manual STOP, and reconciles injected prompts strictly against real USER_INPUT transcript
+// segments (never false-evicting on assistant/tool byte growth) with zero full-file hashing.
 export class SessionQueueManager {
-  constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS }) {
+  constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS, stateDir = '' }) {
     this.router = router;
     this.broadcast = broadcast;
     this.verifyDelayMs = verifyDelayMs;
+    const resolvedStateDir = stateDir || router?.cfg?.stateDir || '';
+    this.file = (resolvedStateDir && resolvedStateDir !== '/nonexistent')
+      ? path.join(resolvedStateDir, 'queues.json')
+      : '';
     this.queues = new Map(); // session.key -> { items: [], paused: false, flushing: false, nextSeq: 1 }
+    this.restoredById = new Map(); // durable sessionProjectIdentity -> { items, paused }
     this.verifyTimers = new Map(); // `${sessionKey}:${itemId}` -> timer
+    this.flushTimers = new Map(); // sessionKey -> timer
+    this.load();
+  }
+
+  load() {
+    if (!this.file || !fs.existsSync(this.file)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const entries = parsed?.queues && typeof parsed.queues === 'object' ? parsed.queues : {};
+      for (const [sid, entry] of Object.entries(entries)) {
+        if (!sid || !Array.isArray(entry?.items) || !entry.items.length) continue;
+        const cleanItems = entry.items
+          .filter((x) => x && typeof x.text === 'string' && x.text.trim())
+          .map((x, idx) => ({
+            id: String(x.id || `q-restored-${idx + 1}`),
+            text: x.text,
+            state: 'queued',
+            createdAt: Number(x.createdAt) || Date.now(),
+            injectedAt: 0,
+            baseSize: 0,
+            failedNote: String(x.failedNote || ''),
+            retries: 0,
+            enterRetries: 0,
+          }));
+        if (cleanItems.length) {
+          this.restoredById.set(sid, { items: cleanItems, paused: Boolean(entry.paused) });
+        }
+      }
+    } catch (err) {
+      log('warn', 'web.queue_load', { message: err.message });
+    }
+  }
+
+  save() {
+    if (!this.file) return;
+    try {
+      const out = {};
+      for (const [sid, entry] of this.restoredById) {
+        if (entry?.items?.length) out[sid] = entry;
+      }
+      for (const [key, q] of this.queues) {
+        const s = this.router?.registry?.sessions?.get?.(key);
+        const sid = s ? sessionProjectIdentity(s) : key;
+        const persistable = (q.items || []).filter((x) => x.state === 'queued');
+        if (persistable.length) {
+          out[sid] = {
+            paused: Boolean(q.paused),
+            items: persistable.map((x) => ({
+              id: x.id,
+              text: x.text,
+              createdAt: x.createdAt,
+              failedNote: x.failedNote || '',
+            })),
+          };
+        } else {
+          delete out[sid];
+        }
+      }
+      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const tmp = `${this.file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, queues: out }, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
+    } catch (err) {
+      log('warn', 'web.queue_save', { message: err.message });
+    }
+  }
+
+  hydrateSession(session) {
+    if (!session || !this.restoredById.size) return;
+    const sid = sessionProjectIdentity(session);
+    const saved = (sid && this.restoredById.get(sid)) || this.restoredById.get(session.key) || null;
+    if (!saved) return;
+    this.restoredById.delete(sid);
+    this.restoredById.delete(session.key);
+    const q = this.get(session.key);
+    if (!q.items.length) {
+      q.items.push(...saved.items);
+      q.paused = Boolean(saved.paused);
+      q.nextSeq = Math.max(q.nextSeq, q.items.length + 1);
+    }
   }
 
   get(key) {
@@ -185,57 +346,87 @@ export class SessionQueueManager {
     }
   }
 
+  clearFlushTimer(key) {
+    const t = this.flushTimers.get(key);
+    if (t) {
+      clearTimeout(t);
+      this.flushTimers.delete(key);
+    }
+  }
+
   delete(key) {
     this.clearVerifyTimers(key);
+    this.clearFlushTimer(key);
     this.queues.delete(key);
+    this.save();
   }
 
   close() {
+    this.save();
     for (const timer of this.verifyTimers.values()) clearTimeout(timer);
     this.verifyTimers.clear();
+    for (const timer of this.flushTimers.values()) clearTimeout(timer);
+    this.flushTimers.clear();
   }
 
   pauseIfQueued(key) {
     const q = this.queues.get(key);
-    if (q?.items.some((x) => x.state === 'queued')) q.paused = true;
+    if (q?.items.some((x) => x.state === 'queued')) {
+      q.paused = true;
+      this.save();
+    }
   }
 
   isPaused(session) {
     if (!session) return false;
+    this.hydrateSession(session);
     const q = this.queues.get(session.key);
     return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
   }
 
-  // Called when the agent finishes a turn: clear injected items that were genuinely consumed
-  // (transcript grew, slash command, or shell). NEVER silently delete a real user message when
-  // curSize === baseSize (that happens when optimistic `working` times out after a swallowed paste!).
+  hasMatchingUserSegment(session, item) {
+    if (!session?.transcript || !adapters[session.kind]) return false;
+    const needle = normPrompt(item.text);
+    if (!needle) return true;
+    const base = item.baseSize || 0;
+    const segs = readUserSegmentsSince(session.transcript, session.kind, base);
+    return segs.some((seg) => seg.endOffset > base && matchPromptInSegment(needle, seg.normText, 0) >= 0);
+  }
+
+  // Called when the agent finishes a turn: clear injected items ONLY if a matching USER_INPUT
+  // segment genuinely entered the transcript (or slash command / shell). NEVER silently delete
+  // a real user message merely because assistant/tool/system bytes grew `curSize > baseSize`!
   onTurnEnd(session) {
     if (!session) return false;
+    this.hydrateSession(session);
     const q = this.queues.get(session.key);
     if (!q || !q.items.length) return false;
     const now = Date.now();
     const hasTranscript = Boolean(session.kind !== 'shell' && session.transcript && adapters[session.kind]);
-    const curSize = hasTranscript ? currentTranscriptMarker(session) : 0;
     const before = q.items.length;
     const unverifiedIds = [];
     q.items = q.items.filter((x) => {
-      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 800) return true;
-      if (!hasTranscript || isSlashCommand(x.text) || curSize > (x.baseSize || 0)) {
-        return false; // consumed cleanly
+      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 600) return true;
+      if (!hasTranscript || isSlashCommand(x.text) || this.hasMatchingUserSegment(session, x)) {
+        return false; // genuinely confirmed in transcript
       }
+      // Still unconfirmed at turn_end: keep and verify immediately so it's recovered if dropped!
+      x.injectedWhileBusy = false;
       unverifiedIds.push(x.id);
-      return true; // keep until verifyOrRecover checks/retries or preserves it!
+      return true;
     });
     for (const id of unverifiedIds) {
-      this.scheduleVerify(session.key, id, 250);
+      this.scheduleVerify(session.key, id, Math.min(350, this.verifyDelayMs), { phase: 'full' });
     }
     if (q.items.length === before) return false;
     if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+    this.save();
     return true;
   }
 
   reconcile(session) {
     if (!session) return false;
+    this.hydrateSession(session);
     const q = this.queues.get(session.key);
     if (!q || !q.items.length) return false;
     const injected = q.items.filter((x) => x.state === 'injected');
@@ -289,21 +480,18 @@ export class SessionQueueManager {
         }
       }
 
-      // Fallback eviction so slash commands (/compact, /rename, etc.) or heavily rewritten prompts
-      // that genuinely caused transcript growth never remain stuck forever — while NEVER silently
-      // deleting a normal user message when ZERO bytes entered the transcript!
+      // Fallback eviction ONLY for slash commands (which write no USER_INPUT) or when a genuinely
+      // new USER_INPUT segment appeared (e.g. rewritten prompt) — NEVER evict solely on non-user
+      // assistant/tool/system transcript byte growth!
       const isIdle = session.status !== 'working' && session.status !== 'blocked';
       for (const item of injected) {
         if (removeIds.has(item.id)) continue;
         const age = now - (item.injectedAt || item.createdAt || now);
-        const grew = curSize > (item.baseSize || 0);
         const slash = isSlashCommand(item.text);
         const hasNewUserSeg = segs.some((seg) => seg.endOffset > (item.baseSize || 0));
-        if (isIdle && age >= 8000 && (grew || slash)) {
+        if (isIdle && age >= 8000 && slash) {
           removeIds.add(item.id);
         } else if (hasNewUserSeg && age >= 4000 && !injected.some((o) => o.id !== item.id && normPrompt(o.text) === normPrompt(item.text))) {
-          removeIds.add(item.id);
-        } else if (grew && age >= 25000) {
           removeIds.add(item.id);
         }
       }
@@ -312,11 +500,13 @@ export class SessionQueueManager {
     if (!removeIds.size) return false;
     q.items = q.items.filter((x) => !removeIds.has(x.id));
     if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+    this.save();
     return true;
   }
 
   serialize(session) {
     if (!session) return [];
+    this.hydrateSession(session);
     this.reconcile(session);
     const q = this.queues.get(session.key);
     if (!q || !q.items.length) return [];
@@ -332,25 +522,30 @@ export class SessionQueueManager {
     }));
   }
 
-  scheduleVerify(sessionKey, itemId, delayMs = this.verifyDelayMs) {
+  scheduleVerify(sessionKey, itemId, delayMs = this.verifyDelayMs, { phase = 'full' } = {}) {
     if (!this.verifyDelayMs || this.verifyDelayMs <= 0) return;
     const tk = `${sessionKey}:${itemId}`;
     const prev = this.verifyTimers.get(tk);
     if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
       this.verifyTimers.delete(tk);
-      this.verifyOrRecover(sessionKey, itemId).catch((err) => {
+      this.verifyOrRecover(sessionKey, itemId, { phase }).catch((err) => {
         log('warn', 'web.queue_verify', { key: sessionKey, message: err.message });
       });
-    }, Math.max(50, delayMs));
+    }, Math.max(40, delayMs));
     timer.unref?.();
     this.verifyTimers.set(tk, timer);
   }
 
-  // Post-delivery safeguard: if a real message did not enter the transcript AND the pane is still
-  // sitting idle at the prompt, press Enter (if stuck in `>`) or auto-retry delivery ONCE; if it
-  // still cannot be confirmed, preserve it back in the Candidate Queue instead of swallowing it.
-  async verifyOrRecover(sessionKey, itemId) {
+  // Post-delivery safeguard:
+  //   1) Confirms ONLY against a real matching USER_INPUT transcript segment (never raw byte growth).
+  //   2) If text is stuck unsubmitted inside the bottom `>` input box (including `[Pasted text]`),
+  //      presses Enter (up to 2 times) without duplicate pasting.
+  //   3) If the TUI is actively working, has queued input, or already shows the prompt above the box,
+  //      defers cleanly instead of duplicate-pasting!
+  //   4) If genuinely dropped on an idle empty prompt, auto-retries ONCE; if still unconfirmed,
+  //      preserves it safely back in the Candidate Queue (NEVER silently drops!).
+  async verifyOrRecover(sessionKey, itemId, { phase = 'full' } = {}) {
     const session = this.router.registry?.sessions?.get?.(sessionKey);
     const q = this.queues.get(sessionKey);
     if (!session || !q || q.flushing) return;
@@ -359,8 +554,11 @@ export class SessionQueueManager {
     if (!item) return;
     if (session.kind === 'shell' || !session.transcript || !adapters[session.kind] || isSlashCommand(item.text)) return;
 
-    const curSize = currentTranscriptMarker(session);
-    if (curSize > (item.baseSize || 0)) return; // transcript grew -> agent received it
+    if (this.hasMatchingUserSegment(session, item)) {
+      this.reconcile(session);
+      this.broadcast();
+      return;
+    }
 
     let screen = '';
     try {
@@ -369,25 +567,42 @@ export class SessionQueueManager {
       return;
     }
     if (findDialog(screen)) return;
-    const statusBar = session.kind === 'agy' ? parseAgyStatusBar(screen) : null;
-    const screenBusy = (session.kind === 'agy' && statusBar?.state === 'working')
-      || (session.kind !== 'agy' && looksWorking(screen))
-      || (session.kind === 'agy' && !statusBar && looksWorking(screen));
-    if (screenBusy) return; // agent is genuinely processing, transcript just hasn't flushed yet
 
-    // Case 1: Prompt text is visibly sitting inside the input box (`> ...`), only Enter was missed.
-    if (promptVisibleInInputBox(screen, item.text) && (item.enterRetries || 0) < 1 && this.router.tmux?.sendKeys) {
+    // Case 1: Prompt text (or `[Pasted text #N]`) is visibly sitting inside the bottom `>` input box -> press Enter only!
+    if (promptVisibleInInputBox(screen, item.text) && (item.enterRetries || 0) < 2 && this.router.tmux?.sendKeys) {
       item.enterRetries = (item.enterRetries || 0) + 1;
       item.injectedAt = Date.now();
-      log('warn', 'web.queue_recover_enter', { session: session.name, chars: item.text.length });
+      log('warn', 'web.queue_recover_enter', { session: session.name, chars: item.text.length, attempt: item.enterRetries });
       await this.router.tmux.sendKeys(session.key, ['enter']);
-      this.scheduleVerify(session.key, item.id, this.verifyDelayMs);
+      this.scheduleVerify(session.key, item.id, this.verifyDelayMs, { phase: 'full' });
       return;
     }
 
-    // Case 2: Input box is empty (paste was dropped/ignored by TUI) -> auto-retry ONCE cleanly.
+    // Case 2: TUI is genuinely working, already accepted the prompt into scrollback/internal queue,
+    // or was explicitly injected while busy -> DO NOT duplicate-paste; re-check later or at turn_end!
+    const busyOrQueued = isScreenBusyOrQueued(session, screen);
+    const visibleAbove = promptAlreadyVisibleInPane(screen, item.text);
+    if (busyOrQueued || visibleAbove || item.injectedWhileBusy) {
+      const checks = (item.busyChecks || 0) + 1;
+      item.busyChecks = checks;
+      if (checks <= 6) {
+        this.scheduleVerify(session.key, item.id, Math.max(this.verifyDelayMs, 5000), { phase: 'full' });
+      }
+      return;
+    }
+
+    // On quick-check pass (e.g. 1.8s), if input box is already empty, wait for full verifyDelayMs
+    // so slow transcript flush never triggers a premature duplicate paste.
+    if (phase === 'quick') {
+      const remaining = Math.max(400, this.verifyDelayMs - (Date.now() - (item.injectedAt || Date.now())));
+      this.scheduleVerify(session.key, item.id, remaining, { phase: 'full' });
+      return;
+    }
+
+    // Case 3: Pane is genuinely idle, input box is empty, and ZERO USER_INPUT entered -> auto-retry ONCE cleanly.
     if ((item.retries || 0) < 1) {
       item.retries = (item.retries || 0) + 1;
+      item.enterRetries = 0;
       log('warn', 'web.queue_auto_retry', { session: session.name, chars: item.text.length, retry: item.retries });
       q.flushing = true;
       try {
@@ -399,11 +614,12 @@ export class SessionQueueManager {
       return;
     }
 
-    // Case 3: Still unconfirmed after recovery -> preserve in Candidate Queue (NEVER silently drop!).
+    // Case 4: Still unconfirmed after recovery -> preserve in Candidate Queue (NEVER silently drop!).
     item.state = 'queued';
     item.injectedAt = 0;
     item.failedNote = '未能确认送达，已保留在队列（可点 INJECT 重发或 ✎ 编辑）';
     q.paused = true;
+    this.save();
     log('warn', 'web.queue_unverified_preserved', { session: session.name, chars: item.text.length });
     this.broadcast();
   }
@@ -440,11 +656,19 @@ export class SessionQueueManager {
     item.state = 'injected';
     item.injectedAt = Date.now();
     item.baseSize = baseSize;
+    item.busyChecks = 0;
+    this.save();
     if (session.kind !== 'shell') {
       session.sentAt = Date.now();
       this.router.registry.commit?.(session, 'working');
       if (session.transcript && adapters[session.kind] && !isSlashCommand(item.text)) {
-        this.scheduleVerify(session.key, item.id, this.verifyDelayMs);
+        // In production (`verifyDelayMs >= 2000`), run a fast 1.8s Enter-recovery check first
+        // so any dropped Enter is recovered immediately without waiting 4.5s!
+        if (this.verifyDelayMs >= 2000) {
+          this.scheduleVerify(session.key, item.id, Math.min(1800, Math.floor(this.verifyDelayMs * 0.45)), { phase: 'quick' });
+        } else {
+          this.scheduleVerify(session.key, item.id, this.verifyDelayMs, { phase: 'full' });
+        }
       }
     }
     const t1 = setTimeout(() => this.router.registry.poll().then(() => this.broadcast()).catch(() => {}), 800);
@@ -454,15 +678,40 @@ export class SessionQueueManager {
     return true;
   }
 
+  scheduleDeferredFlush(sessionKey, delayMs) {
+    if (this.flushTimers.has(sessionKey)) return;
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(sessionKey);
+      const live = this.router?.registry?.sessions?.get?.(sessionKey);
+      if (live) this.maybeFlush(live).catch(() => {});
+    }, Math.max(120, delayMs));
+    timer.unref?.();
+    this.flushTimers.set(sessionKey, timer);
+  }
+
   async maybeFlush(session) {
     if (!session) return;
+    this.hydrateSession(session);
     this.reconcile(session);
     const q = this.queues.get(session.key);
-    if (!q || !q.items.length || q.paused || q.flushing) return;
+    if (!q || !q.items.length || q.paused) return;
     if (session.status === 'working' || session.status === 'blocked') return;
-    if (session.kind !== 'shell' && q.items.some((x) => (x.state === 'injected' && Date.now() - x.injectedAt < 4000) || x.state === 'injecting')) return;
     const head = q.items.find((x) => x.state === 'queued');
     if (!head) return;
+    if (q.flushing) {
+      this.scheduleDeferredFlush(session.key, 500);
+      return;
+    }
+    if (session.kind !== 'shell') {
+      const now = Date.now();
+      const recent = q.items.find((x) => (x.state === 'injected' && now - x.injectedAt < FLUSH_COOLDOWN_MS) || x.state === 'injecting');
+      if (recent) {
+        const waitMs = recent.state === 'injecting' ? 600 : Math.max(150, FLUSH_COOLDOWN_MS - (now - recent.injectedAt) + 120);
+        this.scheduleDeferredFlush(session.key, waitMs);
+        return;
+      }
+    }
+    this.clearFlushTimer(session.key);
     q.flushing = true;
     try {
       const ok = await this.inject(session, head);
@@ -475,6 +724,7 @@ export class SessionQueueManager {
   }
 
   async enqueueOrSend(session, text, { immediate = false } = {}) {
+    this.hydrateSession(session);
     this.reconcile(session);
     const q = this.get(session.key);
     q.paused = false;
@@ -485,6 +735,7 @@ export class SessionQueueManager {
       createdAt: Date.now(),
       injectedAt: 0,
       baseSize: 0,
+      injectedWhileBusy: false,
     };
     const hasQueuedAhead = q.flushing
       || q.items.some((x) => x.state === 'queued' || x.state === 'injecting')
@@ -493,11 +744,14 @@ export class SessionQueueManager {
 
     if (!immediate && (busyOrBlocked || hasQueuedAhead)) {
       q.items.push(item);
+      this.save();
       this.broadcast();
+      if (!busyOrBlocked) this.scheduleDeferredFlush(session.key, 800);
       const pendingQueue = this.serialize(session);
       return { ok: true, queued: true, injected: false, item: pendingQueue.find((x) => x.id === item.id) || item, pendingQueue, queuePaused: false };
     }
 
+    item.injectedWhileBusy = Boolean(immediate && session.status === 'working');
     q.items.push(item);
     q.flushing = true;
     let sent = false;
@@ -506,10 +760,12 @@ export class SessionQueueManager {
     } catch (err) {
       const idx = q.items.indexOf(item);
       if (idx >= 0) q.items.splice(idx, 1);
+      this.save();
       throw err;
     } finally {
       q.flushing = false;
     }
+    this.save();
     this.broadcast();
     const pendingQueue = this.serialize(session);
     return {
@@ -524,6 +780,7 @@ export class SessionQueueManager {
   }
 
   async applyAction(session, { action, id = '', dir = 'down', all = false }) {
+    this.hydrateSession(session);
     const q = this.get(session.key);
     this.reconcile(session);
 
@@ -531,6 +788,7 @@ export class SessionQueueManager {
       const idx = q.items.findIndex((x) => x.id === id);
       const removed = idx >= 0 ? q.items.splice(idx, 1)[0] : null;
       if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+      this.save();
       this.broadcast();
       return { status: 200, body: { ok: true, removed, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }
@@ -546,6 +804,7 @@ export class SessionQueueManager {
           q.items[swapIdx] = tmp;
         }
       }
+      this.save();
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }
@@ -562,11 +821,13 @@ export class SessionQueueManager {
           target.retries = 0;
           target.enterRetries = 0;
           target.failedNote = '';
+          target.injectedWhileBusy = session.status === 'working';
           q.flushing = true;
           try { await this.inject(session, target); }
           finally { q.flushing = false; }
         }
       }
+      this.save();
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }
@@ -579,6 +840,7 @@ export class SessionQueueManager {
           item.failedNote = '';
         }
       }
+      this.save();
       await this.maybeFlush(session);
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: false } };
@@ -586,6 +848,7 @@ export class SessionQueueManager {
     if (action === 'clear') {
       q.items = all ? [] : q.items.filter((x) => x.state !== 'queued');
       q.paused = false;
+      this.save();
       this.broadcast();
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: false } };
     }

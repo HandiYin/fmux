@@ -1346,7 +1346,7 @@ html[data-theme="day"].has-wallpaper .queue-tray { background: rgba(246, 249, 25
   .header-right .lbl-short { display: inline; }
   .op-badge { display: none !important; }
   .mode-nav {
-    order: 3; width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+    order: 3; width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px;
   }
   .mode-btn {
     transform: none; padding: 6px 3px; font-size: 10px; letter-spacing: 0.04em;

@@ -123,10 +123,10 @@ test('OpsEngine runs Heartbeat tasks and Long-Horizon Goal supervision with pers
   assert.equal(opsReloaded.data.goals[0].progress, 45);
 });
 
-test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies local/gongji/volc leases over HTTP', async () => {
+test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi* prefix and classifies leases over HTTP', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-gpu-'));
   const gjEnv = path.join(dir, 'gongji.env');
-  fs.writeFileSync(gjEnv, 'SUANLI_TOKEN=fake_tok\nSUANLI_BASE_URL=https://openapi.suanli.test\nGONGJI_TASK_PREFIX=demo-\n');
+  fs.writeFileSync(gjEnv, 'SUANLI_TOKEN=fake_tok\nSUANLI_BASE_URL=https://openapi.suanli.test\nGONGJI_TASK_PREFIX=handi-\n');
   const gpus = parseNvidiaGpus('0, GPU-abc, NVIDIA GeForce RTX 4090, 62, 18400, 49140, 67, 290.5, 450.0\n');
   assert.equal(gpus.length, 1);
   assert.equal(gpus[0].name, 'NVIDIA GeForce RTX 4090');
@@ -137,15 +137,48 @@ test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies loca
   assert.equal(apps[0].processName, 'python3');
 
   const h = harness({ sessions: [session({ key: '%1', name: 'train_hand', kind: 'agy' })] });
-  const mockExec = async (_cmd, args) => {
-    if (args[0].includes('query-gpu')) return '0, GPU-abc, NVIDIA GeForce RTX 4090, 62, 18400, 49140, 67, 290.5, 450.0\n';
-    return 'GPU-abc, 4242, /usr/bin/python3, 18200\n';
+  const mockExec = async (cmd, args) => {
+    if (cmd === 'nvidia-smi' && args[0].includes('query-gpu')) {
+      return '0, GPU-abc, NVIDIA GeForce RTX 4090, 62, 18400, 49140, 67, 290.5, 450.0\n';
+    }
+    if (cmd === 'nvidia-smi') {
+      return 'GPU-abc, 4242, /usr/bin/python3, 18200\n';
+    }
+    if (cmd === 'python3' && args.includes('q-20260723185157-pwvrx')) {
+      return JSON.stringify({
+        region: 'cn-beijing',
+        queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+        gpu: { total: 48, allocated: 40, available_by_quota: 8 },
+        running_jobs: [
+          { Id: 't-other-1', Name: 'yihan-pear-eval-a', Status: { State: 'Running' } },
+          { Id: 't-handi-a100', Name: 'handi-sft-a100x8', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] } },
+        ],
+      });
+    }
+    if (cmd === 'python3' && args.includes('q-20260926181759-hj7bc')) {
+      return JSON.stringify({
+        region: 'cn-beijing',
+        queue: { Id: 'q-20260926181759-hj7bc', Name: 'A800' },
+        gpu: { total: 16, allocated: 8, available_by_quota: 8 },
+        running_jobs: [
+          { Id: 't-handi-a800', Name: 'handi-body-a800x8', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.28xlarge' }] } },
+        ],
+      });
+    }
+    if (args[0] === 'ml_task') {
+      return JSON.stringify([
+        { JobId: 't-other-1', JobName: 'yihan-pear-eval-a', Status: 'Running', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] },
+        { JobId: 't-handi-a100', JobName: 'handi-sft-a100x8', Status: 'Running', Elapsed: 600, ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] },
+        { JobId: 't-handi-a800', JobName: 'handi-body-a800x8', Status: 'Running', Elapsed: 120, ResourceQueueId: 'q-20260926181759-hj7bc', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.28xlarge' }] },
+      ]);
+    }
+    return '';
   };
   const mockFetch = async () => new Response(JSON.stringify({
     code: '0000',
     data: {
       results: [
-        { task_id: 3897077, task_name: 'demo-train-1card-5090', status: 'Pending', job_status: { status: 'Running' }, sub_type: 'Spot', create_time: '2026-11-26 18:52:00', billing_value: 0, forecast_value: 500000 },
+        { task_id: 3897077, task_name: 'handi-train-1card-5090', status: 'Pending', job_status: { status: 'Running' }, sub_type: 'Spot', create_time: '2026-11-26 18:52:00', billing_value: 0, forecast_value: 500000 },
         { task_id: 3893246, task_name: 'colleague-job', status: 'Running', job_status: { status: 'Running' }, sub_type: '按需', create_time: '2026-11-26 13:31:00', billing_value: 11750000, forecast_value: 0 },
       ],
     },
@@ -156,14 +189,20 @@ test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies loca
     stateDir: dir,
     gongjiHome: dir,
     gongjiEnvFile: gjEnv,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
     exec: mockExec,
     fetchImpl: mockFetch,
   });
-  await gpu.poll({ forceGongji: true });
+  await gpu.poll({ forceGongji: true, forceVolc: true });
   assert.equal(gpu.localGpus.length, 1);
   assert.equal(gpu.localGpus[0].processes.length, 1);
-  assert.equal(gpu.gongjiJobs.length, 2);
-  assert.equal(gpu.gongjiJobs.filter((j) => j.own).length, 1);
+  // Strictly filtered to handi* jobs only (colleague-job & yihan-pear-eval-a excluded!)
+  assert.equal(gpu.gongjiJobs.length, 1);
+  assert.equal(gpu.gongjiJobs[0].name, 'handi-train-1card-5090');
+  assert.equal(gpu.volcQueues.length, 2);
+  assert.equal(gpu.volcJobs.length, 2);
+  assert.deepEqual(gpu.volcJobs.map((j) => j.name).sort(), ['handi-body-a800x8', 'handi-sft-a100x8']);
 
   h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'gpu-tok' };
   h.cfg.highlight = { enabled: false };
@@ -175,7 +214,7 @@ test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies loca
     const volcReg = await (await fetch(`${base}/api/gpu/register`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ cluster: 'volc', host: 'cn-beijing', jobId: 't-20261126-abc', gpus: '8', session: 'train_hand', task: 'SFT v3', model: 'A100-80G', memoryGb: 640 }),
+      body: JSON.stringify({ cluster: 'volc', host: 'cn-beijing', jobId: 't-handi-extra', gpus: '8', session: 'train_hand', task: 'handi-sft-v3', model: 'A100-80G', memoryGb: 640 }),
     })).json();
     assert.ok(volcReg.id.startsWith('gpu_'));
     assert.equal(volcReg.cluster, 'volc');
@@ -184,15 +223,15 @@ test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies loca
     const volcUpsert = await (await fetch(`${base}/api/gpu/register`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ cluster: 'volc', host: 'cn-beijing', jobId: 't-20261126-abc', gpus: '8', session: 'train_hand', task: 'SFT v3 updated', model: 'A100-80G' }),
+      body: JSON.stringify({ cluster: 'volc', host: 'cn-beijing', jobId: 't-handi-extra', gpus: '8', session: 'train_hand', task: 'handi-sft-v3-updated', model: 'A100-80G' }),
     })).json();
     assert.equal(volcUpsert.id, volcReg.id);
-    assert.equal(volcUpsert.task, 'SFT v3 updated');
+    assert.equal(volcUpsert.task, 'handi-sft-v3-updated');
 
     const gjReg = await (await fetch(`${base}/api/gpu/register`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ cluster: 'gongji', host: 'tj1q', jobId: '3897077', gpus: '1', session: 'trainer', task: 'demo-train-1card-5090', model: 'RTX 5090' }),
+      body: JSON.stringify({ cluster: 'gongji', host: 'tj1q', jobId: '3897077', gpus: '1', session: 'trainer', task: 'handi-train-1card-5090', model: 'RTX 5090' }),
     })).json();
     assert.equal(gjReg.cluster, 'gongji');
 
@@ -200,16 +239,21 @@ test('GpuRegistry parses nvidia-smi, polls Gongji live jobs, and classifies loca
     assert.equal(snap.summary.localCount, 1);
     assert.equal(snap.summary.localBusy, 1);
     assert.equal(snap.summary.gongjiOwn, 1);
-    assert.equal(snap.summary.gongjiTotal, 2);
+    assert.equal(snap.summary.gongjiTotal, 1);
+    assert.equal(snap.summary.volcA100Total, 48);
+    assert.equal(snap.summary.volcA100Free, 8);
+    assert.equal(snap.summary.volcA800Total, 16);
+    assert.equal(snap.summary.volcA800Free, 8);
+    assert.equal(snap.summary.volcHandiJobs, 2);
     assert.equal(snap.summary.volcLeases, 1);
-    assert.equal(snap.summary.volcGpus, 8);
+    assert.equal(snap.summary.volcGpus, 24);
     assert.equal(snap.clusters.gongji.leases.length, 1);
     assert.equal(snap.clusters.volc.leases.length, 1);
 
     const rel = await (await fetch(`${base}/api/gpu/release`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ jobId: 't-20261126-abc', cluster: 'volc' }),
+      body: JSON.stringify({ jobId: 't-handi-extra', cluster: 'volc' }),
     })).json();
     assert.equal(rel.released, 1);
     assert.equal(gpu.snapshot().summary.volcLeases, 0);
