@@ -149,7 +149,18 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.equal(sentToW2.length, 1);
   assert.match(sentToW2[0][1], /\[TEAM TASK T-02/);
   assert.match(sentToW2[0][1], /实现 eval\.py/);
-  assert.match(sentToW2[0][1], /gongji.*无预算上限|共绩/);
+  assert.match(sentToW2[0][1], /fmuxctl team report/);
+  assert.doesNotMatch(sentToW2[0][1], /算力与效率策略/, 'standing policies belong in AGENTS.md, not repeated per task');
+
+  // 4b) Worker sleeping on a background timer/command (`status === 'background'`) must NOT emit false TURN_END to Supervisor!
+  const beforeBgSends = h.tmux.sent.filter(([k]) => k === leadKey).length;
+  const w2Live = h.router.registry.sessions.get(w2Out.session.key);
+  w2Live.status = 'background';
+  h.router.registry.emit('turn_end', w2Live, { text: 'Waiting 4 minutes (task-249) for shard s00 to complete.' });
+  await sleep(70);
+  assert.equal(h.tmux.sent.filter(([k]) => k === leadKey).length, beforeBgSends, 'background-waiting worker turn_end must NOT wake Supervisor');
+  assert.equal((await h.router.api['team.status']({ cwd: repoDir })).tasks.find((x) => x.id === 'T-02')?.status, 'in_progress');
+  w2Live.status = 'idle';
 
   // 5) Event-driven wakeup with coalescing: W1 calls `team report`, W2 triggers `turn_end` within 35ms debounce!
   const beforeLeadSends = h.tmux.sent.filter(([k]) => k === leadKey).length;
@@ -160,7 +171,6 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
     status: 'done',
     summary: '已清洗 1200 条轨迹，丢弃 14 条坏帧',
   });
-  const w2Live = h.router.registry.sessions.get(w2Out.session.key);
   w2Live.lastText = 'eval.py 已完成，100 帧精度 98.4%';
   h.router.registry.emit('turn_end', w2Live, { text: w2Live.lastText });
 
@@ -172,6 +182,7 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.match(leadWakes[0][1], /已清洗 1200 条轨迹/);
   assert.match(leadWakes[0][1], /sim-w2/);
   assert.match(leadWakes[0][1], /98\.4%/);
+  assert.doesNotMatch(leadWakes[0][1], /请保持 Supervisor 职责/, 'standing Supervisor rules live in AGENTS.md, not repeated in every TEAM EVENT');
 
   // Check TEAM_BOARD.md automatically updated with both summaries
   const boardMd = fs.readFileSync(boardFile, 'utf8');

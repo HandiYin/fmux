@@ -244,8 +244,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   if (reworkHint) lines.push('', reworkHint);
   lines.push(
     '',
-    `> 协作提示: 完成后请直接给出清晰结论、产出路径与验证命令结果（推荐运行 \`fmuxctl team report --task ${task?.id || 'T-01'} --status done --artifact "<产出路径>" --evidence "<验证命令与指标>" "<简明结论>"\` 立即结构化回传；若需向其他 Worker 只读确认接口/细节，可调 \`fmuxctl team ask <worker名> "<问题>"\`；遇阻塞请用 \`--status blocked "<原因>"\`）。`,
-    '> 算力与效率策略: 共绩 (`gongji`) 集群实验已获用户预批且无预算上限，无需请示即可直接多卡/多作业并行跑以最短时间得出结论；执行时尽量拉高 GPU 利用率与整体计算效率，并按规登记/释放 `fmuxctl gpu`。',
+    `> 完成后运行 \`fmuxctl team report --task ${task?.id || 'T-01'} --status done --artifact "<产出路径>" --evidence "<验证结果>" "<简明结论>"\` 回传（需只读协作调 \`fmuxctl team ask <worker> "<问题>"\`；阻塞用 \`--status blocked\`）。`,
   );
   return lines.join('\n');
 }
@@ -2991,7 +2990,8 @@ export class TeamCoordinator extends EventEmitter {
 
   onSupervisorTurnEnd(projectId, team, session, turn) {
     if (!team || !team.activeProposition) return;
-    if (session.status === 'blocked' || session.dialog) return;
+    if (session.status === 'blocked' || session.status === 'background' || session.dialog) return;
+    if (runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
     if (this.hasPendingQueue?.(session, { queuedOnly: true })) return;
     const prop = team.activeProposition;
     const turnStartedAt = Number(turn?.startedAt || 0);
@@ -3113,6 +3113,8 @@ export class TeamCoordinator extends EventEmitter {
     if (!activeTask || (activeTask.status !== 'in_progress' && activeTask.status !== 'blocked')) return;
     // If human has taken over this worker, do NOT trigger automatic supervisor takeover/reassign!
     if (member.humanTakeover) return;
+    // If worker yielded to sleep while still running background commands / timers / subagents, it is NOT done yet!
+    if (session.status === 'background' || runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
 
     const snippet = cleanText(turn?.text || session.lastText || '', 700) || '(该轮已结束，无文本输出)';
     activeTask.status = 'review';
@@ -3239,10 +3241,6 @@ export class TeamCoordinator extends EventEmitter {
                 : '✅ TURN_END';
       lines.push(`- ${tag} @${ev.workerName}${ev.taskId ? ` [${ev.taskId}]` : ''}: ${cleanText(ev.summary, 420)}`);
     }
-    lines.push(
-      '',
-      '请保持 Supervisor 职责（只做审阅/决策/并行派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>`（主管拉起的临时 Worker 若无后续待办会自动保存历史并 kill 释放，或调 `fmuxctl team retire <worker>` 立即回收；后续需要直接 `assign` 即可自动 resume 历史；人类创建的会话永久保留），并将后续可并行的子任务直接并行派发给空闲或临时 Worker（共绩集群多卡实验已预批免询问、优先并行与高 GPU 利用率）；不达标则 `fmuxctl team assign` 退回返工；仅需重大方向拍板时调 `fmuxctl team ask-user "..."`。',
-    );
     await this.deliver(sup, lines.join('\n'));
   }
 
