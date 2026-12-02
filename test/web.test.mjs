@@ -191,6 +191,21 @@ test('DeepSeek API highlighter runs asynchronously, filters hallucinations, and 
     assert.match(second.tldr, /128/);
     assert.equal(calls, 2); // 1 fallback 404 + 1 success, then cached
     assert.ok(fs.existsSync(path.join(dir, 'highlights.json')));
+
+    // Verify strict conclusion-only cap and preservation of `~` ranges in cleanMarks
+    const { cleanMarks } = await import('../src/highlight.mjs');
+    const noisyText = '核心结论：双目精度达到 50%~77% 区间。风险：旧脚本会丢帧。建议先跑小批量验证。背景细节1：路径 /tmp/a。背景细节2：耗时 12ms。背景细节3：端口 18790。' + '常规步骤说明。'.repeat(60);
+    const cleaned = cleanMarks([
+      { q: '核心结论：双目精度达到 50%~77% 区间', k: 'result' },
+      { q: '风险：旧脚本会丢帧', k: 'problem' },
+      { q: '建议先跑小批量验证', k: 'action' },
+      { q: '路径 /tmp/a', k: 'fact' },
+      { q: '耗时 12ms', k: 'fact' },
+      { q: '端口 18790', k: 'fact' },
+    ], noisyText);
+    assert.ok(cleaned.length <= 4, `expected <=4 conclusion-focused marks, got ${cleaned.length}`);
+    assert.ok(cleaned.some((m) => m.q.includes('50%~77%') && m.k === 'result'));
+    assert.ok(cleaned.some((m) => m.k === 'problem'));
   } finally {
     await web.close();
   }
@@ -199,6 +214,8 @@ test('DeepSeek API highlighter runs asynchronously, filters hallucinations, and 
 test('WebMUX UI supports full GFM Markdown tables, lists, links, and wallpaper crop box', async () => {
   const vm = await import('node:vm');
   const html = fs.readFileSync(path.resolve('src/web/ui.html'), 'utf8');
+  assert.equal(html.includes('class="prts-rail"'), false, 'top NEURAL LINK micro-rail should be removed');
+  assert.equal(html.includes('NEURAL LINK:'), false);
 
   // Verify wallpaper cropper & stop button UI controls are present in ui.html and modular markdown.js works standalone.
   for (const id of ['wpCropPane', 'wpCropFrame', 'wpCropBox', 'wpCropApply', 'wpRatioGroup', 'wpRecropBtn', 'stopBtn']) {

@@ -405,31 +405,66 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
 }
 
 // ---- DeepSeek Async Highlighting (TreeWalker skipping code & KaTeX) ----
+const HL_BLOCK_SEL = 'p,li,div,h1,h2,h3,h4,h5,h6,td,th,blockquote,tr';
+
 function hlWrap(root, quote, kind) {
-  if (!quote || !String(quote).trim()) return false;
+  const q = String(quote || '').replace(/\s+/g, ' ').trim();
+  if (!q) return false;
   const map = [];
   let txt = '';
   let sp = false;
+  let lastBlock = null;
   const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (n) => (n.parentElement?.closest('.code-frame,.math-block,.math-inline,.katex,mark') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
   while (tw.nextNode()) {
     const n = tw.currentNode;
+    const blk = n.parentElement?.closest(HL_BLOCK_SEL) || null;
+    if (lastBlock && blk !== lastBlock && !sp && txt.length) {
+      sp = true;
+      txt += ' ';
+      map.push(null);
+    }
+    lastBlock = blk;
     for (let i = 0; i < n.length; i++) {
       const c = n.data[i];
       if (/\s/.test(c)) { if (sp) continue; sp = true; txt += ' '; map.push([n, i]); }
       else { sp = false; txt += c; map.push([n, i]); }
     }
   }
-  const at = txt.indexOf(quote);
-  if (at < 0) return false;
+  let startIdx = txt.indexOf(q);
+  let endIdx = startIdx >= 0 ? startIdx + q.length : -1;
+  // Fallback: whitespace-insensitive match so quotes spanning inline `code`/links/bold never miss.
+  if (startIdx < 0) {
+    const qNoSp = q.replace(/\s+/g, '');
+    if (qNoSp.length >= 4) {
+      const compactChars = [];
+      const compactToOrig = [];
+      for (let i = 0; i < txt.length; i++) {
+        if (!/\s/.test(txt[i]) && map[i]) {
+          compactChars.push(txt[i]);
+          compactToOrig.push(i);
+        }
+      }
+      const compactStr = compactChars.join('');
+      const hit = compactStr.indexOf(qNoSp);
+      if (hit >= 0) {
+        startIdx = compactToOrig[hit];
+        endIdx = compactToOrig[hit + qNoSp.length - 1] + 1;
+      }
+    }
+  }
+  if (startIdx < 0 || endIdx <= startIdx) return false;
   const parts = new Map();
-  for (let i = at; i < at + quote.length; i++) {
-    const [n, o] = map[i];
+  for (let i = startIdx; i < endIdx; i++) {
+    const entry = map[i];
+    if (!entry) continue;
+    const [n, o] = entry;
     const p = parts.get(n);
     if (p) p[1] = o + 1;
     else parts.set(n, [o, o + 1]);
   }
+  if (!parts.size) return false;
   let first = true;
   for (const [n, [a, b]] of parts) {
     if (n.parentElement?.closest('mark')) continue;

@@ -6,16 +6,20 @@ import { log } from './util.mjs';
 // Agentboard-style semantic highlighter backed by DeepSeek API (fast model) with instant
 // local fallback and zero content hashing.
 
-const HL_MARKS = `"marks": a list of {"q": "...", "k": "..."} highlighting the message so a busy reader can get its important points from the highlights alone.
-q: words copied character for character from the message, in its own language, without ** or \` marks. Only the key words of the point: at most 12 words, or 25 characters in Chinese. Never a whole sentence if part of it says enough.
+const HL_MARKS = `"marks": a strictly selective list of {"q": "...", "k": "..."} highlighting ONLY the key conclusions so a busy reader grasps the bottom line in 2 seconds.
+q: exact verbatim phrase copied character for character from the message, in its own language, without ** or \` marks. Keep each phrase tight (at most 14 words, or 28 Chinese characters). Never copy a whole paragraph.
 k is one of:
-- "result": a conclusion, or what was found, done or fixed
-- "problem": a failure, risk, limit, warning, consequence, or something not verified or not done
-- "action": something the reader (not the writer) must decide, answer or do
-- "fact": a value the reader may need later: a key number, name, version, date, file path, URL or command
-Mark every problem and every action, even small ones. Mark the main results. Aim for about one mark per two sentences across the whole message so highlights cover ~25% of it. Do not change any words.`;
+- "result": the core conclusion, final answer, root cause, or primary outcome
+- "problem": a critical blocker, failure, risk, or major caveat (skip minor notes)
+- "action": a decision or concrete action required from the reader
+- "fact": ONLY a decisive metric/verdict if it IS the conclusion (skip routine file paths, commands, or background stats)
+Be VERY sparing:
+- Short messages (<300 chars): 1-2 marks max.
+- Medium messages (300-1200 chars): 2-4 marks max.
+- Long messages (>1200 chars): 3-5 marks max.
+SKIP routine progress steps, explanations, background context, and lists of minor details. Only mark the handful of core conclusions. Do not change any words.`;
 
-const HL_TLDR = `"tldr": the message's bottom line in at most 3 short "- " lines, in the message's own language: what happened or the answer, the main problem if there is one, and what the reader must do if anything. Use only what the message says. Copy numbers and names exactly. No heading, no preamble.`;
+const HL_TLDR = `"tldr": the message's bottom line in at most 3 short "- " lines, in the message's own language: the core conclusion, the main blocker if any, and what the reader must decide/do if anything. Use only what the message says. Copy numbers and names exactly. No heading, no preamble.`;
 
 const NEGATED_PROBLEM_RE = /(?:没有|无|未|零|\b0\s*个?|\bno\b|\bzero\b|\bwithout\b)\s*(?:发现|出现|任何)?\s*(?:报错|失败|异常|错误|风险|问题|errors?|failed|failures?|bugs?|warnings?)/gi;
 const PROBLEM_RE = /\b(error|failed|failure|bug|broken|warning|timeout|denied|missing|crash|exception|blocked|invalid|conflict)\b|报错|失败|异常|错误|阻塞|风险|遗留|缺失|无法|冲突|误报|拦截|拒绝/i;
@@ -27,14 +31,16 @@ function plainText(s) {
   return String(s || '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*`~]/g, '')
+    .replace(/~~([^~\n]+?)~~/g, '$1')
+    .replace(/[*`]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 export function cleanMarks(marks, text) {
   const plain = plainText(text);
-  const limit = Math.max(0.35, Math.min(0.6, 120 / Math.max(1, plain.length)));
+  const maxMarks = plain.length < 300 ? 2 : plain.length < 1200 ? 4 : 5;
+  const maxChars = Math.max(90, Math.floor(plain.length * 0.18));
   const keep = [];
   const seen = new Set();
   for (const m of Array.isArray(marks) ? marks : []) {
@@ -42,11 +48,23 @@ export function cleanMarks(marks, text) {
     const q = plainText(m.q || '');
     const k = m.k;
     if (!q || seen.has(q) || !plain.includes(q) || !['result', 'problem', 'action', 'fact'].includes(k)) continue;
+    if (keep.some((x) => x.q.includes(q) || q.includes(x.q))) continue;
     seen.add(q);
     keep.push({ q, k });
   }
-  for (const kind of ['fact', 'result']) {
-    while (keep.reduce((sum, x) => sum + x.q.length, 0) > limit * plain.length && keep.some((x) => x.k === kind)) {
+  // Drop lowest-priority noise first (`fact` -> `action` -> `problem` -> `result`) until within strict conclusion budget.
+  const dropOrder = ['fact', 'action', 'problem', 'result'];
+  for (const kind of dropOrder) {
+    while (keep.length > maxMarks && keep.some((x) => x.k === kind)) {
+      let dropIdx = -1;
+      for (let i = keep.length - 1; i >= 0; i--) {
+        if (keep[i].k === kind) { dropIdx = i; break; }
+      }
+      if (dropIdx >= 0) keep.splice(dropIdx, 1);
+    }
+  }
+  for (const kind of ['fact', 'action', 'problem', 'result']) {
+    while (keep.length > 1 && keep.reduce((sum, x) => sum + x.q.length, 0) > maxChars && keep.some((x) => x.k === kind)) {
       let longestIdx = -1;
       for (let i = 0; i < keep.length; i++) {
         if (keep[i].k === kind && (longestIdx < 0 || keep[i].q.length > keep[longestIdx].q.length)) longestIdx = i;
@@ -96,7 +114,7 @@ export function heuristicHighlights(text, { marksOnly = false } = {}) {
   scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
   const picked = [];
   for (const item of scored) {
-    if (picked.length >= 6) break;
+    if (picked.length >= 3) break;
     if (picked.some((p) => p.q.includes(item.q) || item.q.includes(p.q))) continue;
     picked.push(item);
   }
@@ -122,7 +140,7 @@ export function resolveDeepSeekKey(cfgKey = '', home = os.homedir()) {
 }
 
 function cacheKeyOf(text, marksOnly) {
-  return `${marksOnly ? 'm' : 'f'}:${text.length}:${text.slice(0, 120)}:${text.slice(-80)}`;
+  return `v2:${marksOnly ? 'm' : 'f'}:${text.length}:${text.slice(0, 120)}:${text.slice(-80)}`;
 }
 
 // Creates a DeepSeek API highlighter with disk-backed cache, concurrency cap, and graceful fallback.
@@ -219,7 +237,7 @@ export function createHighlighter({
       if (typeof busy === 'number' && busy > Date.now()) {
         return heuristicHighlights(raw, { marksOnly });
       }
-      if (active >= 2) return { pending: true, source: 'deepseek' };
+      if (active >= 4) return { pending: true, source: 'deepseek' };
 
       inflight.set(key, 'running');
       active++;

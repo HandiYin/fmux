@@ -48,9 +48,9 @@ const fmtSec = (sec) => {
 };
 const fmtTime = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 8) : '--:--:--');
 
-function updateClock() { $('clock').textContent = new Date().toTimeString().slice(0, 8); }
+function updateClock() { if ($('clock')) $('clock').textContent = new Date().toTimeString().slice(0, 8); }
 updateClock();
-setInterval(updateClock, 1000);
+if ($('clock')) setInterval(updateClock, 1000);
 
 // ---- Day / Night Theme ----
 function applyTheme(mode) {
@@ -197,61 +197,78 @@ $('chkFade').onchange = () => { state.hl.fade = $('chkFade').checked; LS.set('fm
 $('chkTldr').onchange = () => { state.hl.tldr = $('chkTldr').checked; LS.set('fmux_hl_tldr', state.hl.tldr); syncHlClasses(); applyAllHighlights(); };
 
 
-// Strictly throttled Highlight Scheduler (max concurrency = 1, latest 6 replies only)
-// so /api/highlight NEVER starves the browser's HTTP/1.1 connection pool during tab switches!
+// Throttled Highlight Scheduler (max concurrency = 2, latest 6 replies newest-first)
+// Resets WeakSet cleanly on epoch change so tab/SSE updates NEVER strand wraps permanently un-highlighted.
 let hlEpoch = 0;
-let hlRunning = false;
+let hlActive = 0;
 let hlQueue = [];
-const hlQueuedSet = new WeakSet();
+let hlQueuedSet = new WeakSet();
 
 function resetHighlightQueue() {
   hlEpoch++;
   hlQueue = [];
+  hlQueuedSet = new WeakSet();
 }
 
-async function pumpHighlightQueue(epoch) {
-  if (hlRunning) return;
-  hlRunning = true;
-  try {
-    while (hlQueue.length && epoch === hlEpoch) {
-      const item = hlQueue.shift();
-      if (!item) continue;
-      const { wrap, tries } = item;
-      if (!wrap.isConnected || wrap.dataset.hlDone || (!state.hl.on && !state.hl.tldr)) continue;
-      const raw = wrap.dataset.raw || '';
-      if (raw.length < 40) { wrap.dataset.hlDone = '1'; continue; }
-      const cached = state.hl.cache.get(raw);
-      if (cached) { paintHighlightOnto(wrap, cached); continue; }
-      const badge = wrap.querySelector('.hl-status');
+function pumpHighlightQueue(epoch) {
+  while (hlActive < 2 && hlQueue.length && epoch === hlEpoch) {
+    const item = hlQueue.shift();
+    if (!item) continue;
+    const { wrap, tries } = item;
+    if (!wrap.isConnected || wrap.dataset.hlDone || (!state.hl.on && !state.hl.tldr)) {
+      hlQueuedSet.delete(wrap);
+      continue;
+    }
+    const raw = wrap.dataset.raw || '';
+    if (raw.length < 40) {
+      wrap.dataset.hlDone = '1';
+      hlQueuedSet.delete(wrap);
+      continue;
+    }
+    const cached = state.hl.cache.get(raw);
+    if (cached) {
+      hlQueuedSet.delete(wrap);
+      paintHighlightOnto(wrap, cached);
+      continue;
+    }
+    hlActive++;
+    const badge = wrap.querySelector('.hl-status');
+    (async () => {
       try {
         const res = await api('/api/highlight', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: raw }),
         });
-        if (epoch !== hlEpoch || !wrap.isConnected) continue;
+        if (epoch !== hlEpoch || !wrap.isConnected) return;
         if (res.pending) {
-          if (badge && badge.textContent !== '· DEEPSEEK HIGHLIGHTING…') badge.textContent = '· DEEPSEEK HIGHLIGHTING…';
-          if (tries < 15) {
+          if (badge && badge.textContent !== '· DEEPSEEK HL…') badge.textContent = '· DEEPSEEK HL…';
+          if (tries < 20) {
+            const delay = tries === 0 ? 750 : 1200;
             setTimeout(() => {
               if (epoch === hlEpoch && wrap.isConnected && !wrap.dataset.hlDone) {
                 hlQueue.push({ wrap, tries: tries + 1 });
                 pumpHighlightQueue(epoch);
+              } else {
+                hlQueuedSet.delete(wrap);
               }
-            }, 2400);
-          } else if (badge) {
-            badge.textContent = '';
+            }, delay);
+          } else {
+            hlQueuedSet.delete(wrap);
+            if (badge) badge.textContent = '';
           }
-          continue;
+          return;
         }
+        hlQueuedSet.delete(wrap);
         state.hl.cache.set(raw, res);
         if (state.hl.cache.size > 200) state.hl.cache.delete(state.hl.cache.keys().next().value);
         paintHighlightOnto(wrap, res);
       } catch {
+        hlQueuedSet.delete(wrap);
         if (badge) badge.textContent = '';
+      } finally {
+        hlActive = Math.max(0, hlActive - 1);
+        if (hlQueue.length) pumpHighlightQueue(hlEpoch);
       }
-    }
-  } finally {
-    hlRunning = false;
-    if (hlQueue.length) pumpHighlightQueue(hlEpoch);
+    })();
   }
 }
 
@@ -2826,14 +2843,14 @@ $('gpuForm').onsubmit = async (e) => {
 function connectSSE() {
   const es = new EventSource('/api/events');
   es.onopen = () => {
-    $('sseDot').classList.add('ok');
+    $('sseDot')?.classList.add('ok');
     $('headerLinkDot')?.classList.add('ok');
-    $('linkText').textContent = 'ONLINE';
+    if ($('linkText')) $('linkText').textContent = 'ONLINE';
   };
   es.onerror = () => {
-    $('sseDot').classList.remove('ok');
+    $('sseDot')?.classList.remove('ok');
     $('headerLinkDot')?.classList.remove('ok');
-    $('linkText').textContent = 'RECONNECTING';
+    if ($('linkText')) $('linkText').textContent = 'RECONNECTING';
   };
   es.addEventListener('state', (e) => {
     const data = JSON.parse(e.data);
