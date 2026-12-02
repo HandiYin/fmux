@@ -41,7 +41,7 @@ function isSameOrInside(childPath, rootPath) {
 }
 
 // If `dir` is a linked git worktree, resolve its main repository root by reading `.git` ("gitdir: <repo>/.git/worktrees/<name>").
-function resolveGitCommonRoot(dir) {
+export function resolveGitCommonRoot(dir) {
   if (!dir) return '';
   let cur = dir;
   for (let i = 0; i < 6; i++) {
@@ -150,6 +150,22 @@ export async function createProjectWorktree(rootCwd, rawSlug = '') {
     }
   }
   return { path: wtPath, branch };
+}
+
+export async function removeProjectWorktree(rootCwd, wtPath, branch = '') {
+  const dir = normAbsPath(rootCwd);
+  if (!dir || !wtPath) return false;
+  try {
+    const top = (await runGit(['rev-parse', '--show-toplevel'], dir, 2000)).trim();
+    if (!top) return false;
+    await runGit(['worktree', 'remove', '--force', wtPath], top, 5000).catch(() => {});
+    if (branch && branch !== 'detached' && branch.startsWith('fmux/')) {
+      await runGit(['branch', '-D', branch], top, 3000).catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function buildProjectInjectPrompt({ project, contextText = '', userPrompt = '', siblings = [] }) {

@@ -45,11 +45,11 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team council [ls|open|verdict|respond|escalate|approve|reject] …
                                           manage Dual-Leader Council (low-context Reviewer, max 5 rounds, hard gate)
   fmuxctl team ledger [ls|add|rm] …       manage project Task Ledger (facts, decisions, dead ends -> .fmux/LEDGER.md)
-  fmuxctl team config [--project P] [--reviewer-model M] [--council-max-rounds N] [--max-auto-rounds N]
-                                          configure project reviewer model and round caps
-  fmuxctl team inspect <worker> [--turns N] [--screen] [-n LINES] [--json]
+  fmuxctl team config [--project P] [--auto-council commit_pr|all|off] [--reviewer-model M] [--council-max-rounds N] [--max-auto-rounds N]
+                                          configure project auto-council mode, reviewer model and round caps
+  fmuxctl team inspect <worker> [--turns N] [--screen] [-n|--lines LINES] [--json]
                                           inspect a worker's recent replies or terminal screen
-  fmuxctl team wait [--project P] [--timeout SEC]
+  fmuxctl team wait [--project P] [--timeout SEC] [--since SEQ]
                                           silently wait out-of-band for the next worker/team event (zero tmux injection)
   fmuxctl team board [ls|add|update|done|block|rm] …
                                           manage the shared project task board (--depends, --artifact, --evidence)
@@ -150,6 +150,10 @@ async function main() {
       return undefined;
     }
     case 'new': {
+      if (has(args, '--help') || has(args, '-h')) {
+        console.log(USAGE);
+        return undefined;
+      }
       if (!args.length) return console.log(JSON.stringify(await call('form')));
       const resume = take(args, '--resume') || (has(args, '--continue') ? 'last' : 'new');
       const params = {
@@ -247,6 +251,10 @@ async function main() {
     }
     case 'team': {
       const sub = args.shift() || 'status';
+      if (sub === '-h' || sub === '--help' || sub === 'help' || has(args, '--help') || has(args, '-h')) {
+        console.log(USAGE);
+        return undefined;
+      }
       const cwd = process.cwd();
       const envSession = process.env.FMUX_SESSION || process.env.TMUX_PANE || '';
       const project = take(args, '--project') || take(args, '-p') || '';
@@ -450,18 +458,21 @@ async function main() {
       }
       if (sub === 'wait') {
         const secRaw = take(args, '--timeout');
+        const sinceRaw = take(args, '--since');
         const timeoutSec = secRaw !== undefined ? Number(secRaw) : 1800;
+        const since = sinceRaw !== undefined ? Number(sinceRaw) : 0;
         if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new Error(`invalid --timeout seconds: ${secRaw}`);
+        if (!Number.isFinite(since) || since < 0) throw new Error(`invalid --since seq: ${sinceRaw}`);
         const timeoutMs = Math.min(3600000, Math.round(timeoutSec * 1000));
-        const res = await callControl(socket, 'team.wait', { project, cwd, sessionRef: envSession, timeoutMs }, timeoutMs + 5000);
+        const res = await callControl(socket, 'team.wait', { project, cwd, sessionRef: envSession, timeoutMs, since: Math.floor(since) }, timeoutMs + 5000);
         return console.log(JSON.stringify(res, null, 2));
       }
       if (sub === 'inspect') {
         const turns = Number(take(args, '--turns') || 2);
         const screen = has(args, '--screen');
-        const lines = Number(take(args, '-n') || 40);
+        const lines = Number(take(args, '-n') || take(args, '--lines') || 40);
         const workerRef = args[0];
-        if (!workerRef) throw new Error('usage: fmuxctl team inspect <worker> [--turns N] [--screen]');
+        if (!workerRef) throw new Error('usage: fmuxctl team inspect <worker> [--turns N] [--screen] [-n|--lines LINES]');
         const r = await call('team.inspect', { project, workerRef, turns, screen, lines });
         if (json) return console.log(JSON.stringify(r, null, 2));
         console.log(`# ${r.name} · ${r.kind} · ${r.status}${r.role ? ` · ${r.role}` : ''}${r.humanTakeover ? ' · 📌HUMAN' : ''}`);
@@ -566,7 +577,7 @@ async function main() {
         if (!workerRef) throw new Error('usage: fmuxctl team role <worker> <role…>');
         return console.log(JSON.stringify(await call('team.role', { project, cwd, workerRef, role }), null, 2));
       }
-      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|board|ask-user|pause|resume|takeover|role');
+      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|wait|board|ask-user|pause|resume|takeover|role');
     }
     case 'dev': {
       const sub = args.shift();

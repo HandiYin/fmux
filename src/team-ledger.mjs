@@ -89,7 +89,8 @@ export function evaluateTeamStalls({
   now = Date.now(),
   stallIdleMs = DEFAULT_STALL_IDLE_MS,
 }) {
-  if (!team || !team.supervisorId || team.autoDispatch === false) return [];
+  if (!team || !team.supervisorId) return [];
+  const autoDispatch = team.autoDispatch !== false;
   const bySid = new Map();
   const byName = new Map();
   for (const s of liveSessions) {
@@ -116,7 +117,7 @@ export function evaluateTeamStalls({
   const taskById = new Map((team.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
   const alerts = [];
 
-  // 1) Stalled open Council (waiting on Reviewer or Lead who has been idle > threshold)
+  // 1) Stalled open Council (monitored even when autoDispatch is paused so hard-gated councils never deadlock!)
   for (const c of team.councils || []) {
     if (c.status !== 'open') continue;
     const waitingOn = c.waitingOn || 'reviewer';
@@ -130,7 +131,7 @@ export function evaluateTeamStalls({
           target: 'supervisor',
           kind: 'stall_council',
           councilId: c.id,
-          summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请重新回应拉起或提交裁决/升级人类。`,
+          summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请运行 \`fmuxctl team council respond ${c.id} "重新拉起复核"\` 重启 Reviewer，或使用 \`--escalate\` 升级人类。`,
         });
       }
       continue;
@@ -154,11 +155,32 @@ export function evaluateTeamStalls({
     }
   }
 
+  // 1b) Stalled planning proposition (Lead idle >= stallIdleMs without opening Plan Council)
+  const prop = team.activeProposition;
+  if (prop && prop.stage === 'planning' && !prop.planCouncilId) {
+    const planSince = Math.max(Number(prop.startedAt || 0), Number(sup.statusSince || 0));
+    if (!isSessionBusy(sup) && planSince > 0 && now - planSince >= stallIdleMs) {
+      alerts.push({
+        sig: `prop-planning-stall:${prop.id}:${prop.startedAt || 0}`,
+        target: 'supervisor',
+        kind: 'stall_council',
+        summary: `命题 ${prop.id}「${oneLine(prop.prompt, 48)}」停留在 PLANNING 阶段已超时且尚未进入双 Leader 方案评审，请输出完整方案或运行 \`fmuxctl team council open --phase plan --gate-project "<议题>" --brief "<方案>"\` 解锁。`,
+      });
+    }
+  }
+
+  if (!autoDispatch) return alerts;
+
   // 2) Stalled in_progress task where assigned worker is idle > stallIdleMs
+  let anyWorkerActivelyWorking = false;
   for (const t of team.tasks || []) {
     if (t.status !== 'in_progress') continue;
     const worker = (t.assigneeId && bySid.get(t.assigneeId)) || (t.assigneeName && byName.get(String(t.assigneeName).toLowerCase())) || null;
-    if (!worker || isSessionBusy(worker)) continue;
+    if (worker && isSessionBusy(worker)) {
+      anyWorkerActivelyWorking = true;
+      continue;
+    }
+    if (!worker) continue;
     const member = team.members?.[t.assigneeId] || team.members?.[resolveIdentity(worker)];
     if (member?.humanTakeover) continue;
     const quietSince = Math.max(Number(t.updatedAt || 0), Number(member?.lastDispatchedAt || 0), Number(worker.statusSince || 0));
@@ -175,8 +197,11 @@ export function evaluateTeamStalls({
     }
   }
 
-  // Only alert Supervisor about review/unblocked backlog when Supervisor itself is idle >= threshold
-  if (idleForMs(sup) >= stallIdleMs) {
+  // Alert Supervisor about review/unblocked backlog when Supervisor is idle >= threshold,
+  // OR when Supervisor is waiting in `background` (`team wait`) with zero active workers remaining.
+  const supWaitIdle = sup.status === 'background' && !anyWorkerActivelyWorking
+    && Number(sup.statusSince || 0) > 0 && (now - Number(sup.statusSince || 0)) >= stallIdleMs;
+  if (idleForMs(sup) >= stallIdleMs || supWaitIdle) {
     // 3) Unreviewed `review` tasks waiting while Supervisor sits idle
     for (const t of team.tasks || []) {
       if (t.status !== 'review') continue;

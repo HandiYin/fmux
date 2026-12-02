@@ -466,11 +466,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const nameEl = grp.querySelector('.proj-name');
       if (nameEl && nameEl.textContent !== p.name) nameEl.textContent = p.name;
 
-      // Compact aggregate counter (shows active/blocked indicator only when needed)
+      // Compact aggregate counter (shows active/blocked/council indicator only when needed)
       const nRun = pSessions.filter((x) => x.status === 'working').length;
       const nBlk = pSessions.filter((x) => x.status === 'blocked').length;
+      const pCouncils = (state.teams?.[p.id]?.councils || []);
+      const nEsc = pCouncils.filter((c) => c.status === 'escalated').length;
+      const nDisc = pCouncils.filter((c) => c.status === 'open').length;
       const pillParts = [];
       if (nBlk) pillParts.push(`<span class="proj-pill blk" title="${nBlk} 个等待确认">!${nBlk}</span>`);
+      else if (nEsc) pillParts.push(`<span class="proj-pill esc" title="${nEsc} 个双 Leader 商议待人类拍板">!◎</span>`);
+      else if (nDisc) pillParts.push(`<span class="proj-pill disc" title="${nDisc} 个双 Leader 商议进行中">◎</span>`);
       else if (nRun) pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
       pillParts.push(`<span class="proj-pill cnt">${pSessions.length}</span>`);
       const pillsHtml = pillParts.join('');
@@ -738,11 +743,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
   }
 
-  function openProjectHub(projectId, { focusLaunch = false } = {}) {
+  function openProjectHub(projectId, { focusLaunch = false, tab = '' } = {}) {
     if (!projectId) return;
     const changed = state.selectedProjectId !== projectId;
     state.selectedProjectId = projectId;
     hubEditMode = false;
+    if (tab) teamTab = tab;
+    else if (changed) teamTab = 'tasks';
     if (changed) {
       projHist.mode = 'new';
       projHist.scope = 'folder';
@@ -879,7 +886,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const orderedActive = [...activeSessions].sort((a, b) => Number(Boolean(b.team?.isSupervisor)) - Number(Boolean(a.team?.isSupervisor)));
       const sessSig = JSON.stringify([
         teamInfo?.supervisorId || '',
-        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.team?.isSupervisor, s.team?.isReviewer, s.team?.discussing?.id, s.team?.discussing?.round, s.team?.discussing?.waitingOn, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
+        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.lastText, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.team?.isSupervisor, s.team?.isReviewer, s.team?.discussing?.id, s.team?.discussing?.phase, s.team?.discussing?.round, s.team?.discussing?.maxRounds, s.team?.discussing?.waitingOn, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
       ]);
       if (sessWrap.dataset.sig !== sessSig) {
         sessWrap.dataset.sig = sessSig;
@@ -911,7 +918,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                   ${s.btwParentName ? `<span class="u-chip st-background">↳ ${esc(s.btwParentName)}</span>` : ''}
                   ${isLong ? '<span class="u-chip st-blocked" title="长会话建议 HANDOFF">LONG</span>' : ''}
                 </div>
-                <span class="u-chip st-${esc(dispSt)}"${discTip ? ` title="${esc(discTip)}"` : ''}>${esc(stLbl)}</span>
+                <span class="u-chip st-${esc(dispSt)}"${dispSt === 'discussing' ? ' data-discjump="1"' : ''}${discTip ? ` title="${esc(discTip)}"` : ''}>${esc(stLbl)}</span>
               </div>
               ${prev ? `<div class="proj-sess-prev">${esc(prev.slice(0, 120))}</div>` : ''}
               <div class="proj-sess-foot">
@@ -928,8 +935,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           }).join('');
           sessWrap.querySelectorAll('.proj-sess-card').forEach((card) => {
             card.onclick = (e) => {
-              if (e.target.closest('button')) return;
+              if (e.target.closest('button, [data-discjump]')) return;
               selectSessionKey(card.dataset.pskey);
+            };
+          });
+          sessWrap.querySelectorAll('[data-discjump]').forEach((chip) => {
+            chip.onclick = (e) => {
+              e.stopPropagation();
+              teamTab = 'council';
+              renderProjectHub();
+              $('projTeamCouncils')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             };
           });
           sessWrap.querySelectorAll('[data-psact]').forEach((btn) => {
@@ -2106,16 +2121,31 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const inDesc = inEdges.length
         ? `接收 ← ${inEdges.map((b) => `${b.fromName}(${b.items.map((x) => x.taskId).join(',')})`).join('、')}`
         : '';
+      const isDiscNode = Boolean(!selNode.retired && selNode.status !== 'blocked' && selNode.discussing);
+      const tagCls = isDiscNode || selNode.isReviewer
+        ? 'st-council'
+        : (selNode.isSupervisor ? 'st-lead' : (selNode.status === 'working' ? 'st-active' : 'st-pending'));
+      const tagLbl = isDiscNode
+        ? `◎ DISCUSSING R${selNode.discussing.round}/${selNode.discussing.maxRounds}`
+        : (selNode.isSupervisor ? '◆ LEAD' : (selNode.isReviewer ? '◎ REV' : (selNode.role || 'WORKER')));
       el.innerHTML = `<div class="pfi-main">
-        <span class="pfi-tag st-${selNode.isSupervisor ? 'lead' : (selNode.status === 'working' ? 'active' : 'pending')}">${selNode.isSupervisor ? '◆ LEAD' : esc(selNode.role || 'WORKER')}</span>
+        <span class="pfi-tag ${tagCls}">${esc(tagLbl)}</span>
         <strong class="pfi-route">${esc(selNode.name)}</strong>
         <span class="pfi-text">${esc([outDesc, inDesc].filter(Boolean).join(' ｜ '))}</span>
       </div>
       <div class="pfi-acts">
+        ${(isDiscNode || selNode.isReviewer) ? '<button type="button" class="btn xs ghost" id="pfiViewCouncil">◎ 查看商议</button>' : ''}
         ${selNode.key ? `<button type="button" class="btn xs cyan" data-pfjump="${esc(selNode.key)}">打开会话 ↗</button>` : ''}
         ${selNode.retired && selNode.resumable ? `<button type="button" class="btn xs cyan" data-pfrevive="${esc(selNode.name)}">↻ 恢复历史</button>` : ''}
         <button type="button" class="btn xs ghost" id="pfiClearNode">清除筛选 ×</button>
       </div>`;
+      if ($('pfiViewCouncil')) {
+        $('pfiViewCouncil').onclick = () => {
+          teamTab = 'council';
+          renderProjectHub();
+          $('projTeamCouncils')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        };
+      }
       el.querySelectorAll('[data-pfjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.pfjump); });
       el.querySelectorAll('[data-pfrevive]').forEach((b) => {
         b.onclick = async () => {
@@ -2371,7 +2401,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const sig = JSON.stringify({
       projId,
       scope: flowState.scope,
-      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.discussing?.id || '', n.discussing?.round || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
+      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.discussing?.id || '', n.discussing?.phase || '', n.discussing?.round || 0, n.discussing?.maxRounds || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.inCount || 0, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '', n.openTasks?.[0]?.deliverable || '']),
       bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
     });
 
@@ -2400,7 +2430,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           : (n.virtual
             ? 'QUEUE'
             : (isDiscussing
-              ? `DISCUSSING ${n.discussing.phase === 'accept' ? '验收 ' : (n.discussing.phase === 'plan' ? '实现 ' : '')}R${n.discussing.round}/${n.discussing.maxRounds}`
+              ? `DISC ${n.discussing.phase === 'accept' ? '验收 ' : (n.discussing.phase === 'plan' ? '方案 ' : '')}R${n.discussing.round}/${n.discussing.maxRounds}`
               : (STATUS_LABEL[n.status] || n.status || 'READY')));
         const topTask = n.openTasks?.[0] || null;
         const bodyTxt = topTask
@@ -2505,10 +2535,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             drawFlowWires();
           };
           const onUp = (ue) => {
-            if (ue.pointerId !== drag.id) return;
+            if (ue && ue.pointerId !== undefined && ue.pointerId !== drag.id) return;
             el.removeEventListener('pointermove', onMove);
             el.removeEventListener('pointerup', onUp);
             el.removeEventListener('pointercancel', onUp);
+            el.removeEventListener('lostpointercapture', onUp);
             el.classList.remove('is-dragging');
             if (drag.moved) {
               flowState.dragging = false;
@@ -2516,7 +2547,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               const latest = flowState.positions.get(nid);
               if (latest) cur[nid] = latest;
               saveFlowCustomPos(projId, cur);
-            } else {
+            } else if (ue?.type !== 'lostpointercapture') {
               flowState.selectedEdgeId = '';
               flowState.selectedNodeId = flowState.selectedNodeId === nid ? '' : nid;
               renderProjectHub();
@@ -2525,6 +2556,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           el.addEventListener('pointermove', onMove);
           el.addEventListener('pointerup', onUp);
           el.addEventListener('pointercancel', onUp);
+          el.addEventListener('lostpointercapture', onUp);
         });
       });
 
@@ -2998,11 +3030,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const roundsSel = $('projCouncilRoundsSel');
     if (roundsSel) {
       const curR = String(team.councilMaxRounds || 5);
-      if (![...roundsSel.options].some((o) => o.value === curR)) {
-        const opt = document.createElement('option');
-        opt.value = curR;
-        opt.textContent = `上限 ${curR} 轮`;
-        roundsSel.appendChild(opt);
+      const baseVals = ['3', '5', '8'];
+      const vals = baseVals.includes(curR) ? baseVals : [...baseVals, curR].sort((a, b) => Number(a) - Number(b));
+      const rSig = vals.join(',');
+      if (roundsSel.dataset.sig !== rSig) {
+        roundsSel.dataset.sig = rSig;
+        roundsSel.innerHTML = vals.map((v) => `<option value="${esc(v)}">上限 ${esc(v)} 轮</option>`).join('');
       }
       if (roundsSel.value !== curR) roundsSel.value = curR;
       roundsSel.onchange = async () => {
@@ -3062,12 +3095,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             const turnsHtml = (c.turns || []).map((t) => {
               const roleLbl = t.role === 'lead' ? `◆ ${t.actor || 'Lead'}` : t.role === 'reviewer' ? `◎ ${t.actor || 'Reviewer'}` : `★ ${t.actor || 'User'}`;
               const vTag = String(t.verdict || '').toUpperCase();
+              const fullBody = String(t.content || '');
+              const bodyHtml = fullBody.length > 500
+                ? `<div class="cturn-body">${esc(fullBody.slice(0, 500))}…</div><details class="cturn-more"><summary>展开全文（共 ${fullBody.length} 字）▾</summary><div class="cturn-body-full">${esc(fullBody)}</div></details>`
+                : `<div class="cturn-body">${esc(fullBody)}</div>`;
               return `<div class="cturn role-${esc(t.role)}">
                 <div class="cturn-head">
                   <span><strong>${esc(roleLbl)}</strong> · R${t.round}</span>
                   <span class="cturn-v v-${esc(t.verdict || '')}">${esc(vTag)}</span>
                 </div>
-                <div class="cturn-body">${esc(String(t.content || '').slice(0, 500))}</div>
+                ${bodyHtml}
               </div>`;
             }).join('');
             return `<div class="council-card st-${esc(c.status)}">
@@ -3350,12 +3387,14 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   }
   if ($('wsmHandoff')) {
     $('wsmHandoff').onclick = () => {
+      const m = $('wsMoreMenu'); if (m) m.style.display = 'none';
       const s = state.sessions.find((x) => x.key === state.selectedKey);
       if (s) openHandoffDialog(s);
     };
   }
   if ($('wsmMoveProject')) {
     $('wsmMoveProject').onclick = () => {
+      const m = $('wsMoreMenu'); if (m) m.style.display = 'none';
       const s = state.sessions.find((x) => x.key === state.selectedKey);
       if (s) openMoveProjectDialog(s);
     };
@@ -3366,8 +3405,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
   function openProjectCouncil(projId) {
     if (!projId) return;
-    teamTab = 'council';
-    openProjectHub(projId);
+    openProjectHub(projId, { tab: 'council' });
   }
 
   return {

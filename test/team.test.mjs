@@ -1277,6 +1277,137 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
   assert.equal(waitOut.ok, true);
   assert.equal(waitOut.outOfBand, true);
   assert.equal(waitOut.events.length, 1);
+  assert.ok(waitOut.lastSeq >= 1);
+  assert.ok(waitOut.snapshot?.board, 'team.wait must return compact board snapshot to save Lead turns');
   assert.match(waitOut.events[0].summary, /带外静默通知测试/);
   assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, beforeOobLead, 'out-of-band team.wait must inject ZERO tmux text into Supervisor');
+
+  // 9) `since` replay catches events missed between consecutive `team.wait` calls without losing them!
+  const prevSeq = waitOut.lastSeq;
+  await h.router.api['team.report']({ project: pid, workerRef: 'auto-w1', taskId: 'T-01', status: 'review', summary: '重连期间补发动态' });
+  const replayOut = await h.router.api['team.wait']({ project: pid, timeoutMs: 2000, since: prevSeq });
+  assert.equal(replayOut.ok, true);
+  assert.ok(replayOut.events.some((e) => /重连期间补发动态/.test(e.summary)));
+});
+
+test('Adversarial review regressions: turn.texts trigger, paneId lookup, commit/PR false positives, deferred busy queue, offline reviewer recovery, and SESSION_NAME_RE', async (t) => {
+  const { isCommitOrPrRequest } = await import('../src/team-council.mjs');
+  const { SESSION_NAME_RE } = await import('../src/tmux.mjs');
+
+  // 1) SESSION_NAME_RE rejects leading dashes (prevents `fmuxctl team spawn --help` creating `--help`!)
+  assert.equal(SESSION_NAME_RE.test('--help'), false);
+  assert.equal(SESSION_NAME_RE.test('-h'), false);
+  assert.equal(SESSION_NAME_RE.test('s0-worker_1'), true);
+
+  // 2) Commit/PR intent detection avoids ML/job/read-only/negated false positives while catching real commit/PR requests
+  assert.equal(isCommitOrPrRequest('帮我提交一个共绩训练任务'), false);
+  assert.equal(isCommitOrPrRequest('不要 commit，先跑完测试再说'), false);
+  assert.equal(isCommitOrPrRequest('查一下最近 5 个 commit 的 diff'), false);
+  assert.equal(isCommitOrPrRequest('帮我画一下 PR 曲线和 PR-AUC'), false);
+  assert.equal(isCommitOrPrRequest('review commits c0a850f..623427b'), false);
+  assert.equal(isCommitOrPrRequest('帮我把改动 git commit 并提个 PR'), true);
+  assert.equal(isCommitOrPrRequest('请提交代码到 github'), true);
+  assert.equal(isCommitOrPrRequest('create a PR for this fix'), true);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-review-reg-'));
+  const repoDir = path.join(dir, 'reg-repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const lead = session({
+    key: 'session:lead-uuid-1', logicalId: 'session:lead-uuid-1', paneId: '%71',
+    name: 'reg-lead', tmuxSession: 'reg-lead', kind: 'agy', status: 'idle', cwd: repoDir, lastText: '',
+  });
+  const worker = session({
+    key: 'session:worker-uuid-2', logicalId: 'session:worker-uuid-2', paneId: '%72',
+    name: 'reg-w1', tmuxSession: 'reg-w1', kind: 'agy', status: 'idle', cwd: repoDir, lastText: '',
+  });
+  const h = harness({ sessions: [lead, worker] });
+  let nextPane = 73;
+  h.router.tmux.newSession = async (opts) => {
+    const num = nextPane++;
+    const key = `session:rev-uuid-${num}`;
+    const sess = session({ key, logicalId: key, paneId: `%${num}`, name: opts.name, tmuxSession: opts.name, kind: 'agy', status: 'idle', cwd: opts.cwd || repoDir, lastText: '' });
+    h.router.registry.sessions.set(key, sess);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(dir, 'state');
+  h.cfg.web = {
+    enabled: true, host: '127.0.0.1', port: 0, token: 'reg-tok', quotaProbe: false,
+    teamWakeupDebounceMs: 15, teamRetireGraceMs: 40, teamModelSyncDelayMs: -1, teamWatchdogIntervalMs: -1, queueVerifyMs: 5000,
+  };
+  h.cfg.highlight = { enabled: false };
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer reg-tok', 'Content-Type': 'application/json' };
+
+  const createdProj = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'reg-proj', rootCwd: repoDir }),
+  })).json();
+  const pid = createdProj.project.id;
+  await h.router.api['team.supervisor']({ project: pid, sessionRef: 'reg-lead', injectProtocol: false });
+
+  // 3) ManagedRegistry paneId (`%72`) resolves real worker name (`reg-w1`, NOT `@%72`) in `team.report`!
+  await h.router.api['team.assign']({ project: pid, workerRef: 'reg-w1', title: '测试 paneId 映射', instruction: '跑完汇报' });
+  const rep = await h.router.api['team.report']({ project: pid, workerRef: '%72', status: 'review', summary: '已通过 paneId 汇报' });
+  assert.equal(rep.ok, true);
+  const stAfterRep = await h.router.api['team.status']({ project: pid });
+  assert.equal(stAfterRep.feed.at(-1).from, 'reg-w1', 'TMUX_PANE (%72) must resolve to real worker name reg-w1');
+
+  // 4) Sending ◎ COUNCIL message to a BUSY Lead queues cleanly without premature planning lock or XML leak!
+  lead.status = 'working';
+  const busySend = await (await fetch(`${base}/api/session/${encodeURIComponent(lead.key)}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '重构推理引擎并补单测', council: true }),
+  })).json();
+  assert.equal(busySend.queued, true);
+  assert.equal(busySend.item.text, '重构推理引擎并补单测', 'queued item text must remain clean without raw XML');
+  assert.equal(busySend.item.council, true);
+  assert.equal((await h.router.api['team.status']({ project: pid })).activeProposition, null, 'queued council item must NOT prematurely lock the active turn');
+  // Cancelling queued item leaves zero orphaned lock:
+  await fetch(`${base}/api/session/${encodeURIComponent(lead.key)}/queue`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'remove', id: busySend.item.id }),
+  });
+  assert.equal((await h.router.api['team.status']({ project: pid })).activeProposition, null);
+
+  // 5) Realistic Registry `turn_end` with `{ texts: [...] }` (NO `.text`!) opens Plan Council AND captures Reviewer fallback verdict!
+  lead.status = 'idle';
+  const liveSend = await (await fetch(`${base}/api/session/${encodeURIComponent(lead.key)}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '重构推理引擎并补单测', council: true, immediate: true }),
+  })).json();
+  assert.equal(liveSend.proposition?.stage, 'planning');
+
+  lead.status = 'idle';
+  h.router.registry.emit('turn_end', lead, {
+    texts: ['第一部分：拆解模块边界。', '第二部分：补齐 20 个单测并验证端到端性能。'],
+    startedAt: Date.now() + 20,
+  });
+  await sleep(60);
+  const stPlan = await h.router.api['team.status']({ project: pid });
+  assert.equal(stPlan.activeProposition.stage, 'plan_council', 'turn.texts (without .text) must auto-open Phase 1 Plan Council');
+  const revId = stPlan.councils[0].reviewerId;
+  const revSess = h.router.registry.sessions.get(revId);
+  assert.ok(revSess);
+
+  // 6) Offline Reviewer recovery: if Reviewer crashes while waitingOn === 'reviewer', `respond` relaunches on SAME round (no 409!)
+  h.router.registry.sessions.delete(revId);
+  const relaunchRes = await h.router.api['team.council.respond']({ project: pid, councilId: 'C-01', response: '重新拉起复核' });
+  assert.equal(relaunchRes.ok, true);
+  assert.equal(relaunchRes.relaunchedReviewer, true);
+  assert.equal(relaunchRes.council.round, 1, 'offline reviewer recovery must preserve the current round');
+
+  // 7) Fallback Reviewer `[VERDICT: APPROVE]` via realistic `{ texts: [...] }` (no `.text`) approves the council!
+  const newRev = h.router.registry.sessions.get(relaunchRes.council.reviewerId);
+  h.router.registry.emit('turn_end', newRev, {
+    texts: ['方案边界清晰，风险可控。\n[VERDICT: APPROVE]'],
+    startedAt: Date.now() + 30,
+  });
+  await sleep(60);
+  const stApproved = await h.router.api['team.status']({ project: pid });
+  assert.equal(stApproved.activeProposition.stage, 'executing', 'Reviewer fallback verdict via turn.texts must approve Plan Council');
 });

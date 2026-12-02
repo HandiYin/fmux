@@ -16,15 +16,18 @@ export function startControl({ socket, methods }) {
       // no stale socket
     }
   }
-  const server = net.createServer((conn) => {
+  const server = net.createServer({ allowHalfOpen: true }, (conn) => {
     let buffer = '';
+    let handled = false;
     const ac = new AbortController();
     conn.on('close', () => ac.abort());
     conn.setEncoding('utf8');
     conn.on('data', async (chunk) => {
+      if (handled) return;
       buffer += chunk;
       const cut = buffer.indexOf('\n');
       if (cut < 0) return;
+      handled = true;
       const line = buffer.slice(0, cut);
       buffer = '';
       let reply;
@@ -37,6 +40,7 @@ export function startControl({ socket, methods }) {
         reply = { ok: false, error: err.message };
       }
       if (!conn.destroyed && conn.writable) conn.end(JSON.stringify(reply) + '\n');
+      else if (!conn.destroyed) conn.destroy();
     });
     conn.on('error', () => { ac.abort(); });
   });

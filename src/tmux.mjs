@@ -182,7 +182,7 @@ export async function sendKeys(paneId, keys) {
   }
 }
 
-export const SESSION_NAME_RE = /^[\p{L}\p{N}_-]{1,48}$/u;
+export const SESSION_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_-]{0,47}$/u;
 
 async function hasServer() {
   try {

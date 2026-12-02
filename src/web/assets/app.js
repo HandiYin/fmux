@@ -39,7 +39,7 @@ const state = {
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, renameTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
   bootDone: false, viewEntryAnim: false,
-  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmed: false, expandedSysTurns: new Set(),
+  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmedKeys: new Set(), expandedSysTurns: new Set(),
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
   cornerCollapsed: true, cornerExpandedTaskId: null,
   theme: (() => { try { return localStorage.getItem('fmux_theme') || 'night'; } catch { return 'night'; } })(),
@@ -593,10 +593,16 @@ function renderHeader() {
     $('opBadge').innerHTML = `${state.user.avatarUrl ? `<img class="op-avatar" src="${esc(state.user.avatarUrl)}" alt="" />` : '<span class="op-dot"></span>'}<span>${esc(state.user.name || 'OPERATOR')}</span>`;
   }
   $('logoutBtn').style.display = state.authMode === 'oidc' ? '' : 'none';
-  const gpuActive = (state.gpu?.summary?.localBusy || 0)
-    + (state.gpu?.summary?.gongjiOwn || 0)
-    + (state.gpu?.summary?.volcHandiJobs || 0)
-    + (state.gpu?.summary?.activeLeases || 0);
+  const g = state.gpu || {};
+  const liveJobIds = new Set([
+    ...(g.gongjiJobs || []).map((j) => String(j.taskId || '')).filter(Boolean),
+    ...(g.volcJobs || []).map((j) => String(j.jobId || '')).filter(Boolean),
+  ]);
+  const unlinkedLeases = (g.leases || []).filter((l) => !l.expired && (!l.jobId || !liveJobIds.has(String(l.jobId)))).length;
+  const gpuActive = (g.summary?.localBusy || 0)
+    + (g.summary?.gongjiOwn || 0)
+    + (g.summary?.volcHandiJobs || 0)
+    + unlinkedLeases;
   if ($('navGpuCnt')) {
     $('navGpuCnt').textContent = String(gpuActive);
     $('navGpuCnt').style.display = gpuActive ? '' : 'none';
@@ -824,13 +830,17 @@ function wireTurnButtons(root) {
       if (raw) window.PRTSVoice?.speakText(raw, btn);
     };
   });
-  root.querySelectorAll('details.sys-turn-fold[data-syskey]').forEach((det) => {
+  root.querySelectorAll('details.sys-turn-fold[data-syskey], details.sys-prompt-pill[data-syskey]').forEach((det) => {
     det.ontoggle = () => {
       const k = det.dataset.syskey;
       if (!k) return;
-      if (det.open) state.expandedSysTurns.add(k);
-      else state.expandedSysTurns.delete(k);
-      if (det.open) applyAllHighlights();
+      if (det.open) {
+        chatScroll.sticky = false;
+        state.expandedSysTurns.add(k);
+        if (det.classList.contains('sys-turn-fold')) applyAllHighlights();
+      } else {
+        state.expandedSysTurns.delete(k);
+      }
     };
   });
   root.querySelectorAll('.code-copy').forEach((btn) => {
@@ -986,14 +996,16 @@ function renderAskDialog(dlgWrap, session, dialog) {
   return !hadPrev;
 }
 
-function classifyChatPrompt(rawPrompt) {
+function classifyChatPrompt(rawPrompt, { isReviewer = false } = {}) {
   const raw = String(rawPrompt || '').trim();
   if (!raw) return { kind: 'empty', cleanPrompt: '', tags: [], foldWholeTurn: false, foldPromptOnly: false };
 
   const firstLine = (txt) => String(txt || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+  const fmtBracketHeader = (line) => line.replace(/^\[([^\]]+)\]\s*/, (_, h) => `${h} · `).replace(/\s*·\s*$/, '').trim();
+
   if (/^\[TEAM EVENT\b/i.test(raw)) {
     const bullet = raw.split('\n').map((x) => x.trim()).find((x) => x.startsWith('- ')) || firstLine(raw);
-    const shortSum = bullet.replace(/^-\s*/, '').replace(/[✅📣⚠️🤝🔓⏱️]\s*/g, '').slice(0, 96);
+    const shortSum = bullet.replace(/^-\s*/, '').replace(/(?:✅|📣|⚠️?|🤝|🔓|⏱️?)\s*/gu, '').slice(0, 96);
     return { kind: 'team_event', badge: '后台协同', tone: 'sys', summary: shortSum, cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
   }
   if (/^\[WATCHDOG\b/i.test(raw)) {
@@ -1001,52 +1013,104 @@ function classifyChatPrompt(rawPrompt) {
     return { kind: 'watchdog', badge: '看门狗巡检', tone: 'sys', summary: sum, cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
   }
   if (/^\[TEAM PEER QUESTION\b/i.test(raw)) {
-    return { kind: 'peer', badge: '点对点协作', tone: 'sys', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+    return { kind: 'peer', badge: '点对点协作', tone: 'sys', summary: fmtBracketHeader(firstLine(raw)).slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
   }
-  if (/^\[COUNCIL (?:HUMAN )?ACCEPTED\b/i.test(raw)) {
-    return { kind: 'council_final', badge: '◎ 验收商议已通过', tone: 'violet', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: false, foldPromptOnly: true };
+  if (/^\[COUNCIL\s+(?:HUMAN\s+)?(?:ACCEPTED|APPROVED|REJECTED)\b/i.test(raw)) {
+    const isAccept = /ACCEPTED/i.test(firstLine(raw));
+    const isReject = /REJECTED/i.test(firstLine(raw));
+    const badge = isAccept ? '◎ 验收商议已通过' : (isReject ? '◎ 商议已驳回' : '◎ 方案商议已通过');
+    return { kind: 'council_final', badge, tone: 'violet', summary: fmtBracketHeader(firstLine(raw)).slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: false, foldPromptOnly: true };
   }
-  if (/^\[COUNCIL\b/i.test(raw)) {
-    return { kind: 'council_sync', badge: '◎ 双 Leader 商议', tone: 'violet', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
-  }
-  if (/^(?:<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>\s*)?<(?:TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL)\b/i.test(raw)) {
-    const isRev = /DUAL_LEADER_REVIEWER_PROTOCOL/i.test(raw);
-    return { kind: 'protocol', badge: isRev ? '◎ 独立评审协议' : '⚙ 主管协议初始化', tone: isRev ? 'violet' : 'sys', summary: isRev ? '已注入独立低上下文审查协议' : '已加载项目上下文与主管调度协议', cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
-  }
-  if (/^\[TEAM TASK\b/i.test(raw)) {
-    const cleaned = raw.replace(/\n+>\s*(?:完成后运行|协作提示:)[\s\S]*$/m, '').trim();
-    const hdr = firstLine(raw).replace(/^\[TEAM TASK\s*/i, '').replace(/\]$/, '');
-    return { kind: 'team_task', badge: `◆ SUPERVISOR TASK ${hdr ? `// ${hdr}` : ''}`.trim(), tone: 'lead', summary: hdr, cleanPrompt: cleaned || raw, tags: [], foldWholeTurn: false, foldPromptOnly: false };
+  if (/^\[COUNCIL(?:\s+(?:C-\d+|VERDICT)|[\s|])/i.test(raw)) {
+    return {
+      kind: 'council_sync',
+      badge: '◎ 双 Leader 商议',
+      tone: 'violet',
+      summary: fmtBracketHeader(firstLine(raw)).slice(0, 96),
+      cleanPrompt: raw,
+      tags: [],
+      foldWholeTurn: !isReviewer,
+      foldPromptOnly: isReviewer,
+    };
   }
 
-  // Real human message: strip internal system envelopes (`<AUTO_COUNCIL_GATE>`, `<PROJECT_CONTEXT>`) so user only sees what they typed
-  let clean = raw;
+  // Peel leading <PROJECT_CONTEXT> and [RESUMED TEMPORARY WORKER] wrappers before checking protocol / team task / human goal
+  let body = raw;
   const tags = [];
+  if (/<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>/i.test(body)) {
+    tags.push({ cls: '', text: 'PROJECT CTX' });
+    body = body.replace(/\n*<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>\n*/gi, '\n').trim();
+    body = body.replace(/^已进入项目[^\n]*?待命。?\s*/u, '').trim();
+  }
+  if (/^\[RESUMED TEMPORARY WORKER\b/i.test(body)) {
+    tags.push({ cls: '', text: 'RESUMED' });
+    body = body.replace(/^\[RESUMED TEMPORARY WORKER[^\n]*\](?:\n上次工作摘要:[\s\S]*?)?(?=\n\n|$)/i, '').trim();
+  }
+
+  if (/^<(?:TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL)\b/i.test(body)) {
+    const isRev = /^<DUAL_LEADER_REVIEWER_PROTOCOL\b/i.test(body);
+    if (!isRev) {
+      const afterProto = body.replace(/^<TEAM_SUPERVISOR_PROTOCOL\b[\s\S]*?<\/TEAM_SUPERVISOR_PROTOCOL>\s*/i, '').trim();
+      const goalMatch = afterProto.match(/^###\s*人类下达的初始(?:目标|命题)[^\n]*\n+([\s\S]+)$/);
+      if (goalMatch) {
+        let userGoal = goalMatch[1]
+          .replace(/\n*<AUTO_COUNCIL_GATE\b[\s\S]*?<\/AUTO_COUNCIL_GATE>\n*/gi, '\n')
+          .replace(/\n*执行要求（务必遵守）：[\s\S]*$/m, '')
+          .trim();
+        const initTags = [{ cls: '', text: '⚙ SUPERVISOR INIT' }, ...tags];
+        if (/<AUTO_COUNCIL_GATE\b/i.test(afterProto)) {
+          initTags.unshift({ cls: 'st-council', text: /trigger="commit_pr"/i.test(afterProto) ? '◎ COMMIT/PR COUNCIL' : '◎ COUNCIL' });
+        }
+        return { kind: 'user', cleanPrompt: userGoal || afterProto, tags: initTags, foldWholeTurn: false, foldPromptOnly: false };
+      }
+    }
+    return {
+      kind: 'protocol',
+      badge: isRev ? '◎ 独立评审协议' : '⚙ 主管协议初始化',
+      tone: isRev ? 'violet' : 'sys',
+      summary: isRev ? '已注入独立低上下文审查协议' : '已加载项目上下文与主管调度协议',
+      cleanPrompt: raw,
+      tags: [],
+      foldWholeTurn: !isRev || !isReviewer,
+      foldPromptOnly: isRev && isReviewer,
+    };
+  }
+  if (/^\[TEAM TASK\b/i.test(body)) {
+    const cleaned = body.replace(/\n+>\s*(?:完成后运行|协作提示:)[\s\S]*$/m, '').trim();
+    const hdr = firstLine(body).replace(/^\[TEAM TASK\s*/i, '').replace(/\]$/, '');
+    return { kind: 'team_task', badge: `◆ SUPERVISOR TASK ${hdr ? `// ${hdr}` : ''}`.trim(), tone: 'lead', summary: hdr, cleanPrompt: cleaned || body, tags, foldWholeTurn: false, foldPromptOnly: false };
+  }
+
+  // Real human message: strip internal system envelopes (`<AUTO_COUNCIL_GATE>`) & `[council]` tag cleanly
+  let clean = body;
   if (/<AUTO_COUNCIL_GATE\b[\s\S]*?<\/AUTO_COUNCIL_GATE>/i.test(clean)) {
     const isPr = /trigger="commit_pr"/i.test(clean);
-    tags.push({ cls: 'st-council', text: isPr ? '◎ COMMIT/PR COUNCIL' : '◎ COUNCIL' });
+    tags.unshift({ cls: 'st-council', text: isPr ? '◎ COMMIT/PR COUNCIL' : '◎ COUNCIL' });
     clean = clean.replace(/\n*<AUTO_COUNCIL_GATE\b[\s\S]*?<\/AUTO_COUNCIL_GATE>\n*/gi, '\n').trim();
-  }
-  if (/<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>/i.test(clean)) {
-    tags.push({ cls: '', text: 'PROJECT CTX' });
-    clean = clean.replace(/\n*<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>\n*/gi, '\n').trim();
+  } else if (/\[council\]/i.test(clean)) {
+    tags.unshift({ cls: 'st-council', text: '◎ COUNCIL' });
+    clean = clean.replace(/\[council\]/ig, '').trim();
   }
   return { kind: 'user', cleanPrompt: clean || raw, tags, foldWholeTurn: false, foldPromptOnly: false };
 }
 
-function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
-  const info = classifyChatPrompt(t.prompt);
+function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTurns = 0) {
+  const isReviewer = Boolean(s?.team?.isReviewer);
+  const info = classifyChatPrompt(t.prompt, { isReviewer });
+  const absIdx = omittedTurns + i;
+  const sysKey = `${s.key}:${absIdx}:${String(t.prompt || '').slice(0, 32)}`;
   const chunks = [];
   if (t.prompt) {
     if (info.foldWholeTurn) {
       chunks.push(`<div class="sys-raw-prompt">${esc(info.cleanPrompt)}</div>`);
     } else if (info.foldPromptOnly) {
-      chunks.push(`<details class="sys-prompt-pill tone-${esc(info.tone || 'sys')}"><summary><span class="sp-badge">${esc(info.badge)}</span><span class="sp-sum">${esc(info.summary)}</span><span class="sp-hint">详情 ▾</span></summary><div class="sys-raw-prompt">${esc(info.cleanPrompt)}</div></details>`);
+      const pillOpen = state.expandedSysTurns.has(sysKey);
+      chunks.push(`<details class="sys-prompt-pill tone-${esc(info.tone || 'sys')}" data-syskey="${esc(sysKey)}"${pillOpen ? ' open' : ''}><summary><span class="sp-badge">${esc(info.badge)}</span><span class="sp-sum">${esc(info.summary)}</span><span class="sp-hint">详情 ▾</span></summary><div class="sys-raw-prompt">${esc(info.cleanPrompt)}</div></details>`);
     } else if (info.kind === 'team_task') {
       chunks.push(`<div class="msg-user-label is-dispatch">${esc(info.badge)}</div><div class="msg-user is-dispatch">${esc(info.cleanPrompt)}</div>`);
     } else {
       const tagHtml = (info.tags || []).map((tg) => `<span class="u-chip ${esc(tg.cls)}">${esc(tg.text)}</span>`).join('');
-      chunks.push(`<div class="msg-user-label">OPERATOR // T-${pad2(i + 1)} · RECEIVED ✓${tagHtml ? ` ${tagHtml}` : ''}</div><div class="msg-user">${esc(info.cleanPrompt)}</div>`);
+      chunks.push(`<div class="msg-user-label">OPERATOR // T-${pad2(absIdx + 1)} · RECEIVED ✓${tagHtml ? ` ${tagHtml}` : ''}</div><div class="msg-user">${esc(info.cleanPrompt)}</div>`);
     }
   }
   const traceParts = [];
@@ -1076,7 +1140,6 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
     chunks.push(`<div class="stop-ack" style="border-color:var(--line-strong);background:var(--bg-rail);color:var(--muted)">⏹ TURN INTERRUPTED // 当前回合已停止</div>`);
   }
   if (info.foldWholeTurn) {
-    const sysKey = `${s.key}:${i}`;
     const isLive = Boolean(isLast && isTurnActive && !pend && !stopNote);
     const isOpen = state.expandedSysTurns.has(sysKey);
     const statusTxt = isLive ? '处理中…' : (t.texts?.length ? '已静默处理 · 展开' : '展开');
@@ -1091,8 +1154,24 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
 function looksLikeCommitOrPr(rawText) {
   const txt = String(rawText || '').trim();
   if (!txt || txt.startsWith('/') || /\[no-council\]|#quick\b/i.test(txt)) return false;
-  return /\b(?:git\s+commit|commit|commits|committing|pull\s+request|merge\s+request|gh\s+pr|pr)\b/i.test(txt)
-    || /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交一下|做个提交|顺便提交|帮我提交|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|审一下?\s*pr|提审)/i.test(txt);
+  const scrubbed = txt.replace(/\b(?:pr[\s_-]?(?:curve|auc|ap|metric|score|plot)|precision[\s/-]*recall)\b|pr\s*曲线/gi, ' ');
+  if (/(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i.test(scrubbed)) {
+    return false;
+  }
+  const readonlyRe = /(?:看一下|看下|看看|查一下|查下|查看|列出|对比|解释|分析|回顾|审阅|review|inspect|check|show|list|explain|read|git\s+log|git\s+show|git\s+diff)\s*(?:最近|刚才|上一个|这个|这些|下|一下|一下最近)?[^，。,\n]{0,24}\b(?:commit|commits|pr)\b/i;
+  const explicitAction = /\b(?:git\s+commit|commit\s+(?:this|these|the|all|changes?|files?|code|it|now|and|to|with)|(?:please|plz|help(?:\s+me)?|ready\s+to|go\s+ahead\s+and|let'?s|now|then|and)\s+commit|create\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|open\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|submit\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|merge\s+(?:the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)|gh\s+pr\s+(?:create|merge|submit|ready)|pull\s+request|merge\s+request)\b/i.test(scrubbed)
+    || /^(?:(?:please|plz|帮我|请|现在|直接|顺便|先|再|去)\s*)*(?:git\s+)?(?:commit|pr)\b/i.test(scrubbed)
+    || /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交变更|提交(?:一下)?(?:代码|改动|更改|修改|变更|commit|pr)|帮我提交(?:代码|改动|更改|修改|变更|commit|pr|到)|做个提交|顺便提交(?:代码|改动|更改|修改|一下)?|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|commit\s*并|并\s*commit|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|提交\s*pr|提审\s*pr|合入\s*pr|提\s*pull\s*request)/i.test(scrubbed);
+  if (!explicitAction) {
+    if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(scrubbed)) {
+      return !readonlyRe.test(scrubbed);
+    }
+    return false;
+  }
+  if (readonlyRe.test(scrubbed) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(scrubbed)) {
+    return false;
+  }
+  return true;
 }
 
 function syncCouncilButton(s) {
@@ -1101,26 +1180,40 @@ function syncCouncilButton(s) {
   const canCouncil = Boolean(s && s.team?.isSupervisor && s.kind !== 'shell');
   cBtn.style.display = canCouncil ? '' : 'none';
   if (!canCouncil) {
-    state.councilArmed = false;
     cBtn.classList.remove('armed', 'auto-pr');
     return;
   }
   const team = (state.teams || {})[s.team.projectId] || null;
   const mode = team?.autoCouncilMode || 'commit_pr';
-  const draftTxt = $('input')?.value || '';
-  const autoPr = !state.councilArmed && mode !== 'off' && looksLikeCommitOrPr(draftTxt);
+  const hasOpenCouncil = (team?.councils || []).some((c) => c.status === 'open' || c.status === 'escalated');
+  const draftTxt = ($('input')?.value || '').trim();
+  const suppressed = /\[no-council\]|#quick\b/i.test(draftTxt) || draftTxt.startsWith('/');
+  const armed = !suppressed && state.councilArmedKeys.has(s.key);
+  const byTag = !armed && !suppressed && /\[council\]/i.test(draftTxt);
+  const autoPr = !armed && !byTag && !suppressed && !hasOpenCouncil && mode !== 'off' && looksLikeCommitOrPr(draftTxt);
+  const autoAll = !armed && !byTag && !autoPr && !suppressed && !hasOpenCouncil && mode === 'all' && draftTxt.length >= 6;
   const isMob = window.innerWidth <= 920;
-  cBtn.classList.toggle('armed', Boolean(state.councilArmed));
-  cBtn.classList.toggle('auto-pr', autoPr);
-  cBtn.setAttribute('aria-pressed', state.councilArmed ? 'true' : 'false');
-  cBtn.textContent = state.councilArmed
+  cBtn.classList.toggle('armed', armed || byTag);
+  cBtn.classList.toggle('auto-pr', autoPr || autoAll);
+  cBtn.setAttribute('aria-pressed', armed ? 'true' : 'false');
+  cBtn.textContent = armed
     ? (isMob ? '◎ ON' : '◎ COUNCIL ON')
-    : (autoPr ? (isMob ? '◎ PR' : '◎ AUTO·PR') : (isMob ? '◎' : '◎ COUNCIL'));
-  cBtn.title = state.councilArmed
+    : (byTag
+      ? (isMob ? '◎ TAG' : '◎ TAG·ON')
+      : (autoPr
+        ? (isMob ? '◎ PR' : '◎ AUTO·PR')
+        : (autoAll ? (isMob ? '◎ AUTO' : '◎ AUTO') : (isMob ? '◎' : '◎ COUNCIL'))));
+  cBtn.title = armed
     ? '已开启本次双 Leader 商议（发送后自动进入实现评审 + 验收评审，再次点击取消）'
-    : (autoPr
-      ? '检测到涉及 Commit/PR，本次发送将自动触发双 Leader 商议（加 [no-council] 可跳过）'
-      : '点击开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发');
+    : (hasOpenCouncil
+      ? '当前项目已有进行中的商议（可先完成或批准现有商议）'
+      : (autoPr
+        ? '检测到涉及 Commit/PR，本次发送将自动触发双 Leader 商议（加 [no-council] 可跳过）'
+        : (mode === 'off'
+          ? '当前项目自动商议已关闭；点击可手动为本次消息开启双 Leader 商议'
+          : (mode === 'all'
+            ? '当前项目已设为全自动双 Leader 商议模式（加 [no-council] 可跳过）'
+            : '点击开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发'))));
 }
 
 function syncStopButton(s) {
@@ -1144,7 +1237,7 @@ function syncStopButton(s) {
     if (sendBtn.textContent !== nextLbl) sendBtn.textContent = nextLbl;
     sendBtn.classList.toggle('cyan', willQueue);
     sendBtn.classList.toggle('solid', !willQueue);
-    const nextPh = state.councilArmed && s.team?.isSupervisor
+    const nextPh = state.councilArmedKeys.has(s.key) && s.team?.isSupervisor
       ? (isMob ? '◎ 双 Leader 商议已开启，输入命题后发送…' : '◎ 双 Leader 商议模式已激活 — 发送后将自动执行「实现方案评审 + 最终验收评审」')
       : (willQueue
         ? (isMob ? '运行中，点 QUEUE 加入候选队列…' : '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）')
@@ -1257,8 +1350,13 @@ function renderQueueTray(s) {
     if (rankEl.textContent !== rankTxt) rankEl.textContent = rankTxt;
 
     const chipEl = row.querySelector('.q-chip');
-    const chipCls = `q-chip ${(paused || item.failedNote) ? 'paused' : ''}`.trim();
-    const chipTxt = item.failedNote ? 'RETRY · 未确认送达' : (paused ? 'PAUSED · 已暂停' : 'QUEUED · 排队待发');
+    const isCouncilQueued = Boolean(item.council || (s?.team?.isSupervisor && looksLikeCommitOrPr(item.text)));
+    const chipCls = `q-chip ${(paused || item.failedNote) ? 'paused' : (isCouncilQueued ? 'st-council' : '')}`.trim();
+    const chipTxt = item.failedNote
+      ? 'RETRY · 未确认送达'
+      : (paused
+        ? 'PAUSED · 已暂停'
+        : (isCouncilQueued ? '◎ COUNCIL · 排队待发' : 'QUEUED · 排队待发'));
     if (chipEl.className !== chipCls) chipEl.className = chipCls;
     if (chipEl.textContent !== chipTxt) chipEl.textContent = chipTxt;
     if (item.failedNote) chipEl.title = item.failedNote;
@@ -1363,11 +1461,13 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
       turnsWrap.dataset.sig = '';
       turnsWrap.innerHTML = '';
     }
+    const omittedTurns = Number(getSessionCache(s.key)?.omittedTurns || 0);
     while (turnsWrap.children.length > turns.length) turnsWrap.lastElementChild.remove();
     for (let i = 0; i < turns.length; i++) {
       const t = turns[i];
       const isLast = i === turns.length - 1;
       const tSig = JSON.stringify([
+        omittedTurns + i,
         t.prompt || '',
         t.thoughts?.length || 0,
         t.thoughts?.at(-1)?.length || 0,
@@ -1382,6 +1482,7 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
         isLast && Boolean(pend),
         isLast && Boolean(stopNote),
         s.model || '',
+        Boolean(s.team?.isReviewer),
       ]);
       let block = turnsWrap.children[i];
       if (!block) {
@@ -1391,7 +1492,7 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
       }
       if (block.dataset.sig !== tSig) {
         block.dataset.sig = tSig;
-        block.innerHTML = buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote);
+        block.innerHTML = buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTurns);
         // Apply cached DeepSeek highlights & TL;DR synchronously BEFORE paint so zero layout jump!
         block.querySelectorAll('.msg-bot-wrap[data-raw]').forEach((w) => {
           const cached = (state.hl.on || state.hl.tldr) ? state.hl.cache.get(w.dataset.raw || '') : null;
@@ -1404,20 +1505,30 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
 
   // 3) Tail notices (direct-sent messages entering session + stop notice)
   const tailWrap = $('chatTail');
-  const tailSig = JSON.stringify([enteringItems.map((x) => [x.id, x.text]), stopNote?.at || 0]);
+  const tailSig = JSON.stringify([enteringItems.map((x) => [x.id, x.text, Boolean(x.council)]), stopNote?.at || 0, Boolean(s.team?.isReviewer)]);
   if (tailWrap.dataset.sig !== tailSig) {
     tailWrap.dataset.sig = tailSig;
     const tailParts = [];
+    const isReviewer = Boolean(s?.team?.isReviewer);
     for (const item of enteringItems) {
       const canDismiss = !String(item.id || '').startsWith('opt-');
       const dismissBtn = canDismiss
         ? `<button type="button" class="btn xs ghost" data-qdismiss="${esc(item.id)}" style="margin-left:auto" title="手动关闭此发送提示">✕</button>`
         : '';
-      const info = classifyChatPrompt(item.text);
+      const info = classifyChatPrompt(item.text, { isReviewer });
       if (info.foldWholeTurn) {
         tailParts.push(`<div class="sys-tail-pill tone-${esc(info.tone || 'sys')}"><span class="stf-dot" aria-hidden="true"></span><span class="stf-badge">${esc(info.badge)}</span><span class="stf-sum">${esc(info.summary)}</span>${dismissBtn}</div>`);
+      } else if (info.foldPromptOnly) {
+        tailParts.push(`<div class="sys-tail-pill tone-${esc(info.tone || 'violet')}"><span class="stf-dot" aria-hidden="true"></span><span class="stf-badge">${esc(info.badge)}</span><span class="stf-sum">${esc(info.summary)}</span>${dismissBtn}</div>`);
+      } else if (info.kind === 'team_task') {
+        tailParts.push(`<div class="turn-block"><div class="msg-user-label is-dispatch">${esc(info.badge)}</div><div class="msg-user is-dispatch">${esc(info.cleanPrompt)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
       } else {
-        tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION</div><div class="msg-user">${esc(info.cleanPrompt)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
+        const extraTags = [...(info.tags || [])];
+        if (item.council && !extraTags.some((tg) => tg.cls === 'st-council')) {
+          extraTags.unshift({ cls: 'st-council', text: '◎ COUNCIL' });
+        }
+        const tagHtml = extraTags.map((tg) => `<span class="u-chip ${esc(tg.cls)}">${esc(tg.text)}</span>`).join('');
+        tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION${tagHtml ? ` ${tagHtml}` : ''}</div><div class="msg-user">${esc(info.cleanPrompt)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
       }
     }
     if (stopNote) {
@@ -1436,8 +1547,14 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
 
   applyAllHighlights();
   renderCornerBg(s);
-  if (switched) window.PRTSVoice?.seedSpokenTurns(s.key, turns);
-  else window.PRTSVoice?.maybeAutoSpeak(s.key, turns);
+  if (switched) {
+    window.PRTSVoice?.seedSpokenTurns(s.key, turns);
+  } else {
+    const lastTurn = turns.at(-1);
+    const lastSilent = lastTurn ? classifyChatPrompt(lastTurn.prompt, { isReviewer: Boolean(s?.team?.isReviewer) }).foldWholeTurn : false;
+    if (lastSilent) window.PRTSVoice?.seedSpokenTurns(s.key, turns);
+    else window.PRTSVoice?.maybeAutoSpeak(s.key, turns);
+  }
   if (forceScroll || switched || wasAtBottom || dialogAppeared) {
     chatScroll.sticky = true;
     panel.scrollTop = panel.scrollHeight;
@@ -1959,55 +2076,61 @@ function renderGpu() {
   const localWrap = $('gpuLocalList');
   if (localWrap) {
     const gpus = g.localGpus || [];
-    if (!gpus.length) {
-      localWrap.innerHTML = `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:0">
-        <div class="gr-head"><span class="gr-badge cl-local">本机</span><span class="gr-title">LOCAL</span><span class="gr-pill">NONE</span></div>
-        ${buildGpuRingSvg({ rings: [{ r: 46, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'NO GPU', centerCls: 'muted' })}
-        <div class="gr-foot"><span>未检测到 NVIDIA GPU</span><span></span></div>
-      </div>`;
-    } else {
-      localWrap.innerHTML = gpus.map((card, i) => {
-        const util = Math.max(0, Math.min(100, Number(card.utilization) || 0));
-        const memPct = card.memoryTotalMb ? Math.max(0, Math.min(100, Math.round((card.memoryUsedMb / card.memoryTotalMb) * 100))) : 0;
-        const utilCls = util >= 85 ? 'warn' : util > 0 ? 'free' : '';
-        const memCls = memPct >= 85 ? 'danger' : 'mine';
-        const usedGb = (card.memoryUsedMb / 1024).toFixed(1);
-        const totGb = Math.round(card.memoryTotalMb / 1024);
-        const isBusy = util >= 10 || memPct >= 15 || (card.processes || []).length > 0;
-        const pillText = isBusy ? 'BUSY' : 'IDLE';
-        const pillCls = isBusy ? 'st-working' : 'st-idle';
-        return `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:${i}">
-          <div class="gr-head">
-            <span class="gr-badge cl-local">本机</span>
-            <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
-            <span class="gr-pill ${pillCls}">${pillText}</span>
-          </div>
-          ${buildGpuRingSvg({
-            rings: [
-              { r: 47, sw: 8.5, segments: [{ frac: util / 100, cls: utilCls }] },
-              { r: 35.5, sw: 5.5, segments: [{ frac: memPct / 100, cls: memCls }] },
-            ],
-            centerVal: `${util}%`,
-            centerSub: 'UTIL',
-            centerCls: util >= 85 ? 'warn' : (isBusy ? 'free' : 'muted'),
-          })}
-          <div class="gr-foot">
-            <span>显存 <strong>${usedGb}/${totGb}G</strong></span>
-            <span><strong>${card.temperatureC}°C</strong> · ${Math.round(card.powerW)}W</span>
-          </div>
+    const localSig = JSON.stringify([f, animCls, gpus.map((c) => [c.index, c.name, c.utilization, c.memoryUsedMb, c.memoryTotalMb, c.temperatureC, Math.round(c.powerW || 0), (c.processes || []).length])]);
+    if (localWrap.dataset.sig !== localSig) {
+      localWrap.dataset.sig = localSig;
+      if (!gpus.length) {
+        localWrap.innerHTML = `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:0">
+          <div class="gr-head"><span class="gr-badge cl-local">本机</span><span class="gr-title">LOCAL</span><span class="gr-pill">NONE</span></div>
+          ${buildGpuRingSvg({ rings: [{ r: 46, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'NO GPU', centerCls: 'muted' })}
+          <div class="gr-foot"><span>未检测到 NVIDIA GPU</span><span></span></div>
         </div>`;
-      }).join('');
+      } else {
+        localWrap.innerHTML = gpus.map((card, i) => {
+          const util = Math.max(0, Math.min(100, Number(card.utilization) || 0));
+          const memPct = card.memoryTotalMb ? Math.max(0, Math.min(100, Math.round((card.memoryUsedMb / card.memoryTotalMb) * 100))) : 0;
+          const utilCls = util >= 85 ? 'warn' : util > 0 ? 'free' : '';
+          const memCls = memPct >= 85 ? 'danger' : 'mine';
+          const usedGb = (card.memoryUsedMb / 1024).toFixed(1);
+          const totGb = Math.round(card.memoryTotalMb / 1024);
+          const isBusy = util >= 10 || memPct >= 15 || (card.processes || []).length > 0;
+          const pillText = isBusy ? 'BUSY' : 'IDLE';
+          const pillCls = isBusy ? 'st-working' : 'st-idle';
+          return `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:${i}">
+            <div class="gr-head">
+              <span class="gr-badge cl-local">本机</span>
+              <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
+              <span class="gr-pill ${pillCls}">${pillText}</span>
+            </div>
+            ${buildGpuRingSvg({
+              rings: [
+                { r: 47, sw: 8.5, segments: [{ frac: util / 100, cls: utilCls }] },
+                { r: 35.5, sw: 5.5, segments: [{ frac: memPct / 100, cls: memCls }] },
+              ],
+              centerVal: `${util}%`,
+              centerSub: 'UTIL',
+              centerCls: util >= 85 ? 'warn' : (isBusy ? 'free' : 'muted'),
+            })}
+            <div class="gr-foot">
+              <span>显存 <strong>${usedGb}/${totGb}G</strong></span>
+              <span><strong>${card.temperatureC}°C</strong> · ${Math.round(card.powerW)}W</span>
+            </div>
+          </div>`;
+        }).join('');
+      }
     }
   }
 
-  // 2) Gongji Elastic Pool Ring Card (strictly handi*)
+  // 2) Gongji Elastic Pool Ring Card (strictly handi*, merging unlinked manual leases)
   const gjWrap = $('gpuGongjiRing');
   if (gjWrap) {
     let runGpus = 0;
     let pendGpus = 0;
     let totalCost = 0;
     const modelCounts = new Map();
+    const liveTaskIds = new Set();
     for (const j of gongjiLive) {
+      if (j.taskId) liveTaskIds.add(String(j.taskId));
       const cnt = Math.max(1, Number(j.gpuCount) || 1);
       totalCost += Number(j.costYuan || 0);
       if (/running/i.test(j.status || '')) runGpus += cnt;
@@ -2015,79 +2138,97 @@ function renderGpu() {
       const m = String(j.model || 'GPU').trim();
       modelCounts.set(m, (modelCounts.get(m) || 0) + cnt);
     }
+    let extraLeaseJobs = 0;
+    for (const l of gongjiLeases) {
+      if (l.expired || (l.jobId && liveTaskIds.has(String(l.jobId)))) continue;
+      extraLeaseJobs += 1;
+      const cnt = Math.max(1, Number(l.gpus?.[0]) || (Array.isArray(l.gpus) ? l.gpus.length : 1));
+      runGpus += cnt;
+      const m = String(l.model || 'GPU').trim();
+      modelCounts.set(m, (modelCounts.get(m) || 0) + cnt);
+    }
     const totGpus = runGpus + pendGpus;
+    const totJobs = gongjiLive.length + extraLeaseJobs;
     const specTxt = [...modelCounts.entries()].map(([m, c]) => `${c}×${m}`).join(' · ') || '弹性按需';
-    const segs = totGpus > 0
-      ? [
-          ...(runGpus ? [{ frac: runGpus / totGpus, cls: 'mine' }] : []),
-          ...(pendGpus ? [{ frac: pendGpus / totGpus, cls: 'warn' }] : []),
-        ]
-      : [];
-    gjWrap.innerHTML = `<div class="gpu-ring-card cl-gongji${cardFilterCls('gongji')}${animCls}" data-gcluster="gongji" style="--card-i:1">
-      <div class="gr-head">
-        <span class="gr-badge cl-gongji">共绩</span>
-        <span class="gr-title" title="${esc(specTxt)}">${esc(specTxt)}</span>
-        <span class="gr-pill ${totGpus > 0 ? 'st-background' : 'st-idle'}">${gongjiLive.length ? `${gongjiLive.length} 作业` : 'IDLE'}</span>
-      </div>
-      ${buildGpuRingSvg({
-        rings: [{ r: 47, sw: 8.5, segments: segs }],
-        centerVal: String(totGpus),
-        centerSub: totGpus > 0 ? 'GPUs' : 'IDLE',
-        centerCls: totGpus > 0 ? 'mine' : 'muted',
-      })}
-      <div class="gr-foot">
-        <span>${pendGpus ? `运行 ${runGpus}G · 排队 ${pendGpus}G` : (runGpus ? `运行中 ${runGpus} 卡` : 'handi* 空闲')}</span>
-        <span>${totalCost > 0 ? `<strong>¥${totalCost.toFixed(2)}</strong>` : 'suanli.cn'}</span>
-      </div>
-    </div>`;
+    const gjSig = JSON.stringify([f, animCls, runGpus, pendGpus, totJobs, totalCost.toFixed(2), specTxt]);
+    if (gjWrap.dataset.sig !== gjSig) {
+      gjWrap.dataset.sig = gjSig;
+      const segs = totGpus > 0
+        ? [
+            ...(runGpus ? [{ frac: runGpus / totGpus, cls: 'mine' }] : []),
+            ...(pendGpus ? [{ frac: pendGpus / totGpus, cls: 'warn' }] : []),
+          ]
+        : [];
+      gjWrap.innerHTML = `<div class="gpu-ring-card cl-gongji${cardFilterCls('gongji')}${animCls}" data-gcluster="gongji" style="--card-i:1">
+        <div class="gr-head">
+          <span class="gr-badge cl-gongji">共绩</span>
+          <span class="gr-title" title="${esc(specTxt)}">${esc(specTxt)}</span>
+          <span class="gr-pill ${totGpus > 0 ? 'st-background' : 'st-idle'}">${totJobs ? `${totJobs} 作业` : 'IDLE'}</span>
+        </div>
+        ${buildGpuRingSvg({
+          rings: [{ r: 47, sw: 8.5, segments: segs }],
+          centerVal: String(totGpus),
+          centerSub: totGpus > 0 ? 'GPUs' : 'IDLE',
+          centerCls: totGpus > 0 ? 'mine' : 'muted',
+        })}
+        <div class="gr-foot">
+          <span>${pendGpus ? `运行 ${runGpus}G · 排队 ${pendGpus}G` : (runGpus ? `运行中 ${runGpus} 卡` : 'handi* 空闲')}</span>
+          <span>${totalCost > 0 ? `<strong>¥${totalCost.toFixed(2)}</strong>` : 'suanli.cn'}</span>
+        </div>
+      </div>`;
+    }
   }
 
   // 3) Volcano A100 & A800 Ring Cards
   const vqWrap = $('gpuVolcQueues');
   if (vqWrap) {
-    if (!volcQueues.length) {
-      vqWrap.innerHTML = `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:2">
-        <div class="gr-head"><span class="gr-badge cl-volc">火山</span><span class="gr-title">A100 / A800</span><span class="gr-pill">SYNC</span></div>
-        ${buildGpuRingSvg({ rings: [{ r: 47, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'PENDING', centerCls: 'muted' })}
-        <div class="gr-foot"><span>点 SYNC 同步队列</span><span>MLP</span></div>
-      </div>`;
-    } else {
-      vqWrap.innerHTML = volcQueues.map((q, idx) => {
-        const tot = Math.max(1, Number(q.gpuTotal) || 0);
-        const free = Math.max(0, Number(q.gpuFree) || 0);
-        const alloc = Math.max(0, Number(q.gpuAllocated) || 0);
-        const mine = Math.max(0, Math.min(alloc, Number(q.handiGpus) || 0));
-        const other = Math.max(0, alloc - mine);
-        const allocPct = Math.round((alloc / tot) * 100);
-        const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
-        const pillTxt = free > 0 ? `${q.freeWorkers8 || 0}×8卡` : 'FULL';
-        const centerCls = free > 0 ? 'free' : 'danger';
-        return `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:${idx + 2}">
-          <div class="gr-head">
-            <span class="gr-badge cl-volc">火山</span>
-            <span class="gr-title">${esc(q.name)} · ${esc(q.model || q.name)}</span>
-            <span class="gr-pill ${availCls}">${pillTxt}</span>
-          </div>
-          ${buildGpuRingSvg({
-            rings: [{
-              r: 47,
-              sw: 8.5,
-              segments: [
-                { frac: free / tot, cls: 'free' },
-                { frac: mine / tot, cls: 'mine' },
-                { frac: other / tot, cls: 'used' },
-              ],
-            }],
-            centerVal: String(free),
-            centerSub: `FREE / ${tot}`,
-            centerCls,
-          })}
-          <div class="gr-foot">
-            <span>已占 <strong>${alloc}/${tot}</strong> (${allocPct}%)</span>
-            <span>handi <strong>${mine}G</strong></span>
-          </div>
+    const vqSig = JSON.stringify([f, animCls, volcQueues.map((q) => [q.name, q.model, q.gpuTotal, q.gpuFree, q.gpuAllocated, q.handiGpus, q.freeWorkers8])]);
+    if (vqWrap.dataset.sig !== vqSig) {
+      vqWrap.dataset.sig = vqSig;
+      if (!volcQueues.length) {
+        vqWrap.innerHTML = `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:2">
+          <div class="gr-head"><span class="gr-badge cl-volc">火山</span><span class="gr-title">A100 / A800</span><span class="gr-pill">SYNC</span></div>
+          ${buildGpuRingSvg({ rings: [{ r: 47, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'PENDING', centerCls: 'muted' })}
+          <div class="gr-foot"><span>点 SYNC 同步队列</span><span>MLP</span></div>
         </div>`;
-      }).join('');
+      } else {
+        vqWrap.innerHTML = volcQueues.map((q, idx) => {
+          const tot = Math.max(1, Number(q.gpuTotal) || 0);
+          const free = Math.max(0, Number(q.gpuFree) || 0);
+          const alloc = Math.max(0, Number(q.gpuAllocated) || 0);
+          const mine = Math.max(0, Math.min(alloc, Number(q.handiGpus) || 0));
+          const other = Math.max(0, alloc - mine);
+          const allocPct = Math.round((alloc / tot) * 100);
+          const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
+          const pillTxt = free > 0 ? (q.freeWorkers8 > 0 ? `${q.freeWorkers8}×8卡` : `${free}卡`) : 'FULL';
+          const centerCls = free > 0 ? 'free' : 'danger';
+          return `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:${idx + 2}">
+            <div class="gr-head">
+              <span class="gr-badge cl-volc">火山</span>
+              <span class="gr-title">${esc(q.name)} · ${esc(q.model || q.name)}</span>
+              <span class="gr-pill ${availCls}">${pillTxt}</span>
+            </div>
+            ${buildGpuRingSvg({
+              rings: [{
+                r: 47,
+                sw: 8.5,
+                segments: [
+                  { frac: free / tot, cls: 'free' },
+                  { frac: mine / tot, cls: 'mine' },
+                  { frac: other / tot, cls: 'used' },
+                ],
+              }],
+              centerVal: String(free),
+              centerSub: `FREE / ${tot}`,
+              centerCls,
+            })}
+            <div class="gr-foot">
+              <span>已占 <strong>${alloc}/${tot}</strong> (${allocPct}%)</span>
+              <span>handi <strong>${mine}G</strong></span>
+            </div>
+          </div>`;
+        }).join('');
+      }
     }
   }
 
@@ -2209,43 +2350,55 @@ function renderGpu() {
 
   const jobsEl = $('gpuVolcLive');
   if (jobsEl) {
-    if (!visibleRows.length) {
-      jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
-    } else {
-      const liveByName = new Map((state.sessions || []).map((s) => [String(s.name || '').toLowerCase(), s.key]));
-      jobsEl.innerHTML = visibleRows.map((r) => {
-        const sKey = r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '';
-        const sessHtml = r.session
-          ? (sKey
-            ? `<button type="button" class="gpu-sess-link" data-gjjump="${esc(sKey)}">@${esc(r.session)}</button>`
-            : `<span class="gpu-sess-txt">@${esc(r.session)}</span>`)
-          : '<span class="gpu-sess-txt muted">—</span>';
-        return `<div class="gpu-job-row">
-          <span class="gr-badge cl-${esc(r.cluster)}">${esc(r.clusterLabel)}</span>
-          <span class="u-chip ${esc(r.statusCls)}">${esc(r.status)}</span>
-          <div class="gjr-main">
-            <span class="gjr-name" title="${esc(r.name)}">${esc(r.name)}</span>
-            ${r.subId ? `<span class="gjr-sub" title="${esc(r.subId)}">${esc(r.subId)}</span>` : ''}
-          </div>
-          <span class="gjr-spec">${esc(r.spec)}</span>
-          <div class="gjr-sess">${sessHtml}</div>
-          <span class="gjr-meta">${esc(r.meta)}</span>
-          ${r.leaseId ? `<button type="button" class="btn xs ghost gjr-rel" data-gpurel="${esc(r.leaseId)}" title="释放登记租约">释放</button>` : '<span class="gjr-rel-pad"></span>'}
-        </div>`;
-      }).join('');
-      jobsEl.querySelectorAll('[data-gpurel]').forEach((b) => {
-        b.onclick = () => api('/api/gpu/release', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: b.dataset.gpurel }),
+    const liveByName = new Map((state.sessions || []).map((s) => [String(s.name || '').toLowerCase(), s.key]));
+    const jobsSig = JSON.stringify([f, visibleRows.map((r) => [r.cluster, r.status, r.name, r.subId, r.spec, r.session, r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '', r.meta, r.leaseId])]);
+    if (jobsEl.dataset.sig !== jobsSig) {
+      jobsEl.dataset.sig = jobsSig;
+      if (!visibleRows.length) {
+        jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
+      } else {
+        jobsEl.innerHTML = visibleRows.map((r) => {
+          const sKey = r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '';
+          const sessHtml = r.session
+            ? (sKey
+              ? `<button type="button" class="gpu-sess-link" data-gjjump="${esc(sKey)}">@${esc(r.session)}</button>`
+              : `<span class="gpu-sess-txt">@${esc(r.session)}</span>`)
+            : '<span class="gpu-sess-txt muted">—</span>';
+          return `<div class="gpu-job-row">
+            <span class="gr-badge cl-${esc(r.cluster)}">${esc(r.clusterLabel)}</span>
+            <span class="u-chip ${esc(r.statusCls)}">${esc(r.status)}</span>
+            <div class="gjr-main">
+              <span class="gjr-name" title="${esc(r.name)}">${esc(r.name)}</span>
+              ${r.subId ? `<span class="gjr-sub" title="${esc(r.subId)}">${esc(r.subId)}</span>` : ''}
+            </div>
+            <span class="gjr-spec">${esc(r.spec)}</span>
+            <div class="gjr-sess">${sessHtml}</div>
+            <span class="gjr-meta">${esc(r.meta)}</span>
+            ${r.leaseId ? `<button type="button" class="btn xs ghost gjr-rel" data-gpurel="${esc(r.leaseId)}" title="释放登记租约">释放</button>` : '<span class="gjr-rel-pad"></span>'}
+          </div>`;
+        }).join('');
+        jobsEl.querySelectorAll('[data-gpurel]').forEach((b) => {
+          b.onclick = async () => {
+            b.disabled = true;
+            try {
+              await api('/api/gpu/release', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: b.dataset.gpurel }),
+              });
+            } catch (err) {
+              b.disabled = false;
+              alert(err.message);
+            }
+          };
         });
-      });
-      jobsEl.querySelectorAll('[data-gjjump]').forEach((b) => {
-        b.onclick = () => {
-          switchMode('sessions');
-          selectSessionKey(b.dataset.gjjump);
-        };
-      });
+        jobsEl.querySelectorAll('[data-gjjump]').forEach((b) => {
+          b.onclick = () => {
+            setMode('sessions');
+            selectSessionKey(b.dataset.gjjump);
+          };
+        });
+      }
     }
   }
 }
@@ -2394,8 +2547,9 @@ function openKillDialog() {
   $('killTargetName').textContent = `${fixedId}${s.name}`;
   $('killTargetKind').textContent = KIND_LABEL[s.kind] || s.kind;
   $('killTargetKind').className = 'u-chip';
-  $('killTargetStatus').textContent = STATUS_LABEL[s.status] || s.status;
-  $('killTargetStatus').className = `u-chip st-${s.status}`;
+  const dispSt = getDisplayStatus(s);
+  $('killTargetStatus').textContent = getDisplayStatusLabel(s);
+  $('killTargetStatus').className = `u-chip st-${dispSt}`;
   $('killTargetSub').textContent = [s.cwd, s.title].filter(Boolean).join('  //  ') || `PANE ${s.key}`;
   const isBusy = s.status === 'working' || (s.runningTasks || 0) > 0;
   $('killBusyWarn').style.display = isBusy ? '' : 'none';
@@ -2441,6 +2595,11 @@ async function executeKillSession(s) {
     state.sessionCache.delete(s.key);
     state.optimisticQueue.delete(s.key);
     state.drafts.delete(s.key);
+    state.councilArmedKeys.delete(s.key);
+    const sysPrefix = `${s.key}:`;
+    for (const k of [...state.expandedSysTurns]) {
+      if (k.startsWith(sysPrefix)) state.expandedSysTurns.delete(k);
+    }
     state.stoppedKeys.delete(s.key);
     state.lastTurnCount.delete(s.key);
     state.btw.drafts.delete(s.key);
@@ -2508,8 +2667,10 @@ $('composer').onsubmit = async (e) => {
   const btwCmd = text.match(/^\/(?:btw|fork)(?:\s+([\s\S]*))?$/i);
   if (btwCmd) {
     state.drafts.delete(s.key);
+    state.councilArmedKeys.delete(s.key);
     $('input').value = '';
     resizeComposerInput($('input'));
+    syncCouncilButton(s);
     const q = (btwCmd[1] || '').trim();
     forkSessionInProject(s, { prompt: q });
     return;
@@ -2517,13 +2678,15 @@ $('composer').onsubmit = async (e) => {
   // Local /handoff slash shortcut: open Long-Session Handoff modal without polluting main transcript!
   if (/^\/handoff(?:\s|$)/i.test(text)) {
     state.drafts.delete(s.key);
+    state.councilArmedKeys.delete(s.key);
     $('input').value = '';
     resizeComposerInput($('input'));
+    syncCouncilButton(s);
     projectWs?.openHandoffDialog(s);
     return;
   }
-  const useCouncil = Boolean(state.councilArmed && s.team?.isSupervisor && s.kind !== 'shell');
-  state.councilArmed = false;
+  const useCouncil = Boolean(state.councilArmedKeys.has(s.key) && s.team?.isSupervisor && s.kind !== 'shell');
+  state.councilArmedKeys.delete(s.key);
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();
   state.drafts.delete(s.key);
@@ -2537,7 +2700,7 @@ $('composer').onsubmit = async (e) => {
   const optId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const willWait = s.status === 'working' || s.status === 'blocked' || getEffectiveQueue(s).some((x) => x.state === 'queued');
   const optList = state.optimisticQueue.get(s.key) || [];
-  optList.push({ id: optId, text, state: willWait ? 'queued' : 'injected', createdAt: Date.now(), injectedAt: willWait ? 0 : Date.now() });
+  optList.push({ id: optId, text, council: useCouncil, state: willWait ? 'queued' : 'injected', createdAt: Date.now(), injectedAt: willWait ? 0 : Date.now() });
   state.optimisticQueue.set(s.key, optList);
 
   renderSessions();
@@ -2577,8 +2740,8 @@ $('composer').onsubmit = async (e) => {
     if (rem.length) state.optimisticQueue.set(s.key, rem);
     else state.optimisticQueue.delete(s.key);
     // Restore unsent text to the session's draft so a transient error never loses user input.
+    if (useCouncil) state.councilArmedKeys.add(s.key);
     if (state.selectedKey === s.key) {
-      if (useCouncil) state.councilArmed = true;
       const inp = $('input');
       if (inp && !inp.value.trim()) {
         inp.value = text;
@@ -2603,7 +2766,8 @@ if ($('councilSendBtn')) {
   $('councilSendBtn').onclick = () => {
     const s = selectedSession();
     if (!s || !s.team?.isSupervisor || s.kind === 'shell') return;
-    state.councilArmed = !state.councilArmed;
+    if (state.councilArmedKeys.has(s.key)) state.councilArmedKeys.delete(s.key);
+    else state.councilArmedKeys.add(s.key);
     syncStopButton(s);
     $('input')?.focus();
   };
@@ -3413,13 +3577,15 @@ function openOutlinePopover(anchorEl) {
   if (!turns.length) {
     listEl.innerHTML = '<div class="ol-empty">当前会话暂无历史轮次</div>';
   } else {
+    const isReviewer = Boolean(s?.team?.isReviewer);
+    const omitted = Number(getSessionCache(s.key)?.omittedTurns || 0);
     listEl.innerHTML = turns.map((t, i) => {
-      const info = classifyChatPrompt(t.prompt);
+      const info = classifyChatPrompt(t.prompt, { isReviewer });
       const rawDisp = info.foldWholeTurn ? `[${info.badge}] ${info.summary}` : (info.cleanPrompt || '(无用户输入)');
       const prompt = String(rawDisp).replace(/\s+/g, ' ').trim();
       const reply = String((t.texts || []).at(-1) || '').replace(/[#*`>\n]+/g, ' ').trim();
-      return `<button type="button" class="ol-item" data-turn-idx="${i}">`
-        + `<span class="ol-idx">T-${pad2(i + 1)}</span>`
+      return `<button type="button" class="ol-item${info.foldWholeTurn ? ' is-sys' : ''}" data-turn-idx="${i}">`
+        + `<span class="ol-idx">T-${pad2(omitted + i + 1)}</span>`
         + `<span class="ol-body"><span class="ol-prompt">${esc(prompt.slice(0, 72))}</span>`
         + (reply ? `<span class="ol-reply">${esc(reply.slice(0, 64))}</span>` : '')
         + '</span></button>';
@@ -3431,6 +3597,12 @@ function openOutlinePopover(anchorEl) {
         const jump = () => {
           const block = $('chatTurns')?.children[idx];
           if (block) {
+            const det = block.querySelector('details.sys-turn-fold');
+            if (det && !det.open) {
+              det.open = true;
+              if (det.dataset.syskey) state.expandedSysTurns.add(det.dataset.syskey);
+              applyAllHighlights();
+            }
             chatScroll.sticky = false;
             block.scrollIntoView({ behavior: 'smooth', block: 'start' });
             triggerAnim(block, 'turn-jump-flash', 900);
@@ -3657,6 +3829,7 @@ async function uploadAndInsertFile(file) {
         inp.value = `${inp.value}${prefix}${data.path} `;
         saveSessionDraft(targetKey);
         resizeComposerInput(inp);
+        syncCouncilButton(selectedSession());
         inp.focus();
       }
     } else {
@@ -4412,6 +4585,7 @@ if ($('btwList')) {
         inputEl.value = inputEl.value.trim() ? `${inputEl.value.trim()}\n\n${raw}` : raw;
         resizeComposerInput(inputEl);
         saveSessionDraft(state.selectedKey);
+        syncCouncilButton(selectedSession());
         if (window.innerWidth <= 920) setBtwOpen(false);
         inputEl.focus();
       }

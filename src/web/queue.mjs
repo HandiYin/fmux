@@ -246,7 +246,12 @@ export class SessionQueueManager {
     this.restoredById = new Map(); // durable sessionProjectIdentity -> { items, paused }
     this.verifyTimers = new Map(); // `${sessionKey}:${itemId}` -> timer
     this.flushTimers = new Map(); // sessionKey -> timer
+    this.beforeInject = null; // optional (session, item) => { augmentedText?, takeover?, proposition? } | null
     this.load();
+  }
+
+  setBeforeInject(fn) {
+    this.beforeInject = typeof fn === 'function' ? fn : null;
   }
 
   load() {
@@ -261,6 +266,8 @@ export class SessionQueueManager {
           .map((x, idx) => ({
             id: String(x.id || `q-restored-${idx + 1}`),
             text: x.text,
+            council: Boolean(x.council),
+            humanOrigin: Boolean(x.humanOrigin),
             state: 'queued',
             createdAt: Number(x.createdAt) || Date.now(),
             injectedAt: 0,
@@ -295,6 +302,8 @@ export class SessionQueueManager {
             items: persistable.map((x) => ({
               id: x.id,
               text: x.text,
+              ...(x.council ? { council: true } : {}),
+              ...(x.humanOrigin ? { humanOrigin: true } : {}),
               createdAt: x.createdAt,
               failedNote: x.failedNote || '',
             })),
@@ -514,6 +523,7 @@ export class SessionQueueManager {
       id: x.id,
       rank: idx + 1,
       text: x.text,
+      council: Boolean(x.council),
       state: x.state,
       createdAt: x.createdAt,
       injectedAt: x.injectedAt || 0,
@@ -637,14 +647,27 @@ export class SessionQueueManager {
         }
       } catch {}
     }
+    if (session.status === 'blocked') return false;
     const baseSize = currentTranscriptMarker(session);
     const prevState = item.state;
     item.state = 'injecting';
     item.failedNote = '';
     session.stoppedAt = 0;
+    let deliverText = item._deliveredText || item.text;
+    if (!item._hookApplied && item.humanOrigin && this.beforeInject) {
+      try {
+        const hook = this.beforeInject(session, item);
+        item._hookApplied = true;
+        item._hookResult = hook || null;
+        if (hook?.augmentedText) deliverText = hook.augmentedText;
+        item._deliveredText = deliverText;
+      } catch (err) {
+        log('warn', 'web.queue_before_inject', { session: session.name, message: err.message });
+      }
+    }
     let sent = false;
     try {
-      sent = await this.router.deliver(session, item.text);
+      sent = await this.router.deliver(session, deliverText);
     } catch (err) {
       item.state = prevState;
       throw err;
@@ -723,7 +746,7 @@ export class SessionQueueManager {
     }
   }
 
-  async enqueueOrSend(session, text, { immediate = false } = {}) {
+  async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false } = {}) {
     this.hydrateSession(session);
     this.reconcile(session);
     const q = this.get(session.key);
@@ -731,6 +754,8 @@ export class SessionQueueManager {
     const item = {
       id: `q-${Date.now().toString(36)}-${q.nextSeq++}`,
       text,
+      council: Boolean(council),
+      humanOrigin: Boolean(humanOrigin),
       state: 'queued',
       createdAt: Date.now(),
       injectedAt: 0,
@@ -768,6 +793,7 @@ export class SessionQueueManager {
     this.save();
     this.broadcast();
     const pendingQueue = this.serialize(session);
+    const hook = item._hookResult || null;
     return {
       ok: true,
       queued: !sent,
@@ -776,6 +802,8 @@ export class SessionQueueManager {
       item: pendingQueue.find((x) => x.id === item.id) || item,
       pendingQueue,
       queuePaused: false,
+      ...(hook?.takeover ? { humanTakeover: true } : {}),
+      ...(hook?.proposition ? { proposition: hook.proposition } : {}),
     };
   }
 

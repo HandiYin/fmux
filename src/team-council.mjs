@@ -23,15 +23,33 @@ const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RES
 const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
 const ACTION_VERB_RE = /(?:实现|开发|重构|修复|修一下|修理|修改|新增|添加|加上|接入|跑|运行|训练|实验|消融|评测|测试|部署|优化|改进|改成|改一下|做|写|建|搭建|升级|迁移|清理|合并|验收|排查|定位|解决|设计|规划|梳理|对比|分析|implement|build|fix|refactor|train|eval|deploy|add|create|design|migrate|optimize|debug|verify)/i;
 const PURE_QUESTION_RE = /(?:吗|么|怎么样|是什么|为什么|多少|哪个|哪里|几个|有没有|是否|啥情况|在哪|what|why|how|which|where)\s*[？?]*$/i;
-const COMMIT_PR_EN_RE = /\b(?:git\s+commit|commit|commits|committing|pull\s+request|merge\s+request|gh\s+pr|pr)\b/i;
-const COMMIT_PR_ZH_RE = /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交一下|做个提交|顺便提交|帮我提交|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|审一下?\s*pr|提审)/i;
+const COMMIT_PR_NEGATION_RE = /(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i;
+const COMMIT_PR_ML_METRIC_RE = /\b(?:pr[\s_-]?(?:curve|auc|ap|metric|score|plot)|precision[\s/-]*recall)\b|pr\s*曲线/i;
+const COMMIT_PR_ACTION_EN_RE = /\b(?:git\s+commit|commit\s+(?:this|these|the|all|changes?|files?|code|it|now|and|to|with)|(?:please|plz|help(?:\s+me)?|ready\s+to|go\s+ahead\s+and|let'?s|now|then|and)\s+commit|create\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|open\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|submit\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|merge\s+(?:the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)|gh\s+pr\s+(?:create|merge|submit|ready)|pull\s+request|merge\s+request)\b/i;
+const COMMIT_PR_BARE_EN_RE = /^(?:(?:please|plz|帮我|请|现在|直接|顺便|先|再|去)\s*)*(?:git\s+)?(?:commit|pr)\b/i;
+const COMMIT_PR_ZH_RE = /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交变更|提交(?:一下)?(?:代码|改动|更改|修改|变更|commit|pr)|帮我提交(?:代码|改动|更改|修改|变更|commit|pr|到)|做个提交|顺便提交(?:代码|改动|更改|修改|一下)?|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|commit\s*并|并\s*commit|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|提交\s*pr|提审\s*pr|合入\s*pr|提\s*pull\s*request)/i;
+const COMMIT_PR_READONLY_RE = /(?:看一下|看下|看看|查一下|查下|查看|列出|对比|解释|分析|回顾|审阅|review|inspect|check|show|list|explain|read|git\s+log|git\s+show|git\s+diff)\s*(?:最近|刚才|上一个|这个|这些|下|一下|一下最近)?[^，。,\n]{0,24}\b(?:commit|commits|pr)\b/i;
 
 export function isCommitOrPrRequest(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return false;
   if (/\[no-council\]|#quick\b/i.test(text)) return false;
   if (text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) return false;
-  return COMMIT_PR_EN_RE.test(text) || COMMIT_PR_ZH_RE.test(text);
+  // Strip ML precision-recall mentions so "画 PR 曲线" / "PR-AUC" never triggers code PR council
+  const scrubbed = text.replace(COMMIT_PR_ML_METRIC_RE, ' ');
+  if (COMMIT_PR_NEGATION_RE.test(scrubbed)) return false;
+  const hasExplicitAction = COMMIT_PR_ACTION_EN_RE.test(scrubbed) || COMMIT_PR_BARE_EN_RE.test(scrubbed) || COMMIT_PR_ZH_RE.test(scrubbed);
+  if (!hasExplicitAction) {
+    // Also catch Chinese/mixed write phrases like "把修改 commit 一下" / "打个 commit" / "commit 一下"
+    if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(scrubbed)) {
+      return !COMMIT_PR_READONLY_RE.test(scrubbed);
+    }
+    return false;
+  }
+  if (COMMIT_PR_READONLY_RE.test(scrubbed) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(scrubbed)) {
+    return false;
+  }
+  return true;
 }
 
 export function shouldTriggerAutoCouncil(rawText, { mode = DEFAULT_AUTO_COUNCIL_MODE, explicitCouncil = false } = {}) {
@@ -106,26 +124,28 @@ export function buildAutoCouncilPlanDirective({ project, proposition }) {
 export function buildAcceptanceBrief({ proposition, planCouncil = null, tasks = [], supervisorSummary = '' } = {}) {
   const lines = [
     '### 1. 用户原始命题（必须逐项核对达成情况）',
-    proposition?.prompt || '(无)',
+    String(proposition?.prompt || '(无)').trim().slice(0, 1400),
   ];
   if (planCouncil) {
     const approvedNote = planCouncil.decisionNote || [...(planCouncil.turns || [])].reverse().find((t) => t.role === 'lead')?.content || planCouncil.brief || '';
-    lines.push('', `### 2. 已通过的实现方案（${planCouncil.id} · ${String(planCouncil.status || '').toUpperCase()}）`, oneLine(approvedNote, 900));
+    lines.push('', `### 2. 已通过的实现方案（${planCouncil.id} · ${String(planCouncil.status || '').toUpperCase()}）`, oneLine(approvedNote, 800));
   }
   lines.push('', '### 3. 已完成任务、交付物与验证证据');
   if (!tasks.length) {
     lines.push('- *(无独立子任务卡片，由主 Leader 直接完成并提交以下总结)*');
   } else {
+    const taskLines = [];
     for (const t of tasks) {
-      lines.push(`- **${t.id}** [${String(t.status || '').toUpperCase()}] ${t.title}${t.assigneeName ? ` (@${t.assigneeName})` : ''}`);
-      if (t.deliverable && t.deliverable !== t.title) lines.push(`  - 交付物: ${t.deliverable}`);
-      if (Array.isArray(t.artifacts) && t.artifacts.length) lines.push(`  - Artifacts: ${t.artifacts.join(' , ')}`);
-      if (t.evidence) lines.push(`  - 验证证据: ${oneLine(t.evidence, 300)}`);
-      if (t.summary) lines.push(`  - 完工摘要: ${oneLine(t.summary, 300)}`);
+      taskLines.push(`- **${t.id}** [${String(t.status || '').toUpperCase()}] ${t.title}${t.assigneeName ? ` (@${t.assigneeName})` : ''}`);
+      if (t.deliverable && t.deliverable !== t.title) taskLines.push(`  - 交付物: ${t.deliverable}`);
+      if (Array.isArray(t.artifacts) && t.artifacts.length) taskLines.push(`  - Artifacts: ${t.artifacts.join(' , ')}`);
+      if (t.evidence) taskLines.push(`  - 验证证据: ${oneLine(t.evidence, 280)}`);
+      if (t.summary) taskLines.push(`  - 完工摘要: ${oneLine(t.summary, 280)}`);
     }
+    lines.push(taskLines.join('\n').slice(0, 2200));
   }
   if (supervisorSummary) {
-    lines.push('', '### 4. 主 Leader 完工与验收说明', String(supervisorSummary).trim().slice(0, 2000));
+    lines.push('', '### 4. 主 Leader 完工与验收说明', String(supervisorSummary).trim().slice(0, 1400));
   }
   return lines.join('\n').slice(0, 6000);
 }

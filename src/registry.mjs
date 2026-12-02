@@ -119,7 +119,7 @@ export class Registry extends EventEmitter {
     const list = this.list();
     if (!text) return { match: null, candidates: [] };
     if (/^\d+$/.test(text)) return { match: list[Number(text) - 1] || null, candidates: [] };
-    const exact = list.filter((s) => s.key === text || s.name === text);
+    const exact = list.filter((s) => s.key === text || s.paneId === text || s.name === text);
     if (exact.length === 1) return { match: exact[0], candidates: [] };
     if (exact.length > 1) return { match: null, candidates: exact };
     return pick(text, list, (s) => [[s.name, 1], [s.title, 0.9], [path.basename(s.cwd || ''), 0.5], [s.kind, 0.4]]);

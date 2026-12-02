@@ -302,6 +302,7 @@ export function startWebServer({
   router.team ??= teamCoordinator;
   teamCoordinator.setDeliverer((s, txt) => queueMgr.enqueueOrSend(s, txt));
   teamCoordinator.setQueueChecker((s, { queuedOnly = false } = {}) => queueMgr.serialize(s).some((x) => !queuedOnly || x.state === 'queued'));
+  queueMgr.setBeforeInject((s, item) => teamCoordinator.onHumanMessage(s, item.text, { council: Boolean(item.council) }));
   if (ownedTeam) teamCoordinator.wire();
 
   const snapshot = async () => {
@@ -1016,6 +1017,7 @@ export function startWebServer({
               agent: body.agent || 'agy',
               prompt: body.prompt || '',
               injectContext: body.injectContext !== false,
+              council: Boolean(body.council),
             });
             broadcast({ immediate: true });
             const nextSnap = await snapshot();
@@ -1454,14 +1456,12 @@ export function startWebServer({
           const body = await readJsonBody(req);
           const trimmed = String(body.text || '').trim();
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });
-          const humanHook = teamCoordinator.onHumanMessage(session, trimmed, { council: Boolean(body.council) });
-          const payloadText = humanHook?.augmentedText || trimmed;
-          const result = await queueMgr.enqueueOrSend(session, payloadText, { immediate: Boolean(body.immediate) });
-          sendJson(res, 200, {
-            ...result,
-            ...(humanHook?.takeover ? { humanTakeover: true } : {}),
-            ...(humanHook?.proposition ? { proposition: humanHook.proposition } : {}),
+          const result = await queueMgr.enqueueOrSend(session, trimmed, {
+            immediate: Boolean(body.immediate),
+            council: Boolean(body.council),
+            humanOrigin: true,
           });
+          sendJson(res, 200, result);
           return;
         }
         if (req.method === 'POST' && action === 'btw') {

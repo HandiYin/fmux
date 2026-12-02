@@ -225,7 +225,7 @@ export class Router {
           while (bindings.size > 400) bindings.delete(bindings.keys().next().value);
           this.store.set('threadSessions', Object.fromEntries(bindings));
         }
-        const hook = this.team?.onHumanMessage?.(quoted, text);
+        const hook = quoted.status !== 'blocked' ? this.team?.onHumanMessage?.(quoted, text) : null;
         await this.deliver(quoted, hook?.augmentedText || text, msg);
         return;
       }
@@ -237,7 +237,7 @@ export class Router {
       if (attached) {
         const session = this.attachedSession();
         if (session) {
-          const hook = this.team?.onHumanMessage?.(session, text);
+          const hook = session.status !== 'blocked' ? this.team?.onHumanMessage?.(session, text) : null;
           await this.deliver(session, hook?.augmentedText || text, msg);
           return;
         }
@@ -534,6 +534,7 @@ export class Router {
         };
         if (session.lastText && turn.texts.at(-1) !== session.lastText) turn.texts.push(session.lastText);
         await this.onTurnEnd(session, turn).catch((err) => log('error', 'turn.resume', { message: err.message }));
+        Promise.resolve(this.team?.onWorkerTurnEnd?.(session, turn)).catch((err) => log('warn', 'team.turn_resume', { message: err.message }));
       }
     }
     const attached = this.attachedSession();
