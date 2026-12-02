@@ -1029,11 +1029,35 @@ export function startWebServer({
             useWorktree: Boolean(body.useWorktree),
             cwd: body.cwd || '',
             injectContext: body.injectContext !== false,
+            spawnedBy: body.spawnedBy === 'supervisor' ? 'supervisor' : 'user',
           });
           broadcast({ immediate: true });
           const nextSnap = await snapshot();
           const enriched = nextSnap.sessions.find((x) => x.key === out.session?.key) || out.session;
           sendJson(res, 200, { ok: true, session: enriched, task: out.task, worktree: out.worktree, team: out.team });
+          return;
+        }
+        if (sub === 'retire' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await teamCoordinator.retireWorker(projId, body.workerRef || body.sessionRef || '', {
+            reason: body.reason || '',
+            force: Boolean(body.force),
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (sub === 'revive' && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const out = await teamCoordinator.reviveWorker(projId, body.workerRef || body.sessionRef || '', {
+            prompt: body.prompt || '',
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          const nextSnap = await snapshot();
+          const enriched = nextSnap.sessions.find((x) => x.key === out.session?.key) || out.session;
+          sendJson(res, 200, { ...out, session: enriched });
           return;
         }
         if (sub === 'assign' && req.method === 'POST') {
