@@ -13,6 +13,7 @@ import {
   buildLeadCouncilFeedbackPrompt,
   buildReviewerCouncilPrompt,
   buildReviewerNextRoundPrompt,
+  DEFAULT_AUTO_COUNCIL_MODE,
   DEFAULT_COUNCIL_MAX_ROUNDS,
   DEFAULT_REVIEWER_MODEL,
   isLeadClarifyingQuestion,
@@ -20,6 +21,8 @@ import {
   MAX_COUNCIL_ROUNDS_CAP,
   parseVerdictFromText,
   REVIEWER_MODEL_CHOICES,
+  shouldTriggerAutoCouncil,
+  VALID_AUTO_COUNCIL_MODES,
   VALID_COUNCIL_PHASES,
   VALID_COUNCIL_VERDICTS,
 } from './team-council.mjs';
@@ -184,6 +187,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '### 协作安全边界',
     '- 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
     '- 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
+    '- **Commit / PR 强制双 Leader 商议铁律**：凡涉及执行 `git commit` 或创建/合并 PR，**必须先经双 Leader 商议**（`fmuxctl team council open --phase plan --gate-project ...` 由独立 Reviewer 审查 `git diff`、文件范围与验证证据），一致 `APPROVE` 后方可执行提交或提 PR；',
     '- 仅在重大架构/产品方向拍板、高危破坏性操作或单任务连续返工超上限时，才调 `fmuxctl team ask-user "<问题与备选方案>"` 请人类介入（共绩算力/实验调度不在此列，直接执行）。',
     '',
     '### 团队调度命令 (`fmuxctl team`)',
@@ -499,7 +503,10 @@ export class TeamCoordinator extends EventEmitter {
           if (typeof t.reviewerModel !== 'string' || !t.reviewerModel.trim()) t.reviewerModel = DEFAULT_REVIEWER_MODEL;
           if (!Number.isFinite(Number(t.councilMaxRounds)) || Number(t.councilMaxRounds) < 1) t.councilMaxRounds = DEFAULT_COUNCIL_MAX_ROUNDS;
           if (!Number.isFinite(Number(t.nextCouncilSeq)) || t.nextCouncilSeq < 1) t.nextCouncilSeq = t.councils.length + 1;
-          if (typeof t.autoCouncil !== 'boolean') t.autoCouncil = true;
+          if (!VALID_AUTO_COUNCIL_MODES.has(t.autoCouncilMode)) {
+            t.autoCouncilMode = t.autoCouncil === false ? 'off' : DEFAULT_AUTO_COUNCIL_MODE;
+          }
+          t.autoCouncil = t.autoCouncilMode !== 'off';
           if (!Number.isFinite(Number(t.nextPropSeq)) || t.nextPropSeq < 1) t.nextPropSeq = 1;
           if (t.activeProposition && typeof t.activeProposition !== 'object') t.activeProposition = null;
           if (typeof t.autoDispatch !== 'boolean') t.autoDispatch = true;
@@ -658,6 +665,7 @@ export class TeamCoordinator extends EventEmitter {
         supervisorId: '',
         autoDispatch: true,
         autoCouncil: true,
+        autoCouncilMode: DEFAULT_AUTO_COUNCIL_MODE,
         maxAutoRounds: DEFAULT_MAX_AUTO_ROUNDS,
         reviewerModel: DEFAULT_REVIEWER_MODEL,
         councilMaxRounds: DEFAULT_COUNCIL_MAX_ROUNDS,
@@ -953,7 +961,7 @@ export class TeamCoordinator extends EventEmitter {
     return { ...this.snapshotProject(project.id), protocolInjected: injected };
   }
 
-  async spawnSupervisor(projectId, { name = '', agent = 'agy', prompt = '', injectContext = true } = {}) {
+  async spawnSupervisor(projectId, { name = '', agent = 'agy', prompt = '', injectContext = true, council = false } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const prevSupervisorId = team.supervisorId || '';
     const boardPath = this.syncBoardFile(project.id);
@@ -962,8 +970,10 @@ export class TeamCoordinator extends EventEmitter {
     const ctx = this.projectStore.readContext(project.id);
     const userGoal = String(prompt || '').trim();
     let initialProp = null;
-    if (userGoal && team.autoCouncil !== false && isSubstantiveProposition(userGoal)) {
-      initialProp = this.startPropositionInternal(project, team, userGoal);
+    const mode = VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE;
+    const trig = userGoal ? shouldTriggerAutoCouncil(userGoal, { mode, explicitCouncil: Boolean(council) }) : { trigger: false, reason: '' };
+    if (trig.trigger) {
+      initialProp = this.startPropositionInternal(project, team, userGoal, { triggerReason: trig.reason });
     }
     const goalBlock = userGoal
       ? (initialProp
@@ -1702,7 +1712,7 @@ export class TeamCoordinator extends EventEmitter {
     return this.snapshotProject(project.id);
   }
 
-  setAutoDispatch(projectId, enabled, { maxAutoRounds, reviewerModel, councilMaxRounds, autoCouncil } = {}) {
+  setAutoDispatch(projectId, enabled, { maxAutoRounds, reviewerModel, councilMaxRounds, autoCouncil, autoCouncilMode } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     if (typeof enabled === 'boolean') {
       team.autoDispatch = enabled;
@@ -1716,15 +1726,31 @@ export class TeamCoordinator extends EventEmitter {
         text: enabled ? '已恢复主管自动调度与事件唤醒 (AUTO)' : '已暂停主管自动调度总闸 (PAUSED)',
       });
     }
-    if (typeof autoCouncil === 'boolean') {
-      team.autoCouncil = autoCouncil;
-      if (!autoCouncil && team.activeProposition?.stage === 'planning') {
+    let nextMode = '';
+    if (typeof autoCouncilMode === 'string' && autoCouncilMode.trim()) {
+      const m = autoCouncilMode.trim().toLowerCase();
+      if (!VALID_AUTO_COUNCIL_MODES.has(m)) {
+        throw new TeamError(400, `无效的自动商议模式: ${autoCouncilMode}（可选 commit_pr / all / off）`);
+      }
+      nextMode = m;
+    } else if (typeof autoCouncil === 'boolean') {
+      nextMode = autoCouncil ? 'all' : 'off';
+    }
+    if (nextMode) {
+      team.autoCouncilMode = nextMode;
+      team.autoCouncil = nextMode !== 'off';
+      if (nextMode === 'off' && team.activeProposition?.stage === 'planning') {
         team.activeProposition.stage = 'executing';
       }
+      const modeLbl = nextMode === 'commit_pr'
+        ? '仅按钮 + Commit/PR 自动触发'
+        : nextMode === 'all'
+          ? '所有命题自动触发（实现 + 验收）'
+          : '仅按钮/手动触发';
       this.pushFeed(team, {
         type: 'council',
         from: 'user',
-        text: autoCouncil ? '已开启命题自动双 Leader 商议（实现评审 + 验收评审）' : '已关闭自动双 Leader 商议（仅手动发起）',
+        text: `双 Leader 商议触发模式已切换为：${modeLbl}`,
       });
     }
     if (Number.isFinite(Number(maxAutoRounds)) && Number(maxAutoRounds) >= 1) {
@@ -1785,22 +1811,40 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   // Called when a human directly sends a message to a session from WebMUX / Feishu.
-  onHumanMessage(session, text = '') {
+  onHumanMessage(session, text = '', { council = false } = {}) {
     if (!session) return null;
     const found = this.resolveTeamForSession(session);
     if (!found) return null;
     const { projectId, team, sid } = found;
     if (!team.supervisorId) return null;
 
-    // Human sent a substantive proposition directly to the Project Supervisor -> engage Auto-Council (Plan + Acceptance)
+    // Human sent a message to Project Supervisor: trigger Dual-Leader Council ONLY when
+    // (a) user pressed ◎ COUNCIL button (`council: true`) / `[council]` tag,
+    // (b) message involves commit / PR (when autoCouncilMode !== 'off'), or
+    // (c) autoCouncilMode === 'all' with a substantive proposition.
     if (sid === team.supervisorId) {
       const cleanTextIn = String(text || '').trim();
-      if (team.autoCouncil === false || session.kind === 'shell' || !isSubstantiveProposition(cleanTextIn)) {
-        return null;
-      }
-      const project = this.projectStore?.get?.(projectId);
+      if (session.kind === 'shell') return null;
+      const mode = VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE;
+      const trig = shouldTriggerAutoCouncil(cleanTextIn, { mode, explicitCouncil: Boolean(council) });
       const cur = team.activeProposition;
-      const forceNew = /\[council\]/i.test(cleanTextIn);
+      const project = this.projectStore?.get?.(projectId);
+
+      // If already in `planning` stage and user clarifies before plan review, append clarification
+      if (cur?.stage === 'planning' && !trig.trigger && isSubstantiveProposition(cleanTextIn)) {
+        cur.prompt = `${cur.prompt}\n\n[补充要求] ${cleanTextIn}`.slice(0, 4000);
+        cur.startedAt = Date.now();
+        this.changed(projectId);
+        return {
+          projectId,
+          takeover: false,
+          proposition: cur,
+          augmentedText: `${cleanTextIn}\n\n${buildAutoCouncilPlanDirective({ project: { ...project, councilMaxRounds: team.councilMaxRounds }, proposition: cur })}`,
+        };
+      }
+      if (!trig.trigger) return null;
+
+      const forceNew = trig.reason === 'button' || trig.reason === 'tag' || trig.reason === 'commit_pr';
       const curTasksAllClosed = Boolean(
         cur?.stage === 'executing'
         && Array.isArray(cur.taskIds)
@@ -1821,9 +1865,11 @@ export class TeamCoordinator extends EventEmitter {
           augmentedText: `${cleanTextIn}\n\n${buildAutoCouncilPlanDirective({ project: { ...project, councilMaxRounds: team.councilMaxRounds }, proposition: cur })}`,
         };
       }
+      const hasOpenCouncil = (team.councils || []).some((c) => c.status === 'open' || c.status === 'escalated');
+      if (hasOpenCouncil && trig.reason !== 'button') return null;
       const canStartNew = forceNew || !cur || cur.stage === 'accepted' || cur.stage === 'rejected' || curTasksAllClosed;
       if (!canStartNew) return null;
-      const prop = this.startPropositionInternal(project, team, cleanTextIn);
+      const prop = this.startPropositionInternal(project, team, cleanTextIn, { triggerReason: trig.reason });
       this.changed(projectId);
       return {
         projectId,
@@ -2215,13 +2261,14 @@ export class TeamCoordinator extends EventEmitter {
     return (team.councils || []).some((c) => c.reviewerId === sid && (c.status === 'open' || c.status === 'escalated'));
   }
 
-  startPropositionInternal(project, team, rawPrompt) {
+  startPropositionInternal(project, team, rawPrompt, { triggerReason = 'button' } = {}) {
     if (!Number.isFinite(Number(team.nextPropSeq)) || team.nextPropSeq < 1) team.nextPropSeq = 1;
     const id = `P-${String(team.nextPropSeq++).padStart(2, '0')}`;
     const clean = String(rawPrompt || '').replace(/\[council\]/ig, '').trim().slice(0, 4000);
     const prop = {
       id,
       prompt: clean,
+      triggerReason: triggerReason || 'button',
       stage: 'planning', // planning -> plan_council -> executing -> accept_council -> accepted | rejected
       planCouncilId: '',
       acceptCouncilId: '',
@@ -2231,11 +2278,12 @@ export class TeamCoordinator extends EventEmitter {
       acceptedAt: 0,
     };
     team.activeProposition = prop;
+    const reasonTag = prop.triggerReason === 'commit_pr' ? '（Commit/PR 自动触发）' : prop.triggerReason === 'button' ? '（Council 按钮触发）' : '（双 Leader 商议）';
     this.pushFeed(team, {
       type: 'council',
       from: 'user',
       to: team.supervisorId ? (this.findLiveSessionByIdOrRef(team.supervisorId)?.name || team.supervisorId) : 'Supervisor',
-      text: `新命题 ${id} 已开启自动双 Leader 商议门控（先实现方案评审，完工后自动验收评审）: ${oneLine(clean, 100)}`,
+      text: `命题 ${id} 已开启双 Leader 商议门控${reasonTag}: ${oneLine(clean, 100)}`,
     });
     return prop;
   }
@@ -2249,7 +2297,7 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   findBlockingProposition(team) {
-    if (!team || team.autoCouncil === false) return null;
+    if (!team) return null;
     const prop = team.activeProposition;
     if (prop && prop.stage === 'planning') return prop;
     return null;
@@ -2886,7 +2934,7 @@ export class TeamCoordinator extends EventEmitter {
   async maybeTriggerAcceptanceCouncil(projectId, { supervisorSummary = '', fromSupervisorTurnEnd = false } = {}) {
     const team = this.data.teams[projectId];
     const prop = team?.activeProposition;
-    if (!team || team.autoCouncil === false || !prop || prop.stage !== 'executing' || prop.acceptCouncilId) return false;
+    if (!team || !prop || prop.stage !== 'executing' || prop.acceptCouncilId) return false;
     if ((team.councils || []).some((c) => c.status === 'open' || c.status === 'escalated')) return false;
     if (this.autoCouncilInflight.has(projectId)) return false;
 
@@ -2942,7 +2990,7 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   onSupervisorTurnEnd(projectId, team, session, turn) {
-    if (!team || team.autoCouncil === false || !team.activeProposition) return;
+    if (!team || !team.activeProposition) return;
     if (session.status === 'blocked' || session.dialog) return;
     if (this.hasPendingQueue?.(session, { queuedOnly: true })) return;
     const prop = team.activeProposition;
@@ -2951,15 +2999,17 @@ export class TeamCoordinator extends EventEmitter {
     const text = cleanText(turn?.text || '', 4500);
     if (!text) return;
 
-    // Phase 1: Lead finished drafting implementation plan for a new proposition -> auto-open Plan Council
+    // Phase 1: Lead finished drafting implementation plan for a council-engaged proposition -> auto-open Plan Council
     if (prop.stage === 'planning' && !prop.planCouncilId && !this.autoCouncilInflight.has(projectId)) {
       if (isLeadClarifyingQuestion(text)) return;
       this.autoCouncilInflight.add(projectId);
-      const brief = `### 原始用户命题 (${prop.id})\n${prop.prompt}\n\n### 主 Leader 实现方案\n${text}`;
+      const isCommitPr = prop.triggerReason === 'commit_pr';
+      const topicPrefix = isCommitPr ? '[Commit/PR 评审]' : '[实现评审]';
+      const brief = `### 原始用户命题 (${prop.id}${isCommitPr ? ' · Commit/PR 自动触发' : ''})\n${prop.prompt}\n\n### 主 Leader 方案\n${text}`;
       Promise.resolve(this.openCouncil(projectId, {
         phase: 'plan',
         propositionId: prop.id,
-        topic: `[实现评审] ${oneLine(prop.prompt, 64)}`,
+        topic: `${topicPrefix} ${oneLine(prop.prompt, 64)}`,
         brief,
         gateProject: true,
         hardGate: true,
@@ -3586,6 +3636,7 @@ export class TeamCoordinator extends EventEmitter {
         supervisorName: '',
         autoDispatch: true,
         autoCouncil: true,
+        autoCouncilMode: DEFAULT_AUTO_COUNCIL_MODE,
         activeProposition: null,
         maxAutoRounds: DEFAULT_MAX_AUTO_ROUNDS,
         reviewerModel: DEFAULT_REVIEWER_MODEL,
@@ -3621,7 +3672,8 @@ export class TeamCoordinator extends EventEmitter {
       supervisorKey: supervisor?.key || '',
       supervisorName: supervisor?.name || team.supervisorId || '',
       autoDispatch: team.autoDispatch !== false,
-      autoCouncil: team.autoCouncil !== false,
+      autoCouncil: (team.autoCouncilMode || DEFAULT_AUTO_COUNCIL_MODE) !== 'off',
+      autoCouncilMode: VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE,
       activeProposition: team.activeProposition || null,
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       reviewerModel: team.reviewerModel || DEFAULT_REVIEWER_MODEL,

@@ -13,6 +13,8 @@ export const REVIEWER_MODEL_CHOICES = [
 export const VALID_COUNCIL_VERDICTS = new Set(['approve', 'revise', 'escalate']);
 export const VALID_COUNCIL_STATUS = new Set(['open', 'approved', 'escalated', 'rejected']);
 export const VALID_COUNCIL_PHASES = new Set(['plan', 'accept', 'general']);
+export const VALID_AUTO_COUNCIL_MODES = new Set(['commit_pr', 'all', 'off']);
+export const DEFAULT_AUTO_COUNCIL_MODE = 'commit_pr';
 
 const VERDICT_LINE_RE = /^(?:>\s*)?(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
 const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?![A-Za-z0-9_])/gim;
@@ -21,6 +23,41 @@ const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RES
 const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
 const ACTION_VERB_RE = /(?:实现|开发|重构|修复|修一下|修理|修改|新增|添加|加上|接入|跑|运行|训练|实验|消融|评测|测试|部署|优化|改进|改成|改一下|做|写|建|搭建|升级|迁移|清理|合并|验收|排查|定位|解决|设计|规划|梳理|对比|分析|implement|build|fix|refactor|train|eval|deploy|add|create|design|migrate|optimize|debug|verify)/i;
 const PURE_QUESTION_RE = /(?:吗|么|怎么样|是什么|为什么|多少|哪个|哪里|几个|有没有|是否|啥情况|在哪|what|why|how|which|where)\s*[？?]*$/i;
+const COMMIT_PR_EN_RE = /\b(?:git\s+commit|commit|commits|committing|pull\s+request|merge\s+request|gh\s+pr|pr)\b/i;
+const COMMIT_PR_ZH_RE = /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交一下|做个提交|顺便提交|帮我提交|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|审一下?\s*pr|提审)/i;
+
+export function isCommitOrPrRequest(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return false;
+  if (/\[no-council\]|#quick\b/i.test(text)) return false;
+  if (text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) return false;
+  return COMMIT_PR_EN_RE.test(text) || COMMIT_PR_ZH_RE.test(text);
+}
+
+export function shouldTriggerAutoCouncil(rawText, { mode = DEFAULT_AUTO_COUNCIL_MODE, explicitCouncil = false } = {}) {
+  const text = String(rawText || '').trim();
+  if (!text || text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) {
+    return { trigger: false, reason: '' };
+  }
+  if (/\[no-council\]|#quick\b/i.test(text)) {
+    return { trigger: false, reason: '' };
+  }
+  if (explicitCouncil) {
+    return { trigger: true, reason: 'button' };
+  }
+  if (/\[council\]/i.test(text)) {
+    return { trigger: true, reason: 'tag' };
+  }
+  const normMode = VALID_AUTO_COUNCIL_MODES.has(mode) ? mode : DEFAULT_AUTO_COUNCIL_MODE;
+  if (normMode === 'off') return { trigger: false, reason: '' };
+  if (isCommitOrPrRequest(text)) {
+    return { trigger: true, reason: 'commit_pr' };
+  }
+  if (normMode === 'all' && isSubstantiveProposition(text)) {
+    return { trigger: true, reason: 'auto' };
+  }
+  return { trigger: false, reason: '' };
+}
 
 export function isSubstantiveProposition(rawText) {
   const text = String(rawText || '').trim();
@@ -49,12 +86,19 @@ export function isLeadClarifyingQuestion(rawText) {
 
 export function buildAutoCouncilPlanDirective({ project, proposition }) {
   const projFlag = project?.id ? ` --project ${project.id}` : '';
+  const isCommitPr = proposition?.triggerReason === 'commit_pr';
+  const triggerDesc = isCommitPr
+    ? '检测到本指令涉及 **Commit / PR**，已自动开启 **双 Leader 强制评审门控**'
+    : '已通过 Council 开关开启 **双 Leader 两阶段商议门控（实现方案评审 → 最终验收评审）**';
+  const step1 = isCommitPr
+    ? '1. **当前阶段 — Commit / PR 预审方案（已锁定执行）**：请先检查 `git status` / `git diff` / 测试与验证证据，列出拟提交文件范围、核心变更说明、潜在风险与回归验证结果（**在评审通过前不要执行 `git commit` 或创建/合并 PR**）。'
+    : '1. **当前阶段 — 实现方案制定（已锁定 Worker 派发）**：请先基于现状给出清晰、可执行的实现方案（目标拆解、关键文件/接口/实验设计、并行分工、风险与验收标准）。';
   return [
-    `<AUTO_COUNCIL_GATE proposition="${proposition.id}" phase="plan" project="${project?.name || ''}">`,
-    `本命题 (${proposition.id}) 已自动开启 **双 Leader 两阶段商议门控（实现方案评审 → 最终验收评审）**：`,
-    '1. **当前阶段 — 实现方案制定（已锁定 Worker 派发）**：请先基于现状给出清晰、可执行的实现方案（目标拆解、关键文件/接口/实验设计、并行分工、风险与验收标准）。',
-    `2. 本轮你输出方案结束后，系统将**自动拉起独立低上下文 Reviewer** 进入实现评审（你也可以主动运行 \`fmuxctl team council open${projFlag} --gate-project --brief "<方案>" "<议题>"\`）；最多商议 ${project?.councilMaxRounds || DEFAULT_COUNCIL_MAX_ROUNDS} 轮，一致通过后自动解锁并派发 Worker 并行执行。`,
-    '3. 所有子任务完成并汇报后，系统将**自动拉起独立验收 Reviewer** 对照原始命题逐项审计实现与验证证据，验收通过后方为闭环。',
+    `<AUTO_COUNCIL_GATE proposition="${proposition.id}" phase="plan" trigger="${proposition?.triggerReason || 'button'}" project="${project?.name || ''}">`,
+    `本命题 (${proposition.id}) ${triggerDesc}：`,
+    step1,
+    `2. 本轮你输出方案结束后，系统将**自动拉起独立低上下文 Reviewer** 进入评审（你也可以主动运行 \`fmuxctl team council open${projFlag} --gate-project --brief "<方案>" "<议题>"\`）；最多商议 ${project?.councilMaxRounds || DEFAULT_COUNCIL_MAX_ROUNDS} 轮，一致通过后自动解锁执行。`,
+    '3. 执行/提交完成后，系统将**自动拉起独立验收 Reviewer** 对照原始命题逐项审计产物与验证证据，验收通过后方为闭环。',
     '</AUTO_COUNCIL_GATE>',
   ].join('\n');
 }

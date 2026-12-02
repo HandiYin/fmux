@@ -746,6 +746,19 @@ section.workspace { display: flex; flex-direction: column; min-width: 0; min-hei
   box-shadow: 0 0 14px rgba(255, 77, 79, 0.42);
 }
 .stop-btn.active-run:hover { background: var(--red); border-color: var(--red); color: #fff; filter: brightness(1.1); }
+.council-btn {
+  flex-shrink: 0; font-weight: 700; white-space: nowrap;
+  background: var(--bg-rail); border-color: var(--line-strong); color: var(--ink-2);
+}
+.council-btn:hover { border-color: var(--violet); color: var(--violet); background: var(--violet-dim); }
+.council-btn.auto-pr {
+  border-style: dashed; border-color: var(--violet); color: var(--violet); background: var(--violet-dim);
+}
+.council-btn.armed {
+  font-weight: 800; background: #7c3aed; border-color: #7c3aed; color: #fff;
+  box-shadow: 0 0 12px rgba(124, 58, 237, 0.45);
+}
+.council-btn.armed:hover { background: #6d28d9; border-color: #6d28d9; color: #fff; }
 
 .msg-bot-body { padding: 14px 18px; font-size: 14px; line-height: 1.72; color: var(--ink); word-break: break-word; }
 .msg-bot-body p { margin: 0 0 10px; }

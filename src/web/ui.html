@@ -223,9 +223,12 @@
                     <option value="7">7 轮</option>
                   </select>
                 </label>
-                <label title="用户向主管提出新命题时，自动先进行实现方案评审，完工后自动进行验收评审">
-                  <input id="projCouncilAutoChk" type="checkbox" checked />
-                  自动实现+验收商议
+                <label title="双 Leader 商议触发模式（默认：聊天框按 ◎ COUNCIL 按钮触发，且所有涉及 commit / PR 的指令自动触发）">触发策略
+                  <select id="projCouncilModeSel">
+                    <option value="commit_pr" selected>按钮 + Commit/PR 自动</option>
+                    <option value="all">所有命题自动</option>
+                    <option value="off">仅按钮/手动</option>
+                  </select>
                 </label>
               </div>
               <button id="projCouncilNewBtn" type="button" class="btn xs cyan">+ 发起双 Leader 商议</button>
@@ -469,6 +472,7 @@
         </button>
       </div>
       <input id="attachFileInput" type="file" style="display:none" />
+      <button id="councilSendBtn" type="button" class="btn council-btn" style="display:none" title="开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发">◎ COUNCIL</button>
       <button id="stopBtn" type="button" class="btn stop-btn" disabled title="仅在模型思考/生成中可点击停止">■ STOP</button>
       <button id="sendBtn" type="submit" class="btn solid">TRANSMIT</button>
     </form>

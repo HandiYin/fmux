@@ -259,7 +259,8 @@ async function main() {
         const all = has(args, '--all');
         const snap = await call('team.status', { project, cwd, all });
         if (json || all) return console.log(JSON.stringify(snap, null, 2));
-        console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'} · Auto-Council: ${snap.autoCouncil !== false ? 'ON' : 'OFF'}) ===`);
+        const cMode = String(snap.autoCouncilMode || 'commit_pr').toUpperCase();
+        console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'} · Council-Auto: ${cMode}) ===`);
         console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'} · Reviewer: ${snap.reviewerModel || 'gemini-4-carbon-high'} (max ${snap.councilMaxRounds || 5}R)`);
         if (snap.activeProposition) {
           const pr = snap.activeProposition;
@@ -429,19 +430,20 @@ async function main() {
         const councilMaxRounds = parsePositiveInt(take(args, '--council-max-rounds'), '--council-max-rounds');
         const maxAutoRounds = parsePositiveInt(take(args, '--max-auto-rounds'), '--max-auto-rounds');
         const autoCouncilRaw = take(args, '--auto-council');
-        let autoCouncil;
+        let autoCouncilMode;
         if (autoCouncilRaw !== undefined) {
           const low = String(autoCouncilRaw).trim().toLowerCase();
-          if (['on', 'true', '1', 'yes'].includes(low)) autoCouncil = true;
-          else if (['off', 'false', '0', 'no'].includes(low)) autoCouncil = false;
-          else throw new Error(`invalid --auto-council value: ${autoCouncilRaw} (use on|off)`);
+          if (['commit_pr', 'commit', 'pr'].includes(low)) autoCouncilMode = 'commit_pr';
+          else if (['all', 'on', 'true', '1', 'yes'].includes(low)) autoCouncilMode = 'all';
+          else if (['off', 'false', '0', 'no'].includes(low)) autoCouncilMode = 'off';
+          else throw new Error(`invalid --auto-council value: ${autoCouncilRaw} (use commit_pr|all|off)`);
         }
         return console.log(JSON.stringify(await call('team.config', {
           project, cwd, sessionRef: envSession,
           ...(reviewerModel ? { reviewerModel } : {}),
           ...(councilMaxRounds !== undefined ? { councilMaxRounds } : {}),
           ...(maxAutoRounds !== undefined ? { maxAutoRounds } : {}),
-          ...(autoCouncil !== undefined ? { autoCouncil } : {}),
+          ...(autoCouncilMode !== undefined ? { autoCouncilMode } : {}),
         }), null, 2));
       }
       if (sub === 'inspect') {

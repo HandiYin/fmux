@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
-import { isSubstantiveProposition, parseVerdictFromText } from '../src/team-council.mjs';
+import { isCommitOrPrRequest, isSubstantiveProposition, parseVerdictFromText, shouldTriggerAutoCouncil } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { harness, session } from './helpers.mjs';
@@ -91,9 +91,6 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   })).json();
   assert.equal(pRes.ok, true);
   const pid = pRes.project.id;
-  await fetch(`${base}/api/projects/${pid}/team/config`, {
-    method: 'POST', headers, body: JSON.stringify({ autoCouncil: false }),
-  });
 
   // 2) Spawn Supervisor with Team Protocol
   const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
@@ -554,9 +551,6 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     method: 'POST', headers, body: JSON.stringify({ name: 'NeonProj', rootCwd: repoDir }),
   })).json();
   const pid = pRes.project.id;
-  await fetch(`${base}/api/projects/${pid}/team/config`, {
-    method: 'POST', headers, body: JSON.stringify({ autoCouncil: false }),
-  });
 
   const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
   // 1) Spawn Supervisor (agy) -> keeps default model (NO --model gemini-4-neon-high forced on Lead!)
@@ -1091,15 +1085,20 @@ test('Team 2.0 adversarial guards: verdict parser, state machine races, xhigh ad
   assert.equal(fs.existsSync(ledPath), false, 'removing last ledger entry must clean up stale .fmux/LEDGER.md');
 });
 
-test('Auto-Council zero-touch lifecycle: substantive user proposition auto-triggers Plan Council (hard gate) and auto-triggers Acceptance Council (with rework allowance) upon completion', async (t) => {
-  // 1) Proposition classifier precision
+test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblocked, ◎ COUNCIL button runs Plan+Acceptance, and commit/PR messages auto-trigger Council', async (t) => {
+  // 1) Trigger classifier precision (button, commit/PR, normal, false-positive exclusions)
+  assert.equal(isCommitOrPrRequest('帮我 commit 这次修改'), true);
+  assert.equal(isCommitOrPrRequest('把改动提交代码并提个 PR'), true);
+  assert.equal(isCommitOrPrRequest('create a pull request for this branch'), true);
+  assert.equal(isCommitOrPrRequest('合并pr到main'), true);
+  assert.equal(isCommitOrPrRequest('修一下 PRTS 风格和 prompt 排版'), false, 'PRTS/prompt must NOT false-match PR');
+  assert.equal(isCommitOrPrRequest('[no-council] commit 一下'), false);
   assert.equal(isSubstantiveProposition('好的'), false);
   assert.equal(isSubstantiveProposition('/status'), false);
-  assert.equal(isSubstantiveProposition('现在进度怎么样？'), false);
-  assert.equal(isSubstantiveProposition('[no-council] 顺手改一下注释'), false);
-  assert.equal(isSubstantiveProposition('帮我把 S0 双手抓取奖励函数改成接触力引导并跑 8 卡消融'), true);
-  assert.equal(isSubstantiveProposition('修一下吞消息 bug'), true);
-  assert.equal(isSubstantiveProposition('[council] 核对配置'), true);
+  assert.equal(shouldTriggerAutoCouncil('帮我改一下渲染布局', { mode: 'commit_pr', explicitCouncil: false }).trigger, false);
+  assert.equal(shouldTriggerAutoCouncil('帮我改一下渲染布局', { mode: 'commit_pr', explicitCouncil: true }).reason, 'button');
+  assert.equal(shouldTriggerAutoCouncil('提交改动并开 PR', { mode: 'commit_pr', explicitCouncil: false }).reason, 'commit_pr');
+  assert.equal(shouldTriggerAutoCouncil('帮我改一下渲染布局', { mode: 'all', explicitCouncil: false }).reason, 'auto');
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-autocouncil-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1145,24 +1144,29 @@ test('Auto-Council zero-touch lifecycle: substantive user proposition auto-trigg
   const base = `http://127.0.0.1:${web.port}`;
   const headers = { Authorization: 'Bearer auto-tok', 'Content-Type': 'application/json' };
 
+  const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer auto-tok' } })).text();
+  assert.match(html, /id="councilSendBtn"/);
+  assert.match(html, /id="projCouncilModeSel"/);
+
   const pid = (await (await fetch(`${base}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ name: 'AutoProj', rootCwd: repoDir }) })).json()).project.id;
   await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
     method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
   });
 
-  // 2) Trivial status query does NOT trigger Auto-Council
-  const trivRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
-    method: 'POST', headers, body: JSON.stringify({ text: '现在进度怎么样？' }),
+  // 2) Normal substantive prompt WITHOUT pressing ◎ COUNCIL stays completely unblocked!
+  const normalRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '把日志时间戳改成毫秒级并顺手测一下' }),
   })).json();
-  assert.equal(trivRes.proposition, undefined);
+  assert.equal(normalRes.proposition, undefined, 'normal prompt without Council button must NOT trigger Council');
   assert.equal((await h.router.api['team.status']({ project: pid })).activeProposition, null);
 
-  // 3) Substantive user proposition engages PLANNING gate & appends <AUTO_COUNCIL_GATE>
+  // 3) Pressing ◎ COUNCIL button (`council: true`) engages PLANNING gate & two-phase Council!
   const propText = '实现接触力引导奖励函数，并在 4 卡上跑对比消融给出量化指标';
   const sendRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
-    method: 'POST', headers, body: JSON.stringify({ text: propText, immediate: true }),
+    method: 'POST', headers, body: JSON.stringify({ text: propText, council: true, immediate: true }),
   })).json();
   assert.equal(sendRes.proposition?.id, 'P-01');
+  assert.equal(sendRes.proposition?.triggerReason, 'button');
   assert.equal(sendRes.proposition?.stage, 'planning');
   assert.match(h.tmux.sent.filter(([k]) => k === '%1').at(-1)[1], /AUTO_COUNCIL_GATE/);
 
@@ -1230,4 +1234,26 @@ test('Auto-Council zero-touch lifecycle: substantive user proposition auto-trigg
   assert.equal(snapFinal.activeProposition.stage, 'accepted');
   const stFinal = await (await fetch(`${base}/api/state`, { headers: { Authorization: 'Bearer auto-tok' } })).json();
   assert.equal(stFinal.sessions.find((x) => x.key === '%1')?.team?.discussing ?? null, null);
+
+  // 7) Commit / PR message WITHOUT pressing ◎ COUNCIL button automatically triggers Council!
+  await fetch(`${base}/api/session/${encodeURIComponent('%1')}/queue`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'clear', all: true }),
+  });
+  const prRes = await (await fetch(`${base}/api/session/${encodeURIComponent('%1')}/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '帮我把上面的改动 git commit 并提个 PR', immediate: true }),
+  })).json();
+  assert.equal(prRes.proposition?.id, 'P-02');
+  assert.equal(prRes.proposition?.triggerReason, 'commit_pr');
+  assert.equal(prRes.proposition?.stage, 'planning');
+  assert.match(h.tmux.sent.filter(([k]) => k === '%1').at(-1)[1], /Commit \/ PR/);
+
+  h.router.registry.emit('turn_end', lead, {
+    text: '拟提交 reward.py 与 test_reward.py 共 2 个文件，单测 14/14 PASS，无脏文件，计划创建 feat/contact-reward PR。',
+    startedAt: Date.now() + 20,
+  });
+  await sleep(80);
+  const snapPr = await h.router.api['team.status']({ project: pid });
+  assert.equal(snapPr.activeProposition.stage, 'plan_council');
+  const cPr = snapPr.councils.find((c) => c.id === 'C-03');
+  assert.match(cPr?.topic || '', /\[Commit\/PR 评审\]/);
 });

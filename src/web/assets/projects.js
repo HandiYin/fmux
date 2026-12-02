@@ -3020,20 +3020,22 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       };
     }
 
-    const autoChk = $('projCouncilAutoChk');
-    if (autoChk) {
-      const wantAuto = team.autoCouncil !== false;
-      if (autoChk.checked !== wantAuto) autoChk.checked = wantAuto;
-      autoChk.onchange = async () => {
-        const nextVal = autoChk.checked;
+    const modeSel = $('projCouncilModeSel');
+    if (modeSel) {
+      const curMode = team.autoCouncilMode || 'commit_pr';
+      if (modeSel.value !== curMode && [...modeSel.options].some((o) => o.value === curMode)) {
+        modeSel.value = curMode;
+      }
+      modeSel.onchange = async () => {
+        const prev = (state.teams || {})[projId]?.autoCouncilMode || 'commit_pr';
         try {
           const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/config`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ autoCouncil: nextVal }),
+            body: JSON.stringify({ autoCouncilMode: modeSel.value }),
           });
           if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; }
         } catch (err) {
-          autoChk.checked = !nextVal;
+          modeSel.value = prev;
           alert(err.message);
         }
       };
@@ -3049,7 +3051,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           ? `<div class="council-banner-row"><div class="cbr-main"><span class="u-chip st-council">命题 ${esc(team.activeProposition.id)}</span><strong>${esc(propStageLbl[team.activeProposition.stage] || team.activeProposition.stage)}</strong><span class="cbr-meta">${esc(String(team.activeProposition.prompt || '').slice(0, 90))}</span></div></div>`
           : '';
         if (!councils.length) {
-          councilWrap.innerHTML = `${propBar}<div class="team-empty">暂无双 Leader 商议记录 · 给主管下达新命题将自动触发实现评审与验收评审，或点右上角手动发起</div>`;
+          councilWrap.innerHTML = `${propBar}<div class="team-empty">暂无双 Leader 商议记录 · 在主管聊天框点「◎ COUNCIL」触发，或涉及 commit / PR 时自动触发</div>`;
         } else {
           const cStCls = (st) => (st === 'approved' ? 'st-working' : st === 'escalated' ? 'st-blocked' : st === 'rejected' ? 'st-error' : 'st-council');
           const cStLbl = { open: '商议中', approved: '已通过', escalated: '待人类拍板', rejected: '已驳回' };

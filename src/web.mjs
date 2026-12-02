@@ -1127,6 +1127,7 @@ export function startWebServer({
             reviewerModel: body.reviewerModel,
             councilMaxRounds: body.councilMaxRounds,
             autoCouncil: typeof body.autoCouncil === 'boolean' ? body.autoCouncil : undefined,
+            autoCouncilMode: typeof body.autoCouncilMode === 'string' ? body.autoCouncilMode : undefined,
           });
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, team });
@@ -1453,7 +1454,7 @@ export function startWebServer({
           const body = await readJsonBody(req);
           const trimmed = String(body.text || '').trim();
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });
-          const humanHook = teamCoordinator.onHumanMessage(session, trimmed);
+          const humanHook = teamCoordinator.onHumanMessage(session, trimmed, { council: Boolean(body.council) });
           const payloadText = humanHook?.augmentedText || trimmed;
           const result = await queueMgr.enqueueOrSend(session, payloadText, { immediate: Boolean(body.immediate) });
           sendJson(res, 200, {

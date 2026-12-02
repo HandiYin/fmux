@@ -39,7 +39,7 @@ const state = {
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, renameTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
   bootDone: false, viewEntryAnim: false,
-  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(),
+  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmed: false,
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
   cornerCollapsed: true, cornerExpandedTaskId: null,
   theme: (() => { try { return localStorage.getItem('fmux_theme') || 'night'; } catch { return 'night'; } })(),
@@ -1008,6 +1008,41 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
   return chunks.join('');
 }
 
+function looksLikeCommitOrPr(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt || txt.startsWith('/') || /\[no-council\]|#quick\b/i.test(txt)) return false;
+  return /\b(?:git\s+commit|commit|commits|committing|pull\s+request|merge\s+request|gh\s+pr|pr)\b/i.test(txt)
+    || /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交一下|做个提交|顺便提交|帮我提交|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|审一下?\s*pr|提审)/i.test(txt);
+}
+
+function syncCouncilButton(s) {
+  const cBtn = $('councilSendBtn');
+  if (!cBtn) return;
+  const canCouncil = Boolean(s && s.team?.isSupervisor && s.kind !== 'shell');
+  cBtn.style.display = canCouncil ? '' : 'none';
+  if (!canCouncil) {
+    state.councilArmed = false;
+    cBtn.classList.remove('armed', 'auto-pr');
+    return;
+  }
+  const team = (state.teams || {})[s.team.projectId] || null;
+  const mode = team?.autoCouncilMode || 'commit_pr';
+  const draftTxt = $('input')?.value || '';
+  const autoPr = !state.councilArmed && mode !== 'off' && looksLikeCommitOrPr(draftTxt);
+  const isMob = window.innerWidth <= 920;
+  cBtn.classList.toggle('armed', Boolean(state.councilArmed));
+  cBtn.classList.toggle('auto-pr', autoPr);
+  cBtn.setAttribute('aria-pressed', state.councilArmed ? 'true' : 'false');
+  cBtn.textContent = state.councilArmed
+    ? (isMob ? '◎ ON' : '◎ COUNCIL ON')
+    : (autoPr ? (isMob ? '◎ PR' : '◎ AUTO·PR') : (isMob ? '◎' : '◎ COUNCIL'));
+  cBtn.title = state.councilArmed
+    ? '已开启本次双 Leader 商议（发送后自动进入实现评审 + 验收评审，再次点击取消）'
+    : (autoPr
+      ? '检测到涉及 Commit/PR，本次发送将自动触发双 Leader 商议（加 [no-council] 可跳过）'
+      : '点击开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发');
+}
+
 function syncStopButton(s) {
   const q = getEffectiveQueue(s);
   const hasInjected = Boolean(s && s.kind !== 'shell' && q.some((x) => x.state === 'injected'));
@@ -1018,7 +1053,8 @@ function syncStopButton(s) {
   btn.classList.toggle('active-run', active);
   btn.textContent = '■ STOP';
 
-  // Sync composer send button & placeholder with queue state
+  // Sync composer send button, council button & placeholder with queue/council state
+  syncCouncilButton(s);
   const sendBtn = $('sendBtn');
   const inp = $('input');
   if (s && sendBtn && inp) {
@@ -1028,9 +1064,11 @@ function syncStopButton(s) {
     if (sendBtn.textContent !== nextLbl) sendBtn.textContent = nextLbl;
     sendBtn.classList.toggle('cyan', willQueue);
     sendBtn.classList.toggle('solid', !willQueue);
-    const nextPh = willQueue
-      ? (isMob ? '运行中，点 QUEUE 加入候选队列…' : '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）')
-      : (isMob ? '输入指令后点 SEND 发送…' : '输入指令后点击右侧 TRANSMIT 发送（Enter 换行，空输入按 Esc 停止）');
+    const nextPh = state.councilArmed && s.team?.isSupervisor
+      ? (isMob ? '◎ 双 Leader 商议已开启，输入命题后发送…' : '◎ 双 Leader 商议模式已激活 — 发送后将自动执行「实现方案评审 + 最终验收评审」')
+      : (willQueue
+        ? (isMob ? '运行中，点 QUEUE 加入候选队列…' : '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）')
+        : (isMob ? '输入指令后点 SEND 发送…' : '输入指令后点击右侧 TRANSMIT 发送（Enter 换行，空输入按 Esc 停止）'));
     if (inp.placeholder !== nextPh) inp.placeholder = nextPh;
   }
   return active;
@@ -2399,6 +2437,8 @@ $('composer').onsubmit = async (e) => {
     projectWs?.openHandoffDialog(s);
     return;
   }
+  const useCouncil = Boolean(state.councilArmed && s.team?.isSupervisor && s.kind !== 'shell');
+  state.councilArmed = false;
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();
   state.drafts.delete(s.key);
@@ -2427,7 +2467,7 @@ $('composer').onsubmit = async (e) => {
     const res = await api(`/api/session/${encodeURIComponent(s.key)}/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(useCouncil ? { text, council: true } : { text }),
     });
     const rem = (state.optimisticQueue.get(s.key) || []).filter((x) => x.id !== optId);
     if (rem.length) state.optimisticQueue.set(s.key, rem);
@@ -2453,6 +2493,7 @@ $('composer').onsubmit = async (e) => {
     else state.optimisticQueue.delete(s.key);
     // Restore unsent text to the session's draft so a transient error never loses user input.
     if (state.selectedKey === s.key) {
+      if (useCouncil) state.councilArmed = true;
       const inp = $('input');
       if (inp && !inp.value.trim()) {
         inp.value = text;
@@ -2473,12 +2514,22 @@ $('composer').onsubmit = async (e) => {
     alert(err.message);
   }
 };
+if ($('councilSendBtn')) {
+  $('councilSendBtn').onclick = () => {
+    const s = selectedSession();
+    if (!s || !s.team?.isSupervisor || s.kind === 'shell') return;
+    state.councilArmed = !state.councilArmed;
+    syncStopButton(s);
+    $('input')?.focus();
+  };
+}
 $('input').addEventListener('input', () => {
   const el = $('input');
   const key = state.selectedKey;
   const hadDraft = key ? state.drafts.has(key) : false;
   saveSessionDraft(key);
   resizeComposerInput(el);
+  syncCouncilButton(selectedSession());
   const hasDraft = key ? state.drafts.has(key) : false;
   if (hadDraft !== hasDraft) renderSessions();
 });
