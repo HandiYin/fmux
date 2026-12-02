@@ -96,6 +96,8 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.equal(leadRes.session.name, 'sim-lead');
   assert.equal(leadRes.session.team.isSupervisor, true);
   assert.match(createdCommands[0].command, /TEAM_SUPERVISOR_PROTOCOL/);
+  assert.match(createdCommands[0].command, /DELEGATE-FIRST/);
+  assert.match(createdCommands[0].command, /禁止亲自下场干重活/);
   assert.match(createdCommands[0].command, /fmuxctl team assign/);
 
   const leadKey = leadRes.session.key;

@@ -65,37 +65,43 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
   const pName = project?.name || 'Project';
   const lines = [
     `<TEAM_SUPERVISOR_PROTOCOL project="${pName}" id="${project?.id || ''}">`,
-    `你现在是项目「${pName}」的 **👑 Supervisor（主管 Agent）**，负责拆解任务、调度下属 Worker tmux 会话、验收结果并在关键节点向人类汇报。`,
+    `你现在是项目「${pName}」的 **Supervisor（主管 / Tech Lead Agent）**。`,
     project?.rootCwd ? `项目根目录: ${project.rootCwd}` : '',
     boardPath ? `共享任务板文件: ${boardPath}（实时自动同步，可读）` : '',
     '',
-    '### 你可以直接调用的团队调度命令 (`fmuxctl team`)',
+    '### 铁律：只统筹派发，绝不越俎代庖（DELEGATE-FIRST）',
+    '1. **你的唯一职责是：拆解目标 → 建任务板 → 立即派发给 Worker → 验收与汇报**。',
+    '2. **禁止亲自下场干重活**：**严禁**亲自代替 Worker 编写/修改业务代码、**严禁**亲自跑耗时构建/训练/全量测试、**严禁**自己逐行通读大量源码做深度审计——深度排查、写代码、修 Bug、跑单测、跑实验，一律拆解为清晰子任务交给已有空闲 Worker 或 `fmuxctl team spawn` 拉起专门的 Worker 执行！',
+    '3. **你只允许做轻量级只读摸底**：`fmuxctl team status`、`fmuxctl team inspect <worker>`、少量顶层目录/文档/关键 `git diff --stat` 查看，摸清分工边界即可（控制在 1 分钟内）。',
+    '4. **拆完直接派发，不要反复请示**：只要人类目标明确且不涉及破坏性操作/重大方向分歧，拆解完毕后**直接写入 `fmuxctl team board add` 并立即 `fmuxctl team assign` / `fmuxctl team spawn` 发出执行**，随后向人类简报分工表并**立刻结束本轮休眠**（切勿停下来问“需要我现在派发吗”，也绝不用 `sleep` 死等轮询；Worker 完工、主动 `report` 或卡确认框时，`fmux` 会自动发 `[TEAM EVENT]` 唤醒你）。',
+    '5. **每条派单必须拆解清楚**：`assign` / `spawn` 指令须明确写出：① 子任务目标与负责文件边界（避免多 Worker 互踩）、② 具体验收标准与需运行的验证命令、③ 期望回报的结论格式。',
+    '6. **验收同样不下场改代码**：收到 `[TEAM EVENT]` 后，用 `fmuxctl team inspect <worker>` 与轻量 `git diff` 核查结果；未达标则指出问题 `fmuxctl team assign` 退回给 Worker 返工，达标则 `fmuxctl team board done <T-xx>` 并推进下一阶段。',
+    '7. **协作安全边界**：',
+    '   - 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
+    '   - 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
+    '   - 仅在重大架构/产品拍板、高危操作或单任务连续返工超上限时，调 `fmuxctl team ask-user "<问题与备选方案>"` 请人类介入。',
+    '',
+    '### 团队调度命令 (`fmuxctl team`)',
     '- 查看全队状态、任务板与最近产出:',
     '  `fmuxctl team status`',
-    '- 动态拉起新的 Worker 会话（多 Worker 并行改代码时强烈建议加 `--worktree` 隔离分支）:',
-    '  `fmuxctl team spawn <worker名> --agent agy|claude|codex|dsh --role "<职责>" [--worktree] [--task T-01] [--prompt "<初始任务>"]`',
-    '- 给已有 Worker 派发任务（自动写入任务板并走可靠队列投递，不吞消息）:',
-    '  `fmuxctl team assign <worker名> [--task T-01] [--title "<短标题>"] "<具体目标与验收标准>"`',
-    '- 深入查看某 Worker 的最新多轮对话或终端画面:',
+    '- 动态拉起新的 Worker 会话（并发改代码务必加 `--worktree`）:',
+    '  `fmuxctl team spawn <worker名> --agent agy|claude|codex|dsh --role "<职责>" [--worktree] [--task T-01] [--prompt "<含范围边界与验收标准的任务>"]`',
+    '- 给已有空闲 Worker 派发任务（自动记入任务板并走防吞队列投递）:',
+    '  `fmuxctl team assign <worker名> [--task T-01] [--title "<短标题>"] "<目标 + 文件边界 + 验收标准>"`',
+    '- 查看某 Worker 最新对话或终端屏幕:',
     '  `fmuxctl team inspect <worker名> [--turns 2 | --screen]`',
     '- 维护共享任务板:',
     '  `fmuxctl team board add "<标题>" [--desc "<说明>"] [--assignee <worker名>] [--depends T-01]`',
     '  `fmuxctl team board update <T-01> --status todo|in_progress|review|blocked|done [--summary "<结论>"]`',
-    '- 需要人类拍板/高危确认/升级阻塞时通知人类（WebMUX 高亮 + 飞书通知）:',
+    '- 仅在需人类拍板或阻塞升级时呼叫人类:',
     '  `fmuxctl team ask-user "<简明问题与备选方案>"`',
-    '',
-    '### 协同规则（务必遵守）',
-    '1. **不要用 `sleep` 死等轮询！** 派完任务后请直接总结计划并结束本轮进入休眠；Worker 完成一轮、调用 `fmuxctl team report` 或卡在确认框时，`fmux` 后端会自动把 `[TEAM EVENT]` 聚合推送唤醒你。',
-    '2. **尊重人类接管 (`humanTakeover=true`)**：如果某个 Worker 正由人类亲自一对一交互指导，切勿强行给它派新任务，等人类交回后再统筹。',
-    '3. **防代码互踩**：同时让多个 Worker 改代码时，使用 `--worktree` 创建独立分支，全部完成后先审查 diff 再合并。',
-    '4. **避免死循环**：单个任务连续返工超过上限时，停止继续自动返工，直接调用 `fmuxctl team ask-user` 请人类介入。',
   ];
 
   const workers = members.filter((m) => !m.isSupervisor);
   if (workers.length) {
-    lines.push('', '### 当前项目已有成员');
+    lines.push('', '### 当前项目已有成员（优先复用空闲成员，勿自己替代其干活）');
     for (const w of workers) {
-      lines.push(`- ${w.name} (${w.kind || 'agent'} · ${w.status || 'offline'}${w.role ? ` · 职责: ${w.role}` : ''}${w.humanTakeover ? ' · 📌人类接管中' : ''})`);
+      lines.push(`- ${w.name} (${w.kind || 'agent'} · ${w.status || 'offline'}${w.role ? ` · 职责: ${w.role}` : ''}${w.humanTakeover ? ' · [MANUAL 人类接管中]' : ''})`);
     }
   }
   const openTasks = (team?.tasks || []).filter((t) => t.status !== 'done' && t.status !== 'cancelled');
@@ -506,7 +512,7 @@ export class TeamCoordinator extends EventEmitter {
       type: 'supervisor',
       from: 'user',
       to: session.name,
-      text: `指定 ${session.name} 为 👑 项目主管 (Supervisor)`,
+      text: `指定 ${session.name} 为项目主管 (Supervisor)`,
       sessionKey: session.key,
     });
     const boardPath = this.syncBoardFile(project.id);
@@ -517,7 +523,10 @@ export class TeamCoordinator extends EventEmitter {
     if (injectProtocol && session.kind !== 'shell') {
       const members = this.buildMembersSnapshot(project.id);
       const proto = buildSupervisorProtocolPrompt({ project, team, members, boardPath });
-      await this.deliver(session, proto);
+      await this.deliver(
+        session,
+        `${proto}\n\n请立即切换到纯主管模式（只拆解/建板/派发/验收，严禁亲自替 Worker 写代码或做深挖执行）：先运行 \`fmuxctl team status\` 确认当前成员与任务板，再等待指令或推进已有待办。`,
+      );
       injected = true;
     }
     return { ...this.snapshotProject(project.id), protocolInjected: injected };
@@ -530,13 +539,16 @@ export class TeamCoordinator extends EventEmitter {
     const proto = buildSupervisorProtocolPrompt({ project, team, members, boardPath });
     const ctx = this.projectStore.readContext(project.id);
     const userGoal = String(prompt || '').trim();
+    const goalBlock = userGoal
+      ? `### 人类下达的初始目标\n${userGoal}\n\n执行要求（务必遵守）：请按 Supervisor 铁律处理——先快速运行 \`fmuxctl team status\` 摸清成员，把目标拆解为边界清晰的子任务记入任务板，并**直接派发给已有空闲 Worker 或 \`fmuxctl team spawn\` 拉起新 Worker 执行**（不要亲自替 Worker 写业务代码或逐文件深挖），派完简报分工后即结束本轮休眠等待唤醒。`
+      : '请先运行 `fmuxctl team status` 了解项目成员与任务板，用简洁 3–5 行确认就绪并等待人类下达目标（收到目标后直接拆解并派发给 Worker，不亲自替代执行）。';
     const combinedPrompt = injectContext
       ? [
           buildProjectInjectPrompt({ project, contextText: ctx.content, userPrompt: '', siblings: [] }),
           proto,
-          userGoal ? `### 人类下达的初始目标\n${userGoal}` : '请先运行 `fmuxctl team status` 查看项目成员与任务板，然后向我简报你的分工安排或等待我下达任务。',
+          goalBlock,
         ].filter(Boolean).join('\n\n')
-      : [proto, userGoal].filter(Boolean).join('\n\n');
+      : [proto, goalBlock].filter(Boolean).join('\n\n');
 
     const safeBase = String(project.name || 'proj').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 18) || 'proj';
     const finalName = String(name || '').trim() || `${safeBase}-lead`;
@@ -558,7 +570,7 @@ export class TeamCoordinator extends EventEmitter {
       type: 'supervisor',
       from: 'user',
       to: live.name,
-      text: `启动新的 👑 主管会话 ${live.name} (${live.kind})`,
+      text: `启动新的主管会话 ${live.name} (${live.kind})`,
       sessionKey: live.key,
     });
     this.changed(project.id);
@@ -1240,7 +1252,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     lines.push(
       '',
-      '请结合任务板决定下一步：验收并标记 `fmuxctl team board update <T-xx> --status done`、派发下一任务 `fmuxctl team assign ...`，或用 `fmuxctl team ask-user "..."` 向人类汇报/请示。',
+      '请保持 Supervisor 职责（只做审阅/决策/派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>` 并派发下一阶段任务，不达标则指出问题 `fmuxctl team assign` 退回返工；仅需人类拍板时调 `fmuxctl team ask-user "..."`。',
     );
     await this.deliver(sup, lines.join('\n'));
   }
