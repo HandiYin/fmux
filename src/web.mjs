@@ -12,6 +12,7 @@ import { GpuRegistry } from './gpu.mjs';
 import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
+import { TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
@@ -144,6 +145,8 @@ export function startWebServer({
   cfg,
   ops = null,
   gpu = null,
+  projectStore: customProjectStore = null,
+  team: customTeam = null,
   getAppSecret,
   oidc: customOidc = null,
   highlighter: customHighlighter = null,
@@ -287,7 +290,18 @@ export function startWebServer({
     getTurnCount: (s) => getCachedTurns(s).turns.length,
     agyHome: webCfg.agyHome || undefined,
   });
-  const projectStore = createProjectStore(cfg.stateDir);
+  const projectStore = customProjectStore || router.projectStore || createProjectStore(cfg.stateDir);
+  router.projectStore ??= projectStore;
+  const ownedTeam = !customTeam && !router.team;
+  const teamCoordinator = customTeam || router.team || new TeamCoordinator({
+    router,
+    projectStore,
+    stateDir: cfg.stateDir,
+    ...(typeof webCfg.teamWakeupDebounceMs === 'number' ? { wakeupDebounceMs: webCfg.teamWakeupDebounceMs } : {}),
+  });
+  router.team ??= teamCoordinator;
+  teamCoordinator.setDeliverer((s, txt) => queueMgr.enqueueOrSend(s, txt));
+  if (ownedTeam) teamCoordinator.wire();
 
   const snapshot = async () => {
     const rawSessions = await router.api.ls({ stable: true });
@@ -312,6 +326,7 @@ export function startWebServer({
       }
       const cachedTurns = live.transcript ? (turnsCache.get(live.transcript) || null) : null;
       const health = computeSessionHealth(live, cachedTurns);
+      const teamBadge = teamCoordinator.sessionBadge(live);
       return {
         ...s,
         hidden: isHidden,
@@ -319,6 +334,7 @@ export function startWebServer({
         projectId: proj.projectId,
         projectAuto: proj.auto,
         health,
+        team: teamBadge,
         btwParentKey: branchRec?.parentKey || '',
         btwParentName: branchRec?.parentName || '',
         btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
@@ -336,6 +352,7 @@ export function startWebServer({
     return {
       sessions,
       projects: projectSnap.projects,
+      teams: teamCoordinator.snapshotAll(),
       status: await router.api.status(),
       agents: Object.keys(cfg.agents || {}),
       ops: opsEngine.snapshot(),
@@ -381,6 +398,7 @@ export function startWebServer({
   router.registry.on('removed', onRegRemoved);
   opsEngine.on('changed', broadcast);
   gpuRegistry.on('changed', broadcast);
+  teamCoordinator.on('changed', broadcast);
 
   const keepalive = setInterval(() => {
     for (const res of [...sseClients]) writeSse(res, ': ping\n\n');
@@ -897,6 +915,7 @@ export function startWebServer({
         }
         if (!sub && req.method === 'DELETE') {
           projectStore.remove(projId);
+          teamCoordinator.deleteProject(projId);
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true });
           return;
@@ -959,6 +978,134 @@ export function startWebServer({
           const nextSnap = await snapshot();
           const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
           sendJson(res, 200, { ok: true, session: enriched, worktree });
+          return;
+        }
+      }
+
+      // ---- Project Team (Supervisor + Worker Agent Group) APIs ----
+      const teamMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)\/team(?:\/([a-z-]+)(?:\/([^/]+)(?:\/([a-z-]+))?)?)?$/);
+      if (teamMatch) {
+        const projId = teamMatch[1];
+        const sub = teamMatch[2] || '';
+        const itemId = safeDecodeParam(teamMatch[3] || '');
+        const subAction = teamMatch[4] || '';
+
+        if (!sub && req.method === 'GET') {
+          if (!projectStore.get(projId)) return sendJson(res, 404, { error: '找不到该项目。' });
+          sendJson(res, 200, { ok: true, team: teamCoordinator.snapshotProject(projId) }, req);
+          return;
+        }
+        if (sub === 'supervisor' && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          if (body.spawn) {
+            const out = await teamCoordinator.spawnSupervisor(projId, {
+              name: body.name || '',
+              agent: body.agent || 'agy',
+              prompt: body.prompt || '',
+              injectContext: body.injectContext !== false,
+            });
+            broadcast({ immediate: true });
+            const nextSnap = await snapshot();
+            const enriched = nextSnap.sessions.find((x) => x.key === out.session?.key) || out.session;
+            sendJson(res, 200, { ok: true, session: enriched, team: out.team });
+            return;
+          }
+          const team = await teamCoordinator.setSupervisor(projId, body.sessionRef || '', {
+            injectProtocol: Boolean(body.injectProtocol),
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, team });
+          return;
+        }
+        if (sub === 'spawn' && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const out = await teamCoordinator.spawnWorker(projId, {
+            name: body.name || '',
+            agent: body.agent || 'codex',
+            role: body.role || '',
+            prompt: body.prompt || '',
+            taskId: body.taskId || '',
+            taskTitle: body.taskTitle || '',
+            useWorktree: Boolean(body.useWorktree),
+            cwd: body.cwd || '',
+            injectContext: body.injectContext !== false,
+          });
+          broadcast({ immediate: true });
+          const nextSnap = await snapshot();
+          const enriched = nextSnap.sessions.find((x) => x.key === out.session?.key) || out.session;
+          sendJson(res, 200, { ok: true, session: enriched, task: out.task, worktree: out.worktree, team: out.team });
+          return;
+        }
+        if (sub === 'assign' && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const out = await teamCoordinator.assignTask({
+            projectId: projId,
+            workerRef: body.workerRef || '',
+            taskId: body.taskId || '',
+            title: body.title || '',
+            instruction: body.instruction || '',
+            force: Boolean(body.force),
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ...out, team: teamCoordinator.snapshotProject(projId) });
+          return;
+        }
+        if (sub === 'tasks' && !itemId && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = teamCoordinator.addTask(projId, {
+            title: body.title || '',
+            description: body.description || '',
+            assignee: body.assignee || '',
+            dependsOn: body.dependsOn || [],
+            status: body.status || 'todo',
+            actor: 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 201, { ok: true, ...out });
+          return;
+        }
+        if (sub === 'tasks' && itemId && req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const out = teamCoordinator.updateTask(projId, itemId, body || {}, { actor: 'user' });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        if (sub === 'tasks' && itemId && req.method === 'DELETE') {
+          const out = teamCoordinator.deleteTask(projId, itemId);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        if (sub === 'config' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const team = teamCoordinator.setAutoDispatch(projId, body.autoDispatch, { maxAutoRounds: body.maxAutoRounds });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, team });
+          return;
+        }
+        if (sub === 'takeover' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const team = await teamCoordinator.setHumanTakeover(projId, body.sessionRef || '', Boolean(body.active), {
+            notifySupervisor: body.notifySupervisor !== false,
+            reason: body.reason || '',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, team });
+          return;
+        }
+        if (sub === 'role' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const team = teamCoordinator.setMemberRole(projId, body.sessionRef || '', body.role || '');
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, team });
+          return;
+        }
+        if (sub === 'escalations' && itemId && subAction === 'resolve' && req.method === 'POST') {
+          const team = teamCoordinator.resolveEscalation(projId, itemId);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, team });
           return;
         }
       }
@@ -1070,6 +1217,10 @@ export function startWebServer({
             const liveNew = router.registry.sessions.get(created.key) || created;
             if (targetProject) {
               projectStore.assign(liveNew, targetProject.id);
+              const existingTeam = teamCoordinator.getTeam(targetProject.id);
+              if (existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session)) {
+                await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
+              }
               if (body.saveToProjectContext !== false) {
                 projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
                   sourceName: session.name,
@@ -1162,8 +1313,9 @@ export function startWebServer({
           const body = await readJsonBody(req);
           const trimmed = String(body.text || '').trim();
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });
+          const takeoverInfo = teamCoordinator.onHumanMessage(session);
           const result = await queueMgr.enqueueOrSend(session, trimmed, { immediate: Boolean(body.immediate) });
-          sendJson(res, 200, result);
+          sendJson(res, 200, { ...result, ...(takeoverInfo ? { humanTakeover: true } : {}) });
           return;
         }
         if (req.method === 'POST' && action === 'btw') {
@@ -1374,6 +1526,7 @@ export function startWebServer({
             const nextProjId = sessionProjectIdentity(session);
             if (prevProjId && nextProjId && prevProjId !== nextProjId) {
               projectStore.renameSession(prevProjId, nextProjId);
+              teamCoordinator.renameSession(prevProjId, nextProjId);
             }
             broadcast();
             sendJson(res, 200, out);
@@ -1413,7 +1566,7 @@ export function startWebServer({
 
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
-      if (err instanceof ProjectError) {
+      if (err instanceof ProjectError || err instanceof TeamError) {
         if (!res.headersSent) sendJson(res, err.status, { error: err.message });
         return;
       }
@@ -1493,6 +1646,7 @@ export function startWebServer({
         httpsPort: actualHttpsPort,
         ops: opsEngine,
         gpu: gpuRegistry,
+        team: teamCoordinator,
         close: async () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
@@ -1501,6 +1655,7 @@ export function startWebServer({
           voiceEngine.close();
           if (ownedOps) opsEngine.stop();
           if (ownedGpu) gpuRegistry.stop();
+          if (ownedTeam) teamCoordinator.close();
           for (const name of regEvents) router.registry.off(name, broadcast);
           router.registry.off('status', onRegSessionProgress);
           router.registry.off('output', onRegSessionProgress);
@@ -1508,6 +1663,7 @@ export function startWebServer({
           router.registry.off('removed', onRegRemoved);
           opsEngine.off('changed', broadcast);
           gpuRegistry.off('changed', broadcast);
+          teamCoordinator.off('changed', broadcast);
           for (const client of sseClients) client.end();
           sseClients.clear();
           await Promise.all([

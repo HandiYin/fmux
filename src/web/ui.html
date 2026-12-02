@@ -166,6 +166,37 @@
         </div>
       </form>
 
+      <section id="projTeamCard" class="proj-team-card">
+        <div class="proj-team-head">
+          <div class="proj-team-title">
+            <span class="proj-team-kicker">TEAM // 主管多智能体协同</span>
+            <span id="projTeamLeadChip" class="u-chip">未指定主管</span>
+            <span id="projTeamAutoChip" class="u-chip st-idle">AUTO</span>
+          </div>
+          <div class="proj-team-actions">
+            <button id="projTeamSpawnLead" type="button" class="btn xs cyan" title="新建一个带团队调度协议的主管会话 (👑 Supervisor)">👑 启动主管</button>
+            <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" title="在当前项目下拉起新的 Worker 会话（可选独立 Git Worktree）">+ 启动 Worker</button>
+            <button id="projTeamToggleAuto" type="button" class="btn xs ghost" title="紧急总闸：暂停或恢复主管自动调度与事件唤醒">⏸ 暂停调度</button>
+          </div>
+        </div>
+        <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
+        <div class="team-grid">
+          <div class="team-col">
+            <div class="team-col-head"><span>TASK BOARD // 共享任务板</span><span id="projTeamTaskStat" class="team-col-stat"></span></div>
+            <form id="projTeamAddTaskForm" class="team-add-task">
+              <input id="projTeamTaskTitle" type="text" placeholder="添加任务卡（如：重构数据清洗脚本）…" maxlength="120" autocomplete="off" />
+              <select id="projTeamTaskAssignee" title="可选指派 Worker"><option value="">待认领</option></select>
+              <button type="submit" class="btn xs solid">+ ADD</button>
+            </form>
+            <div id="projTeamTasks" class="team-task-list"></div>
+          </div>
+          <div class="team-col">
+            <div class="team-col-head"><span>TEAM FEED // 实时派单与汇报流</span><span id="projTeamFeedStat" class="team-col-stat"></span></div>
+            <div id="projTeamFeed" class="team-feed-list"></div>
+          </div>
+        </div>
+      </section>
+
       <div class="proj-hub-grid">
         <div class="proj-hub-col">
           <div class="proj-col-head"><span>ACTIVE SESSIONS // 活跃会话</span></div>
@@ -207,6 +238,9 @@
           <span id="wsTitle" class="ws-title"></span>
           <span id="wsKind" class="u-chip"></span>
           <span id="wsStatus" class="u-chip"></span>
+          <span id="wsTeamBadge" class="u-chip ws-team-pill" style="display:none"></span>
+          <button id="wsTeamActionBtn" type="button" class="btn xs ghost ws-team-btn" style="display:none"></button>
+          <button id="wsTeamLeadJump" type="button" class="btn xs ghost ws-team-btn" style="display:none"></button>
           <span id="wsModel" class="u-chip" style="display:none"></span>
           <button id="wsHealthPill" type="button" class="u-chip ws-health-pill" style="display:none"></button>
         </div>

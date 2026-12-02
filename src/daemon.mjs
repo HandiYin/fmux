@@ -9,7 +9,9 @@ import { ManagedRegistry } from './managed-registry.mjs';
 import { OpsEngine } from './ops.mjs';
 import { Router } from './router.mjs';
 import { Store } from './store.mjs';
+import { TeamCoordinator } from './team.mjs';
 import { log } from './util.mjs';
+import { createProjectStore } from './web/projects.mjs';
 import { startWebServer } from './web.mjs';
 
 // The long-running process: Feishu connection, tmux registry, router, control socket, optional web UI.
@@ -44,9 +46,13 @@ export async function runDaemon({ fake = false, web = false } = {}) {
       })
     : null;
   const gpu = new GpuRegistry({ registry, stateDir: cfg.stateDir });
-  const router = new Router({ feishu, registry, concierge, store, cfg, tmux: registry.transport, gpu });
+  const projectStore = createProjectStore(cfg.stateDir);
+  const router = new Router({ feishu, registry, concierge, store, cfg, tmux: registry.transport, gpu, projectStore });
   const ops = new OpsEngine({ router, stateDir: cfg.stateDir });
   router.ops = ops;
+  const team = new TeamCoordinator({ router, projectStore, stateDir: cfg.stateDir });
+  router.team = team;
+  team.wire();
   router.wire();
 
   const methods = { ...router.api };
@@ -72,7 +78,7 @@ export async function runDaemon({ fake = false, web = false } = {}) {
   ops.start();
   gpu.start();
   const control = startControl({ socket: cfg.socket, methods });
-  const webServer = cfg.web?.enabled ? await startWebServer({ router, cfg, ops, gpu, getAppSecret: async () => appSecret || resolveSecret(cfg.app.secret) }) : null;
+  const webServer = cfg.web?.enabled ? await startWebServer({ router, cfg, ops, gpu, projectStore, team, getAppSecret: async () => appSecret || resolveSecret(cfg.app.secret) }) : null;
   await feishu.connect();
   await router.resume();
   log('info', 'hub.ready', {
@@ -88,6 +94,7 @@ export async function runDaemon({ fake = false, web = false } = {}) {
     registry.stop();
     ops.stop();
     gpu.stop();
+    team.close();
     concierge?.stop();
     store.flush();
     control.close();

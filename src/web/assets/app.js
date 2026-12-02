@@ -7,7 +7,7 @@ const LS = {
 };
 
 const state = {
-  sessions: [], projects: [], status: null, agents: [], user: null, authMode: 'local',
+  sessions: [], projects: [], teams: {}, status: null, agents: [], user: null, authMode: 'local',
   ops: { heartbeats: [], goals: [] },
   gpu: { hostName: 'local', localGpus: [], leases: [], summary: {} },
   quota: null, quotaOpen: false,
@@ -2849,6 +2849,7 @@ function connectSSE() {
     }
     state.sessions = merged;
     if (Array.isArray(data.projects)) state.projects = data.projects;
+    if (data.teams && typeof data.teams === 'object') state.teams = data.teams;
     state.status = data.status || null;
     state.agents = data.agents || [];
     if (data.ops) state.ops = data.ops;
