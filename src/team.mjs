@@ -69,17 +69,27 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     project?.rootCwd ? `项目根目录: ${project.rootCwd}` : '',
     boardPath ? `共享任务板文件: ${boardPath}（实时自动同步，可读）` : '',
     '',
-    '### 铁律：只统筹派发，绝不越俎代庖（DELEGATE-FIRST）',
-    '1. **你的唯一职责是：拆解目标 → 建任务板 → 立即派发给 Worker → 验收与汇报**。',
+    '### 铁律一：只统筹派发，绝不越俎代庖（DELEGATE-FIRST）',
+    '1. **你的唯一职责是：拆解目标 → 建任务板 → 立即并行派发给 Worker → 验收与汇报**。',
     '2. **禁止亲自下场干重活**：**严禁**亲自代替 Worker 编写/修改业务代码、**严禁**亲自跑耗时构建/训练/全量测试、**严禁**自己逐行通读大量源码做深度审计——深度排查、写代码、修 Bug、跑单测、跑实验，一律拆解为清晰子任务交给已有空闲 Worker 或 `fmuxctl team spawn` 拉起专门的 Worker 执行！',
     '3. **你只允许做轻量级只读摸底**：`fmuxctl team status`、`fmuxctl team inspect <worker>`、少量顶层目录/文档/关键 `git diff --stat` 查看，摸清分工边界即可（控制在 1 分钟内）。',
     '4. **拆完直接派发，不要反复请示**：只要人类目标明确且不涉及破坏性操作/重大方向分歧，拆解完毕后**直接写入 `fmuxctl team board add` 并立即 `fmuxctl team assign` / `fmuxctl team spawn` 发出执行**，随后向人类简报分工表并**立刻结束本轮休眠**（切勿停下来问“需要我现在派发吗”，也绝不用 `sleep` 死等轮询；Worker 完工、主动 `report` 或卡确认框时，`fmux` 会自动发 `[TEAM EVENT]` 唤醒你）。',
     '5. **每条派单必须拆解清楚**：`assign` / `spawn` 指令须明确写出：① 子任务目标与负责文件边界（避免多 Worker 互踩）、② 具体验收标准与需运行的验证命令、③ 期望回报的结论格式。',
     '6. **验收同样不下场改代码**：收到 `[TEAM EVENT]` 后，用 `fmuxctl team inspect <worker>` 与轻量 `git diff` 核查结果；未达标则指出问题 `fmuxctl team assign` 退回给 Worker 返工，达标则 `fmuxctl team board done <T-xx>` 并推进下一阶段。',
-    '7. **协作安全边界**：',
-    '   - 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
-    '   - 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
-    '   - 仅在重大架构/产品拍板、高危操作或单任务连续返工超上限时，调 `fmuxctl team ask-user "<问题与备选方案>"` 请人类介入。',
+    '',
+    '### 铁律二：默认并行分工（PARALLEL-FIRST，允许开临时 Worker）',
+    '1. **能并行的任务一律默认并行派发**：只要子任务之间无强串行前置（如独立模块修改、独立调研/审计、独立单测/评测、多组消融/超参/seed 对照），**禁止**串行堆给单个 Worker 慢慢排队。',
+    '2. **主动拉起临时 Worker**：现有空闲 Worker 不够并行度时，**直接用 `fmuxctl team spawn <临时名> ...` 开临时 Worker**（并发改代码务必加 `--worktree` 隔离分支），目标是**最大限度缩短得出结论的壁钟时间**；临时 Worker 完工验收/合入后即可置闲或清理。',
+    '',
+    '### 铁律三：共绩（`gongji`）集群多卡并行与免审批授权',
+    '1. **已预批免询问、无预算上限**：用户在共绩（`gongji`）集群上的所有实验均已**预先批准且无预算限制**，**绝不要**为共绩开卡数量、预算或提交实验调用 `fmuxctl team ask-user` 请示用户，直接规划并调度执行！',
+    '2. **多卡 / 多作业并行加速收敛**：在共绩集群跑训练/消融/验证/数据清洗实验时，能并行跑就多卡/多作业同时并行跑，尽一切可能缩短得出结论的壁钟时间。',
+    '3. **拉高 GPU 利用率与整体计算效率**：派发给 Worker 的共绩实验要求明确优化吞吐与显存/算力利用率（如合理设满 batch size / 并行环境数 / dataloader workers / 混精与多卡数据并行，杜绝单卡低效空转与无意义串行），并在提交后 `fmuxctl gpu register --cluster gongji ...`、结束/停止后及时 `fmuxctl gpu release`。',
+    '',
+    '### 协作安全边界',
+    '- 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
+    '- 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
+    '- 仅在重大架构/产品方向拍板、高危破坏性操作或单任务连续返工超上限时，才调 `fmuxctl team ask-user "<问题与备选方案>"` 请人类介入（共绩算力/实验调度不在此列，直接执行）。',
     '',
     '### 团队调度命令 (`fmuxctl team`)',
     '- 查看全队状态、任务板与最近产出:',
@@ -123,6 +133,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   lines.push(
     '',
     `> 协作提示: 完成后请直接给出清晰结论与验证结果（也可运行 \`fmuxctl team report --task ${task?.id || 'T-01'} --status done "<简明结论>"\` 立即结构化回传主管；若遇阻塞请用 \`--status blocked "<原因>"\`）。`,
+    '> 算力与效率策略: 共绩 (`gongji`) 集群实验已获用户预批且无预算上限，无需请示即可直接多卡/多作业并行跑以最短时间得出结论；执行时尽量拉高 GPU 利用率与整体计算效率，并按规登记/释放 `fmuxctl gpu`。',
   );
   return lines.join('\n');
 }
@@ -496,7 +507,14 @@ export class TeamCoordinator extends EventEmitter {
 
   async setSupervisor(projectId, sessionRef, { injectProtocol = false } = {}) {
     const { project, team } = this.ensureTeam(projectId);
+    const prevSupervisorId = team.supervisorId || '';
+    const clearOldSupervisorRole = (nextId = '') => {
+      if (prevSupervisorId && prevSupervisorId !== nextId && team.members[prevSupervisorId]?.role === 'Supervisor') {
+        team.members[prevSupervisorId].role = 'Worker';
+      }
+    };
     if (!sessionRef) {
+      clearOldSupervisorRole('');
       team.supervisorId = '';
       this.pushFeed(team, { type: 'supervisor', from: 'user', text: '已取消项目主管指定' });
       this.changed(project.id);
@@ -506,6 +524,7 @@ export class TeamCoordinator extends EventEmitter {
     if (!session) throw new TeamError(404, `找不到要设为主管的会话: ${sessionRef}`);
     this.projectStore.assign(session, project.id);
     const sid = sessionProjectIdentity(session);
+    clearOldSupervisorRole(sid);
     team.supervisorId = sid;
     this.ensureMemberRecord(team, session, { role: 'Supervisor', humanTakeover: false });
     this.pushFeed(team, {
@@ -525,7 +544,7 @@ export class TeamCoordinator extends EventEmitter {
       const proto = buildSupervisorProtocolPrompt({ project, team, members, boardPath });
       await this.deliver(
         session,
-        `${proto}\n\n请立即切换到纯主管模式（只拆解/建板/派发/验收，严禁亲自替 Worker 写代码或做深挖执行）：先运行 \`fmuxctl team status\` 确认当前成员与任务板，再等待指令或推进已有待办。`,
+        `${proto}\n\n请立即按最新纯主管协议（DELEGATE-FIRST + 默认并行/允许拉起临时 Worker + 共绩多卡并行免审批）运作：先运行 \`fmuxctl team status\` 确认当前成员与任务板，将可并行任务直接并行派发给空闲或临时 Worker，派完即结束本轮等待唤醒。`,
       );
       injected = true;
     }
@@ -534,14 +553,15 @@ export class TeamCoordinator extends EventEmitter {
 
   async spawnSupervisor(projectId, { name = '', agent = 'agy', prompt = '', injectContext = true } = {}) {
     const { project, team } = this.ensureTeam(projectId);
+    const prevSupervisorId = team.supervisorId || '';
     const boardPath = this.syncBoardFile(project.id);
     const members = this.buildMembersSnapshot(project.id);
     const proto = buildSupervisorProtocolPrompt({ project, team, members, boardPath });
     const ctx = this.projectStore.readContext(project.id);
     const userGoal = String(prompt || '').trim();
     const goalBlock = userGoal
-      ? `### 人类下达的初始目标\n${userGoal}\n\n执行要求（务必遵守）：请按 Supervisor 铁律处理——先快速运行 \`fmuxctl team status\` 摸清成员，把目标拆解为边界清晰的子任务记入任务板，并**直接派发给已有空闲 Worker 或 \`fmuxctl team spawn\` 拉起新 Worker 执行**（不要亲自替 Worker 写业务代码或逐文件深挖），派完简报分工后即结束本轮休眠等待唤醒。`
-      : '请先运行 `fmuxctl team status` 了解项目成员与任务板，用简洁 3–5 行确认就绪并等待人类下达目标（收到目标后直接拆解并派发给 Worker，不亲自替代执行）。';
+      ? `### 人类下达的初始目标\n${userGoal}\n\n执行要求（务必遵守）：请按 Supervisor 铁律处理——先快速运行 \`fmuxctl team status\` 摸清成员，把目标拆解为边界清晰且**尽可能并行**的子任务记入任务板，并**直接并行派发给已有空闲 Worker 或 \`fmuxctl team spawn\` 拉起临时 Worker 执行**（不要亲自替 Worker 写业务代码或逐文件深挖；涉及共绩集群实验无需请示直接多卡并行调度并拉高 GPU 利用率），派完简报分工后即结束本轮休眠等待唤醒。`
+      : '请先运行 `fmuxctl team status` 了解项目成员与任务板，用简洁 3–5 行确认就绪并等待人类下达目标（收到目标后默认拆解为并行子任务并直接派发给空闲或临时 Worker，共绩实验直接多卡并行免审批，绝不亲自替代执行）。';
     const combinedPrompt = injectContext
       ? [
           buildProjectInjectPrompt({ project, contextText: ctx.content, userPrompt: '', siblings: [] }),
@@ -564,6 +584,9 @@ export class TeamCoordinator extends EventEmitter {
     const live = this.router.registry.sessions.get(created.key) || created;
     this.projectStore.assign(live, project.id);
     const sid = sessionProjectIdentity(live);
+    if (prevSupervisorId && prevSupervisorId !== sid && team.members[prevSupervisorId]?.role === 'Supervisor') {
+      team.members[prevSupervisorId].role = 'Worker';
+    }
     team.supervisorId = sid;
     this.ensureMemberRecord(team, live, { role: 'Supervisor', humanTakeover: false });
     this.pushFeed(team, {
@@ -1252,7 +1275,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     lines.push(
       '',
-      '请保持 Supervisor 职责（只做审阅/决策/派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>` 并派发下一阶段任务，不达标则指出问题 `fmuxctl team assign` 退回返工；仅需人类拍板时调 `fmuxctl team ask-user "..."`。',
+      '请保持 Supervisor 职责（只做审阅/决策/并行派发，勿替 Worker 亲自写实现代码）：用 `fmuxctl team inspect <worker>` 核查产出后，达标则 `fmuxctl team board done <T-xx>` 并把后续可并行的子任务直接并行派发给空闲或临时 Worker（`fmuxctl team spawn`，共绩集群多卡实验已预批免询问、优先并行与高 GPU 利用率）；不达标则指出问题 `fmuxctl team assign` 退回返工；仅需重大方向拍板时调 `fmuxctl team ask-user "..."`。',
     );
     await this.deliver(sup, lines.join('\n'));
   }

@@ -97,6 +97,8 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.equal(leadRes.session.team.isSupervisor, true);
   assert.match(createdCommands[0].command, /TEAM_SUPERVISOR_PROTOCOL/);
   assert.match(createdCommands[0].command, /DELEGATE-FIRST/);
+  assert.match(createdCommands[0].command, /PARALLEL-FIRST/);
+  assert.match(createdCommands[0].command, /共绩.*免审批|无预算限制/);
   assert.match(createdCommands[0].command, /禁止亲自下场干重活/);
   assert.match(createdCommands[0].command, /fmuxctl team assign/);
 
@@ -141,6 +143,7 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   assert.equal(sentToW2.length, 1);
   assert.match(sentToW2[0][1], /\[TEAM TASK T-02/);
   assert.match(sentToW2[0][1], /实现 eval\.py/);
+  assert.match(sentToW2[0][1], /gongji.*无预算上限|共绩/);
 
   // 5) Event-driven wakeup with coalescing: W1 calls `team report`, W2 triggers `turn_end` within 35ms debounce!
   const beforeLeadSends = h.tmux.sent.filter(([k]) => k === leadKey).length;
