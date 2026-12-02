@@ -16,6 +16,22 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   let hubEditMode = false;
   let hubAgent = LS.get('fmux_deploy_agent', 'agy') || 'agy';
   let hubFetchSeq = 0;
+  let projLaunchBusy = false;
+  const projHist = {
+    mode: 'new', // 'new' | 'history'
+    scope: 'folder', // 'folder' | 'all'
+    projectId: '',
+    agent: 'all', // 'all' | 'agy' | 'claude' | 'codex' | 'dsh'
+    q: '',
+    items: [],
+    total: 0,
+    folderTotal: 0,
+    hasMore: false,
+    loading: false,
+    selected: null,
+    reqSeq: 0,
+    searchTimer: null,
+  };
 
   function saveCollapsed() {
     LS.set(COLLAPSE_KEY, [...collapsedProjects]);
@@ -377,13 +393,245 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   }
 
   // ---- ChatGPT Projects-style Right-Hand Project Hub ----
+  function fmtAgoShort(ms) {
+    const ts = Number(ms) || 0;
+    if (!ts) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h前`;
+    if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}d前`;
+    const d = new Date(ts);
+    return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  async function launchProjectResume(projId, conv, { name = '' } = {}) {
+    if (!projId || !conv || projLaunchBusy) return;
+    projLaunchBusy = true;
+    const btn = $('projLaunchSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'RESUMING…'; }
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projId)}/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: String(name || '').trim(),
+          agent: conv.agent,
+          cwd: conv.cwd || '',
+          resume: `${conv.agent}:${conv.id}`,
+          injectContext: false,
+        }),
+      });
+      projHist.selected = null;
+      if ($('projLaunchName')) $('projLaunchName').value = '';
+      if (res.session?.key) {
+        registerRecentlyCreated?.(res.session);
+        selectSessionKey(res.session.key);
+      }
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      projLaunchBusy = false;
+      renderProjectHistoryUI();
+    }
+  }
+
+  function renderProjectHistoryUI() {
+    const projId = state.selectedProjectId;
+    const project = projId ? (state.projects || []).find((p) => p.id === projId) : null;
+    const isHist = projHist.mode === 'history';
+    $('projModeNew')?.classList.toggle('active', !isHist);
+    $('projModeHist')?.classList.toggle('active', isHist);
+    if ($('projNewPanel')) $('projNewPanel').style.display = isHist ? 'none' : '';
+    if ($('projHistPanel')) $('projHistPanel').style.display = isHist ? 'flex' : 'none';
+    if ($('projLaunchInjectWrap')) $('projLaunchInjectWrap').style.display = isHist ? 'none' : '';
+    if ($('projLaunchWtWrap')) {
+      const git = projId ? hubCache.get(projId)?.gitInfo : null;
+      $('projLaunchWtWrap').style.display = (!isHist && git?.isGit) ? '' : 'none';
+    }
+    const badge = $('projHistBadge');
+    if (badge) {
+      const cnt = projHist.projectId === projId ? projHist.folderTotal : 0;
+      badge.textContent = String(cnt);
+      badge.style.display = cnt > 0 ? '' : 'none';
+    }
+    const submitBtn = $('projLaunchSubmit');
+    if (submitBtn && !projLaunchBusy) {
+      if (isHist) {
+        submitBtn.textContent = projHist.selected ? 'RESUME SELECTED ↗' : '请先点选历史对话';
+        submitBtn.disabled = !projHist.selected;
+      } else {
+        submitBtn.textContent = 'LAUNCH SESSION ↗';
+        submitBtn.disabled = false;
+      }
+    }
+
+    if (!isHist) return;
+
+    const inFolder = Boolean(project?.rootCwd) && projHist.scope !== 'all';
+    const scopeBtn = $('projHistScopeBtn');
+    if (scopeBtn) {
+      scopeBtn.style.display = project?.rootCwd ? '' : 'none';
+      scopeBtn.textContent = inFolder ? '📁 本目录内' : '🌐 全部目录';
+      scopeBtn.classList.toggle('cyan', inFolder);
+      scopeBtn.classList.toggle('ghost', !inFolder);
+    }
+    const countEl = $('projHistCount');
+    const selEl = $('projHistSelected');
+    const listEl = $('projHistList');
+    if (countEl) {
+      if (projHist.loading && !projHist.items.length) countEl.textContent = '检索中…';
+      else if (inFolder) countEl.textContent = `目录内 ${projHist.items.length} / ${projHist.total} 条`;
+      else countEl.textContent = `全部目录 ${projHist.items.length} / ${projHist.total} 条`;
+    }
+    if (selEl) {
+      if (projHist.selected) {
+        const c = projHist.selected;
+        selEl.style.display = '';
+        selEl.innerHTML = `<span>已选：<strong>${esc(c.title || c.id)}</strong> · ${esc((KIND_LABEL[c.agent] || c.agent).toUpperCase())}</span><button type="button" class="btn xs ghost" id="projHistClearSel">取消</button>`;
+        if ($('projHistClearSel')) $('projHistClearSel').onclick = () => { projHist.selected = null; renderProjectHistoryUI(); };
+      } else {
+        selEl.style.display = 'none';
+        selEl.innerHTML = '';
+      }
+    }
+    if (!listEl) return;
+    if (projHist.loading && !projHist.items.length) {
+      listEl.innerHTML = `<div class="proj-hist-empty">${inFolder ? '正在检索项目文件夹内的历史对话…' : '正在检索全部目录的历史对话…'}</div>`;
+      return;
+    }
+    if (!projHist.items.length) {
+      const msg = projHist.q
+        ? `未在${inFolder ? '本项目目录' : '全部目录'}找到包含「${esc(projHist.q)}」的历史对话`
+        : (inFolder ? `目录 ${esc(shortHome(project.rootCwd))} 下暂无可恢复的历史对话` : '暂无可恢复的历史对话');
+      const switchHtml = inFolder
+        ? `<div style="margin-top:8px"><button type="button" class="btn xs cyan" id="projHistFallbackAll">🌐 改为检索全部目录（如 ~ 下的旧会话）</button></div>`
+        : '';
+      listEl.innerHTML = `<div class="proj-hist-empty">${msg}${switchHtml}</div>`;
+      if ($('projHistFallbackAll')) {
+        $('projHistFallbackAll').onclick = () => {
+          projHist.scope = 'all';
+          loadProjectHistory({ append: false });
+        };
+      }
+      return;
+    }
+    const selKey = projHist.selected ? `${projHist.selected.agent}:${projHist.selected.id}` : '';
+    const rowsHtml = projHist.items.map((c, idx) => {
+      const key = `${c.agent}:${c.id}`;
+      const isSel = selKey === key;
+      const title = String(c.title || '(未命名对话)').trim();
+      const prev = String(c.lastPrompt || '').replace(/\s+/g, ' ').trim();
+      const showPrev = prev && prev !== title && !title.startsWith(prev.slice(0, 24));
+      const relCwd = project?.rootCwd && c.cwd?.startsWith(project.rootCwd)
+        ? (c.cwd.slice(project.rootCwd.length).replace(/^\/+/, '') || '.')
+        : shortHome(c.cwd || '');
+      const stepTag = c.steps > 0 ? `<span class="proj-hist-steps">${c.steps}${c.agent === 'dsh' ? '轮' : ' steps'}</span>` : '';
+      return `<div class="proj-hist-row${isSel ? ' selected' : ''}" data-phidx="${idx}">
+        <div class="proj-hist-main">
+          <div class="proj-hist-top">
+            <span class="u-chip">${esc((KIND_LABEL[c.agent] || c.agent).toUpperCase())}</span>
+            <span class="proj-hist-title">${esc(title)}</span>
+            ${stepTag}
+            <span class="proj-hist-ago">${esc(fmtAgoShort(c.updatedAt))}</span>
+          </div>
+          ${showPrev ? `<div class="proj-hist-prev">${esc(prev.slice(0, 120))}</div>` : ''}
+          <div class="proj-hist-meta"><span>📁 ${esc(relCwd)}</span><span>${esc(String(c.id || '').slice(0, 10))}</span></div>
+        </div>
+        <button type="button" class="btn xs cyan proj-hist-resume" data-phres="${idx}" title="立即恢复该历史对话到此 Project">RESUME ↗</button>
+      </div>`;
+    }).join('');
+    const rem = Math.max(0, projHist.total - projHist.items.length);
+    const moreHtml = projHist.hasMore
+      ? `<button type="button" class="deploy-load-more" id="projHistMore" ${projHist.loading ? 'disabled' : ''}>${projHist.loading ? 'LOADING…' : `LOAD MORE (+${Math.min(30, rem)} · 剩余 ${rem} 条)`}</button>`
+      : '';
+    listEl.innerHTML = rowsHtml + moreHtml;
+    listEl.querySelectorAll('.proj-hist-row').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest('.proj-hist-resume')) return;
+        const item = projHist.items[Number(row.dataset.phidx)];
+        if (!item) return;
+        const k = `${item.agent}:${item.id}`;
+        projHist.selected = (projHist.selected && `${projHist.selected.agent}:${projHist.selected.id}` === k) ? null : item;
+        renderProjectHistoryUI();
+      };
+    });
+    listEl.querySelectorAll('.proj-hist-resume').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const item = projHist.items[Number(b.dataset.phres)];
+        if (item && projId) launchProjectResume(projId, item, { name: $('projLaunchName')?.value.trim() || '' });
+      };
+    });
+    if ($('projHistMore')) $('projHistMore').onclick = () => loadProjectHistory({ append: true });
+  }
+
+  async function loadProjectHistory({ append = false, silentCountOnly = false } = {}) {
+    const projId = state.selectedProjectId;
+    const project = projId ? (state.projects || []).find((p) => p.id === projId) : null;
+    if (!project) return;
+    const offset = append ? projHist.items.length : 0;
+    const seq = ++projHist.reqSeq;
+    projHist.projectId = projId;
+    if (!silentCountOnly) {
+      projHist.loading = true;
+      if (!append) projHist.items = [];
+      renderProjectHistoryUI();
+    }
+    try {
+      const params = new URLSearchParams({
+        agent: projHist.agent || 'all',
+        limit: '30',
+        offset: String(offset),
+      });
+      const useFolderScope = Boolean(project.rootCwd) && (silentCountOnly || projHist.scope !== 'all');
+      if (useFolderScope) params.set('cwd', project.rootCwd);
+      if (!silentCountOnly && projHist.q) params.set('q', projHist.q);
+      const data = await api(`/api/history?${params.toString()}`);
+      if (seq !== projHist.reqSeq || state.selectedProjectId !== projId) return;
+      const list = Array.isArray(data.conversations) ? data.conversations : [];
+      const total = typeof data.total === 'number' ? data.total : list.length;
+      if (useFolderScope && !projHist.q && (projHist.agent === 'all' || silentCountOnly)) {
+        projHist.folderTotal = total;
+      }
+      if (!silentCountOnly) {
+        projHist.items = append ? [...projHist.items, ...list] : list;
+        projHist.total = total;
+        projHist.hasMore = Boolean(data.hasMore);
+      }
+    } catch (err) {
+      if (seq !== projHist.reqSeq) return;
+      if (!silentCountOnly && $('projHistList')) {
+        $('projHistList').innerHTML = `<div class="proj-hist-empty" style="color:var(--red)">检索历史失败：${esc(err.message)}</div>`;
+      }
+    } finally {
+      if (seq === projHist.reqSeq) {
+        projHist.loading = false;
+        renderProjectHistoryUI();
+      }
+    }
+  }
+
   function openProjectHub(projectId, { focusLaunch = false } = {}) {
     if (!projectId) return;
+    const changed = state.selectedProjectId !== projectId;
     state.selectedProjectId = projectId;
     hubEditMode = false;
+    if (changed) {
+      projHist.mode = 'new';
+      projHist.scope = 'folder';
+      projHist.agent = 'all';
+      projHist.q = '';
+      projHist.selected = null;
+      projHist.items = [];
+      projHist.total = 0;
+      projHist.folderTotal = 0;
+      if ($('projHistSearch')) $('projHistSearch').value = '';
+    }
     renderSessions();
     renderWorkspace();
     fetchProjectHubContext(projectId, { force: true });
+    loadProjectHistory({ append: false, silentCountOnly: projHist.mode !== 'history' });
     if (focusLaunch) {
       setTimeout(() => $('projLaunchPrompt')?.focus(), 40);
     }
@@ -458,20 +706,32 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       metaEl.innerHTML = metaHtml;
     }
 
-    // Agent selector bar inside Quick Launch
+    // Agent selector bar inside Quick Launch (adds ALL filter in History mode)
     const agentBar = $('projLaunchAgents');
     if (agentBar) {
-      const aHtml = agents.map((a) => `<button type="button" class="proj-agent-pill${a === hubAgent ? ' active' : ''}" data-pa="${esc(a)}">${esc((KIND_LABEL[a] || a).toUpperCase())}</button>`).join('');
+      const isHist = projHist.mode === 'history';
+      const opts = isHist ? ['all', ...agents.filter((a) => ['agy', 'claude', 'codex', 'dsh'].includes(a))] : agents;
+      const curA = isHist ? projHist.agent : hubAgent;
+      const aHtml = opts.map((a) => `<button type="button" class="proj-agent-pill${a === curA ? ' active' : ''}" data-pa="${esc(a)}">${esc(a === 'all' ? 'ALL' : (KIND_LABEL[a] || a).toUpperCase())}</button>`).join('');
       if (agentBar.dataset.sig !== aHtml) {
         agentBar.dataset.sig = aHtml;
         agentBar.innerHTML = aHtml;
         agentBar.querySelectorAll('[data-pa]').forEach((b) => {
-          b.onclick = () => { hubAgent = b.dataset.pa; renderProjectHub(); };
+          b.onclick = () => {
+            if (projHist.mode === 'history') {
+              projHist.agent = b.dataset.pa;
+              projHist.selected = null;
+              renderProjectHub();
+              loadProjectHistory({ append: false });
+            } else {
+              hubAgent = b.dataset.pa;
+              renderProjectHub();
+            }
+          };
         });
       }
     }
-    const wtWrap = $('projLaunchWtWrap');
-    if (wtWrap) wtWrap.style.display = git?.isGit ? '' : 'none';
+    renderProjectHistoryUI();
 
     // Active sessions grid
     const sessWrap = $('projHubSessions');
@@ -634,16 +894,53 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     });
   }
+  if ($('projModeNew')) {
+    $('projModeNew').onclick = () => {
+      projHist.mode = 'new';
+      renderProjectHub();
+    };
+  }
+  if ($('projModeHist')) {
+    $('projModeHist').onclick = () => {
+      projHist.mode = 'history';
+      renderProjectHub();
+      loadProjectHistory({ append: false });
+      setTimeout(() => $('projHistSearch')?.focus(), 30);
+    };
+  }
+  if ($('projHistScopeBtn')) {
+    $('projHistScopeBtn').onclick = () => {
+      projHist.scope = projHist.scope === 'all' ? 'folder' : 'all';
+      projHist.selected = null;
+      loadProjectHistory({ append: false });
+    };
+  }
+  if ($('projHistSearch')) {
+    $('projHistSearch').addEventListener('input', () => {
+      clearTimeout(projHist.searchTimer);
+      projHist.searchTimer = setTimeout(() => {
+        projHist.q = $('projHistSearch').value.trim();
+        loadProjectHistory({ append: false });
+      }, 160);
+    });
+  }
   if ($('projLaunchForm')) {
     $('projLaunchForm').onsubmit = async (e) => {
       e.preventDefault();
       const projId = state.selectedProjectId;
       if (!projId) return;
+      if (projHist.mode === 'history') {
+        if (!projHist.selected) return;
+        await launchProjectResume(projId, projHist.selected, { name: $('projLaunchName')?.value.trim() || '' });
+        return;
+      }
       const btn = $('projLaunchSubmit');
       const promptEl = $('projLaunchPrompt');
       const nameEl = $('projLaunchName');
       const injectEl = $('projLaunchInject');
       const wtEl = $('projLaunchWt');
+      if (projLaunchBusy) return;
+      projLaunchBusy = true;
       if (btn) { btn.disabled = true; btn.textContent = 'LAUNCHING…'; }
       try {
         const res = await api(`/api/projects/${encodeURIComponent(projId)}/session`, {
@@ -667,7 +964,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       } catch (err) {
         alert(err.message);
       } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'LAUNCH SESSION ↗'; }
+        projLaunchBusy = false;
+        renderProjectHistoryUI();
       }
     };
   }

@@ -79,7 +79,22 @@ test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ wor
   ].join('\n') + '\n');
 
   const s1 = session({ key: '%1', name: 'track_main', tmuxSession: 'track_main', kind: 'agy', cwd: repoDir, transcript: trFile, unitId: 1 });
+  const otherDir = path.join(tmp, 'demo-proj-other');
+  fs.mkdirSync(otherDir, { recursive: true });
+  const mockConversations = [
+    { agent: 'claude', id: '11111111-aaaa-bbbb-cccc-000000000001', title: '修复 tracking 延迟', cwd: repoDir, updatedAt: Date.now() - 1000, lastPrompt: 'profile tracker' },
+    { agent: 'agy', id: '22222222-aaaa-bbbb-cccc-000000000002', title: '子目录 pipeline 调优', cwd: path.join(repoDir, 'src'), updatedAt: Date.now() - 2000, lastPrompt: 'optimize src/pipeline.py' },
+    { agent: 'codex', id: '33333333-aaaa-bbbb-cccc-000000000003', title: '无关兄弟目录任务', cwd: otherDir, updatedAt: Date.now() - 500, lastPrompt: 'other repo work' },
+  ];
   const h = harness({ sessions: [s1] });
+  h.router.history = {
+    recentConversations: () => mockConversations,
+    lookupConversation: (ref, opts = {}) => {
+      const id = String(ref || '').trim();
+      const match = mockConversations.find((c) => c.id === id && (!opts.agent || c.agent === opts.agent)) || null;
+      return { match, candidates: [] };
+    },
+  };
   const createdCommands = [];
   h.router.tmux.newSession = async (opts) => {
     createdCommands.push(opts);
@@ -109,6 +124,9 @@ test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ wor
   assert.match(html, /id="projectHub"/);
   assert.match(html, /id="handoffDialog"/);
   assert.match(html, /id="mentionMenu"/);
+  assert.match(html, /id="projModeHist"/);
+  assert.match(html, /id="projHistSearch"/);
+  assert.match(html, /id="projHistList"/);
 
   // 2) Create Project bound to repoDir -> s1 auto-matches it in /api/state
   const pRes = await (await fetch(`${base}/api/projects`, {
@@ -188,7 +206,34 @@ test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ wor
   const subHidden = await (await fetch(`${base}/api/dirs?path=${encodeURIComponent(repoDir)}&hidden=1`, { headers })).json();
   assert.ok(subHidden.entries.some((e) => e.name === '.hidden_dir'));
 
-  // 7) hasAgyActiveDb excludes native /btw child DB when primary presence lock is open
+  // 7) Folder-scoped conversation history search (`GET /api/history?cwd=...`) & Project Hub resume
+  const histAll = await (await fetch(`${base}/api/history?cwd=${encodeURIComponent(repoDir)}`, { headers })).json();
+  assert.equal(histAll.total, 2);
+  assert.deepEqual(histAll.conversations.map((c) => c.id), [
+    '11111111-aaaa-bbbb-cccc-000000000001',
+    '22222222-aaaa-bbbb-cccc-000000000002',
+  ]);
+  const histQuery = await (await fetch(`${base}/api/history?cwd=${encodeURIComponent(repoDir)}&q=pipeline`, { headers })).json();
+  assert.equal(histQuery.total, 1);
+  assert.equal(histQuery.conversations[0].id, '22222222-aaaa-bbbb-cccc-000000000002');
+
+  const resumeRes = await (await fetch(`${base}/api/projects/${pid}/session`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      name: 'track_resumed',
+      agent: 'claude',
+      cwd: repoDir,
+      resume: 'claude:11111111-aaaa-bbbb-cccc-000000000001',
+    }),
+  })).json();
+  assert.equal(resumeRes.ok, true);
+  assert.equal(resumeRes.session.projectId, pid);
+  const resumeCmd = createdCommands[createdCommands.length - 1].command;
+  assert.match(resumeCmd, /11111111-aaaa-bbbb-cccc-000000000001/);
+  assert.doesNotMatch(resumeCmd, /<PROJECT_CONTEXT>/);
+
+  // 8) hasAgyActiveDb excludes native /btw child DB when primary presence lock is open
   const primary = '11111111-aaaa-bbbb-cccc-000000000001';
   const child = '22222222-aaaa-bbbb-cccc-000000000002';
   assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${child}.db`] }), false);

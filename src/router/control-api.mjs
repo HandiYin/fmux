@@ -1,4 +1,6 @@
+import path from 'node:path';
 import { listTasks, readTaskLog, runningTasks } from '../agy-tasks.mjs';
+import { expandHome } from '../util.mjs';
 
 // Local control API exposed over the Unix socket / named pipe for fmuxctl and the concierge.
 export function createControlApi(router) {
@@ -69,13 +71,19 @@ export function createControlApi(router) {
       return { attached: null };
     },
     history: async (opts) => {
-      if (opts && (opts.agent || opts.limit || opts.offset || opts.q != null)) {
+      if (opts && (opts.agent || opts.limit || opts.offset || opts.q != null || opts.cwd)) {
         if (router.history.listConversations) return router.history.listConversations(opts);
         const all = router.history.recentConversations();
         const ag = String(opts.agent || '').trim().toLowerCase();
         const needle = String(opts.q || '').trim().toLowerCase();
+        const rootCwd = opts.cwd ? path.resolve(expandHome(String(opts.cwd).trim())) : '';
         const filtered = all.filter((c) => {
           if (ag && ag !== 'all' && c.agent !== ag) return false;
+          if (rootCwd) {
+            const cDir = c.cwd ? path.resolve(expandHome(String(c.cwd))) : '';
+            const rel = cDir ? path.relative(rootCwd, cDir) : '..';
+            if (!cDir || (cDir !== rootCwd && (rel.startsWith('..') || path.isAbsolute(rel)))) return false;
+          }
           if (!needle) return true;
           return `${c.title || ''} ${c.lastPrompt || ''} ${c.cwd || ''} ${c.id || ''}`.toLowerCase().includes(needle);
         });
@@ -83,6 +91,7 @@ export function createControlApi(router) {
         const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
         return {
           agent: ag || 'all',
+          cwd: rootCwd || '',
           total: filtered.length,
           offset,
           limit,

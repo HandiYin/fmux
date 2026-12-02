@@ -633,14 +633,16 @@ export function startWebServer({
         const limitParam = url.searchParams.get('limit');
         const offsetParam = url.searchParams.get('offset');
         const q = url.searchParams.get('q');
-        if (agent || limitParam != null || offsetParam != null || q != null) {
+        const cwd = url.searchParams.get('cwd') || '';
+        if (agent || limitParam != null || offsetParam != null || q != null || cwd) {
           const result = await router.api.history({
             agent,
             limit: Number(limitParam || 50),
             offset: Number(offsetParam || 0),
             q: q || '',
+            cwd,
           });
-          sendJson(res, 200, Array.isArray(result) ? { conversations: result, total: result.length, hasMore: false, offset: 0, limit: result.length, agent: agent || 'all' } : result);
+          sendJson(res, 200, Array.isArray(result) ? { conversations: result, total: result.length, hasMore: false, offset: 0, limit: result.length, agent: agent || 'all', cwd } : result);
           return;
         }
         sendJson(res, 200, { conversations: await router.api.history() });
@@ -925,7 +927,9 @@ export function startWebServer({
             worktree = await createProjectWorktree(project.rootCwd, body.worktreeSlug || body.name || '');
             targetCwd = worktree.path;
           }
-          const injectContext = body.injectContext !== false;
+          const resume = String(body.resume || 'new').trim() || 'new';
+          const isResume = resume !== 'new';
+          const injectContext = !isResume && body.injectContext !== false;
           const rawPrompt = String(body.prompt || '').trim();
           let finalPrompt = rawPrompt;
           if (injectContext && agent !== 'shell') {
@@ -946,7 +950,7 @@ export function startWebServer({
             agent,
             cwd: targetCwd,
             prompt: finalPrompt,
-            resume: String(body.resume || 'new'),
+            resume,
             yolo: true,
           });
           const live = router.registry.sessions.get(created.key) || created;

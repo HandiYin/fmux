@@ -138,13 +138,28 @@
 
       <form id="projLaunchForm" class="proj-launch-card">
         <div class="proj-launch-top">
+          <div class="proj-launch-modes">
+            <button id="projModeNew" type="button" class="proj-mode-tab active" data-pmode="new">+ NEW SESSION</button>
+            <button id="projModeHist" type="button" class="proj-mode-tab" data-pmode="history">↺ RESUME HISTORY <span id="projHistBadge" class="proj-hist-badge" style="display:none">0</span></button>
+          </div>
           <div id="projLaunchAgents" class="proj-launch-agents"></div>
           <input id="projLaunchName" type="text" class="proj-launch-name" placeholder="可选会话名（留空自动生成）" maxlength="48" autocomplete="off" />
         </div>
-        <textarea id="projLaunchPrompt" rows="2" placeholder="在这个 Project 下直接开启一个干净的新会话并下达首条任务… (Ctrl+Enter 启动，也可留空仅拉起空会话)"></textarea>
+        <div id="projNewPanel">
+          <textarea id="projLaunchPrompt" rows="2" placeholder="在这个 Project 下直接开启一个干净的新会话并下达首条任务… (Ctrl+Enter 启动，也可留空仅拉起空会话)"></textarea>
+        </div>
+        <div id="projHistPanel" class="proj-hist-panel" style="display:none">
+          <div class="proj-hist-search-row">
+            <input id="projHistSearch" type="search" class="proj-hist-search" placeholder="检索此项目文件夹内的历史对话（标题 / 提问内容 / ID）…" autocomplete="off" />
+            <button id="projHistScopeBtn" type="button" class="btn xs ghost" title="切换仅检索本项目文件夹内 / 检索全部目录的历史对话">📁 本目录内</button>
+            <span id="projHistCount" class="proj-hist-count"></span>
+          </div>
+          <div id="projHistSelected" class="proj-hist-selected" style="display:none"></div>
+          <div id="projHistList" class="proj-hist-list"></div>
+        </div>
         <div class="proj-launch-foot">
           <div class="proj-launch-opts">
-            <label class="proj-check"><input id="projLaunchInject" type="checkbox" checked /><span>注入 PROJECT.md 与兄弟会话摘要</span></label>
+            <label id="projLaunchInjectWrap" class="proj-check"><input id="projLaunchInject" type="checkbox" checked /><span>注入 PROJECT.md 与兄弟会话摘要</span></label>
             <label id="projLaunchWtWrap" class="proj-check" style="display:none" title="新建独立 Git Worktree，多会话并行改代码互不冲突"><input id="projLaunchWt" type="checkbox" /><span>独立 Git Worktree</span></label>
           </div>
           <button id="projLaunchSubmit" type="submit" class="btn solid xs">LAUNCH SESSION ↗</button>

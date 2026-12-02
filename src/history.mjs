@@ -16,6 +16,7 @@ import { readZstdText } from './dsh.mjs';
 import { parseJsonLines, readFileSlice } from './jsonl.mjs';
 import { pick } from './match.mjs';
 import { alive } from './procs.mjs';
+import { expandHome } from './util.mjs';
 
 // Past conversations of Claude Code, Codex, AGY, and DSH that a new tmux session can resume.
 // Each item: { agent, id, title, cwd, updatedAt, lastPrompt, steps? }.
@@ -310,12 +311,28 @@ export function recentConversations({ claude = 10, codex = 5, agy = 5, dsh = 0 }
     .filter((c, i, all) => all.slice(0, i).filter((o) => o.agent === c.agent).length < (quotas[c.agent] ?? 5));
 }
 
-// Paginated & filterable conversation archive for WebMUX (+ DEPLOY dialog).
-export function listConversations({ agent = '', limit = 50, offset = 0, q = '' } = {}) {
+function normDirPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const expanded = expandHome(s);
+  if (!path.isAbsolute(expanded)) return '';
+  try { return fs.realpathSync(expanded); } catch { return path.resolve(expanded); }
+}
+
+function isInsideDir(candidate, rootDir) {
+  if (!candidate || !rootDir) return false;
+  if (candidate === rootDir) return true;
+  const rel = path.relative(rootDir, candidate);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+// Paginated & filterable conversation archive for WebMUX (+ DEPLOY dialog & Project Hub).
+export function listConversations({ agent = '', limit = 50, offset = 0, q = '', cwd = '' } = {}) {
   const normalizedAgent = String(agent || '').trim().toLowerCase();
   const safeOffset = Math.max(0, Number(offset) || 0);
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   const needle = String(q || '').trim().toLowerCase();
+  const rootDir = normDirPath(cwd);
 
   let pool = [];
   if (normalizedAgent && normalizedAgent !== 'all') {
@@ -323,20 +340,24 @@ export function listConversations({ agent = '', limit = 50, offset = 0, q = '' }
     if (!collect) {
       return { agent: normalizedAgent, total: 0, offset: safeOffset, limit: safeLimit, hasMore: false, conversations: [] };
     }
-    const maxScan = normalizedAgent === 'dsh' ? 150 : 400;
+    const maxScan = normalizedAgent === 'dsh' ? 200 : 500;
     pool = collect(maxScan);
   } else {
     pool = [
-      ...agyConversations(100),
-      ...codexConversations(150),
-      ...claudeConversations(100),
-      ...dshConversations(80),
+      ...agyConversations(rootDir ? 250 : 100),
+      ...codexConversations(rootDir ? 250 : 150),
+      ...claudeConversations(rootDir ? 200 : 100),
+      ...dshConversations(rootDir ? 120 : 80),
     ];
   }
 
   let items = pool
     .filter((c) => c.cwd && fs.existsSync(c.cwd))
     .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  if (rootDir) {
+    items = items.filter((c) => isInsideDir(normDirPath(c.cwd), rootDir));
+  }
 
   if (needle) {
     items = items.filter((c) => {
@@ -347,6 +368,7 @@ export function listConversations({ agent = '', limit = 50, offset = 0, q = '' }
 
   return {
     agent: normalizedAgent || 'all',
+    cwd: rootDir || '',
     total: items.length,
     offset: safeOffset,
     limit: safeLimit,
