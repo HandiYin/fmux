@@ -470,55 +470,48 @@
   </section>
 </main>
 
-<!-- 02 // GPU REGISTER -->
-<section id="viewGpu" class="ops-view">
-  <div class="section-bar">
-    <div>
-      <div class="section-title">02 // GPU COMPUTE REGISTER</div>
-      <div class="section-sub">统一 GPU 调度与遥测看板 · 追踪「本机器 / 共绩集群 / 火山集群 A100 &amp; A800」（任务仅展示 handi 前缀）</div>
+<!-- 02 // GPU TELEMETRY RING DASHBOARD -->
+<section id="viewGpu" class="ops-view gpu-view">
+  <div class="gpu-topbar">
+    <div class="gpu-topbar-left">
+      <span class="gpu-title">02 // GPU</span>
+      <span id="gpuSyncMeta" class="gpu-sync-meta"></span>
+      <div id="gpuClusterTabs" class="subtabs">
+        <button class="subtab active" data-cluster="all">ALL</button>
+        <button class="subtab" data-cluster="local">本机</button>
+        <button class="subtab" data-cluster="gongji">共绩</button>
+        <button class="subtab" data-cluster="volc">火山</button>
+      </div>
     </div>
-    <div style="display:flex;gap:8px">
-      <button id="pollGpuBtn" class="btn ghost">SYNC ALL CLUSTERS</button>
-      <button id="addGpuBtn" class="btn solid">+ REGISTER GPU</button>
-    </div>
-  </div>
-  <div id="gpuKpis" class="gpu-kpis"></div>
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-    <div id="gpuClusterTabs" class="subtabs">
-      <button class="subtab active" data-cluster="all">ALL CLUSTERS</button>
-      <button class="subtab" data-cluster="local">01 // 本机器</button>
-      <button class="subtab" data-cluster="gongji">02 // 共绩集群</button>
-      <button class="subtab" data-cluster="volc">03 // 火山集群</button>
-    </div>
-    <div class="cli-hint" style="flex:1;min-width:280px">
-      <span>AGENT 登记：<code>fmuxctl gpu register --cluster local|gongji|volc --gpus 1 --job-id &lt;id&gt; --session &lt;会话&gt; --task "handi-&lt;任务&gt;"</code></span>
-      <button id="copyGpuCli" class="btn xs cyan" type="button">COPY CLI</button>
+    <div class="gpu-topbar-right">
+      <div class="gpu-legend" aria-hidden="true">
+        <span class="gl-item free"><i></i>空闲</span>
+        <span class="gl-item mine"><i></i>handi*</span>
+        <span class="gl-item used"><i></i>已占</span>
+      </div>
+      <button id="pollGpuBtn" class="btn xs ghost">SYNC</button>
+      <button id="addGpuBtn" class="btn xs solid">+ 登记</button>
     </div>
   </div>
-  <div id="gpuClusterLocal" style="display:flex;flex-direction:column;gap:10px">
-    <div style="display:flex;align-items:center;justify-content:space-between;border-left:3px solid var(--green);padding-left:10px">
-      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">01 // 本机器 (LOCAL MACHINE · NVIDIA-SMI)</span>
-      <span id="gpuLocalMeta" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
-    </div>
-    <div id="gpuLocalList" class="ops-grid"></div>
-    <div id="gpuLocalLeases"></div>
+
+  <!-- 4-Pool Ring-Gauge Overview Deck -->
+  <div id="gpuRingDeck" class="gpu-ring-deck">
+    <div id="gpuLocalList" class="gpu-deck-slot"></div>
+    <div id="gpuGongjiRing" class="gpu-deck-slot"></div>
+    <div id="gpuVolcQueues" class="gpu-deck-slot"></div>
   </div>
-  <div id="gpuClusterGongji" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
-    <div style="display:flex;align-items:center;justify-content:space-between;border-left:3px solid var(--cyan);padding-left:10px">
-      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">02 // 共绩集群 (GONGJI · HANDI* LIVE + REGISTERED)</span>
-      <span id="gpuGongjiMeta" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
+
+  <!-- Deduplicated Live Active Jobs & Leases -->
+  <div id="gpuJobsPanel" class="gpu-jobs-panel">
+    <div class="gpu-jobs-head">
+      <div class="gpu-jobs-title">
+        <span>ACTIVE TASKS</span>
+        <span id="gpuJobsCount" class="u-chip">0</span>
+        <span id="gpuErrBadge" class="u-chip st-error" style="display:none"></span>
+      </div>
+      <span class="gpu-jobs-hint">仅显示 handi* 任务与本机占用 · 点击上方环形卡可筛选集群</span>
     </div>
-    <div id="gpuGongjiLive" class="ops-grid"></div>
-    <div id="gpuGongjiLeases"></div>
-  </div>
-  <div id="gpuClusterVolc" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
-    <div style="display:flex;align-items:center;justify-content:space-between;border-left:3px solid var(--amber);padding-left:10px">
-      <span style="font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:0.16em">03 // 火山集群 (VOLCANO MLP · A100 &amp; A800 LIVE · HANDI*)</span>
-      <span id="gpuVolcMeta" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
-    </div>
-    <div id="gpuVolcQueues" class="ops-grid"></div>
-    <div id="gpuVolcLive" class="ops-grid"></div>
-    <div id="gpuVolcLeases"></div>
+    <div id="gpuVolcLive" class="gpu-jobs-body"></div>
   </div>
 </section>
 

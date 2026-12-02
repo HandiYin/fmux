@@ -1734,173 +1734,361 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   }
 }
 
-// ---- 02 // GPU REGISTER VIEW (3 Clusters: 本机器 / 共绩集群 / 火山集群 A100 & A800) ----
-function renderLeaseTable(el, leases, emptyMsg) {
-  if (!leases?.length) {
-    el.innerHTML = emptyMsg ? `<div class="empty" style="padding:18px 14px">${emptyMsg}</div>` : '';
-    return;
-  }
-  el.innerHTML = `<div class="table-scroll"><table class="lease-table">
-    <thead><tr><th>ID / JOB</th><th>HOST / SPEC</th><th>GPUS</th><th>SESSION</th><th>TASK</th><th>STATUS</th><th>TTL</th><th>ACTION</th></tr></thead>
-    <tbody>${leases.map((l) => {
-      const rem = l.expiresAt ? (l.expired ? 'EXPIRED' : `${Math.max(0, Math.round((l.expiresAt - Date.now()) / 60000))}m`) : '∞';
-      return `<tr>
-        <td>${esc(l.jobId || l.id)}</td>
-        <td>${esc(l.host)}${l.model ? ` · ${esc(l.model)}` : ''}</td>
-        <td><span class="u-chip st-background">${esc(l.gpus.join(','))}</span></td>
-        <td>${esc(l.session || '-')}</td>
-        <td>${esc(l.task)}${l.memoryGb ? ` · ${l.memoryGb}GB` : ''}${l.note ? ` (${esc(l.note)})` : ''}</td>
-        <td><span class="u-chip ${l.expired ? 'st-error' : 'st-working'}">${l.expired ? 'EXPIRED' : esc(l.status)}</span></td>
-        <td>${rem}</td>
-        <td><button class="btn xs danger" data-gpurel="${esc(l.id)}">RELEASE</button></td>
-      </tr>`;
-    }).join('')}</tbody></table></div>`;
-  el.querySelectorAll('[data-gpurel]').forEach((b) => {
-    b.onclick = () => api('/api/gpu/release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: b.dataset.gpurel }) });
-  });
+// ---- 02 // GPU RING-GAUGE DASHBOARD (本机 / 共绩 / 火山 A100 & A800) ----
+function buildGpuRingSvg({ rings = [], centerVal = '0', centerSub = '', centerCls = '' }) {
+  const ringEls = rings.map(({ r = 46, sw = 8.5, segments = [] }) => {
+    const circ = 2 * Math.PI * r;
+    const valid = segments.filter((s) => Number(s.frac) > 0.002);
+    const totalFrac = valid.reduce((a, s) => a + s.frac, 0);
+    const gap = valid.length > 1 ? 2.6 : 0;
+    let offset = 0;
+    const arcs = valid.map((seg) => {
+      const normFrac = totalFrac > 1 ? seg.frac / totalFrac : seg.frac;
+      const rawLen = normFrac * circ;
+      const dashLen = Math.max(2, rawLen - gap);
+      const html = `<circle class="gr-arc ${esc(seg.cls || '')}" cx="60" cy="60" r="${r}" stroke-width="${sw}" stroke-dasharray="${dashLen.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)"/>`;
+      offset += rawLen;
+      return html;
+    }).join('');
+    return `<circle class="gr-track" cx="60" cy="60" r="${r}" stroke-width="${sw}"/>${arcs}`;
+  }).join('');
+  return `<div class="gr-svg-wrap">
+    <svg class="gr-svg" viewBox="0 0 120 120" aria-hidden="true">${ringEls}</svg>
+    <div class="gr-center">
+      <div class="gr-val ${esc(centerCls)}">${esc(centerVal)}</div>
+      <div class="gr-sub">${esc(centerSub)}</div>
+    </div>
+  </div>`;
+}
+
+function shortGpuName(raw) {
+  return String(raw || 'GPU')
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .trim();
 }
 
 function renderGpu() {
   const g = state.gpu || { localGpus: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
-  const sum = g.summary || {};
   const cl = g.clusters || {};
-  const localLeases = cl.local?.leases || (g.leases || []).filter((l) => (l.cluster || 'local') === 'local');
-  const gongjiLeases = cl.gongji?.leases || (g.leases || []).filter((l) => l.cluster === 'gongji');
-  const volcLeases = cl.volc?.leases || (g.leases || []).filter((l) => l.cluster === 'volc');
+  const allLeases = Array.isArray(g.leases) ? g.leases : [];
+  const localLeases = cl.local?.leases || allLeases.filter((l) => (l.cluster || 'local') === 'local');
+  const gongjiLeases = cl.gongji?.leases || allLeases.filter((l) => l.cluster === 'gongji');
+  const volcLeases = cl.volc?.leases || allLeases.filter((l) => l.cluster === 'volc');
   const gongjiLive = g.gongjiJobs || cl.gongji?.liveJobs || [];
   const volcQueues = g.volcQueues || cl.volc?.queues || [];
   const volcLive = g.volcJobs || cl.volc?.liveJobs || [];
 
-  const kpiCls = state.viewEntryAnim ? 'kpi-box ops-stagger-item' : 'kpi-box';
-  $('gpuKpis').innerHTML = `
-    <div class="${kpiCls}" style="--card-i:0"><div class="kpi-val" style="color:var(--green)">${pad2(sum.localBusy || 0)}/${pad2(sum.localCount || 0)}</div><div class="kpi-lbl">01 本机器 BUSY/TOTAL</div></div>
-    <div class="${kpiCls}" style="--card-i:1"><div class="kpi-val" style="color:var(--cyan)">${pad2(sum.gongjiOwn || 0)} (${sum.gongjiGpus || 0}G)</div><div class="kpi-lbl">02 共绩 HANDI* JOBS</div></div>
-    <div class="${kpiCls}" style="--card-i:2"><div class="kpi-val" style="color:${(sum.volcA100Free || 0) > 0 ? 'var(--green)' : 'var(--amber)'}">${pad2(sum.volcA100Free || 0)}/${pad2(sum.volcA100Total || 0)}</div><div class="kpi-lbl">03 火山 A100 FREE/TOTAL</div></div>
-    <div class="${kpiCls}" style="--card-i:3"><div class="kpi-val" style="color:${(sum.volcA800Free || 0) > 0 ? 'var(--green)' : 'var(--amber)'}">${pad2(sum.volcA800Free || 0)}/${pad2(sum.volcA800Total || 0)}</div><div class="kpi-lbl">04 火山 A800 FREE/TOTAL</div></div>`;
-
   const f = state.gpuClusterFilter || 'all';
-  $('gpuClusterLocal').style.display = (f === 'all' || f === 'local') ? 'flex' : 'none';
-  $('gpuClusterGongji').style.display = (f === 'all' || f === 'gongji') ? 'flex' : 'none';
-  $('gpuClusterVolc').style.display = (f === 'all' || f === 'volc') ? 'flex' : 'none';
-  $('gpuClusterTabs').querySelectorAll('[data-cluster]').forEach((b) => b.classList.toggle('active', b.dataset.cluster === f));
+  $('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => b.classList.toggle('active', b.dataset.cluster === f));
   syncSubtabGlider($('gpuClusterTabs'));
 
-  // 01 // 本机器
-  $('gpuLocalMeta').textContent = `${g.hostName || 'LOCAL'} · ${g.localGpus?.length || 0} CARDS · ${localLeases.length} LEASES`;
+  const syncTs = Math.max(Number(g.lastPolledAt || 0), Number(g.gongjiPolledAt || 0), Number(g.volcPolledAt || 0));
+  if ($('gpuSyncMeta')) $('gpuSyncMeta').textContent = syncTs ? `SYNC ${fmtTime(syncTs)}` : '';
+
+  const errs = [g.gongjiError ? `共绩: ${g.gongjiError}` : '', g.volcError ? `火山: ${g.volcError}` : ''].filter(Boolean);
+  const errEl = $('gpuErrBadge');
+  if (errEl) {
+    errEl.style.display = errs.length ? '' : 'none';
+    errEl.textContent = errs.join(' · ');
+  }
+
+  const cardFilterCls = (cluster) => (f === cluster ? ' is-active' : (f !== 'all' ? ' is-dim' : ''));
+  const animCls = state.viewEntryAnim ? ' ops-stagger-item' : '';
+
+  // 1) Local GPU Ring Cards
   const localWrap = $('gpuLocalList');
-  if (!g.localGpus?.length) {
-    localWrap.innerHTML = '<div class="empty" style="padding:18px 14px"><strong>NO LOCAL NVIDIA GPU DETECTED</strong>本机无可用 nvidia-smi 显卡</div>';
-  } else {
-    localWrap.innerHTML = g.localGpus.map((card) => {
-      const memPct = card.memoryTotalMb ? Math.round((card.memoryUsedMb / card.memoryTotalMb) * 100) : 0;
-      const utilCls = card.utilization >= 85 ? 'amber' : 'green';
-      const memCls = memPct >= 85 ? 'red' : '';
-      const procs = (card.processes || []).map((p) =>
-        `<span class="u-chip ${p.session ? 'st-background' : ''}">PID ${p.pid} ${esc(p.processName)} (${p.usedMemoryMb}MiB${p.session ? ` · ${esc(p.session)}` : ''})</span>`).join('');
-      return `<div class="op-card ${card.utilization >= 10 ? 'running' : ''}">
-        <div class="op-top">
-          <span class="op-code">GPU ${card.index} // ${esc(card.name)}</span>
-          <span class="u-chip ${card.temperatureC >= 80 ? 'st-error' : 'st-working'}">${card.temperatureC}°C · ${Math.round(card.powerW)}W</span>
-        </div>
-        <div class="meter-wrap">
-          <div class="meter-head"><span>COMPUTE UTIL</span><span>${card.utilization}%</span></div>
-          <div class="meter-track"><div class="meter-fill ${utilCls}" style="width:${card.utilization}%"></div></div>
-        </div>
-        <div class="meter-wrap">
-          <div class="meter-head"><span>VRAM</span><span>${(card.memoryUsedMb / 1024).toFixed(1)} / ${(card.memoryTotalMb / 1024).toFixed(1)} GiB (${memPct}%)</span></div>
-          <div class="meter-track"><div class="meter-fill ${memCls}" style="width:${memPct}%"></div></div>
-        </div>
-        <div class="u-meta" style="margin-top:10px">${procs || '<span class="u-chip">NO ACTIVE COMPUTE PID</span>'}</div>
+  if (localWrap) {
+    const gpus = g.localGpus || [];
+    if (!gpus.length) {
+      localWrap.innerHTML = `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:0">
+        <div class="gr-head"><span class="gr-badge cl-local">本机</span><span class="gr-title">LOCAL</span><span class="gr-pill">NONE</span></div>
+        ${buildGpuRingSvg({ rings: [{ r: 46, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'NO GPU', centerCls: 'muted' })}
+        <div class="gr-foot"><span>未检测到 NVIDIA GPU</span><span></span></div>
       </div>`;
-    }).join('');
+    } else {
+      localWrap.innerHTML = gpus.map((card, i) => {
+        const util = Math.max(0, Math.min(100, Number(card.utilization) || 0));
+        const memPct = card.memoryTotalMb ? Math.max(0, Math.min(100, Math.round((card.memoryUsedMb / card.memoryTotalMb) * 100))) : 0;
+        const utilCls = util >= 85 ? 'warn' : util > 0 ? 'free' : '';
+        const memCls = memPct >= 85 ? 'danger' : 'mine';
+        const usedGb = (card.memoryUsedMb / 1024).toFixed(1);
+        const totGb = Math.round(card.memoryTotalMb / 1024);
+        const isBusy = util >= 10 || memPct >= 15 || (card.processes || []).length > 0;
+        const pillText = isBusy ? 'BUSY' : 'IDLE';
+        const pillCls = isBusy ? 'st-working' : 'st-idle';
+        return `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:${i}">
+          <div class="gr-head">
+            <span class="gr-badge cl-local">本机</span>
+            <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
+            <span class="gr-pill ${pillCls}">${pillText}</span>
+          </div>
+          ${buildGpuRingSvg({
+            rings: [
+              { r: 47, sw: 8.5, segments: [{ frac: util / 100, cls: utilCls }] },
+              { r: 35.5, sw: 5.5, segments: [{ frac: memPct / 100, cls: memCls }] },
+            ],
+            centerVal: `${util}%`,
+            centerSub: 'UTIL',
+            centerCls: util >= 85 ? 'warn' : (isBusy ? 'free' : 'muted'),
+          })}
+          <div class="gr-foot">
+            <span>显存 <strong>${usedGb}/${totGb}G</strong></span>
+            <span><strong>${card.temperatureC}°C</strong> · ${Math.round(card.powerW)}W</span>
+          </div>
+        </div>`;
+      }).join('');
+    }
   }
-  renderLeaseTable($('gpuLocalLeases'), localLeases, '');
 
-  // 02 // 共绩集群 (strictly handi* prefix)
-  $('gpuGongjiMeta').textContent = g.gongjiError
-    ? `SYNC ERR: ${g.gongjiError}`
-    : `HANDI* ${gongjiLive.length} JOBS (${sum.gongjiGpus || 0} GPUS) · ${gongjiLeases.length} REGISTERED · SYNC ${fmtTime(g.gongjiPolledAt)}`;
-  const gjWrap = $('gpuGongjiLive');
-  if (!gongjiLive.length) {
-    gjWrap.innerHTML = '<div class="empty" style="padding:18px 14px"><strong>NO ACTIVE HANDI* GONGJI JOBS</strong>当前共绩集群无 handi 前缀的 Pending/Running 任务</div>';
-  } else {
-    gjWrap.innerHTML = gongjiLive.map((j) => {
-      const stCls = j.status === 'Running' ? 'st-working' : 'st-blocked';
-      return `<div class="op-card running">
-        <div class="op-top">
-          <span class="op-code">#${esc(j.taskId)} // ${esc(j.name)}</span>
-          <span class="u-chip st-background">HANDI</span>
-        </div>
-        <div class="u-meta">
-          <span class="u-chip ${stCls}">${esc(j.status)}${j.jobStatus && j.jobStatus !== j.status ? ` / ${esc(j.jobStatus)}` : ''}</span>
-          <span class="u-chip">${esc(j.subType)}</span>
-          <span class="u-chip">${esc(j.gpuCount)}× ${esc(j.model)}${j.region ? ` @ ${esc(j.region)}` : ''}</span>
-          <span class="u-chip">¥${Number(j.costYuan || 0).toFixed(2)}</span>
-        </div>
-        <div class="op-foot"><span>CREATED ${esc(j.createTime || '-')}</span><span>SUANLI.CN LIVE</span></div>
-      </div>`;
-    }).join('');
+  // 2) Gongji Elastic Pool Ring Card (strictly handi*)
+  const gjWrap = $('gpuGongjiRing');
+  if (gjWrap) {
+    let runGpus = 0;
+    let pendGpus = 0;
+    let totalCost = 0;
+    const modelCounts = new Map();
+    for (const j of gongjiLive) {
+      const cnt = Math.max(1, Number(j.gpuCount) || 1);
+      totalCost += Number(j.costYuan || 0);
+      if (/running/i.test(j.status || '')) runGpus += cnt;
+      else pendGpus += cnt;
+      const m = String(j.model || 'GPU').trim();
+      modelCounts.set(m, (modelCounts.get(m) || 0) + cnt);
+    }
+    const totGpus = runGpus + pendGpus;
+    const specTxt = [...modelCounts.entries()].map(([m, c]) => `${c}×${m}`).join(' · ') || '弹性按需';
+    const segs = totGpus > 0
+      ? [
+          ...(runGpus ? [{ frac: runGpus / totGpus, cls: 'mine' }] : []),
+          ...(pendGpus ? [{ frac: pendGpus / totGpus, cls: 'warn' }] : []),
+        ]
+      : [];
+    gjWrap.innerHTML = `<div class="gpu-ring-card cl-gongji${cardFilterCls('gongji')}${animCls}" data-gcluster="gongji" style="--card-i:1">
+      <div class="gr-head">
+        <span class="gr-badge cl-gongji">共绩</span>
+        <span class="gr-title" title="${esc(specTxt)}">${esc(specTxt)}</span>
+        <span class="gr-pill ${totGpus > 0 ? 'st-background' : 'st-idle'}">${gongjiLive.length ? `${gongjiLive.length} 作业` : 'IDLE'}</span>
+      </div>
+      ${buildGpuRingSvg({
+        rings: [{ r: 47, sw: 8.5, segments: segs }],
+        centerVal: String(totGpus),
+        centerSub: totGpus > 0 ? 'GPUs' : 'IDLE',
+        centerCls: totGpus > 0 ? 'mine' : 'muted',
+      })}
+      <div class="gr-foot">
+        <span>${pendGpus ? `运行 ${runGpus}G · 排队 ${pendGpus}G` : (runGpus ? `运行中 ${runGpus} 卡` : 'handi* 空闲')}</span>
+        <span>${totalCost > 0 ? `<strong>¥${totalCost.toFixed(2)}</strong>` : 'suanli.cn'}</span>
+      </div>
+    </div>`;
   }
-  renderLeaseTable($('gpuGongjiLeases'), gongjiLeases, '');
 
-  // 03 // 火山集群 (A100 & A800 Live Queue Quota + handi* Active Jobs)
-  $('gpuVolcMeta').textContent = g.volcError
-    ? `SYNC ERR: ${g.volcError}`
-    : `A100 ${sum.volcA100Free || 0}/${sum.volcA100Total || 0} FREE · A800 ${sum.volcA800Free || 0}/${sum.volcA800Total || 0} FREE · HANDI* ${volcLive.length} JOBS · SYNC ${fmtTime(g.volcPolledAt)}`;
-
+  // 3) Volcano A100 & A800 Ring Cards
   const vqWrap = $('gpuVolcQueues');
   if (vqWrap) {
     if (!volcQueues.length) {
-      vqWrap.innerHTML = '<div class="empty" style="padding:14px"><strong>VOLCANO A100/A800 TELEMETRY PENDING</strong>点击 SYNC ALL CLUSTERS 同步火山队列配额</div>';
+      vqWrap.innerHTML = `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:2">
+        <div class="gr-head"><span class="gr-badge cl-volc">火山</span><span class="gr-title">A100 / A800</span><span class="gr-pill">SYNC</span></div>
+        ${buildGpuRingSvg({ rings: [{ r: 47, sw: 8.5, segments: [] }], centerVal: '--', centerSub: 'PENDING', centerCls: 'muted' })}
+        <div class="gr-foot"><span>点 SYNC 同步队列</span><span>MLP</span></div>
+      </div>`;
     } else {
-      vqWrap.innerHTML = volcQueues.map((q) => {
-        const allocPct = q.gpuTotal ? Math.round((q.gpuAllocated / q.gpuTotal) * 100) : 0;
-        const fillCls = allocPct >= 95 ? 'red' : allocPct >= 70 ? 'amber' : 'green';
-        const availCls = q.gpuFree >= 8 ? 'st-working' : q.gpuFree > 0 ? 'st-blocked' : 'st-error';
-        return `<div class="op-card ${q.gpuFree > 0 ? 'running' : ''}">
-          <div class="op-top">
-            <span class="op-code">VOLC // ${esc(q.name)} (${esc(q.model)})</span>
-            <span class="u-chip ${availCls}">${q.gpuFree} FREE · ${q.freeWorkers8}×8G</span>
+      vqWrap.innerHTML = volcQueues.map((q, idx) => {
+        const tot = Math.max(1, Number(q.gpuTotal) || 0);
+        const free = Math.max(0, Number(q.gpuFree) || 0);
+        const alloc = Math.max(0, Number(q.gpuAllocated) || 0);
+        const mine = Math.max(0, Math.min(alloc, Number(q.handiGpus) || 0));
+        const other = Math.max(0, alloc - mine);
+        const allocPct = Math.round((alloc / tot) * 100);
+        const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
+        const pillTxt = free > 0 ? `${q.freeWorkers8 || 0}×8卡` : 'FULL';
+        const centerCls = free > 0 ? 'free' : 'danger';
+        return `<div class="gpu-ring-card cl-volc${cardFilterCls('volc')}${animCls}" data-gcluster="volc" style="--card-i:${idx + 2}">
+          <div class="gr-head">
+            <span class="gr-badge cl-volc">火山</span>
+            <span class="gr-title">${esc(q.name)} · ${esc(q.model || q.name)}</span>
+            <span class="gr-pill ${availCls}">${pillTxt}</span>
           </div>
-          <div class="meter-wrap">
-            <div class="meter-head"><span>QUEUE ALLOCATED</span><span>${q.gpuAllocated} / ${q.gpuTotal} GPUs (${allocPct}%)</span></div>
-            <div class="meter-track"><div class="meter-fill ${fillCls}" style="width:${allocPct}%"></div></div>
-          </div>
-          <div class="u-meta" style="margin-top:8px">
-            <span class="u-chip">${esc(q.region || 'cn-beijing')}</span>
-            <span class="u-chip">${esc(q.id)}</span>
-            <span class="u-chip st-background">HANDI: ${q.handiJobs || 0} (${q.handiGpus || 0}G)</span>
-            <span class="u-chip">CLUSTER RUNNING: ${q.totalRunningJobs || 0}</span>
+          ${buildGpuRingSvg({
+            rings: [{
+              r: 47,
+              sw: 8.5,
+              segments: [
+                { frac: free / tot, cls: 'free' },
+                { frac: mine / tot, cls: 'mine' },
+                { frac: other / tot, cls: 'used' },
+              ],
+            }],
+            centerVal: String(free),
+            centerSub: `FREE / ${tot}`,
+            centerCls,
+          })}
+          <div class="gr-foot">
+            <span>已占 <strong>${alloc}/${tot}</strong> (${allocPct}%)</span>
+            <span>handi <strong>${mine}G</strong></span>
           </div>
         </div>`;
       }).join('');
     }
   }
 
-  const vjWrap = $('gpuVolcLive');
-  if (vjWrap) {
-    if (!volcLive.length) {
-      vjWrap.innerHTML = '<div class="empty" style="padding:14px"><strong>NO ACTIVE HANDI* VOLCANO JOBS</strong>当前火山 A100 / A800 无 handi 前缀活动任务</div>';
-    } else {
-      vjWrap.innerHTML = volcLive.map((j) => {
-        const stCls = /running/i.test(j.status) ? 'st-working' : /queue|staging/i.test(j.status) ? 'st-blocked' : 'st-background';
-        const elapsed = j.elapsedSec > 0 ? ` · ${fmtSec(j.elapsedSec)}` : '';
-        return `<div class="op-card running">
-          <div class="op-top">
-            <span class="op-code">${esc(j.jobId)} // ${esc(j.name)}</span>
-            <span class="u-chip st-background">${esc(j.queueName || 'MLP')}</span>
-          </div>
-          <div class="u-meta">
-            <span class="u-chip ${stCls}">${esc(j.status)}${elapsed}</span>
-            <span class="u-chip">${esc(j.gpuCount || 8)}× ${esc(j.model || 'GPU')}</span>
-            ${j.flavor ? `<span class="u-chip">${esc(j.flavor)}</span>` : ''}
-          </div>
-          <div class="op-foot"><span>START ${esc(j.createTime || '-')}</span><span>VOLCANO MLP LIVE</span></div>
-        </div>`;
-      }).join('');
+  // Click any ring card to filter active tasks by cluster (click again to reset to ALL)
+  $('gpuRingDeck')?.querySelectorAll('.gpu-ring-card[data-gcluster]').forEach((card) => {
+    card.onclick = () => {
+      const target = card.dataset.gcluster;
+      state.gpuClusterFilter = state.gpuClusterFilter === target ? 'all' : target;
+      renderGpu();
+    };
+  });
+
+  // 4) Deduplicated Unified Active Tasks List (merging live jobs + registered leases + local PIDs)
+  const rows = [];
+  const usedLeaseIds = new Set();
+
+  // Local active processes
+  for (const card of g.localGpus || []) {
+    for (const p of card.processes || []) {
+      rows.push({
+        cluster: 'local',
+        clusterLabel: `本机 G${card.index}`,
+        status: 'BUSY',
+        statusCls: 'st-working',
+        name: `${p.processName} (PID ${p.pid})`,
+        subId: `GPU ${card.index}`,
+        spec: `${(p.usedMemoryMb / 1024).toFixed(1)} GiB`,
+        session: p.session || '',
+        meta: `${card.utilization}%`,
+        leaseId: '',
+      });
     }
   }
-  renderLeaseTable($('gpuVolcLeases'), volcLeases, '');
+  for (const l of localLeases) {
+    rows.push({
+      cluster: 'local',
+      clusterLabel: '本机',
+      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
+      statusCls: l.expired ? 'st-error' : 'st-working',
+      name: l.task || l.jobId || l.id,
+      subId: l.jobId || l.id,
+      spec: `GPU ${l.gpus.join(',')}${l.model ? ` · ${l.model}` : ''}`,
+      session: l.session || '',
+      meta: l.memoryGb ? `${l.memoryGb}GB` : (l.host || 'local'),
+      leaseId: l.id,
+    });
+  }
+
+  // Gongji live jobs merged with registered leases by jobId
+  for (const j of gongjiLive) {
+    const matchLease = gongjiLeases.find((l) => l.jobId && String(l.jobId) === String(j.taskId));
+    if (matchLease) usedLeaseIds.add(matchLease.id);
+    const isRun = /running/i.test(j.status || '');
+    rows.push({
+      cluster: 'gongji',
+      clusterLabel: '共绩',
+      status: String(j.status || 'Running').toUpperCase(),
+      statusCls: isRun ? 'st-working' : 'st-blocked',
+      name: j.name || `#${j.taskId}`,
+      subId: `#${j.taskId}${matchLease?.task && matchLease.task !== j.name ? ` · ${matchLease.task}` : ''}`,
+      spec: `${j.gpuCount || 1}× ${j.model || 'GPU'}`,
+      session: matchLease?.session || '',
+      meta: `¥${Number(j.costYuan || 0).toFixed(2)}`,
+      leaseId: matchLease?.id || '',
+    });
+  }
+  for (const l of gongjiLeases) {
+    if (usedLeaseIds.has(l.id)) continue;
+    rows.push({
+      cluster: 'gongji',
+      clusterLabel: '共绩',
+      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
+      statusCls: l.expired ? 'st-error' : 'st-background',
+      name: l.task || l.jobId || l.id,
+      subId: l.jobId || l.id,
+      spec: `${l.gpus.join(',')}× ${l.model || 'GPU'}`,
+      session: l.session || '',
+      meta: l.host || 'gongji',
+      leaseId: l.id,
+    });
+  }
+
+  // Volcano live jobs merged with registered leases by jobId
+  for (const j of volcLive) {
+    const matchLease = volcLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
+    if (matchLease) usedLeaseIds.add(matchLease.id);
+    const isRun = /running/i.test(j.status || '');
+    rows.push({
+      cluster: 'volc',
+      clusterLabel: `火山 ${j.queueName || 'MLP'}`,
+      status: String(j.status || 'Running').toUpperCase(),
+      statusCls: isRun ? 'st-working' : 'st-blocked',
+      name: j.name || j.jobId,
+      subId: j.jobId,
+      spec: `${j.gpuCount || 8}× ${j.model || 'GPU'}`,
+      session: matchLease?.session || '',
+      meta: j.elapsedSec > 0 ? fmtSec(j.elapsedSec) : (j.createTime || '-'),
+      leaseId: matchLease?.id || '',
+    });
+  }
+  for (const l of volcLeases) {
+    if (usedLeaseIds.has(l.id)) continue;
+    rows.push({
+      cluster: 'volc',
+      clusterLabel: '火山',
+      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
+      statusCls: l.expired ? 'st-error' : 'st-background',
+      name: l.task || l.jobId || l.id,
+      subId: l.jobId || l.id,
+      spec: `${l.gpus.join(',')}× ${l.model || 'GPU'}`,
+      session: l.session || '',
+      meta: l.host || 'cn-beijing',
+      leaseId: l.id,
+    });
+  }
+
+  const visibleRows = f === 'all' ? rows : rows.filter((r) => r.cluster === f);
+  if ($('gpuJobsCount')) $('gpuJobsCount').textContent = String(visibleRows.length);
+
+  const jobsEl = $('gpuVolcLive');
+  if (jobsEl) {
+    if (!visibleRows.length) {
+      jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
+    } else {
+      const liveByName = new Map((state.sessions || []).map((s) => [String(s.name || '').toLowerCase(), s.key]));
+      jobsEl.innerHTML = visibleRows.map((r) => {
+        const sKey = r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '';
+        const sessHtml = r.session
+          ? (sKey
+            ? `<button type="button" class="gpu-sess-link" data-gjjump="${esc(sKey)}">@${esc(r.session)}</button>`
+            : `<span class="gpu-sess-txt">@${esc(r.session)}</span>`)
+          : '<span class="gpu-sess-txt muted">—</span>';
+        return `<div class="gpu-job-row">
+          <span class="gr-badge cl-${esc(r.cluster)}">${esc(r.clusterLabel)}</span>
+          <span class="u-chip ${esc(r.statusCls)}">${esc(r.status)}</span>
+          <div class="gjr-main">
+            <span class="gjr-name" title="${esc(r.name)}">${esc(r.name)}</span>
+            ${r.subId ? `<span class="gjr-sub" title="${esc(r.subId)}">${esc(r.subId)}</span>` : ''}
+          </div>
+          <span class="gjr-spec">${esc(r.spec)}</span>
+          <div class="gjr-sess">${sessHtml}</div>
+          <span class="gjr-meta">${esc(r.meta)}</span>
+          ${r.leaseId ? `<button type="button" class="btn xs ghost gjr-rel" data-gpurel="${esc(r.leaseId)}" title="释放登记租约">释放</button>` : '<span class="gjr-rel-pad"></span>'}
+        </div>`;
+      }).join('');
+      jobsEl.querySelectorAll('[data-gpurel]').forEach((b) => {
+        b.onclick = () => api('/api/gpu/release', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: b.dataset.gpurel }),
+        });
+      });
+      jobsEl.querySelectorAll('[data-gjjump]').forEach((b) => {
+        b.onclick = () => {
+          switchMode('sessions');
+          selectSessionKey(b.dataset.gjjump);
+        };
+      });
+    }
+  }
 }
 
 // ---- Actions & Dialog Wiring ----
@@ -2680,7 +2868,7 @@ $('newForm').onsubmit = async (e) => {
 };
 
 $('pollGpuBtn').onclick = () => api('/api/gpu/poll', { method: 'POST' });
-$('gpuClusterTabs').querySelectorAll('[data-cluster]').forEach((b) => {
+$('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => {
   b.onclick = () => {
     const next = b.dataset.cluster;
     if (state.gpuClusterFilter === next) return;
@@ -2688,10 +2876,8 @@ $('gpuClusterTabs').querySelectorAll('[data-cluster]').forEach((b) => {
     state.gpuClusterFilter = next;
     renderGpu();
     const dir = (CLUSTER_ORDER[next] ?? 0) >= (CLUSTER_ORDER[prev] ?? 0) ? 'anim-tab-right' : 'anim-tab-left';
-    ['gpuClusterLocal', 'gpuClusterGongji', 'gpuClusterVolc'].forEach((id) => {
-      const el = $(id);
-      if (el && el.style.display !== 'none') triggerAnim(el, dir, 230);
-    });
+    const panel = $('gpuJobsPanel');
+    if (panel) triggerAnim(panel, dir, 200);
   };
 });
 $('gpuCluster').onchange = () => {
@@ -2699,11 +2885,13 @@ $('gpuCluster').onchange = () => {
   $('gpuHost').value = c === 'gongji' ? 'tj1q' : c === 'volc' ? 'cn-beijing' : 'local';
   $('gpuIds').value = c === 'local' ? '0' : '1';
 };
-$('copyGpuCli').onclick = () => {
-  copyPlainText('fmuxctl gpu register --cluster local --gpus 0 --session <session> --task "<task>"');
-  $('copyGpuCli').textContent = 'COPIED';
-  setTimeout(() => { $('copyGpuCli').textContent = 'COPY CLI'; }, 1200);
-};
+if ($('copyGpuCli')) {
+  $('copyGpuCli').onclick = () => {
+    copyPlainText('fmuxctl gpu register --cluster local --gpus 0 --session <session> --task "<task>"');
+    $('copyGpuCli').textContent = 'COPIED';
+    setTimeout(() => { $('copyGpuCli').textContent = 'COPY CLI'; }, 1200);
+  };
+}
 $('addGpuBtn').onclick = () => { fillSessionSelect($('gpuSess'), true); $('gpuDialog').showModal(); };
 $('gpuForm').onsubmit = async (e) => {
   e.preventDefault();
