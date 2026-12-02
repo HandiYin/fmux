@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
+import { parseVerdictFromText } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { harness, session } from './helpers.mjs';
@@ -720,4 +721,351 @@ test('Project Board delivery graph derives cross-session handoffs, explicit deli
   assert.equal(task2.depStates[0].id, 'T-01');
   assert.equal(task2.depStates[0].status, 'in_progress');
   assert.equal(task2.deliverTargets[0].name, 'g-lead');
+});
+
+test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict fallback), hard dependsOn auto-unblock, artifact injection, peer ask, ledger, and zero-token watchdog', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-v2-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoDir = path.join(tmp, 'v2-proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({ key: '%1', name: 'v2-lead', tmuxSession: 'v2-lead', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const wA = session({ key: '%2', name: 'w-alpha', tmuxSession: 'w-alpha', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const wB = session({ key: '%3', name: 'w-beta', tmuxSession: 'w-beta', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const wC = session({ key: '%4', name: 'w-gamma', tmuxSession: 'w-gamma', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 600000 });
+  const h = harness({ sessions: [lead, wA, wB, wC] });
+  const createdCommands = [];
+  let seqKey = 50;
+  h.router.tmux.newSession = async (opts) => {
+    createdCommands.push(opts);
+    const key = `%${++seqKey}`;
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      model: opts.command.includes('hydrogen-xhigh') ? 'Gemini 4 Hydrogen · xhigh' : 'Gemini 4 Carbon · high',
+      effort: opts.command.includes('hydrogen-xhigh') ? 'xhigh' : 'high',
+      unitId: createdCommands.length + 10,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    h.tmux.killed.push(name);
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = {
+    enabled: true, host: '127.0.0.1', port: 0, token: 'v2-tok', quotaProbe: false,
+    teamWakeupDebounceMs: 25, teamRetireGraceMs: 40, teamModelSyncDelayMs: -1, teamWatchdogIntervalMs: -1, queueVerifyMs: 5000,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer v2-tok', 'Content-Type': 'application/json' };
+
+  // Verify new Council & Ledger UI hooks exist
+  const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer v2-tok' } })).text();
+  assert.match(html, /id="projTeamCouncilPane"/);
+  assert.match(html, /id="projCouncilModelSel"/);
+  assert.match(html, /id="projTeamLedgerPane"/);
+
+  const pRes = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'V2Proj', rootCwd: repoDir }),
+  })).json();
+  const pid = pRes.project.id;
+
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
+  });
+
+  // 1) Add Ledger fact & dead_end -> syncs .fmux/LEDGER.md
+  const l1 = await h.router.api['team.ledger.add']({ cwd: repoDir, kind: 'fact', text: 'RealGT 共 34 物体', source: 'audit.md' });
+  assert.equal(l1.ok, true);
+  await h.router.api['team.ledger.add']({ cwd: repoDir, kind: 'dead_end', text: '直接微调单目 RGB 无法收敛', source: 'exp01' });
+  const ledgerFile = path.join(fs.realpathSync(repoDir), '.fmux', 'LEDGER.md');
+  assert.equal(fs.existsSync(ledgerFile), true);
+  assert.match(fs.readFileSync(ledgerFile, 'utf8'), /RealGT 共 34 物体/);
+  assert.match(fs.readFileSync(ledgerFile, 'utf8'), /直接微调单目 RGB 无法收敛/);
+
+  // 2) Create T-01 and downstream dependent T-02
+  await h.router.api['team.board.add']({ cwd: repoDir, title: '构建训练数据包', deliverable: 'npz数据包', assignee: 'w-alpha' });
+  await h.router.api['team.board.add']({ cwd: repoDir, title: '打包回归验收', assignee: 'w-beta', dependsOn: ['T-01'] });
+
+  // 3) Open Dual-Leader Council C-01 gating T-01 (default gemini-4-carbon-high)
+  const c1 = await h.router.api['team.council.open']({
+    cwd: repoDir, topic: '数据包结构与验证方案评审', brief: '生成 6 条样本 npz 并跑零依赖校验', taskIds: ['T-01'],
+  });
+  assert.equal(c1.ok, true);
+  assert.equal(c1.council.id, 'C-01');
+  assert.equal(c1.council.reviewerModel, 'gemini-4-carbon-high');
+  assert.match(createdCommands.at(-1).command, /--model\s+'?gemini-4-carbon-high'?/);
+  assert.match(createdCommands.at(-1).command, /DUAL_LEADER_REVIEWER_PROTOCOL/);
+  assert.match(createdCommands.at(-1).command, /RealGT 共 34 物体/);
+
+  // Hard Gate blocks assigning T-01 while C-01 is open!
+  await assert.rejects(
+    () => h.router.api['team.assign']({ cwd: repoDir, workerRef: 'w-alpha', taskId: 'T-01', instruction: '开始构建' }),
+    /双 Leader 商议 C-01.*尚未通过/,
+  );
+
+  // Round 1: Reviewer requests REVISE -> routed to Lead
+  const beforeLeadRevise = h.tmux.sent.filter(([k]) => k === '%1').length;
+  const v1 = await h.router.api['team.council.verdict']({ cwd: repoDir, councilId: 'C-01', verdict: 'revise', summary: 'P0: 缺少坐标系单测校验' });
+  assert.equal(v1.council.waitingOn, 'lead');
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, beforeLeadRevise + 1);
+  assert.match(h.tmux.sent.filter(([k]) => k === '%1').at(-1)[1], /REVISE/);
+
+  // Lead responds -> Round 2 delivered to Reviewer
+  const revKey = c1.reviewer.key;
+  const beforeRevR2 = h.tmux.sent.filter(([k]) => k === revKey).length;
+  const r2 = await h.router.api['team.council.respond']({ cwd: repoDir, councilId: 'C-01', response: '已补充坐标系单测与误差阈值 <1e-3' });
+  assert.equal(r2.council.round, 2);
+  assert.equal(r2.council.waitingOn, 'reviewer');
+  assert.equal(h.tmux.sent.filter(([k]) => k === revKey).length, beforeRevR2 + 1);
+
+  // Round 2: Reviewer replies in plain text with `[VERDICT: APPROVE]` -> fallback parser approves, unlocks T-01, retires Reviewer!
+  const revSess = h.router.registry.sessions.get(revKey);
+  revSess.status = 'idle';
+  h.router.registry.emit('turn_end', revSess, { text: '[VERDICT: APPROVE]\n坐标系单测已补齐，同意放行执行。' });
+  await sleep(120);
+  const snapAfterApprove = await h.router.api['team.status']({ cwd: repoDir });
+  const c1After = snapAfterApprove.councils.find((c) => c.id === 'C-01');
+  assert.equal(c1After.status, 'approved');
+  assert.equal(h.tmux.killed.includes(c1.reviewer.name), true, 'ephemeral council reviewer should auto-retire after approval');
+
+  // 4) Hard dependency gate blocks T-02 while T-01 is not done!
+  await assert.rejects(
+    () => h.router.api['team.assign']({ cwd: repoDir, workerRef: 'w-beta', taskId: 'T-02', instruction: '提前打包' }),
+    /未完成前置依赖.*T-01/,
+  );
+
+  // Assign T-01 (now unlocked!), complete with artifact + evidence -> auto-unblocks T-02 and injects artifact into T-02!
+  const a1 = await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'w-alpha', taskId: 'T-01', instruction: '生成数据包' });
+  assert.equal(a1.ok, true);
+  const rep1 = await h.router.api['team.report']({
+    cwd: repoDir, workerRef: 'w-alpha', taskId: 'T-01', status: 'done',
+    artifacts: ['/tmp/bench/pack.npz'], evidence: 'verify.py 6/6 PASS', summary: '6条样本全部达标',
+  });
+  assert.deepEqual(rep1.unblocked, ['T-02']);
+
+  const a2 = await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'w-beta', taskId: 'T-02', instruction: '打包验收' });
+  assert.equal(a2.ok, true);
+  const wBetaSends = h.tmux.sent.filter(([k]) => k === '%3');
+  assert.match(wBetaSends.at(-1)[1], /上游前置交付物/);
+  assert.match(wBetaSends.at(-1)[1], /\/tmp\/bench\/pack\.npz/);
+  assert.match(wBetaSends.at(-1)[1], /verify\.py 6\/6 PASS/);
+
+  // 5) Council max-round cap escalation (maxRounds=2) + Reviewer xhigh exemption + Human override approve
+  const c2 = await h.router.api['team.council.open']({
+    cwd: repoDir, topic: '多卡蒸馏超参争论', brief: '方案A', gateProject: true, model: 'gemini-4-hydrogen-xhigh', maxRounds: 2,
+  });
+  const rev2Sess = h.router.registry.sessions.get(c2.reviewer.key);
+  const downgraded = await web.team.ensureWorkerAgyModel(pid, rev2Sess);
+  assert.equal(downgraded, false, 'Council Reviewer with xhigh must NOT be auto-downgraded to neon-high');
+
+  await h.router.api['team.council.verdict']({ cwd: repoDir, councilId: 'C-02', verdict: 'revise', summary: '轮次1异议' });
+  await h.router.api['team.council.respond']({ cwd: repoDir, councilId: 'C-02', response: '轮次2回应' });
+  const vFinal = await h.router.api['team.council.verdict']({ cwd: repoDir, councilId: 'C-02', verdict: 'revise', summary: '轮次2仍未一致' });
+  assert.equal(vFinal.council.status, 'escalated');
+  assert.equal(vFinal.escalated, true);
+
+  // Human approves C-02 via REST API
+  const decRes = await (await fetch(`${base}/api/projects/${pid}/team/council/C-02/decide`, {
+    method: 'POST', headers, body: JSON.stringify({ decision: 'approve', note: '按方案A先跑一版' }),
+  })).json();
+  assert.equal(decRes.ok, true);
+  assert.equal(decRes.council.status, 'approved');
+
+  // 6) Peer-to-peer mailbox (`team.ask`): safe queueing while busy/cooldown + immediate delivery to idle peer
+  const peerQueued = await h.router.api['team.ask']({ cwd: repoDir, fromRef: 'w-alpha', toRef: 'w-beta', taskId: 'T-02', question: 'pack.npz 需要包含时间戳字段吗？' });
+  assert.equal(peerQueued.ok, true);
+  assert.equal(peerQueued.delivery.queued, true, 'peer ask must queue safely when target was just dispatched');
+
+  const beforeGammaPeer = h.tmux.sent.filter(([k]) => k === '%4').length;
+  const peerDirect = await h.router.api['team.ask']({ cwd: repoDir, fromRef: 'w-beta', toRef: 'w-gamma', taskId: 'T-02', question: 'pack.npz 的维度顺序是 (N, 7) 吗？' });
+  assert.equal(peerDirect.ok, true);
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%4').length, beforeGammaPeer + 1);
+  assert.match(h.tmux.sent.filter(([k]) => k === '%4').at(-1)[1], /TEAM PEER QUESTION/);
+
+  // 7) Deterministic zero-token Stall Watchdog detects stalled in_progress worker & deduplicates
+  const t2Obj = web.team.getTeam(pid).tasks.find((x) => x.id === 'T-02');
+  t2Obj.updatedAt = Date.now() - 400000;
+  wB.status = 'idle';
+  wB.statusSince = Date.now() - 400000;
+  const wMember = web.team.getTeam(pid).members[Object.keys(web.team.getTeam(pid).members).find((k) => web.team.getTeam(pid).members[k].name === 'w-beta')];
+  if (wMember) wMember.lastDispatchedAt = Date.now() - 400000;
+  const alerts1 = await web.team.runWatchdog({ stallIdleMs: 60000 });
+  assert.equal(alerts1.some((a) => a.kind === 'stall_worker' && a.taskId === 'T-02'), true);
+  const alerts2 = await web.team.runWatchdog({ stallIdleMs: 60000 });
+  assert.equal(alerts2.length, 0, 'Watchdog must cooldown-deduplicate repeated identical stall alerts');
+});
+
+test('Team 2.0 adversarial guards: verdict parser, state machine races, xhigh added-event race, dependsOn cycles, cross-project askPeer, watchdog isolation, rename & ledger cleanup', async (t) => {
+  // 1) Adversarial parseVerdictFromText cases (quoted inline mention vs standalone line, Chinese headers)
+  assert.equal(
+    parseVerdictFromText('目前还不能给 `[VERDICT: APPROVE]`，请先补齐对照实验。\n\n[VERDICT: REVISE]'),
+    'revise',
+    'inline quoted [VERDICT: APPROVE] must never override standalone [VERDICT: REVISE]',
+  );
+  assert.equal(parseVerdictFromText('目前不能给 `[VERDICT: APPROVE]`，仍需审查。'), '');
+  assert.equal(parseVerdictFromText('结论：通过'), 'approve');
+  assert.equal(parseVerdictFromText('**裁决**：驳回修改\n缺少单测'), 'revise');
+  assert.equal(parseVerdictFromText('结论: 升级人类，需拍板'), 'escalate');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-adv-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const dirA = path.join(tmp, 'proj-a');
+  const dirB = path.join(tmp, 'proj-b');
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const leadA = session({ key: '%1', name: 'lead-a', tmuxSession: 'lead-a', kind: 'agy', cwd: dirA, status: 'idle', statusSince: Date.now() - 600000 });
+  const wA = session({ key: '%2', name: 'wa-1', tmuxSession: 'wa-1', kind: 'agy', cwd: dirA, status: 'idle', statusSince: Date.now() - 600000 });
+  const shA = session({ key: '%3', name: 'sh-a', tmuxSession: 'sh-a', kind: 'shell', cwd: dirA, status: 'shell', statusSince: Date.now() - 600000 });
+  const leadB = session({ key: '%4', name: 'lead-b', tmuxSession: 'lead-b', kind: 'agy', cwd: dirB, status: 'idle', statusSince: Date.now() - 600000 });
+  const wB = session({ key: '%5', name: 'wb-1', tmuxSession: 'wb-1', kind: 'agy', cwd: dirB, status: 'idle', statusSince: Date.now() - 600000 });
+
+  const h = harness({ sessions: [leadA, wA, shA, leadB, wB] });
+  let seqKey = 70;
+  h.router.tmux.newSession = async (opts) => {
+    const key = `%${++seqKey}`;
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      model: 'Gemini 4 Hydrogen · xhigh',
+      effort: 'xhigh',
+      unitId: seqKey,
+    });
+    h.router.registry.sessions.set(next.key, next);
+    // Simulate real registry emitting 'added' synchronously BEFORE router.api.new() returns!
+    h.router.registry.emit('added', next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = {
+    enabled: true, host: '127.0.0.1', port: 0, token: 'adv-tok', quotaProbe: false,
+    teamWakeupDebounceMs: 20, teamRetireGraceMs: 40, teamModelSyncDelayMs: -1, teamWatchdogIntervalMs: -1, queueVerifyMs: 5000,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer adv-tok', 'Content-Type': 'application/json' };
+
+  const pA = (await (await fetch(`${base}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ name: '灵巧手', rootCwd: dirA }) })).json()).project.id;
+  const pB = (await (await fetch(`${base}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ name: '手部融合', rootCwd: dirB }) })).json()).project.id;
+  await fetch(`${base}/api/projects/${pA}/team/supervisor`, { method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }) });
+  await fetch(`${base}/api/projects/${pB}/team/supervisor`, { method: 'POST', headers, body: JSON.stringify({ sessionRef: '%4', injectProtocol: false }) });
+
+  // 2) openCouncil 'added' race with xhigh Reviewer MUST NOT downgrade Reviewer; Chinese project names must not collide
+  const cA = await h.router.api['team.council.open']({ project: pA, topic: '方案A', brief: '详情', model: 'gemini-4-hydrogen-xhigh' });
+  const cB = await h.router.api['team.council.open']({ project: pB, topic: '方案B', brief: '详情', model: 'gemini-4-hydrogen-xhigh' });
+  await sleep(30);
+  assert.notEqual(cA.reviewer.name, cB.reviewer.name, 'Chinese-named projects must generate distinct Reviewer session names');
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === cA.reviewer.key && /\/model gemini-4-neon-high/.test(txt)), false, 'xhigh Reviewer must never be downgraded during added-event race');
+
+  // 3) Out-of-order respond & duplicate verdict & stale Round-1 turn_end guards
+  await assert.rejects(
+    () => h.router.api['team.council.respond']({ project: pA, councilId: 'C-01', response: '抢跑回应' }),
+    /正在等待 Reviewer/,
+  );
+  await h.router.api['team.council.verdict']({ project: pA, councilId: 'C-01', verdict: 'revise', summary: 'R1 意见' });
+  await assert.rejects(
+    () => h.router.api['team.council.verdict']({ project: pA, councilId: 'C-01', verdict: 'approve', summary: '重复裁决' }),
+    /等待主 Leader|重复提交/,
+  );
+  const r1Start = Date.now() - 5000;
+  await h.router.api['team.council.respond']({ project: pA, councilId: 'C-01', response: 'R2 修订' });
+  // Stale Round-1 turn_end arriving after Round-2 respond must NOT submit Round-2 verdict!
+  h.router.registry.emit('turn_end', cA.reviewer, { text: '[VERDICT: APPROVE]\n旧轮输出', startedAt: r1Start });
+  await sleep(40);
+  const cAAfterStale = (await h.router.api['team.status']({ project: pA })).councils.find((x) => x.id === 'C-01');
+  assert.equal(cAAfterStale.status, 'open', 'stale Round-1 turn_end must NOT approve Round-2');
+
+  // Rename active Reviewer -> council reviewerName/reviewerId updates cleanly
+  web.team.renameSession(cA.reviewer.name, 'rev-renamed');
+  cA.reviewer.name = 'rev-renamed';
+  cA.reviewer.tmuxSession = 'rev-renamed';
+  const cARenamed = (await h.router.api['team.status']({ project: pA })).councils.find((x) => x.id === 'C-01');
+  assert.equal(cARenamed.reviewerName, 'rev-renamed');
+
+  // Approve C-01 via decide -> re-deciding must reject with 409
+  await h.router.api['team.council.decide']({ project: pA, councilId: 'C-01', decision: 'approve', note: '通过' });
+  await assert.rejects(
+    () => h.router.api['team.council.decide']({ project: pA, councilId: 'C-01', decision: 'reject', note: '反悔' }),
+    /终态|不可重复拍板/,
+  );
+  await h.router.api['team.council.decide']({ project: pB, councilId: 'C-01', decision: 'approve', note: '通过' });
+
+  // 4) dependsOn self-dep / cycle rejection & deleteTask cleanup
+  await h.router.api['team.board.add']({ project: pA, title: '任务1', assignee: 'wa-1' });
+  await h.router.api['team.board.add']({ project: pA, title: '任务2', assignee: 'wa-1', dependsOn: ['T-01'] });
+  await assert.rejects(
+    () => h.router.api['team.board.update']({ project: pA, taskId: 'T-01', dependsOn: ['T-01'] }),
+    /不能依赖自身/,
+  );
+  await assert.rejects(
+    () => h.router.api['team.board.update']({ project: pA, taskId: 'T-01', dependsOn: ['T-02'] }),
+    /存在循环/,
+  );
+  await h.router.api['team.board.delete']({ project: pA, taskId: 'T-01' });
+  const t2AfterDel = (await h.router.api['team.status']({ project: pA })).tasks.find((x) => x.id === 'T-02');
+  assert.deepEqual(t2AfterDel.dependsOn, [], 'deleting upstream task must remove dangling dependsOn reference');
+
+  // 5) askPeer security: rejects shell target, cross-project target, and self-ask
+  await assert.rejects(
+    () => h.router.api['team.ask']({ project: pA, fromRef: 'wa-1', toRef: 'sh-a', question: 'echo pwn' }),
+    /原生 Shell/,
+  );
+  await assert.rejects(
+    () => h.router.api['team.ask']({ project: pA, fromRef: 'wa-1', toRef: 'wb-1', question: '跨项目探测' }),
+    /不属于当前项目/,
+  );
+  await assert.rejects(
+    () => h.router.api['team.ask']({ project: pA, fromRef: 'wa-1', toRef: 'wa-1', question: '自问' }),
+    /不能向自己/,
+  );
+
+  // 6) Watchdog cross-project isolation + shell-Reviewer treated as offline (no bash injection)
+  await h.router.api['team.board.add']({ project: pB, title: 'B任务1', assignee: 'wb-1' });
+  const tA = web.team.getTeam(pA).tasks.find((x) => x.id === 'T-02');
+  const tB = web.team.getTeam(pB).tasks.find((x) => x.id === 'T-01');
+  tA.id = 'T-01'; // intentionally match IDs across projects A & B
+  tA.status = 'in_progress'; tA.updatedAt = Date.now() - 400000;
+  tB.status = 'in_progress'; tB.updatedAt = Date.now() - 400000;
+  const cShell = await h.router.api['team.council.open']({ project: pB, topic: '壳退化测试', brief: 'test' });
+  cShell.reviewer.kind = 'shell';
+  cShell.reviewer.status = 'shell';
+  web.team.getTeam(pB).councils.find((c) => c.id === cShell.council.id).updatedAt = Date.now() - 400000;
+  const beforeShellSend = h.tmux.sent.filter(([k]) => k === cShell.reviewer.key).length;
+  const wdAlerts = await web.team.runWatchdog({ stallIdleMs: 60000 });
+  assert.equal(wdAlerts.filter((a) => a.kind === 'stall_worker' && a.taskId === 'T-01').length, 2, 'Watchdog must alert BOTH projects with T-01 independently');
+  assert.equal(wdAlerts.some((a) => a.projectId === pB && a.kind === 'stall_council' && a.target === 'supervisor'), true, 'Shell-crashed Reviewer must alert Supervisor as offline');
+  assert.equal(h.tmux.sent.filter(([k]) => k === cShell.reviewer.key).length, beforeShellSend, 'Watchdog must NEVER inject text into a shell-crashed Reviewer');
+
+  // 7) Ledger removal cleans up .fmux/LEDGER.md when empty
+  const addedLed = await h.router.api['team.ledger.add']({ project: pA, kind: 'fact', text: '临时事实' });
+  const ledPath = path.join(fs.realpathSync(dirA), '.fmux', 'LEDGER.md');
+  assert.equal(fs.existsSync(ledPath), true);
+  await h.router.api['team.ledger.rm']({ project: pA, entryId: addedLed.entry.id });
+  assert.equal(fs.existsSync(ledPath), false, 'removing last ledger entry must clean up stale .fmux/LEDGER.md');
 });

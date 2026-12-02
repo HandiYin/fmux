@@ -130,17 +130,21 @@
           <div class="proj-team-actions">
             <div id="projTeamTabs" class="team-tabs" style="display:none">
               <button type="button" class="team-tab active" data-ttab="tasks">BOARD <span id="projTeamTaskStat">0</span></button>
+              <button type="button" class="team-tab" data-ttab="council">COUNCIL <span id="projTeamCouncilStat">0</span></button>
+              <button type="button" class="team-tab" data-ttab="ledger">LEDGER <span id="projTeamLedgerStat">0</span></button>
               <button type="button" class="team-tab" data-ttab="feed">FEED <span id="projTeamFeedStat">0</span></button>
             </div>
             <button id="projTeamSpawnLead" type="button" class="btn xs btn-lead" title="启动带团队协同协议的主管会话">
               <svg class="ico-lead" viewBox="0 0 12 12" fill="none" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" stroke="currentColor" stroke-width="1.3"/><rect x="4.8" y="4.8" width="2.4" height="2.4" fill="currentColor"/></svg>
               <span>+ SUPERVISOR</span>
             </button>
+            <button id="projTeamOpenCouncil" type="button" class="btn xs ghost" style="display:none" title="发起双 Leader 商议（独立低上下文 Reviewer 最多 5 轮审查）">◎ 商议</button>
             <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" style="display:none" title="拉起新的 Worker 会话（可选 Git Worktree）">+ WORKER</button>
             <button id="projTeamToggleAuto" type="button" class="btn xs ghost" style="display:none" title="暂停或恢复主管自动调度">PAUSE</button>
           </div>
         </div>
         <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
+        <div id="projTeamCouncilBanner" class="team-council-banner" style="display:none"></div>
         <div id="projTeamBody" class="team-body" style="display:none">
           <div id="projTeamTasksPane" class="team-pane">
             <!-- Dynamic Delivery Topology Node Graph -->
@@ -205,6 +209,38 @@
                 <div id="projTeamTasksDone" class="team-task-list"></div>
               </div>
             </div>
+          </div>
+          <div id="projTeamCouncilPane" class="team-pane" style="display:none">
+            <div class="council-bar">
+              <div class="council-cfg">
+                <label>Reviewer 模型
+                  <select id="projCouncilModelSel" title="独立双 Leader Reviewer 模型"></select>
+                </label>
+                <label>上限轮次
+                  <select id="projCouncilRoundsSel" title="未达成一致时的最大讨论轮次（超限自动上报人类）">
+                    <option value="3">3 轮</option>
+                    <option value="5" selected>5 轮</option>
+                    <option value="7">7 轮</option>
+                  </select>
+                </label>
+              </div>
+              <button id="projCouncilNewBtn" type="button" class="btn xs cyan">+ 发起双 Leader 商议</button>
+            </div>
+            <div id="projTeamCouncils" class="council-list"></div>
+          </div>
+          <div id="projTeamLedgerPane" class="team-pane" style="display:none">
+            <form id="projTeamLedgerForm" class="team-add-task">
+              <select id="projLedgerKind" title="账本条目类型">
+                <option value="fact">已证实事实</option>
+                <option value="decision">已拍板决策</option>
+                <option value="dead_end">已否决路线</option>
+                <option value="unknown">待核实问题</option>
+              </select>
+              <input id="projLedgerText" type="text" placeholder="记录项目核心事实、拍板结论或避坑记录（同步至 .fmux/LEDGER.md）…" maxlength="480" autocomplete="off" />
+              <input id="projLedgerSource" type="text" placeholder="来源文件/实验（可选）" maxlength="120" autocomplete="off" />
+              <button type="submit" class="btn xs solid">+ ADD</button>
+            </form>
+            <div id="projTeamLedger" class="ledger-list"></div>
           </div>
           <div id="projTeamFeedPane" class="team-pane" style="display:none">
             <div id="projTeamFeed" class="team-feed-list"></div>

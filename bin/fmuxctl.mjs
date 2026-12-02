@@ -30,20 +30,27 @@ const USAGE = `fmuxctl — control the running fmux
                                           show project supervisor, workers, task board, and recent events
   fmuxctl team init <session> [--project P] [--no-inject]
                                           designate an existing session as project Supervisor
-  fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--task T-01] [--prompt TEXT]
+  fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--task T-01] [--force] [--prompt TEXT]
                                           launch a temporary worker session (auto-retired when done, resumable on demand)
   fmuxctl team retire <worker> [--project P] [--reason TEXT] [--force]
                                           kill a Lead-spawned temporary worker & save its conversation ID (user sessions protected)
-  fmuxctl team revive <worker> [--project P] [--prompt TEXT]
+  fmuxctl team revive <worker> [--project P] [--force] [--prompt TEXT]
                                           resume a retired temporary worker back to its saved conversation history
   fmuxctl team assign <worker> [--project P] [--task T-01] [--title T] [--force] <instruction…>
                                           assign a task to a worker (auto-resumes retired temporary workers from history)
-  fmuxctl team report [--project P] [--worker W] [--task T-01] [--status done|review|blocked|in_progress] <summary…>
-                                          report task progress back to the project Supervisor
+  fmuxctl team report [--project P] [--worker W] [--task T-01] [--status done|review|blocked|in_progress] [--artifact PATH] [--evidence TEXT] <summary…>
+                                          report task progress, artifacts, and verification evidence back to Supervisor
+  fmuxctl team ask <peer-worker> [--project P] [--task T-01] <question…>
+                                          peer-to-peer read-only clarification directly between workers
+  fmuxctl team council [ls|open|verdict|respond|escalate|approve|reject] …
+                                          manage Dual-Leader Council (low-context Reviewer, max 5 rounds, hard gate)
+  fmuxctl team ledger [ls|add|rm] …       manage project Task Ledger (facts, decisions, dead ends -> .fmux/LEDGER.md)
+  fmuxctl team config [--project P] [--reviewer-model M] [--council-max-rounds N] [--max-auto-rounds N]
+                                          configure project reviewer model and round caps
   fmuxctl team inspect <worker> [--turns N] [--screen] [-n LINES] [--json]
                                           inspect a worker's recent replies or terminal screen
   fmuxctl team board [ls|add|update|done|block|rm] …
-                                          manage the shared project task board
+                                          manage the shared project task board (--depends, --artifact, --evidence)
   fmuxctl team ask-user [--project P] [--task T-01] <question…>
                                           escalate a decision or blocker to the human owner
   fmuxctl team pause|resume [--project P] pause or resume automatic supervisor dispatch & wakeups
@@ -239,17 +246,32 @@ async function main() {
     case 'team': {
       const sub = args.shift() || 'status';
       const cwd = process.cwd();
+      const envSession = process.env.FMUX_SESSION || process.env.TMUX_PANE || '';
       const project = take(args, '--project') || take(args, '-p') || '';
       const json = has(args, '--json');
+      const parsePositiveInt = (raw, flag) => {
+        if (raw === undefined) return undefined;
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1) throw new Error(`invalid positive integer for ${flag}: ${raw}`);
+        return n;
+      };
       if (sub === 'status') {
         const all = has(args, '--all');
         const snap = await call('team.status', { project, cwd, all });
         if (json || all) return console.log(JSON.stringify(snap, null, 2));
         console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'}) ===`);
-        console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'}`);
+        console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'} · Reviewer: ${snap.reviewerModel || 'gemini-4-carbon-high'} (max ${snap.councilMaxRounds || 5}R)`);
+        const activeCouncils = (snap.councils || []).filter((c) => c.status === 'open' || c.status === 'escalated');
+        if (activeCouncils.length) {
+          console.log(`Active Councils (${activeCouncils.length}):`);
+          for (const c of activeCouncils) {
+            const scope = c.gateProject ? 'ALL' : (c.taskIds?.length ? c.taskIds.join(',') : 'SOFT');
+            console.log(`  ◎ ${c.id} [${String(c.status).toUpperCase().padEnd(9)}] R${c.round}/${c.maxRounds} (${c.reviewerModel}) gate=${scope} ${c.topic}`);
+          }
+        }
         console.log(`Members (${snap.members.length}):`);
         for (const m of snap.members) {
-          const badge = m.isSupervisor ? '👑 LEAD' : (m.humanTakeover ? '📌 HUMAN' : 'AUTO');
+          const badge = m.isSupervisor ? '👑 LEAD' : (m.isReviewer ? '◎ REV' : (m.humanTakeover ? '📌 HUMAN' : 'AUTO'));
           const origin = m.isSupervisor ? '' : (m.spawnedBy === 'supervisor' ? ' [TMP]' : ' [USER]');
           console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(m.status || '-').padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
         }
@@ -261,7 +283,8 @@ async function main() {
         }
         console.log(`Tasks (${snap.tasks.length}):`);
         for (const t of snap.tasks) {
-          console.log(`  - ${t.id} [${t.status.toUpperCase().padEnd(11)}] ${t.assigneeName ? `@${t.assigneeName} ` : ''}${t.title}${t.summary ? ` — ${t.summary.replace(/\s+/g, ' ').slice(0, 80)}` : ''}`);
+          const lockTag = t.blockingCouncilId ? `[🔒 ${t.blockingCouncilId}] ` : (t.readyToDispatch && t.dependsOn?.length ? '[🔓 READY] ' : '');
+          console.log(`  - ${t.id} [${t.status.toUpperCase().padEnd(11)}] ${lockTag}${t.assigneeName ? `@${t.assigneeName} ` : ''}${t.title}${t.summary ? ` — ${t.summary.replace(/\s+/g, ' ').slice(0, 80)}` : ''}`);
         }
         if (snap.escalations?.length) {
           console.log(`Pending Escalations (${snap.escalations.length}):`);
@@ -287,10 +310,11 @@ async function main() {
         const model = take(args, '--model') || '';
         const effort = take(args, '--effort') || '';
         const useWorktree = has(args, '--worktree');
+        const force = has(args, '--force');
         const injectContext = !has(args, '--no-context');
         const name = args.shift() || '';
         const finalPrompt = prompt || args.join(' ');
-        return console.log(JSON.stringify(await call('team.spawn', { project, cwd, name, agent, role, taskId, taskTitle, prompt: finalPrompt, model, effort, useWorktree, injectContext }), null, 2));
+        return console.log(JSON.stringify(await call('team.spawn', { project, cwd, name, agent, role, taskId, taskTitle, prompt: finalPrompt, model, effort, useWorktree, injectContext, force }), null, 2));
       }
       if (sub === 'assign') {
         const taskId = take(args, '--task') || '';
@@ -303,11 +327,106 @@ async function main() {
         return console.log(JSON.stringify(await call('team.assign', { project, cwd, workerRef, taskId, title, instruction, force, actor }), null, 2));
       }
       if (sub === 'report') {
-        const workerRef = take(args, '--worker') || process.env.FMUX_SESSION || '';
+        const workerRef = take(args, '--worker') || envSession;
         const taskId = take(args, '--task') || '';
         const status = take(args, '--status') || 'done';
+        const evidence = take(args, '--evidence') || '';
+        const artifacts = [];
+        while (true) {
+          const a = take(args, '--artifact');
+          if (a === undefined) break;
+          artifacts.push(...String(a).split(',').map((s) => s.trim()).filter(Boolean));
+        }
         const summary = args.join(' ');
-        return console.log(JSON.stringify(await call('team.report', { project, cwd, workerRef, taskId, status, summary }), null, 2));
+        return console.log(JSON.stringify(await call('team.report', { project, cwd, workerRef, taskId, status, summary, artifacts, evidence }), null, 2));
+      }
+      if (sub === 'ask') {
+        const fromRef = take(args, '--from') || envSession;
+        const taskId = take(args, '--task') || '';
+        const force = has(args, '--force');
+        const toRef = args.shift() || '';
+        const question = args.join(' ');
+        if (!toRef || !question) throw new Error('usage: fmuxctl team ask <peer-worker> [--task T-01] <question…>');
+        return console.log(JSON.stringify(await call('team.ask', { project, cwd, fromRef, toRef, taskId, question, force }), null, 2));
+      }
+      if (sub === 'council') {
+        const op = args.shift() || 'ls';
+        if (op === 'ls' || op === 'status') {
+          const snap = await call('team.status', { project, cwd });
+          if (json) return console.log(JSON.stringify(snap.councils || [], null, 2));
+          for (const c of snap.councils || []) {
+            console.log(`${c.id} [${String(c.status).toUpperCase().padEnd(9)}] R${c.round}/${c.maxRounds} (${c.reviewerModel}) ${c.topic}`);
+          }
+          return undefined;
+        }
+        if (op === 'open') {
+          const brief = take(args, '--brief') || '';
+          const tasksRaw = take(args, '--tasks') || '';
+          const model = take(args, '--model') || '';
+          const maxRounds = parsePositiveInt(take(args, '--max-rounds'), '--max-rounds');
+          const gateProject = has(args, '--gate-project');
+          const hardGate = !has(args, '--soft-gate');
+          const actor = take(args, '--from') || envSession || 'Supervisor';
+          const topic = args.join(' ');
+          const taskIds = tasksRaw ? tasksRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+          return console.log(JSON.stringify(await call('team.council.open', {
+            project, cwd, sessionRef: envSession, topic, brief, taskIds, gateProject, hardGate, model, actor,
+            maxRounds: maxRounds ?? null,
+          }), null, 2));
+        }
+        if (op === 'verdict') {
+          const verdict = take(args, '--verdict') || '';
+          const actor = take(args, '--from') || envSession || 'Reviewer';
+          const councilId = args.shift() || '';
+          const summary = args.join(' ');
+          return console.log(JSON.stringify(await call('team.council.verdict', { project, cwd, sessionRef: envSession, councilId, verdict, summary, actor }), null, 2));
+        }
+        if (op === 'respond' || op === 'escalate') {
+          const actor = take(args, '--from') || envSession || 'Supervisor';
+          const councilId = args.shift() || '';
+          const response = args.join(' ');
+          return console.log(JSON.stringify(await call('team.council.respond', { project, cwd, sessionRef: envSession, councilId, response, escalate: op === 'escalate', actor }), null, 2));
+        }
+        if (op === 'approve' || op === 'reject') {
+          const councilId = args.shift() || '';
+          const note = args.join(' ');
+          return console.log(JSON.stringify(await call('team.council.decide', { project, cwd, sessionRef: envSession, councilId, decision: op, note }), null, 2));
+        }
+        throw new Error('usage: fmuxctl team council ls|open|verdict|respond|escalate|approve|reject');
+      }
+      if (sub === 'ledger') {
+        const op = args.shift() || 'ls';
+        if (op === 'ls') {
+          const snap = await call('team.status', { project, cwd });
+          if (json) return console.log(JSON.stringify(snap.ledger || [], null, 2));
+          for (const it of snap.ledger || []) {
+            console.log(`[${String(it.kind).toUpperCase().padEnd(8)}] ${it.id} ${it.text}${it.source ? ` (${it.source})` : ''}`);
+          }
+          return undefined;
+        }
+        if (op === 'add') {
+          const kind = take(args, '--kind') || 'fact';
+          const source = take(args, '--source') || '';
+          const actor = take(args, '--from') || envSession || 'Supervisor';
+          const text = args.join(' ');
+          return console.log(JSON.stringify(await call('team.ledger.add', { project, cwd, sessionRef: envSession, kind, text, source, actor }), null, 2));
+        }
+        if (op === 'rm' || op === 'delete') {
+          const entryId = args.shift() || '';
+          return console.log(JSON.stringify(await call('team.ledger.rm', { project, cwd, sessionRef: envSession, entryId }), null, 2));
+        }
+        throw new Error('usage: fmuxctl team ledger ls|add|rm');
+      }
+      if (sub === 'config') {
+        const reviewerModel = take(args, '--reviewer-model');
+        const councilMaxRounds = parsePositiveInt(take(args, '--council-max-rounds'), '--council-max-rounds');
+        const maxAutoRounds = parsePositiveInt(take(args, '--max-auto-rounds'), '--max-auto-rounds');
+        return console.log(JSON.stringify(await call('team.config', {
+          project, cwd, sessionRef: envSession,
+          ...(reviewerModel ? { reviewerModel } : {}),
+          ...(councilMaxRounds !== undefined ? { councilMaxRounds } : {}),
+          ...(maxAutoRounds !== undefined ? { maxAutoRounds } : {}),
+        }), null, 2));
       }
       if (sub === 'inspect') {
         const turns = Number(take(args, '--turns') || 2);
@@ -339,8 +458,8 @@ async function main() {
           const depsRaw = [];
           while (true) {
             const d = take(args, '--depends');
-            if (!d) break;
-            depsRaw.push(...d.split(',').map((s) => s.trim()).filter(Boolean));
+            if (d === undefined) break;
+            depsRaw.push(...String(d).split(',').map((s) => s.trim()).filter(Boolean));
           }
           const status = take(args, '--status') || 'todo';
           const dependsOn = [...new Set(depsRaw)];
@@ -351,20 +470,30 @@ async function main() {
           const taskId = args.shift();
           if (!taskId) throw new Error(`usage: fmuxctl team board ${op} <T-01> [--status S] [--summary TEXT]`);
           const status = op === 'done' ? 'done' : op === 'block' ? 'blocked' : take(args, '--status');
-          const summary = take(args, '--summary') ?? (op !== 'update' && args.length ? args.join(' ') : undefined);
+          const summaryFlag = take(args, '--summary');
           const assignee = take(args, '--assignee');
           const deliverable = take(args, '--deliverable');
           const deliverTo = take(args, '--deliver-to');
+          const evidence = take(args, '--evidence');
+          const artifactsRaw = [];
+          while (true) {
+            const a = take(args, '--artifact');
+            if (a === undefined) break;
+            artifactsRaw.push(...String(a).split(',').map((s) => s.trim()).filter(Boolean));
+          }
+          const artifacts = artifactsRaw.length ? [...new Set(artifactsRaw)] : undefined;
+          const clearDepends = has(args, '--clear-depends');
           const depsRaw = [];
           while (true) {
             const d = take(args, '--depends');
-            if (!d) break;
-            depsRaw.push(...d.split(',').map((s) => s.trim()).filter(Boolean));
+            if (d === undefined) break;
+            depsRaw.push(...String(d).split(',').map((s) => s.trim()).filter(Boolean));
           }
-          const dependsOn = depsRaw.length ? [...new Set(depsRaw)] : undefined;
+          const dependsOn = clearDepends ? [] : (depsRaw.length ? [...new Set(depsRaw)] : undefined);
           const title = take(args, '--title');
           const resetRounds = has(args, '--reset-rounds');
-          return console.log(JSON.stringify(await call('team.board.update', { project, cwd, taskId, status, summary, assignee, dependsOn, deliverable, deliverTo, title, resetRounds }), null, 2));
+          const summary = summaryFlag ?? (op !== 'update' && args.length ? args.join(' ') : undefined);
+          return console.log(JSON.stringify(await call('team.board.update', { project, cwd, taskId, status, summary, assignee, dependsOn, deliverable, deliverTo, artifacts, evidence, title, resetRounds }), null, 2));
         }
         if (op === 'rm' || op === 'delete') {
           const taskId = args.shift();
@@ -375,13 +504,13 @@ async function main() {
       }
       if (sub === 'ask-user') {
         const taskId = take(args, '--task') || '';
-        const from = take(args, '--from') || '';
+        const from = take(args, '--from') || envSession || '';
         const question = args.join(' ');
         if (!question) throw new Error('usage: fmuxctl team ask-user <question…>');
         return console.log(JSON.stringify(await call('team.ask_user', { project, cwd, from, taskId, question }), null, 2));
       }
       if (sub === 'pause' || sub === 'resume') {
-        return console.log(JSON.stringify(await call('team.config', { project, cwd, autoDispatch: sub === 'resume' }), null, 2));
+        return console.log(JSON.stringify(await call('team.config', { project, cwd, sessionRef: envSession, autoDispatch: sub === 'resume' }), null, 2));
       }
       if (sub === 'takeover') {
         const release = has(args, '--release');
@@ -398,9 +527,10 @@ async function main() {
       }
       if (sub === 'revive') {
         const prompt = take(args, '--prompt') || '';
+        const force = has(args, '--force');
         const workerRef = args.shift();
-        if (!workerRef) throw new Error('usage: fmuxctl team revive <worker> [--prompt TEXT]');
-        return console.log(JSON.stringify(await call('team.revive', { project, cwd, workerRef, prompt: prompt || args.join(' ') }), null, 2));
+        if (!workerRef) throw new Error('usage: fmuxctl team revive <worker> [--force] [--prompt TEXT]');
+        return console.log(JSON.stringify(await call('team.revive', { project, cwd, workerRef, prompt: prompt || args.join(' '), force }), null, 2));
       }
       if (sub === 'role') {
         const workerRef = args.shift();
@@ -408,7 +538,7 @@ async function main() {
         if (!workerRef) throw new Error('usage: fmuxctl team role <worker> <role…>');
         return console.log(JSON.stringify(await call('team.role', { project, cwd, workerRef, role }), null, 2));
       }
-      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|inspect|board|ask-user|pause|resume|takeover|role');
+      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|board|ask-user|pause|resume|takeover|role');
     }
     case 'dev': {
       const sub = args.shift();

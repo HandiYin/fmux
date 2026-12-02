@@ -225,6 +225,7 @@ export async function renameSessionBoth(router, session, { tmuxName = '', sessio
     }
     router.ops?.renameSessionRef?.(oldName, session.name);
     router.gpu?.renameSessionRef?.(oldName, session.name);
+    router.team?.renameSession?.(oldName, session.name);
     renamedTmux = true;
     log('info', 'session.rename_tmux', { from: oldTmux, to: nextTmux });
   }

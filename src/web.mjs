@@ -301,7 +301,7 @@ export function startWebServer({
   });
   router.team ??= teamCoordinator;
   teamCoordinator.setDeliverer((s, txt) => queueMgr.enqueueOrSend(s, txt));
-  teamCoordinator.setQueueChecker((s) => queueMgr.serialize(s).length > 0);
+  teamCoordinator.setQueueChecker((s, { queuedOnly = false } = {}) => queueMgr.serialize(s).some((x) => !queuedOnly || x.state === 'queued'));
   if (ownedTeam) teamCoordinator.wire();
 
   const snapshot = async () => {
@@ -1045,6 +1045,7 @@ export function startWebServer({
             cwd: body.cwd || '',
             injectContext: body.injectContext !== false,
             spawnedBy: body.spawnedBy === 'supervisor' ? 'supervisor' : 'user',
+            force: Boolean(body.force),
           });
           broadcast({ immediate: true });
           const nextSnap = await snapshot();
@@ -1121,9 +1122,96 @@ export function startWebServer({
         }
         if (sub === 'config' && req.method === 'POST') {
           const body = await readJsonBody(req);
-          const team = teamCoordinator.setAutoDispatch(projId, body.autoDispatch, { maxAutoRounds: body.maxAutoRounds });
+          const team = teamCoordinator.setAutoDispatch(projId, body.autoDispatch, {
+            maxAutoRounds: body.maxAutoRounds,
+            reviewerModel: body.reviewerModel,
+            councilMaxRounds: body.councilMaxRounds,
+          });
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, team });
+          return;
+        }
+        if (sub === 'council' && !itemId && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          const out = await teamCoordinator.openCouncil(projId, {
+            topic: body.topic || '',
+            brief: body.brief || '',
+            taskIds: body.taskIds || [],
+            gateProject: Boolean(body.gateProject),
+            hardGate: body.hardGate !== false,
+            model: body.model || '',
+            maxRounds: body.maxRounds || null,
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          const nextSnap = await snapshot();
+          const enrichedRev = nextSnap.sessions.find((x) => x.key === out.reviewer?.key) || out.reviewer;
+          sendJson(res, 201, { ...out, reviewer: enrichedRev });
+          return;
+        }
+        if (sub === 'council' && itemId && subAction === 'verdict' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = await teamCoordinator.submitCouncilVerdict(projId, itemId, {
+            verdict: body.verdict || '',
+            summary: body.summary || '',
+            actor: body.actor || 'Reviewer',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (sub === 'council' && itemId && subAction === 'respond' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = await teamCoordinator.respondCouncil(projId, itemId, {
+            response: body.response || '',
+            escalate: Boolean(body.escalate),
+            actor: body.actor || 'Supervisor',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (sub === 'council' && itemId && subAction === 'decide' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = await teamCoordinator.decideCouncil(projId, itemId, {
+            decision: body.decision || 'approve',
+            note: body.note || '',
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (sub === 'ask' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = await teamCoordinator.askPeer({
+            projectId: projId,
+            fromRef: body.fromRef || '',
+            toRef: body.toRef || '',
+            taskId: body.taskId || '',
+            question: body.question || '',
+            force: Boolean(body.force),
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (sub === 'ledger' && !itemId && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = teamCoordinator.addLedgerEntry(projId, {
+            kind: body.kind || 'fact',
+            text: body.text || '',
+            source: body.source || '',
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 201, out);
+          return;
+        }
+        if (sub === 'ledger' && itemId && req.method === 'DELETE') {
+          const out = teamCoordinator.removeLedgerEntry(projId, itemId);
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
           return;
         }
         if (sub === 'takeover' && req.method === 'POST') {

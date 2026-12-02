@@ -1963,13 +1963,20 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     for (const n of activeNodes) {
       if (!layer.has(n.id)) layer.set(n.id, 0);
     }
-    // Keep Supervisor pinned to the rightmost active column as the convergence hub
-    const maxNonSup = Math.max(0, ...activeNodes.filter((n) => !n.isSupervisor).map((n) => layer.get(n.id) || 0));
+    // Keep Supervisor pinned to the rightmost worker convergence column, and place Council Reviewers to its right (`Workers -> Lead <-> Reviewer`)
+    const maxNonSup = Math.max(0, ...activeNodes.filter((n) => !n.isSupervisor && !n.isReviewer).map((n) => layer.get(n.id) || 0));
+    let supLayer = 0;
     for (const n of activeNodes) {
       if (n.isSupervisor) {
         const cur = layer.get(n.id) || 0;
         const target = activeNodes.length > 1 ? Math.max(cur, maxNonSup + (connected.has(n.id) ? 1 : 0)) : 0;
         layer.set(n.id, target);
+        supLayer = Math.max(supLayer, target);
+      }
+    }
+    for (const n of activeNodes) {
+      if (n.isReviewer) {
+        layer.set(n.id, Math.max(supLayer, maxNonSup) + 1);
       }
     }
 
@@ -2045,7 +2052,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const toNode = nodeById.get(edge.to);
       const stLbl = EDGE_STATE_LABEL[edge.state] || edge.state;
       const details = edge.items.map((it) => `${it.taskId} [${TASK_STATUS_LABEL[it.taskStatus] || it.taskStatus}] ${it.title}${it.downstreamTaskId ? ` → 支撑 ${it.downstreamTaskId}` : ''}`).join(' ｜ ');
-      const primaryOpen = edge.items.find((it) => it.taskStatus !== 'done' && it.taskStatus !== 'cancelled');
+      const hasCouncilItem = edge.items.some((it) => it.reason === 'council');
+      const primaryOpen = edge.items.find((it) => it.reason !== 'council' && it.taskStatus !== 'done' && it.taskStatus !== 'cancelled');
       el.innerHTML = `<div class="pfi-main">
         <span class="pfi-tag st-${esc(edge.state)}">${esc(stLbl)}</span>
         <strong class="pfi-route">${esc(edge.fromName)} ──▶ ${esc(edge.toName)}</strong>
@@ -2054,10 +2062,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       <div class="pfi-acts">
         ${fromNode?.key ? `<button type="button" class="btn xs ghost" data-pfjump="${esc(fromNode.key)}">交付方 ↗</button>` : ''}
         ${toNode?.key ? `<button type="button" class="btn xs ghost" data-pfjump="${esc(toNode.key)}">接收方 ↗</button>` : ''}
+        ${hasCouncilItem ? '<button type="button" class="btn xs cyan" id="pfiViewCouncil">查看商议</button>' : ''}
         ${primaryOpen ? `<button type="button" class="btn xs cyan" data-pfdone="${esc(primaryOpen.taskId)}">✓ 完成 ${esc(primaryOpen.taskId)}</button>` : ''}
         ${flowState.selectedEdgeId ? '<button type="button" class="btn xs ghost" id="pfiClear">×</button>' : ''}
       </div>`;
       el.querySelectorAll('[data-pfjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.pfjump); });
+      if ($('pfiViewCouncil')) $('pfiViewCouncil').onclick = () => { teamTab = 'council'; renderProjectHub(); };
       el.querySelectorAll('[data-pfdone]').forEach((b) => {
         b.onclick = async () => {
           try {
@@ -2349,7 +2359,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const sig = JSON.stringify({
       projId,
       scope: flowState.scope,
-      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
+      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
       bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
     });
 
@@ -2380,18 +2390,20 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           ? `<span class="pfn-tid">${esc(topTask.id)}</span> ${esc(topTask.deliverable || topTask.title)}`
           : (n.isSupervisor
             ? `统筹调度 · ${n.inCount ? `接收 ${n.inCount} 条交付` : '待派发'}`
-            : (n.doneCount ? `已完成 ${n.doneCount} 项交付` : (n.role || '待命')));
+            : (n.doneCount ? `已完成 ${n.doneCount} 项交付` : esc(n.role || '待命')));
         const badgeHtml = n.isSupervisor
           ? '<span class="pfn-tag lead">◆ LEAD</span>'
-          : (n.humanTakeover
-            ? '<span class="pfn-tag human">MANUAL</span>'
-            : (n.ephemeral ? '<span class="pfn-tag tmp">TMP</span>' : ''));
+          : (n.isReviewer
+            ? '<span class="pfn-tag rev">◎ REV</span>'
+            : (n.humanTakeover
+              ? '<span class="pfn-tag human">MANUAL</span>'
+              : (n.ephemeral ? '<span class="pfn-tag tmp">TMP</span>' : '')));
         const openBtnHtml = n.key
           ? `<button type="button" class="pfn-open-btn" data-nopen="${esc(n.key)}" title="进入 ${esc(n.name)} 会话">↗</button>`
           : (n.retired && n.resumable
             ? `<button type="button" class="pfn-open-btn" data-nrevive="${esc(n.name)}" title="从历史对话恢复 ${esc(n.name)}">↻</button>`
             : '');
-        return `<div class="pflow-node ${stCls}${n.isSupervisor ? ' is-lead' : ''}${n.retired ? ' is-retired' : ''}${n.virtual ? ' is-virtual' : ''}" data-nid="${esc(n.id)}" style="left:${Math.round(p.x)}px;top:${Math.round(p.y)}px">
+        return `<div class="pflow-node ${stCls}${n.isSupervisor ? ' is-lead' : ''}${n.isReviewer ? ' is-reviewer' : ''}${n.retired ? ' is-retired' : ''}${n.virtual ? ' is-virtual' : ''}" data-nid="${esc(n.id)}" style="left:${Math.round(p.x)}px;top:${Math.round(p.y)}px">
           <div class="pfn-head">
             <span class="pfn-dot" aria-hidden="true"></span>
             <span class="pfn-name" title="${esc(n.name)}">${esc(n.name)}</span>
@@ -2401,7 +2413,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           <div class="pfn-body" title="${esc(topTask ? `${topTask.id}: ${topTask.title}` : (n.role || n.name))}">${bodyTxt}</div>
           <div class="pfn-foot">
             <span class="pfn-st">${esc(stLabel)}</span>
-            <span class="pfn-cnt">${n.openCount ? `待办 ${n.openCount}` : ''}${n.openCount && n.doneCount ? ' · ' : ''}${n.doneCount ? `✓${n.doneCount}` : (!n.openCount ? (n.kind ? String(n.kind).toUpperCase() : '') : '')}</span>
+            <span class="pfn-cnt">${n.openCount ? `待办 ${n.openCount}` : ''}${n.openCount && n.doneCount ? ' · ' : ''}${n.doneCount ? `✓${n.doneCount}` : (!n.openCount ? (n.kind ? esc(String(n.kind).toUpperCase()) : '') : '')}</span>
           </div>
         </div>`;
       }).join('');
@@ -2534,24 +2546,32 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const progBadge = $('projTeamProgressBadge');
     const toggleBtn = $('projTeamToggleAuto');
     const workerBtn = $('projTeamSpawnWorker');
+    const councilBtn = $('projTeamOpenCouncil');
     const tabsEl = $('projTeamTabs');
     const bodyEl = $('projTeamBody');
     const tasksPane = $('projTeamTasksPane');
+    const councilPane = $('projTeamCouncilPane');
+    const ledgerPane = $('projTeamLedgerPane');
     const feedPane = $('projTeamFeedPane');
 
     const tasks = Array.isArray(team.tasks) ? team.tasks : [];
+    const councils = Array.isArray(team.councils) ? team.councils : [];
+    const ledger = Array.isArray(team.ledger) ? team.ledger : [];
     const feed = Array.isArray(team.feed) ? team.feed : [];
     const escs = Array.isArray(team.escalations) ? team.escalations : [];
     const graphNodes = Array.isArray(team.graph?.nodes) ? team.graph.nodes : [];
-    const isExpanded = Boolean(team.supervisorId || tasks.length || escs.length || graphNodes.length || (activeSessions || []).length);
+    const isExpanded = Boolean(team.supervisorId || tasks.length || councils.length || ledger.length || escs.length || graphNodes.length || (activeSessions || []).length);
 
     card.classList.toggle('collapsed', !isExpanded);
     if (bodyEl) bodyEl.style.display = isExpanded ? '' : 'none';
     if (tabsEl) tabsEl.style.display = isExpanded ? 'inline-flex' : 'none';
     if (workerBtn) workerBtn.style.display = isExpanded ? '' : 'none';
+    if (councilBtn) councilBtn.style.display = team.supervisorId ? '' : 'none';
     if (toggleBtn) toggleBtn.style.display = team.supervisorId ? '' : 'none';
     if (autoChip) autoChip.style.display = team.supervisorId ? '' : 'none';
     if (tasksPane) tasksPane.style.display = teamTab === 'tasks' ? '' : 'none';
+    if (councilPane) councilPane.style.display = teamTab === 'council' ? '' : 'none';
+    if (ledgerPane) ledgerPane.style.display = teamTab === 'ledger' ? '' : 'none';
     if (feedPane) feedPane.style.display = teamTab === 'feed' ? '' : 'none';
     tabsEl?.querySelectorAll('.team-tab').forEach((b) => {
       b.classList.toggle('active', b.dataset.ttab === teamTab);
@@ -2584,8 +2604,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
 
     // Populate inline Add Task selects (Assignee, DeliverTo, DependsOn)
-    const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor);
-    const allAgents = (activeSessions || []).filter((s) => s.kind !== 'shell');
+    const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor && !s.team?.isReviewer);
+    const allAgents = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isReviewer);
     const sel = $('projTeamTaskAssignee');
     if (sel) {
       const optSig = workers.map((w) => `${w.key}:${w.name}`).join('|');
@@ -2757,18 +2777,26 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const depsHtml = (t.depStates || []).length
         ? `<div class="team-task-deps">${t.depStates.map((d) => `<span class="team-dep-chip st-${esc(d.status)}" title="${esc(d.title || d.id)}">前置 ${esc(d.id)} · ${esc(TASK_STATUS_LABEL[d.status] || d.status)}</span>`).join('')}</div>`
         : '';
+      const artHtml = (t.artifacts || []).length || t.evidence
+        ? `<div class="team-task-deps">${(t.artifacts || []).map((a) => `<span class="team-dep-chip st-done" title="产出 Artifact: ${esc(a)}">📦 ${esc(a.split('/').pop() || a)}</span>`).join('')}${t.evidence ? `<span class="team-dep-chip st-in_progress" title="验证证据: ${esc(t.evidence)}">✓ ${esc(t.evidence.slice(0, 46))}</span>` : ''}</div>`
+        : '';
+      const gateChip = t.blockingCouncilId
+        ? `<span class="u-chip st-council" title="受双 Leader 商议 ${esc(t.blockingCouncilId)} 硬门控锁定">🔒 ${esc(t.blockingCouncilId)}</span>`
+        : (t.readyToDispatch ? '<span class="u-chip st-working" title="前置依赖已全部完成，可立即派发">🔓 READY</span>' : '');
 
       return `<div class="team-task-row st-${esc(t.status)}">
         <div class="team-task-main">
           <div class="team-task-top">
             <span class="team-task-id">${esc(t.id)}</span>
             <span class="u-chip ${stCls(t.status)}">${esc(TASK_STATUS_LABEL[t.status] || String(t.status || 'todo').toUpperCase())}</span>
+            ${gateChip}
             ${routeHtml}
             ${t.rounds > 0 ? `<span class="team-task-rounds">R${t.rounds}</span>` : ''}
           </div>
           <div class="team-task-title">${esc(t.title)}</div>
           ${t.deliverable && t.deliverable !== t.title ? `<div class="team-task-deliv">交付物: ${esc(t.deliverable)}</div>` : ''}
           ${depsHtml}
+          ${artHtml}
           ${t.summary ? `<div class="team-task-sum">${esc(t.summary.slice(0, 140))}</div>` : ''}
         </div>
         <div class="team-task-btns">
@@ -2805,12 +2833,23 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               if (!target || !target.trim()) return;
               const instr = prompt('补充执行要求（留空则按任务描述执行）：', taskObj?.description || taskObj?.title || '');
               if (instr === null) return;
-              const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ workerRef: target.trim(), taskId: tid, instruction: instr.trim() || taskObj?.title || '', force: true }),
-              });
-              if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+              const payload = { workerRef: target.trim(), taskId: tid, instruction: instr.trim() || taskObj?.title || '', force: false };
+              let r;
+              try {
+                r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(payload),
+                });
+              } catch (gateErr) {
+                if (!confirm(`${gateErr.message}\n\n确认强制覆盖门控/保护锁并立即派发吗？`)) return;
+                r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ...payload, force: true }),
+                });
+              }
+              if (r?.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
             }
           } catch (err) { alert(err.message); }
         };
@@ -2819,7 +2858,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const openWrap = $('projTeamTasks');
     if (openWrap) {
-      const oSig = JSON.stringify([selNode?.id || '', openTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary, t.deliverable, t.deliverTargets, t.depStates])]);
+      const oSig = JSON.stringify([projId, selNode?.id || '', openTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary, t.deliverable, t.deliverTargets, t.depStates, t.blockingCouncilId, t.readyToDispatch, t.artifacts, t.evidence])]);
       if (openWrap.dataset.sig !== oSig) {
         openWrap.dataset.sig = oSig;
         openWrap.innerHTML = openTasks.length
@@ -2831,7 +2870,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const doneWrap = $('projTeamTasksDone');
     if (doneWrap) {
-      const dSig = JSON.stringify([selNode?.id || '', doneTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.summary, t.deliverTargets])]);
+      const dSig = JSON.stringify([projId, selNode?.id || '', doneTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.summary, t.deliverTargets, t.artifacts, t.evidence])]);
       if (doneWrap.dataset.sig !== dSig) {
         doneWrap.dataset.sig = dSig;
         doneWrap.innerHTML = doneTasks.length
@@ -2841,17 +2880,242 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     }
 
+    // ---- Dual-Leader Council Banner & Pane ----
+    const liveKeyByMemberId = new Map();
+    const liveKeySet = new Set();
+    for (const s of activeSessions || []) {
+      if (s.key) liveKeySet.add(s.key);
+    }
+    for (const m of team.members || []) {
+      if (m.id && m.key && liveKeySet.has(m.key)) liveKeyByMemberId.set(m.id, m.key);
+    }
+    const resolveLiveRevKey = (c) => {
+      if (c.reviewerId && liveKeyByMemberId.has(c.reviewerId)) return liveKeyByMemberId.get(c.reviewerId);
+      if (c.reviewerKey && liveKeySet.has(c.reviewerKey)) return c.reviewerKey;
+      return '';
+    };
+    const openCouncils = councils.filter((c) => c.status === 'open' || c.status === 'escalated');
+    if ($('projTeamCouncilStat')) {
+      $('projTeamCouncilStat').textContent = openCouncils.length ? `${openCouncils.length}/${councils.length}` : String(councils.length);
+    }
+    const cBanner = $('projTeamCouncilBanner');
+    if (cBanner) {
+      cBanner.style.display = openCouncils.length ? 'flex' : 'none';
+      const cbSig = JSON.stringify([projId, openCouncils.map((c) => [c.id, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel])]);
+      if (cBanner.dataset.sig !== cbSig) {
+        cBanner.dataset.sig = cbSig;
+        cBanner.innerHTML = openCouncils.map((c) => {
+          const isEsc = c.status === 'escalated';
+          const whoWait = isEsc ? '待人类拍板' : (c.waitingOn === 'lead' ? '等主 Leader 回应' : '等独立 Reviewer 审查');
+          return `<div class="council-banner-row${isEsc ? ' is-esc' : ''}">
+            <div class="cbr-main">
+              <span class="u-chip ${isEsc ? 'st-blocked' : 'st-council'}">◎ ${esc(c.id)} · R${c.round}/${c.maxRounds}</span>
+              <strong>${esc(c.topic)}</strong>
+              <span class="cbr-meta">${esc(whoWait)} · ${esc(c.reviewerModel || '')}</span>
+            </div>
+            <div class="cbr-acts">
+              <button type="button" class="btn xs ghost" data-cview="${esc(c.id)}">详情</button>
+              <button type="button" class="btn xs cyan" data-cdec="approve" data-cid="${esc(c.id)}">✓ 批准</button>
+              <button type="button" class="btn xs ghost" data-cdec="reject" data-cid="${esc(c.id)}">✕ 驳回</button>
+            </div>
+          </div>`;
+        }).join('');
+        cBanner.querySelectorAll('[data-cview]').forEach((b) => {
+          b.onclick = () => { teamTab = 'council'; renderProjectHub(); };
+        });
+        cBanner.querySelectorAll('[data-cdec]').forEach((b) => {
+          b.onclick = async () => {
+            if (b.disabled) return;
+            const note = prompt(b.dataset.cdec === 'approve' ? '可选批准批注（可留空直接放行）：' : '请输入驳回理由：', '');
+            if (note === null) return;
+            const rowBtns = [...(b.closest('.cbr-acts')?.querySelectorAll('[data-cdec]') || [b])];
+            rowBtns.forEach((x) => { x.disabled = true; });
+            try {
+              const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/council/${encodeURIComponent(b.dataset.cid)}/decide`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ decision: b.dataset.cdec, note: note.trim() }),
+              });
+              if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+            } catch (err) {
+              alert(err.message);
+            } finally {
+              rowBtns.forEach((x) => { x.disabled = false; });
+            }
+          };
+        });
+      }
+    }
+
+    const modelSel = $('projCouncilModelSel');
+    if (modelSel) {
+      const choices = team.reviewerModelChoices || [
+        { id: 'gemini-4-carbon-high', label: 'Carbon · high (默认)' },
+        { id: 'gemini-4-hydrogen-xhigh', label: 'Hydrogen · xhigh' },
+        { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 · high' },
+      ];
+      const serverModel = team.reviewerModel || 'gemini-4-carbon-high';
+      const mSig = JSON.stringify([projId, choices, serverModel]);
+      if (modelSel.dataset.sig !== mSig) {
+        modelSel.dataset.sig = mSig;
+        modelSel.innerHTML = choices.map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
+        if (!choices.some((c) => c.id === serverModel) && serverModel) {
+          modelSel.innerHTML += `<option value="${esc(serverModel)}">${esc(serverModel)}</option>`;
+        }
+        modelSel.value = serverModel;
+      }
+      modelSel.onchange = async () => {
+        const prev = (state.teams || {})[projId]?.reviewerModel || 'gemini-4-carbon-high';
+        try {
+          const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/config`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reviewerModel: modelSel.value }),
+          });
+          if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; }
+        } catch (err) {
+          modelSel.value = prev;
+          alert(err.message);
+        }
+      };
+    }
+    const roundsSel = $('projCouncilRoundsSel');
+    if (roundsSel) {
+      const curR = String(team.councilMaxRounds || 5);
+      if (![...roundsSel.options].some((o) => o.value === curR)) {
+        const opt = document.createElement('option');
+        opt.value = curR;
+        opt.textContent = `上限 ${curR} 轮`;
+        roundsSel.appendChild(opt);
+      }
+      if (roundsSel.value !== curR) roundsSel.value = curR;
+      roundsSel.onchange = async () => {
+        const prev = String((state.teams || {})[projId]?.councilMaxRounds || 5);
+        try {
+          const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/config`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ councilMaxRounds: Number(roundsSel.value) }),
+          });
+          if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; }
+        } catch (err) {
+          roundsSel.value = prev;
+          alert(err.message);
+        }
+      };
+    }
+
+    const councilWrap = $('projTeamCouncils');
+    if (councilWrap) {
+      const cSig = JSON.stringify([projId, councils.map((c) => [c.id, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel, resolveLiveRevKey(c), c.taskIds, c.gateProject, c.turns?.length || 0, c.turns?.at(-1)?.ts || 0, c.decisionNote])]);
+      if (councilWrap.dataset.sig !== cSig) {
+        councilWrap.dataset.sig = cSig;
+        if (!councils.length) {
+          councilWrap.innerHTML = '<div class="team-empty">暂无双 Leader 商议记录 · 重大规划/实验前点右上角「+ 发起双 Leader 商议」或由主管调 <code>fmuxctl team council open</code></div>';
+        } else {
+          const cStCls = (st) => (st === 'approved' ? 'st-working' : st === 'escalated' ? 'st-blocked' : st === 'rejected' ? 'st-error' : 'st-council');
+          const cStLbl = { open: '商议中', approved: '已通过', escalated: '待人类拍板', rejected: '已驳回' };
+          councilWrap.innerHTML = councils.map((c) => {
+            const isOpen = c.status === 'open' || c.status === 'escalated';
+            const liveRevKey = resolveLiveRevKey(c);
+            const turnsHtml = (c.turns || []).map((t) => {
+              const roleLbl = t.role === 'lead' ? `◆ ${t.actor || 'Lead'}` : t.role === 'reviewer' ? `◎ ${t.actor || 'Reviewer'}` : `★ ${t.actor || 'User'}`;
+              const vTag = String(t.verdict || '').toUpperCase();
+              return `<div class="cturn role-${esc(t.role)}">
+                <div class="cturn-head">
+                  <span><strong>${esc(roleLbl)}</strong> · R${t.round}</span>
+                  <span class="cturn-v v-${esc(t.verdict || '')}">${esc(vTag)}</span>
+                </div>
+                <div class="cturn-body">${esc(String(t.content || '').slice(0, 500))}</div>
+              </div>`;
+            }).join('');
+            return `<div class="council-card st-${esc(c.status)}">
+              <div class="council-head">
+                <div class="council-head-l">
+                  <span class="team-task-id">${esc(c.id)}</span>
+                  <span class="u-chip ${cStCls(c.status)}">${esc(cStLbl[c.status] || c.status)} · R${c.round}/${c.maxRounds}</span>
+                  <span class="u-chip">${esc(c.reviewerModel || '')}</span>
+                  ${c.taskIds?.length ? `<span class="u-chip">🔒 ${esc(c.taskIds.join(','))}</span>` : (c.gateProject ? '<span class="u-chip">🔒 全项目门控</span>' : '')}
+                </div>
+                <div class="council-head-r">
+                  ${liveRevKey && isOpen ? `<button type="button" class="btn xs ghost" data-cjump="${esc(liveRevKey)}">Reviewer ↗</button>` : ''}
+                  ${isOpen ? `<button type="button" class="btn xs cyan" data-cdec="approve" data-cid="${esc(c.id)}">✓ 批准执行</button>` : ''}
+                  ${isOpen ? `<button type="button" class="btn xs ghost" data-cdec="reject" data-cid="${esc(c.id)}">✕ 驳回</button>` : ''}
+                </div>
+              </div>
+              <div class="council-topic">${esc(c.topic)}</div>
+              <div class="council-turns">${turnsHtml}</div>
+            </div>`;
+          }).join('');
+          councilWrap.querySelectorAll('[data-cjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.cjump); });
+          councilWrap.querySelectorAll('[data-cdec]').forEach((b) => {
+            b.onclick = async () => {
+              if (b.disabled) return;
+              const note = prompt(b.dataset.cdec === 'approve' ? '可选批准批注（可留空）：' : '请输入驳回理由：', '');
+              if (note === null) return;
+              const rowBtns = [...(b.closest('.council-head-r')?.querySelectorAll('[data-cdec]') || [b])];
+              rowBtns.forEach((x) => { x.disabled = true; });
+              try {
+                const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/council/${encodeURIComponent(b.dataset.cid)}/decide`, {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ decision: b.dataset.cdec, note: note.trim() }),
+                });
+                if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+              } catch (err) {
+                alert(err.message);
+              } finally {
+                rowBtns.forEach((x) => { x.disabled = false; });
+              }
+            };
+          });
+        }
+      }
+    }
+
+    // ---- Project Ledger (Verified Facts / Decisions / Dead Ends) ----
+    if ($('projTeamLedgerStat')) $('projTeamLedgerStat').textContent = String(ledger.length);
+    const ledgerWrap = $('projTeamLedger');
+    if (ledgerWrap) {
+      const lSig = JSON.stringify([projId, ledger.map((it) => [it.id, it.kind, it.text, it.source])]);
+      if (ledgerWrap.dataset.sig !== lSig) {
+        ledgerWrap.dataset.sig = lSig;
+        if (!ledger.length) {
+          ledgerWrap.innerHTML = '<div class="team-empty">暂无结构化事实账本 · 记录已证实事实或已否决路线，供独立 Reviewer 与新 Worker 快速对齐</div>';
+        } else {
+          const kLbl = { fact: 'FACT 事实', decision: 'DECISION 决策', dead_end: 'DEAD END 避坑', unknown: 'UNKNOWN 待查' };
+          ledgerWrap.innerHTML = ledger.map((it) => `<div class="ledger-row kind-${esc(it.kind)}">
+            <span class="ledger-tag kind-${esc(it.kind)}">${esc(kLbl[it.kind] || it.kind)}</span>
+            <div class="ledger-body">
+              <div class="ledger-txt">${esc(it.text)}</div>
+              ${it.source ? `<div class="ledger-src">来源: ${esc(it.source)}</div>` : ''}
+            </div>
+            <button type="button" class="btn xs ghost" data-ldel="${esc(it.id)}" title="删除">×</button>
+          </div>`).join('');
+          ledgerWrap.querySelectorAll('[data-ldel]').forEach((b) => {
+            b.onclick = async () => {
+              if (b.disabled) return;
+              b.disabled = true;
+              try {
+                const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/ledger/${encodeURIComponent(b.dataset.ldel)}`, { method: 'DELETE' });
+                if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+              } catch (err) {
+                alert(err.message);
+                b.disabled = false;
+              }
+            };
+          });
+        }
+      }
+    }
+
     // Live Team Feed (PRTS tactical log tags, zero emoji)
     if ($('projTeamFeedStat')) $('projTeamFeedStat').textContent = String(feed.length);
     const feedWrap = $('projTeamFeed');
     if (feedWrap) {
-      const fSig = JSON.stringify(feed.slice(-20).map((ev) => [ev.id, ev.ts, ev.text]));
+      const fSig = JSON.stringify([projId, feed.slice(-20).map((ev) => [ev.id, ev.ts, ev.text])]);
       if (feedWrap.dataset.sig !== fSig) {
         feedWrap.dataset.sig = fSig;
         if (!feed.length) {
           feedWrap.innerHTML = '<div class="team-empty">暂无调度动态</div>';
         } else {
-          const tag = { assign: 'ASSIGN', report: 'REPORT', turn_end: 'DONE', blocked: 'BLOCK', spawn: 'SPAWN', retire: 'RETIRE', revive: 'REVIVE', ask_user: 'ASK', takeover: 'MANUAL', handback: 'RELEASE', supervisor: 'LEAD', pause: 'MODE', board: 'BOARD' };
+          const tag = { assign: 'ASSIGN', report: 'REPORT', turn_end: 'DONE', blocked: 'BLOCK', spawn: 'SPAWN', retire: 'RETIRE', revive: 'REVIVE', ask_user: 'ASK', takeover: 'MANUAL', handback: 'RELEASE', supervisor: 'LEAD', pause: 'MODE', board: 'BOARD', council: 'COUNCIL', unblock: 'UNBLOCK', peer: 'PEER', watchdog: 'WATCHDOG', ledger: 'LEDGER' };
           feedWrap.innerHTML = [...feed].reverse().slice(0, 30).map((ev) => {
             const tm = new Date(ev.ts).toTimeString().slice(0, 8);
             const who = ev.to ? `${ev.from} → ${ev.to}` : ev.from;
@@ -2930,6 +3194,76 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     };
   }
+  let councilOpenBusy = false;
+  async function promptOpenCouncil() {
+    if (councilOpenBusy) return;
+    const projId = state.selectedProjectId;
+    if (!projId) return;
+    const topic = prompt('发起双 Leader 商议 — 输入议题标题（如：双目鱼眼蒸馏架构与训练计划）：', '');
+    if (!topic || !topic.trim()) return;
+    const brief = prompt('输入方案摘要 / 关键依据（供独立低上下文 Reviewer 审查）：', '');
+    if (brief === null) return;
+    const tasksRaw = prompt('可选：绑定门控任务 ID（逗号分隔如 T-06,T-08；留空则仅作项目议题）：', '');
+    if (tasksRaw === null) return;
+    const taskIds = tasksRaw.split(',').map((s) => s.trim()).filter(Boolean);
+    const teamNow = (state.teams || {})[projId];
+    const model = $('projCouncilModelSel')?.value || teamNow?.reviewerModel || 'gemini-4-carbon-high';
+    const b1 = $('projTeamOpenCouncil');
+    const b2 = $('projCouncilNewBtn');
+    councilOpenBusy = true;
+    if (b1) b1.disabled = true;
+    if (b2) { b2.disabled = true; b2.textContent = '启动 Reviewer…'; }
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/council`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: topic.trim(), brief: brief.trim(), taskIds, model }),
+      });
+      if (res.team) state.teams = { ...(state.teams || {}), [projId]: res.team };
+      if (res.reviewer?.key) registerRecentlyCreated?.(res.reviewer);
+      teamTab = 'council';
+      renderProjectHub();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      councilOpenBusy = false;
+      if (b1) b1.disabled = false;
+      if (b2) { b2.disabled = false; b2.textContent = '+ 发起双 Leader 商议'; }
+    }
+  }
+  if ($('projTeamOpenCouncil')) $('projTeamOpenCouncil').onclick = promptOpenCouncil;
+  if ($('projCouncilNewBtn')) $('projCouncilNewBtn').onclick = promptOpenCouncil;
+
+  if ($('projTeamLedgerForm')) {
+    $('projTeamLedgerForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const form = $('projTeamLedgerForm');
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn?.disabled) return;
+      const projId = state.selectedProjectId;
+      const textEl = $('projLedgerText');
+      const srcEl = $('projLedgerSource');
+      const kindEl = $('projLedgerKind');
+      const text = textEl?.value.trim() || '';
+      if (!projId || !text) return;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/ledger`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: kindEl?.value || 'fact', text, source: srcEl?.value.trim() || '' }),
+        });
+        if (textEl) textEl.value = '';
+        if (srcEl) srcEl.value = '';
+        if (res.team) { state.teams = { ...(state.teams || {}), [projId]: res.team }; renderProjectHub(); }
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    };
+  }
+
   if ($('projTeamAddTaskForm')) {
     $('projTeamAddTaskForm').onsubmit = async (e) => {
       e.preventDefault();

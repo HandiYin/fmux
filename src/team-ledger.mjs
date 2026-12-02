@@ -1,0 +1,227 @@
+import { runningTasks } from './agy-tasks.mjs';
+import { oneLine } from './util.mjs';
+
+export const VALID_LEDGER_KINDS = new Set(['fact', 'unknown', 'decision', 'dead_end']);
+export const DEFAULT_WATCHDOG_INTERVAL_MS = 60000;
+export const DEFAULT_STALL_IDLE_MS = 5 * 60 * 1000;
+export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+
+export function buildUpstreamArtifactsBlock(task, allTasks = []) {
+  const deps = Array.isArray(task?.dependsOn) ? task.dependsOn : [];
+  if (!deps.length) return '';
+  const byId = new Map(allTasks.map((t) => [String(t.id || '').toUpperCase(), t]));
+  const rows = [];
+  for (const depId of deps) {
+    const dep = byId.get(String(depId || '').toUpperCase());
+    if (!dep) continue;
+    const parts = [`- **${dep.id}** [${String(dep.status || '').toUpperCase()}]${dep.assigneeName ? ` (@${dep.assigneeName})` : ''}: ${dep.title}`];
+    if (dep.deliverable && dep.deliverable !== dep.title) {
+      parts.push(`  - 交付物: ${dep.deliverable}`);
+    }
+    if (Array.isArray(dep.artifacts) && dep.artifacts.length) {
+      parts.push(`  - 产出路径/Artifact: ${dep.artifacts.join(' , ')}`);
+    }
+    if (dep.evidence) {
+      parts.push(`  - 验证证据: ${oneLine(dep.evidence, 220)}`);
+    }
+    if (dep.summary) {
+      parts.push(`  - 交付摘要: ${oneLine(dep.summary, 320)}`);
+    }
+    rows.push(parts.join('\n'));
+  }
+  if (!rows.length) return '';
+  return ['### 上游前置交付物（自动直传 · 无需重复向主管打听）', ...rows].join('\n');
+}
+
+export function renderLedgerSummary(ledger = [], { maxItems = 12 } = {}) {
+  const items = Array.isArray(ledger) ? ledger : [];
+  if (!items.length) return '';
+  const labels = { fact: '已证实事实', decision: '关键决策', dead_end: '已否决路线/避坑', unknown: '待核查项' };
+  const order = ['fact', 'decision', 'dead_end', 'unknown'];
+  const lines = [];
+  for (const kind of order) {
+    const group = items.filter((x) => x.kind === kind).slice(-Math.max(2, Math.ceil(maxItems / 3)));
+    if (!group.length) continue;
+    lines.push(`- **${labels[kind]}**:`);
+    for (const it of group) {
+      lines.push(`  - ${oneLine(it.text, 180)}${it.source ? ` _(来源: ${it.source})_` : ''}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function renderProjectLedgerMarkdown({ project, ledger = [] } = {}) {
+  const items = Array.isArray(ledger) ? ledger : [];
+  const sections = [
+    ['fact', 'Verified Facts（已证实事实）'],
+    ['decision', 'Active Decisions（已拍板决策）'],
+    ['dead_end', 'Dead Ends（已否决路线 · 勿重复踩坑）'],
+    ['unknown', 'Open Unknowns（待核实问题）'],
+  ];
+  const lines = [
+    `# PROJECT LEDGER — ${project?.name || 'Project'}`,
+    '',
+    `- **Updated**: ${new Date().toISOString()}`,
+    '- **Purpose**: 结构化共享事实与避坑账本（供主 Leader、独立 Reviewer 与新拉起的 Worker 快速对齐，防止长上下文腐烂）。',
+    '',
+  ];
+  for (const [kind, heading] of sections) {
+    lines.push(`## ${heading}`);
+    const list = items.filter((x) => x.kind === kind);
+    if (!list.length) {
+      lines.push('- *(暂无)*');
+    } else {
+      for (const it of list) {
+        const ts = it.ts ? new Date(it.ts).toISOString().slice(0, 16).replace('T', ' ') : '';
+        lines.push(`- [${it.id}] ${it.text}${it.source ? ` — _${it.source}_` : ''}${ts ? ` (${ts})` : ''}`);
+      }
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+// Pure deterministic zero-token stall evaluation (Magentic-One Progress Ledger + Swarm Monitor).
+export function evaluateTeamStalls({
+  team,
+  liveSessions = [],
+  resolveIdentity,
+  now = Date.now(),
+  stallIdleMs = DEFAULT_STALL_IDLE_MS,
+}) {
+  if (!team || !team.supervisorId || team.autoDispatch === false) return [];
+  const bySid = new Map();
+  const byName = new Map();
+  for (const s of liveSessions) {
+    const sid = resolveIdentity(s);
+    if (sid) bySid.set(sid, s);
+    if (s.name) byName.set(String(s.name).toLowerCase(), s);
+  }
+  const sup = bySid.get(team.supervisorId) || null;
+  if (!sup) return [];
+
+  const isSessionBusy = (s) => s && (
+    s.status === 'working'
+    || s.status === 'background'
+    || s.status === 'blocked'
+    || runningTasks(s).length > 0
+    || (s.footerTaskCount || 0) > 0
+    || (s.runningTasks || 0) > 0
+  );
+  const idleForMs = (s) => {
+    if (!s || isSessionBusy(s)) return 0;
+    const since = Number(s.statusSince || 0);
+    return since > 0 ? Math.max(0, now - since) : stallIdleMs;
+  };
+  const taskById = new Map((team.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
+  const alerts = [];
+
+  // 1) Stalled open Council (waiting on Reviewer or Lead who has been idle > threshold)
+  for (const c of team.councils || []) {
+    if (c.status !== 'open') continue;
+    const waitingOn = c.waitingOn || 'reviewer';
+    const target = waitingOn === 'reviewer'
+      ? (bySid.get(c.reviewerId) || byName.get(String(c.reviewerName || '').toLowerCase()) || null)
+      : sup;
+    if (!target || (waitingOn === 'reviewer' && target.kind === 'shell')) {
+      if (waitingOn === 'reviewer') {
+        alerts.push({
+          sig: `council-offline:${c.id}:r${c.round}`,
+          target: 'supervisor',
+          kind: 'stall_council',
+          councilId: c.id,
+          summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请重新回应拉起或提交裁决/升级人类。`,
+        });
+      }
+      continue;
+    }
+    if (waitingOn === 'reviewer') {
+      const revSid = resolveIdentity(target);
+      if (team.members?.[revSid]?.humanTakeover || team.members?.[c.reviewerId]?.humanTakeover) continue;
+    }
+    const waitSince = Math.max(Number(c.updatedAt || 0), Number(target.statusSince || 0));
+    if (!isSessionBusy(target) && waitSince > 0 && now - waitSince >= stallIdleMs) {
+      alerts.push({
+        sig: `council-idle:${c.id}:r${c.round}:${waitingOn}`,
+        target: waitingOn,
+        session: target,
+        kind: 'stall_council',
+        councilId: c.id,
+        summary: waitingOn === 'reviewer'
+          ? `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待你的裁决，请运行 \`fmuxctl team council verdict ${c.id} --verdict approve|revise|escalate "<依据>"\`。`
+          : `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待主 Leader 回应 Reviewer 意见，请运行 \`fmuxctl team council respond ${c.id} "<回应>"\`。`,
+      });
+    }
+  }
+
+  // 2) Stalled in_progress task where assigned worker is idle > stallIdleMs
+  for (const t of team.tasks || []) {
+    if (t.status !== 'in_progress') continue;
+    const worker = (t.assigneeId && bySid.get(t.assigneeId)) || (t.assigneeName && byName.get(String(t.assigneeName).toLowerCase())) || null;
+    if (!worker || isSessionBusy(worker)) continue;
+    const member = team.members?.[t.assigneeId] || team.members?.[resolveIdentity(worker)];
+    if (member?.humanTakeover) continue;
+    const quietSince = Math.max(Number(t.updatedAt || 0), Number(member?.lastDispatchedAt || 0), Number(worker.statusSince || 0));
+    if (quietSince > 0 && now - quietSince >= stallIdleMs) {
+      const mins = Math.max(1, Math.round((now - quietSince) / 60000));
+      alerts.push({
+        sig: `worker-stall:${t.id}:${t.rounds || 0}`,
+        target: 'supervisor',
+        kind: 'stall_worker',
+        taskId: t.id,
+        workerName: worker.name,
+        summary: `任务 ${t.id}「${oneLine(t.title, 48)}」状态为 IN_PROGRESS，但 @${worker.name} 已空闲约 ${mins} 分钟未汇报；请 \`fmuxctl team inspect ${worker.name}\` 核查是否已完工、报错或需重置。`,
+      });
+    }
+  }
+
+  // Only alert Supervisor about review/unblocked backlog when Supervisor itself is idle >= threshold
+  if (idleForMs(sup) >= stallIdleMs) {
+    // 3) Unreviewed `review` tasks waiting while Supervisor sits idle
+    for (const t of team.tasks || []) {
+      if (t.status !== 'review') continue;
+      if (now - Number(t.updatedAt || 0) < stallIdleMs) continue;
+      alerts.push({
+        sig: `review-stall:${t.id}:${t.updatedAt || 0}`,
+        target: 'supervisor',
+        kind: 'stall_review',
+        taskId: t.id,
+        workerName: t.assigneeName || '',
+        summary: `任务 ${t.id}「${oneLine(t.title, 48)}」已提交待审 (REVIEW) 超过 ${Math.max(1, Math.round((now - (t.updatedAt || now)) / 60000))} 分钟，请验收后 \`team board done ${t.id}\` 或退回返工。`,
+      });
+    }
+
+    // 4) Unblocked `todo` tasks whose dependsOn are all `done` (and not council-locked)
+    const gatedTaskIds = new Set();
+    let projectGated = false;
+    for (const c of team.councils || []) {
+      if ((c.status === 'open' || c.status === 'escalated') && c.hardGate !== false) {
+        if (c.gateProject) projectGated = true;
+        for (const tid of c.taskIds || []) gatedTaskIds.add(String(tid).toUpperCase());
+      }
+    }
+    if (!projectGated) {
+      for (const t of team.tasks || []) {
+        if (t.status !== 'todo') continue;
+        if (gatedTaskIds.has(String(t.id).toUpperCase())) continue;
+        const deps = t.dependsOn || [];
+        if (!deps.length) continue;
+        const allDone = deps.every((d) => taskById.get(String(d).toUpperCase())?.status === 'done');
+        if (!allDone) continue;
+        const readySince = Number(t.unblockedAt || t.updatedAt || 0);
+        if (readySince > 0 && now - readySince >= stallIdleMs) {
+          alerts.push({
+            sig: `unblocked-todo:${t.id}:${readySince}`,
+            target: 'supervisor',
+            kind: 'stall_unblocked',
+            taskId: t.id,
+            workerName: t.assigneeName || '',
+            summary: `下游任务 ${t.id}「${oneLine(t.title, 48)}」的全部前置依赖 (${deps.join(',')}) 已完成，处于 READY 待派发状态，请立即 \`fmuxctl team assign\` 推进。`,
+          });
+        }
+      }
+    }
+  }
+
+  return alerts;
+}
