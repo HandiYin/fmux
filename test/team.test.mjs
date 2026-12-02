@@ -1267,4 +1267,16 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
   assert.equal(snapPr.activeProposition.stage, 'plan_council');
   const cPr = snapPr.councils.find((c) => c.id === 'C-03');
   assert.match(cPr?.topic || '', /\[Commit\/PR 评审\]/);
+
+  // 8) Out-of-band `team.wait` delivers worker events silently with ZERO tmux injection to Supervisor!
+  await h.router.api['team.council.decide']({ project: pid, councilId: 'C-03', decision: 'approve', note: '通过' });
+  const beforeOobLead = h.tmux.sent.filter(([k]) => k === '%1').length;
+  const waitPromise = h.router.api['team.wait']({ project: pid, timeoutMs: 5000 });
+  await h.router.api['team.report']({ project: pid, workerRef: 'auto-w1', taskId: 'T-01', status: 'review', summary: '带外静默通知测试' });
+  const waitOut = await waitPromise;
+  assert.equal(waitOut.ok, true);
+  assert.equal(waitOut.outOfBand, true);
+  assert.equal(waitOut.events.length, 1);
+  assert.match(waitOut.events[0].summary, /带外静默通知测试/);
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, beforeOobLead, 'out-of-band team.wait must inject ZERO tmux text into Supervisor');
 });

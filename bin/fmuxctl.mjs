@@ -49,6 +49,8 @@ const USAGE = `fmuxctl — control the running fmux
                                           configure project reviewer model and round caps
   fmuxctl team inspect <worker> [--turns N] [--screen] [-n LINES] [--json]
                                           inspect a worker's recent replies or terminal screen
+  fmuxctl team wait [--project P] [--timeout SEC]
+                                          silently wait out-of-band for the next worker/team event (zero tmux injection)
   fmuxctl team board [ls|add|update|done|block|rm] …
                                           manage the shared project task board (--depends, --artifact, --evidence)
   fmuxctl team ask-user [--project P] [--task T-01] <question…>
@@ -445,6 +447,14 @@ async function main() {
           ...(maxAutoRounds !== undefined ? { maxAutoRounds } : {}),
           ...(autoCouncilMode !== undefined ? { autoCouncilMode } : {}),
         }), null, 2));
+      }
+      if (sub === 'wait') {
+        const secRaw = take(args, '--timeout');
+        const timeoutSec = secRaw !== undefined ? Number(secRaw) : 1800;
+        if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new Error(`invalid --timeout seconds: ${secRaw}`);
+        const timeoutMs = Math.min(3600000, Math.round(timeoutSec * 1000));
+        const res = await callControl(socket, 'team.wait', { project, cwd, sessionRef: envSession, timeoutMs }, timeoutMs + 5000);
+        return console.log(JSON.stringify(res, null, 2));
       }
       if (sub === 'inspect') {
         const turns = Number(take(args, '--turns') || 2);

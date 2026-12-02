@@ -263,6 +263,11 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       return { ok: true, alerts: await router.team.runWatchdog(stallIdleMs ? { stallIdleMs } : {}) };
     },
+    'team.wait': async ({ project = '', cwd = '', sessionRef = '', timeoutMs = 1800000 } = {}, ctx = {}) => {
+      if (!router.team) throw new Error('Team coordinator is not initialized');
+      const p = router.team.resolveProject({ projectRef: project, sessionRef, cwd });
+      return router.team.waitSupervisorEvents(p.id, { timeoutMs, signal: ctx?.signal || null });
+    },
     'team.config': async ({ project = '', cwd = '', sessionRef = '', autoDispatch, autoCouncil, autoCouncilMode, maxAutoRounds, reviewerModel, councilMaxRounds } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef, cwd });

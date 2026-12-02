@@ -760,6 +760,54 @@ section.workspace { display: flex; flex-direction: column; min-width: 0; min-hei
 }
 .council-btn.armed:hover { background: #6d28d9; border-color: #6d28d9; color: #fff; }
 
+/* ---- Silent Background Orchestration Fold (No fake OPERATOR bubbles) ---- */
+.sys-turn-fold, .sys-prompt-pill {
+  border: 1px dashed var(--line); background: color-mix(in srgb, var(--bg-rail) 78%, transparent);
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.sys-turn-fold.tone-violet, .sys-prompt-pill.tone-violet {
+  border-color: color-mix(in srgb, var(--violet) 38%, transparent);
+  background: color-mix(in srgb, var(--violet-dim) 42%, var(--bg-rail));
+}
+.sys-turn-fold > summary, .sys-prompt-pill > summary, .sys-tail-pill {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 7px;
+  padding: 5px 10px; min-width: 0; user-select: none;
+}
+.sys-turn-fold > summary::-webkit-details-marker, .sys-prompt-pill > summary::-webkit-details-marker { display: none; }
+.sys-turn-fold > summary:hover, .sys-prompt-pill > summary:hover { color: var(--ink-2); }
+.stf-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--muted); opacity: 0.7; }
+.sys-turn-fold.is-live .stf-dot, .sys-tail-pill .stf-dot {
+  background: var(--cyan); opacity: 1; box-shadow: 0 0 6px var(--cyan); animation: uDotPulse 1.5s ease-in-out infinite;
+}
+.sys-turn-fold.tone-violet.is-live .stf-dot, .sys-tail-pill.tone-violet .stf-dot {
+  background: var(--violet); box-shadow: 0 0 6px var(--violet);
+}
+.stf-badge, .sp-badge {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em; color: var(--ink-2);
+  padding: 1px 5px; border: 1px solid var(--line-strong); background: var(--bg); flex-shrink: 0;
+}
+.tone-violet .stf-badge, .tone-violet .sp-badge {
+  color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); background: var(--violet-dim);
+}
+.stf-sum, .sp-sum {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted);
+}
+.stf-state, .sp-hint { font-size: 10px; color: var(--muted); flex-shrink: 0; opacity: 0.85; }
+.sys-turn-fold.is-live .stf-state { color: var(--cyan); font-weight: 700; }
+.sys-turn-fold.tone-violet.is-live .stf-state { color: var(--violet); }
+.sys-turn-inner {
+  padding: 10px 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px;
+}
+.sys-raw-prompt {
+  padding: 7px 10px; background: var(--bg); border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+}
+.sys-tail-pill {
+  border: 1px dashed var(--line-strong); background: var(--bg-rail); font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.msg-user-label.is-dispatch { color: var(--amber); }
+.msg-user.is-dispatch { border-left-color: var(--amber); }
+
 .msg-bot-body { padding: 14px 18px; font-size: 14px; line-height: 1.72; color: var(--ink); word-break: break-word; }
 .msg-bot-body p { margin: 0 0 10px; }
 .msg-bot-body p:last-child { margin-bottom: 0; }

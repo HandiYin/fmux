@@ -39,7 +39,7 @@ const state = {
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, renameTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
   bootDone: false, viewEntryAnim: false,
-  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmed: false,
+  optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmed: false, expandedSysTurns: new Set(),
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
   cornerCollapsed: true, cornerExpandedTaskId: null,
   theme: (() => { try { return localStorage.getItem('fmux_theme') || 'night'; } catch { return 'night'; } })(),
@@ -301,6 +301,7 @@ function applyAllHighlights() {
   // Paint cached highlights immediately for every visible turn, and only network-fetch the latest 6 (newest first).
   const uncached = [];
   for (const w of all) {
+    if (w.closest('details.sys-turn-fold:not([open])')) continue;
     const raw = w.dataset.raw || '';
     if (raw.length < 40) { w.dataset.hlDone = '1'; continue; }
     const cached = state.hl.cache.get(raw);
@@ -823,6 +824,15 @@ function wireTurnButtons(root) {
       if (raw) window.PRTSVoice?.speakText(raw, btn);
     };
   });
+  root.querySelectorAll('details.sys-turn-fold[data-syskey]').forEach((det) => {
+    det.ontoggle = () => {
+      const k = det.dataset.syskey;
+      if (!k) return;
+      if (det.open) state.expandedSysTurns.add(k);
+      else state.expandedSysTurns.delete(k);
+      if (det.open) applyAllHighlights();
+    };
+  });
   root.querySelectorAll('.code-copy').forEach((btn) => {
     btn.onclick = () => {
       const pre = btn.closest('.code-frame')?.querySelector('pre');
@@ -976,13 +986,73 @@ function renderAskDialog(dlgWrap, session, dialog) {
   return !hadPrev;
 }
 
+function classifyChatPrompt(rawPrompt) {
+  const raw = String(rawPrompt || '').trim();
+  if (!raw) return { kind: 'empty', cleanPrompt: '', tags: [], foldWholeTurn: false, foldPromptOnly: false };
+
+  const firstLine = (txt) => String(txt || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+  if (/^\[TEAM EVENT\b/i.test(raw)) {
+    const bullet = raw.split('\n').map((x) => x.trim()).find((x) => x.startsWith('- ')) || firstLine(raw);
+    const shortSum = bullet.replace(/^-\s*/, '').replace(/[✅📣⚠️🤝🔓⏱️]\s*/g, '').slice(0, 96);
+    return { kind: 'team_event', badge: '后台协同', tone: 'sys', summary: shortSum, cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+  }
+  if (/^\[WATCHDOG\b/i.test(raw)) {
+    const sum = (raw.split('\n').slice(1).map((x) => x.trim()).find(Boolean) || firstLine(raw)).slice(0, 96);
+    return { kind: 'watchdog', badge: '看门狗巡检', tone: 'sys', summary: sum, cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+  }
+  if (/^\[TEAM PEER QUESTION\b/i.test(raw)) {
+    return { kind: 'peer', badge: '点对点协作', tone: 'sys', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+  }
+  if (/^\[COUNCIL (?:HUMAN )?ACCEPTED\b/i.test(raw)) {
+    return { kind: 'council_final', badge: '◎ 验收商议已通过', tone: 'violet', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: false, foldPromptOnly: true };
+  }
+  if (/^\[COUNCIL\b/i.test(raw)) {
+    return { kind: 'council_sync', badge: '◎ 双 Leader 商议', tone: 'violet', summary: firstLine(raw).replace(/^\[|\]$/g, '').slice(0, 96), cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+  }
+  if (/^(?:<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>\s*)?<(?:TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL)\b/i.test(raw)) {
+    const isRev = /DUAL_LEADER_REVIEWER_PROTOCOL/i.test(raw);
+    return { kind: 'protocol', badge: isRev ? '◎ 独立评审协议' : '⚙ 主管协议初始化', tone: isRev ? 'violet' : 'sys', summary: isRev ? '已注入独立低上下文审查协议' : '已加载项目上下文与主管调度协议', cleanPrompt: raw, tags: [], foldWholeTurn: true, foldPromptOnly: false };
+  }
+  if (/^\[TEAM TASK\b/i.test(raw)) {
+    const cleaned = raw.replace(/\n+>\s*(?:完成后运行|协作提示:)[\s\S]*$/m, '').trim();
+    const hdr = firstLine(raw).replace(/^\[TEAM TASK\s*/i, '').replace(/\]$/, '');
+    return { kind: 'team_task', badge: `◆ SUPERVISOR TASK ${hdr ? `// ${hdr}` : ''}`.trim(), tone: 'lead', summary: hdr, cleanPrompt: cleaned || raw, tags: [], foldWholeTurn: false, foldPromptOnly: false };
+  }
+
+  // Real human message: strip internal system envelopes (`<AUTO_COUNCIL_GATE>`, `<PROJECT_CONTEXT>`) so user only sees what they typed
+  let clean = raw;
+  const tags = [];
+  if (/<AUTO_COUNCIL_GATE\b[\s\S]*?<\/AUTO_COUNCIL_GATE>/i.test(clean)) {
+    const isPr = /trigger="commit_pr"/i.test(clean);
+    tags.push({ cls: 'st-council', text: isPr ? '◎ COMMIT/PR COUNCIL' : '◎ COUNCIL' });
+    clean = clean.replace(/\n*<AUTO_COUNCIL_GATE\b[\s\S]*?<\/AUTO_COUNCIL_GATE>\n*/gi, '\n').trim();
+  }
+  if (/<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>/i.test(clean)) {
+    tags.push({ cls: '', text: 'PROJECT CTX' });
+    clean = clean.replace(/\n*<PROJECT_CONTEXT\b[\s\S]*?<\/PROJECT_CONTEXT>\n*/gi, '\n').trim();
+  }
+  return { kind: 'user', cleanPrompt: clean || raw, tags, foldWholeTurn: false, foldPromptOnly: false };
+}
+
 function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
+  const info = classifyChatPrompt(t.prompt);
   const chunks = [];
-  if (t.prompt) chunks.push(`<div class="msg-user-label">OPERATOR // T-${pad2(i + 1)} · RECEIVED ✓</div><div class="msg-user">${esc(t.prompt)}</div>`);
+  if (t.prompt) {
+    if (info.foldWholeTurn) {
+      chunks.push(`<div class="sys-raw-prompt">${esc(info.cleanPrompt)}</div>`);
+    } else if (info.foldPromptOnly) {
+      chunks.push(`<details class="sys-prompt-pill tone-${esc(info.tone || 'sys')}"><summary><span class="sp-badge">${esc(info.badge)}</span><span class="sp-sum">${esc(info.summary)}</span><span class="sp-hint">详情 ▾</span></summary><div class="sys-raw-prompt">${esc(info.cleanPrompt)}</div></details>`);
+    } else if (info.kind === 'team_task') {
+      chunks.push(`<div class="msg-user-label is-dispatch">${esc(info.badge)}</div><div class="msg-user is-dispatch">${esc(info.cleanPrompt)}</div>`);
+    } else {
+      const tagHtml = (info.tags || []).map((tg) => `<span class="u-chip ${esc(tg.cls)}">${esc(tg.text)}</span>`).join('');
+      chunks.push(`<div class="msg-user-label">OPERATOR // T-${pad2(i + 1)} · RECEIVED ✓${tagHtml ? ` ${tagHtml}` : ''}</div><div class="msg-user">${esc(info.cleanPrompt)}</div>`);
+    }
+  }
   const traceParts = [];
   if (t.thoughts?.length) {
     const combined = t.thoughts.join('\n\n---\n\n');
-    const openAttr = (isLast && isTurnActive && !t.texts?.length) ? ' open' : '';
+    const openAttr = (!info.foldWholeTurn && isLast && isTurnActive && !t.texts?.length) ? ' open' : '';
     traceParts.push(`<details class="thought-box"${openAttr}><summary>▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</summary><div class="thought-body">${esc(combined)}</div></details>`);
   }
   if (t.tools?.length) {
@@ -1004,6 +1074,16 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote) {
     chunks.push(`<div class="live-pulse"><span class="dot"></span><span>${esc(actText)}</span></div>`);
   } else if (isLast && !t.done && !isTurnActive && !stopNote) {
     chunks.push(`<div class="stop-ack" style="border-color:var(--line-strong);background:var(--bg-rail);color:var(--muted)">⏹ TURN INTERRUPTED // 当前回合已停止</div>`);
+  }
+  if (info.foldWholeTurn) {
+    const sysKey = `${s.key}:${i}`;
+    const isLive = Boolean(isLast && isTurnActive && !pend && !stopNote);
+    const isOpen = state.expandedSysTurns.has(sysKey);
+    const statusTxt = isLive ? '处理中…' : (t.texts?.length ? '已静默处理 · 展开' : '展开');
+    return `<details class="sys-turn-fold tone-${esc(info.tone || 'sys')}${isLive ? ' is-live' : ''}" data-syskey="${esc(sysKey)}"${isOpen ? ' open' : ''}>
+      <summary><span class="stf-dot" aria-hidden="true"></span><span class="stf-badge">${esc(info.badge)}</span><span class="stf-sum">${esc(info.summary)}</span><span class="stf-state">${esc(statusTxt)} ▾</span></summary>
+      <div class="sys-turn-inner">${chunks.join('')}</div>
+    </details>`;
   }
   return chunks.join('');
 }
@@ -1333,7 +1413,12 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
       const dismissBtn = canDismiss
         ? `<button type="button" class="btn xs ghost" data-qdismiss="${esc(item.id)}" style="margin-left:auto" title="手动关闭此发送提示">✕</button>`
         : '';
-      tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION</div><div class="msg-user">${esc(item.text)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
+      const info = classifyChatPrompt(item.text);
+      if (info.foldWholeTurn) {
+        tailParts.push(`<div class="sys-tail-pill tone-${esc(info.tone || 'sys')}"><span class="stf-dot" aria-hidden="true"></span><span class="stf-badge">${esc(info.badge)}</span><span class="stf-sum">${esc(info.summary)}</span>${dismissBtn}</div>`);
+      } else {
+        tailParts.push(`<div class="turn-block"><div class="msg-user-label">OPERATOR // SENT TO SESSION</div><div class="msg-user">${esc(info.cleanPrompt)}</div><div class="pending-ack"><span>⏳ 已送入会话（${esc(s.name)}），等待模型响应…</span>${dismissBtn}</div></div>`);
+      }
     }
     if (stopNote) {
       tailParts.push(`<div class="stop-ack">■ 已向 ${esc(s.name)} 发送中断指令（${esc(stopNote.keyHint)}）</div>`);
@@ -3329,7 +3414,9 @@ function openOutlinePopover(anchorEl) {
     listEl.innerHTML = '<div class="ol-empty">当前会话暂无历史轮次</div>';
   } else {
     listEl.innerHTML = turns.map((t, i) => {
-      const prompt = String(t.prompt || '(无用户输入)').replace(/\s+/g, ' ').trim();
+      const info = classifyChatPrompt(t.prompt);
+      const rawDisp = info.foldWholeTurn ? `[${info.badge}] ${info.summary}` : (info.cleanPrompt || '(无用户输入)');
+      const prompt = String(rawDisp).replace(/\s+/g, ' ').trim();
       const reply = String((t.texts || []).at(-1) || '').replace(/[#*`>\n]+/g, ' ').trim();
       return `<button type="button" class="ol-item" data-turn-idx="${i}">`
         + `<span class="ol-idx">T-${pad2(i + 1)}</span>`

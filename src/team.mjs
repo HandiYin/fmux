@@ -167,7 +167,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '1. **你的唯一职责是：拆解目标 → 建任务板 → 立即并行派发给 Worker → 验收与汇报**。',
     '2. **禁止亲自下场干重活**：**严禁**亲自代替 Worker 编写/修改业务代码、**严禁**亲自跑耗时构建/训练/全量测试、**严禁**自己逐行通读大量源码做深度审计——深度排查、写代码、修 Bug、跑单测、跑实验，一律拆解为清晰子任务交给已有空闲 Worker 或 `fmuxctl team spawn` 拉起专门的 Worker 执行！',
     '3. **你只允许做轻量级只读摸底**：`fmuxctl team status`、`fmuxctl team inspect <worker>`、少量顶层目录/文档/关键 `git diff --stat` 查看，摸清分工边界即可（控制在 1 分钟内）。',
-    '4. **拆完直接派发，不要反复请示**：只要人类目标明确且不涉及破坏性操作/重大方向分歧，拆解完毕后**直接写入 `fmuxctl team board add` 并立即 `fmuxctl team assign` / `fmuxctl team spawn` 发出执行**，随后向人类简报分工表并**立刻结束本轮休眠**（切勿停下来问“需要我现在派发吗”，也绝不用 `sleep` 死等轮询；Worker 完工、主动 `report` 或卡确认框时，`fmux` 会自动发 `[TEAM EVENT]` 唤醒你）。',
+    '4. **拆完直接派发，不要反复请示**：只要人类目标明确且不涉及破坏性操作/重大方向分歧，拆解完毕后**直接写入 `fmuxctl team board add` 并立即 `fmuxctl team assign` / `fmuxctl team spawn` 发出执行**，随后向人类简报分工表并**立刻结束本轮休眠**（切勿停下来问“需要我现在派发吗”，也绝不用 `sleep` 死等轮询；推荐使用后台命令 `fmuxctl team wait --project <id>` 静默监听带外事件实现零注入原生唤醒，若未挂起监听则由 `fmux` 兜底发送 `[TEAM EVENT]` 唤醒）。',
     '5. **每条派单必须拆解清楚**：`assign` / `spawn` 指令须明确写出：① 子任务目标与负责文件边界（避免多 Worker 互踩）、② 具体验收标准与需运行的验证命令、③ 期望回报的结论格式。',
     '6. **验收同样不下场改代码**：收到 `[TEAM EVENT]` 后，用 `fmuxctl team inspect <worker>` 与轻量 `git diff` 核查结果；未达标则指出问题 `fmuxctl team assign` 退回给 Worker 返工，达标则 `fmuxctl team board done <T-xx>` 并推进下一阶段。',
     '',
@@ -332,6 +332,7 @@ export class TeamCoordinator extends EventEmitter {
       : (typeof cfgGrace === 'number' && Number.isFinite(cfgGrace) ? Math.max(0, cfgGrace) : DEFAULT_RETIRE_GRACE_MS);
     this.data = { version: 1, teams: {} };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
+    this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup }>
     this.retireTimers = new Map(); // `${projectId}:${sid}` -> timer
     this.blockedNotified = new Map(); // sessionKey -> { sig, at }
     this.hasPendingQueue = null;
@@ -633,6 +634,13 @@ export class TeamCoordinator extends EventEmitter {
   close() {
     for (const buf of this.wakeupBuffers.values()) clearTimeout(buf.timer);
     this.wakeupBuffers.clear();
+    for (const waiters of this.eventWaiters.values()) {
+      for (const w of waiters) {
+        w.cleanup();
+        w.resolve({ ok: true, closed: true, events: [] });
+      }
+    }
+    this.eventWaiters.clear();
     for (const timer of this.retireTimers.values()) clearTimeout(timer);
     this.retireTimers.clear();
     if (this.startupModelSyncTimer) {
@@ -883,6 +891,14 @@ export class TeamCoordinator extends EventEmitter {
     if (buf) {
       clearTimeout(buf.timer);
       this.wakeupBuffers.delete(projectId);
+    }
+    const waiters = this.eventWaiters.get(projectId);
+    if (waiters) {
+      for (const w of waiters) {
+        w.cleanup();
+        w.resolve({ ok: true, closed: true, events: [] });
+      }
+      this.eventWaiters.delete(projectId);
     }
     for (const [k, timer] of this.retireTimers) {
       if (k.startsWith(`${projectId}:`)) {
@@ -3206,6 +3222,59 @@ export class TeamCoordinator extends EventEmitter {
     buf.timer.unref?.();
   }
 
+  // Out-of-band reactive event subscription (`fmuxctl team wait`):
+  // Allows an agent (e.g. agy background run_command) to sleep and wake up natively when team events arrive,
+  // with ZERO tmux keystroke injection and ZERO noise in the human chat transcript.
+  waitSupervisorEvents(projectId, { timeoutMs = 1800000, signal = null } = {}) {
+    const { project } = this.ensureTeam(projectId);
+    const existing = this.wakeupBuffers.get(project.id);
+    if (existing && existing.events.length) {
+      clearTimeout(existing.timer);
+      this.wakeupBuffers.delete(project.id);
+      return Promise.resolve({
+        ok: true,
+        projectId: project.id,
+        projectName: project.name,
+        timeout: false,
+        outOfBand: true,
+        events: existing.events,
+      });
+    }
+    const capMs = Math.max(500, Math.min(3600000, Number(timeoutMs) || 1800000));
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve({ ok: true, aborted: true, events: [] });
+        return;
+      }
+      let set = this.eventWaiters.get(project.id);
+      if (!set) {
+        set = new Set();
+        this.eventWaiters.set(project.id, set);
+      }
+      const onAbort = () => {
+        entry.cleanup();
+        resolve({ ok: true, aborted: true, events: [] });
+      };
+      const timer = setTimeout(() => {
+        entry.cleanup();
+        resolve({ ok: true, projectId: project.id, projectName: project.name, timeout: true, events: [] });
+      }, capMs);
+      timer.unref?.();
+      const entry = {
+        resolve,
+        timer,
+        cleanup: () => {
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener?.('abort', onAbort);
+          set.delete(entry);
+          if (!set.size) this.eventWaiters.delete(project.id);
+        },
+      };
+      if (signal) signal.addEventListener?.('abort', onAbort, { once: true });
+      set.add(entry);
+    });
+  }
+
   async flushSupervisorWakeup(projectId) {
     const buf = this.wakeupBuffers.get(projectId);
     if (!buf) return;
@@ -3217,6 +3286,24 @@ export class TeamCoordinator extends EventEmitter {
     const team = this.data.teams[projectId];
     const project = this.projectStore?.get?.(projectId);
     if (!team || !project || !team.autoDispatch || !team.supervisorId) return;
+
+    // Prefer silent out-of-band delivery if Supervisor has an active `fmuxctl team wait` subscriber!
+    const waiters = this.eventWaiters.get(projectId);
+    if (waiters && waiters.size > 0) {
+      const active = [...waiters];
+      for (const w of active) {
+        w.cleanup();
+        w.resolve({
+          ok: true,
+          projectId: project.id,
+          projectName: project.name,
+          timeout: false,
+          outOfBand: true,
+          events,
+        });
+      }
+      return;
+    }
 
     const sup = this.findLiveSessionByIdOrRef(team.supervisorId);
     if (!sup) {

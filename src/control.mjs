@@ -18,6 +18,8 @@ export function startControl({ socket, methods }) {
   }
   const server = net.createServer((conn) => {
     let buffer = '';
+    const ac = new AbortController();
+    conn.on('close', () => ac.abort());
     conn.setEncoding('utf8');
     conn.on('data', async (chunk) => {
       buffer += chunk;
@@ -30,13 +32,13 @@ export function startControl({ socket, methods }) {
         const { method, params = {} } = JSON.parse(line);
         const fn = methods[method];
         if (!fn) throw new Error(`unknown method: ${method}`);
-        reply = { ok: true, result: await fn(params) };
+        reply = { ok: true, result: await fn(params, { signal: ac.signal }) };
       } catch (err) {
         reply = { ok: false, error: err.message };
       }
-      conn.end(JSON.stringify(reply) + '\n');
+      if (!conn.destroyed && conn.writable) conn.end(JSON.stringify(reply) + '\n');
     });
-    conn.on('error', () => {});
+    conn.on('error', () => { ac.abort(); });
   });
   server.listen(socket, () => {
     if (file) fs.chmodSync(socket, 0o600);
