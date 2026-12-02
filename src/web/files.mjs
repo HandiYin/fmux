@@ -175,6 +175,61 @@ function looksTextBuffer(buf) {
   return true;
 }
 
+export function listLocalDirs(rawPath = '~', { showHidden = false } = {}) {
+  const home = os.homedir();
+  let target = '';
+  try {
+    target = resolveLocalPath(String(rawPath || '').trim() || '~').filePath;
+  } catch (err) {
+    if (err.statusCode === 403) throw err;
+    target = home;
+  }
+  // Walk up if the typed path doesn't exist yet so the browser still opens at the nearest valid folder.
+  while (target && !fs.existsSync(target)) {
+    const up = path.dirname(target);
+    if (!up || up === target) { target = home; break; }
+    target = up;
+  }
+  try {
+    const st = fs.statSync(target);
+    if (!st.isDirectory()) target = path.dirname(target);
+  } catch {
+    target = home;
+  }
+  const current = resolveLocalPath(target).filePath;
+  const parent = path.dirname(current);
+  const isGit = fs.existsSync(path.join(current, '.git'));
+  const entries = [];
+  let rawEntries = [];
+  try {
+    rawEntries = fs.readdirSync(current, { withFileTypes: true });
+  } catch (err) {
+    throw Object.assign(new Error(`无法读取目录：${err.message}`), { statusCode: 403 });
+  }
+  for (const ent of rawEntries) {
+    if (entries.length >= 300) break;
+    if (!showHidden && ent.name.startsWith('.')) continue;
+    const full = path.join(current, ent.name);
+    if (isBlockedSecretPath(full)) continue;
+    let isDir = ent.isDirectory();
+    if (!isDir && ent.isSymbolicLink()) {
+      try { isDir = fs.statSync(full).isDirectory(); } catch { isDir = false; }
+    }
+    if (!isDir) continue;
+    let childGit = false;
+    try { childGit = fs.existsSync(path.join(full, '.git')); } catch {}
+    entries.push({ name: ent.name, path: full, isGit: childGit });
+  }
+  entries.sort((a, b) => Number(b.isGit) - Number(a.isGit) || a.name.localeCompare(b.name));
+  return {
+    current,
+    parent: parent && parent !== current ? parent : '',
+    home,
+    isGit,
+    entries,
+  };
+}
+
 export function readFileMetaPayload(rawPath, cwd = '') {
   const { filePath, lineStart, lineEnd } = resolveLocalPath(rawPath, cwd);
   if (!fs.existsSync(filePath)) {

@@ -15,7 +15,7 @@ import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
-import { handleLoopbackProxy, handleLoopbackUpgrade, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
+import { handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { buildHandoffLaunchPrompt, buildHandoffMilestoneEntry, computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
@@ -564,6 +564,16 @@ export function startWebServer({
         const download = url.searchParams.get('download') === '1';
         try {
           serveLocalFile(req, res, rawPath, { cwd, download });
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message });
+        }
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/dirs') {
+        const rawPath = url.searchParams.get('path') || '~';
+        const showHidden = url.searchParams.get('hidden') === '1';
+        try {
+          sendJson(res, 200, listLocalDirs(rawPath, { showHidden }), req);
         } catch (err) {
           sendJson(res, err.statusCode || 400, { error: err.message });
         }

@@ -175,7 +175,20 @@ test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ wor
   assert.deepEqual(await findWorkspaceMentions(repoDir, '.env'), []);
   assert.deepEqual(await findWorkspaceMentions(repoDir, 'ext_link'), []);
 
-  // 6) hasAgyActiveDb excludes native /btw child DB when primary presence lock is open
+  // 6) Directory browser endpoint (`GET /api/dirs`) lists folders only, marks git repos, and respects hidden toggle
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, '.hidden_dir'), { recursive: true });
+  const dirs1 = await (await fetch(`${base}/api/dirs?path=${encodeURIComponent(tmp)}`, { headers })).json();
+  assert.equal(dirs1.current, fs.realpathSync(tmp));
+  const demoEnt = dirs1.entries.find((e) => e.name === 'demo-proj');
+  assert.ok(demoEnt && demoEnt.isGit === true);
+  const subNoHidden = await (await fetch(`${base}/api/dirs?path=${encodeURIComponent(repoDir)}`, { headers })).json();
+  assert.ok(subNoHidden.entries.some((e) => e.name === 'src'));
+  assert.equal(subNoHidden.entries.some((e) => e.name.startsWith('.')), false);
+  const subHidden = await (await fetch(`${base}/api/dirs?path=${encodeURIComponent(repoDir)}&hidden=1`, { headers })).json();
+  assert.ok(subHidden.entries.some((e) => e.name === '.hidden_dir'));
+
+  // 7) hasAgyActiveDb excludes native /btw child DB when primary presence lock is open
   const primary = '11111111-aaaa-bbbb-cccc-000000000001';
   const child = '22222222-aaaa-bbbb-cccc-000000000002';
   assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${child}.db`] }), false);

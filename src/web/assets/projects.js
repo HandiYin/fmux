@@ -674,6 +674,185 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     });
   }
 
+  // ---- Interactive Server-Side Directory Picker (Click-to-Browse, zero manual typing) ----
+  let dirPickerState = { current: '', parent: '', home: '', entries: [], onPick: null, reqSeq: 0 };
+
+  function shortHome(p) {
+    return String(p || '').replace(/^\/home\/[^/]+/, '~').replace(/^\/Users\/[^/]+/, '~') || '~';
+  }
+
+  function renderDirPicker() {
+    const listEl = $('dirPickerList');
+    const crumbsEl = $('dirBreadcrumbs');
+    const curEl = $('dirCurrentPath');
+    const upBtn = $('dirUpBtn');
+    const filter = ($('dirFilterInput')?.value || '').trim().toLowerCase();
+    const { current, parent, home, entries } = dirPickerState;
+
+    if (curEl) curEl.textContent = current || '~';
+    if (upBtn) upBtn.disabled = !parent;
+
+    if (crumbsEl) {
+      const parts = [];
+      if (current) {
+        const isUnderHome = home && (current === home || current.startsWith(`${home}/`));
+        if (isUnderHome) {
+          parts.push({ label: '~', path: home });
+          const rel = current.slice(home.length).replace(/^\/+/, '');
+          let acc = home;
+          for (const seg of rel ? rel.split('/') : []) {
+            acc = `${acc}/${seg}`;
+            parts.push({ label: seg, path: acc });
+          }
+        } else {
+          parts.push({ label: '/', path: '/' });
+          let acc = '';
+          for (const seg of current.split('/').filter(Boolean)) {
+            acc = `${acc}/${seg}`;
+            parts.push({ label: seg, path: acc });
+          }
+        }
+      }
+      crumbsEl.innerHTML = parts.map((p, i) => `${i > 0 ? '<span class="dir-sep">/</span>' : ''}<button type="button" class="dir-crumb${i === parts.length - 1 ? ' active' : ''}" data-dpath="${esc(p.path)}">${esc(p.label)}</button>`).join('');
+      crumbsEl.querySelectorAll('[data-dpath]').forEach((b) => {
+        b.onclick = () => loadDirPicker(b.dataset.dpath);
+      });
+    }
+
+    if (!listEl) return;
+    const shown = filter
+      ? entries.filter((e) => e.name.toLowerCase().includes(filter))
+      : entries;
+    if (!shown.length) {
+      listEl.innerHTML = `<div class="dir-empty">${filter ? `当前目录没有匹配「${esc(filter)}」的子文件夹` : '此目录下没有更多子文件夹 — 可直接点右下角「✓ 选择当前目录」'}</div>`;
+      return;
+    }
+    listEl.innerHTML = shown.map((ent) => `<div class="dir-row" data-enter="${esc(ent.path)}">
+      <div class="dir-row-main">
+        <span class="dir-ico" aria-hidden="true">📁</span>
+        <span class="dir-name">${esc(ent.name)}</span>
+        ${ent.isGit ? '<span class="u-chip st-background dir-git-chip">GIT</span>' : ''}
+      </div>
+      <button type="button" class="btn xs cyan dir-pick-one" data-pick="${esc(ent.path)}" title="直接选中此文件夹">选择</button>
+    </div>`).join('');
+    listEl.querySelectorAll('.dir-row').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest('.dir-pick-one')) return;
+        loadDirPicker(row.dataset.enter);
+      };
+    });
+    listEl.querySelectorAll('.dir-pick-one').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        confirmDirPick(btn.dataset.pick);
+      };
+    });
+  }
+
+  function confirmDirPick(pickedPath) {
+    const dlg = $('dirPickerDialog');
+    const cb = dirPickerState.onPick;
+    if (dlg?.open) dlg.close();
+    if (pickedPath && typeof cb === 'function') cb(pickedPath);
+  }
+
+  async function loadDirPicker(targetPath) {
+    const seq = ++dirPickerState.reqSeq;
+    const showHidden = $('dirShowHidden')?.checked ? '1' : '0';
+    if ($('dirPickerList')) {
+      $('dirPickerList').innerHTML = '<div class="dir-empty">正在读取目录…</div>';
+    }
+    try {
+      const data = await api(`/api/dirs?path=${encodeURIComponent(targetPath || '~')}&hidden=${showHidden}`);
+      if (seq !== dirPickerState.reqSeq) return;
+      dirPickerState.current = data.current || '';
+      dirPickerState.parent = data.parent || '';
+      dirPickerState.home = data.home || '';
+      dirPickerState.entries = Array.isArray(data.entries) ? data.entries : [];
+      if ($('dirFilterInput')) $('dirFilterInput').value = '';
+      renderDirPicker();
+    } catch (err) {
+      if (seq !== dirPickerState.reqSeq) return;
+      if ($('dirPickerList')) $('dirPickerList').innerHTML = `<div class="dir-empty" style="color:var(--red)">${esc(err.message)}</div>`;
+    }
+  }
+
+  function openDirPicker({ initialPath = '~', onPick } = {}) {
+    const dlg = $('dirPickerDialog');
+    if (!dlg) return;
+    dirPickerState.onPick = onPick || null;
+    if ($('dirFilterInput')) $('dirFilterInput').value = '';
+    if (!dlg.open) dlg.showModal();
+    loadDirPicker(initialPath || '~');
+  }
+
+  if ($('dirPickCloseBtn')) $('dirPickCloseBtn').onclick = () => $('dirPickerDialog')?.close();
+  if ($('dirUpBtn')) $('dirUpBtn').onclick = () => { if (dirPickerState.parent) loadDirPicker(dirPickerState.parent); };
+  if ($('dirHomeBtn')) $('dirHomeBtn').onclick = () => loadDirPicker(dirPickerState.home || '~');
+  if ($('dirShowHidden')) $('dirShowHidden').onchange = () => loadDirPicker(dirPickerState.current || '~');
+  if ($('dirFilterInput')) $('dirFilterInput').addEventListener('input', renderDirPicker);
+  if ($('dirPickConfirmBtn')) $('dirPickConfirmBtn').onclick = () => confirmDirPick(dirPickerState.current);
+
+  function applyPickedProjectCwd(pickedPath) {
+    if (!pickedPath) return;
+    const cwdInput = $('projCwdInput');
+    const nameInput = $('projNameInput');
+    if (cwdInput) cwdInput.value = pickedPath;
+    if (nameInput && !nameInput.value.trim()) {
+      const base = pickedPath.replace(/\/+$/, '').split('/').pop() || '';
+      if (base && base !== 'ubuntu' && base !== 'home') nameInput.value = base;
+    }
+    renderProjectQuickCwds();
+  }
+
+  function renderProjectQuickCwds() {
+    const wrap = $('projQuickCwds');
+    if (!wrap) return;
+    const curVal = ($('projCwdInput')?.value || '').trim();
+    const seen = new Set();
+    const cwds = [];
+    for (const s of state.sessions || []) {
+      if (s.isBtwBranch || !s.cwd) continue;
+      if (seen.has(s.cwd)) continue;
+      seen.add(s.cwd);
+      cwds.push(s.cwd);
+    }
+    if (!cwds.length) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = '';
+    wrap.innerHTML = `<span class="proj-qc-lbl">活跃目录快选：</span>${cwds.slice(0, 8).map((c) => {
+      const active = curVal === c ? ' active' : '';
+      return `<button type="button" class="proj-qc-chip${active}" data-qc="${esc(c)}" title="${esc(c)}">📁 ${esc(shortHome(c))}</button>`;
+    }).join('')}`;
+    wrap.querySelectorAll('[data-qc]').forEach((b) => {
+      b.onclick = () => applyPickedProjectCwd(b.dataset.qc);
+    });
+  }
+
+  if ($('projBrowseCwdBtn')) {
+    $('projBrowseCwdBtn').onclick = () => openDirPicker({
+      initialPath: $('projCwdInput')?.value.trim() || '~',
+      onPick: applyPickedProjectCwd,
+    });
+  }
+  if ($('deployBrowseCwdBtn')) {
+    $('deployBrowseCwdBtn').onclick = () => {
+      const inp = $('fCwd');
+      if (inp?.readOnly) return;
+      openDirPicker({
+        initialPath: inp?.value.trim() || '~',
+        onPick: (p) => {
+          if (inp) {
+            inp.value = p;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        },
+      });
+    };
+  }
+
   // ---- Project CRUD Dialog ----
   function openProjectDialog(project = null) {
     const dlg = $('projectDialog');
@@ -691,6 +870,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     });
     $('projDelBtn').style.display = project ? '' : 'none';
     $('projDlgErr').style.display = 'none';
+    renderProjectQuickCwds();
     dlg.showModal();
     setTimeout(() => { $('projNameInput')?.focus(); $('projNameInput')?.select(); }, 30);
   }

@@ -493,10 +493,13 @@
       </div>
     </div>
 
-    <label class="field">
-      <span class="deploy-field-head">WORKING DIRECTORY <span id="fCwdHint" class="deploy-cwd-hint"></span></span>
-      <input id="fCwd" value="~" />
-    </label>
+    <div class="field">
+      <label class="deploy-field-head" for="fCwd">WORKING DIRECTORY <span id="fCwdHint" class="deploy-cwd-hint"></span></label>
+      <div class="cwd-pick-row">
+        <input id="fCwd" value="~" />
+        <button id="deployBrowseCwdBtn" type="button" class="btn ghost xs" title="浏览并点选文件夹">📁 浏览</button>
+      </div>
+    </div>
     <div class="field-row">
       <label class="field">CALLSIGN (OPTIONAL)<input id="fName" placeholder="留空自动分配代号" /></label>
       <label class="field">INITIAL DIRECTIVE (OPTIONAL)<input id="fPrompt" placeholder="可选的首条指令" /></label>
@@ -805,8 +808,12 @@
       <input id="projNameInput" required maxlength="48" placeholder="例如：hand_fusion / fmux / obj-tracking" autocomplete="off" />
     </div>
     <div class="field">
-      <label>绑定工作目录 (ROOT CWD · 可选，匹配该目录及 worktree 的会话将自动归入)</label>
-      <input id="projCwdInput" placeholder="例如：~/hand_fusion 或 /home/ubuntu/fmux" autocomplete="off" />
+      <label>绑定工作目录 (ROOT CWD · 可直接点选，匹配该目录及 worktree 的会话将自动归入)</label>
+      <div class="cwd-pick-row">
+        <input id="projCwdInput" placeholder="点击右侧「浏览选择」或下方快捷目录，也可手动输入" autocomplete="off" />
+        <button id="projBrowseCwdBtn" type="button" class="btn cyan xs" title="打开目录浏览器手动点选文件夹">📁 浏览选择</button>
+      </div>
+      <div id="projQuickCwds" class="proj-quick-cwds" style="display:none"></div>
     </div>
     <div class="field">
       <label>项目简介 (DESCRIPTION · 可选)</label>
@@ -835,6 +842,35 @@
       <button id="projSaveBtn" type="submit" class="btn solid">SAVE PROJECT</button>
     </div>
   </form>
+</dialog>
+
+<!-- Modal: Interactive Directory Picker (Reusable for Project CWD & Deploy CWD) -->
+<dialog id="dirPickerDialog" class="dir-picker-dialog">
+  <div class="modal-stripe"></div>
+  <div class="modal-body dir-picker-body">
+    <div class="dir-picker-head">
+      <div>
+        <div style="font-family:var(--mono);font-size:10px;letter-spacing:0.18em;color:var(--cyan)">PRTS // DIRECTORY BROWSER</div>
+        <h3 style="margin:2px 0 0;font-size:16px">选择工作目录</h3>
+      </div>
+      <button id="dirPickCloseBtn" type="button" class="btn xs ghost">✕</button>
+    </div>
+    <div id="dirBreadcrumbs" class="dir-crumbs"></div>
+    <div class="dir-toolbar">
+      <button id="dirUpBtn" type="button" class="btn xs ghost" title="返回上级目录">⬆ 上级</button>
+      <button id="dirHomeBtn" type="button" class="btn xs ghost" title="回到主目录 ~">~ 主目录</button>
+      <input id="dirFilterInput" type="search" class="dir-filter" placeholder="筛选当前目录子文件夹…" autocomplete="off" />
+      <label class="proj-check" style="font-size:11px;white-space:nowrap"><input id="dirShowHidden" type="checkbox" /><span>隐藏目录</span></label>
+    </div>
+    <div id="dirPickerList" class="dir-list"></div>
+    <div class="dir-picker-foot">
+      <code id="dirCurrentPath" class="dir-current-path"></code>
+      <div style="display:flex;gap:8px;flex-shrink:0">
+        <button type="button" class="btn ghost" onclick="document.getElementById('dirPickerDialog').close()">CANCEL</button>
+        <button id="dirPickConfirmBtn" type="button" class="btn solid">✓ 选择当前目录</button>
+      </div>
+    </div>
+  </div>
 </dialog>
 
 <!-- Modal: Move Session to Project -->
