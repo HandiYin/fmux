@@ -165,9 +165,9 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '  `fmuxctl team assign <worker名> [--task T-01] [--title "<短标题>"] "<目标 + 文件边界 + 验收标准>"`',
     '- 查看某 Worker 最新对话或终端屏幕:',
     '  `fmuxctl team inspect <worker名> [--turns 2 | --screen]`',
-    '- 维护共享任务板:',
-    '  `fmuxctl team board add "<标题>" [--desc "<说明>"] [--assignee <worker名>] [--depends T-01]`',
-    '  `fmuxctl team board update <T-01> --status todo|in_progress|review|blocked|done [--summary "<结论>"]`',
+    '- 维护共享任务板（可用 `--depends T-01` 声明前置依赖，用 `--deliver-to <session>` / `--deliverable "<交付物>"` 显式标注跨会话交付关系，驱动项目看板动态拓扑图）:',
+    '  `fmuxctl team board add "<标题>" [--desc "<说明>"] [--assignee <worker名>] [--depends T-01] [--deliver-to <接收者>] [--deliverable "<交付物>"]`',
+    '  `fmuxctl team board update <T-01> --status todo|in_progress|review|blocked|done [--summary "<结论>"] [--deliver-to <接收者>] [--deliverable "<交付物>"]`',
     '- 回收已完成且无后续任务的临时 Worker（仅限主管拉起的会话，自动保存历史对话 ID 后 kill；人类会话受保护）:',
     '  `fmuxctl team retire <worker名> [--reason "<原因>"]`',
     '- 将已回收的临时 Worker 按原历史对话恢复上线（直接 `team assign <已回收worker名>` 也会自动触发 resume）:',
@@ -1223,7 +1223,17 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
-  createTaskInternal(team, { title, description = '', status = 'todo', assigneeId = '', assigneeName = '', dependsOn = [] }) {
+  createTaskInternal(team, {
+    title,
+    description = '',
+    status = 'todo',
+    assigneeId = '',
+    assigneeName = '',
+    dependsOn = [],
+    deliverable = '',
+    deliverToId = '',
+    deliverTo = '',
+  }) {
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) throw new TeamError(400, '任务标题不能为空。');
     const st = VALID_TASK_STATUS.has(status) ? status : 'todo';
@@ -1236,7 +1246,10 @@ export class TeamCoordinator extends EventEmitter {
       status: st,
       assigneeId: String(assigneeId || '').trim(),
       assigneeName: String(assigneeName || '').trim(),
-      dependsOn: Array.isArray(dependsOn) ? dependsOn.map((x) => String(x).trim().toUpperCase()).filter(Boolean) : [],
+      dependsOn: Array.isArray(dependsOn) ? [...new Set(dependsOn.map((x) => String(x).trim().toUpperCase()).filter(Boolean))] : [],
+      deliverable: String(deliverable || '').trim().slice(0, 160),
+      deliverToId: String(deliverToId || '').trim(),
+      deliverTo: String(deliverTo || '').trim().slice(0, 80),
       rounds: 0,
       summary: '',
       createdAt: now,
@@ -1246,28 +1259,52 @@ export class TeamCoordinator extends EventEmitter {
     return task;
   }
 
-  addTask(projectId, { title, description = '', assignee = '', dependsOn = [], status = 'todo', actor = 'user' } = {}) {
-    const { project, team } = this.ensureTeam(projectId);
-    let assigneeId = '';
-    let assigneeName = '';
-    if (assignee) {
-      const live = this.findLiveSessionByIdOrRef(assignee);
-      if (live) {
-        this.projectStore.assign(live, project.id);
-        assigneeId = sessionProjectIdentity(live);
-        assigneeName = live.name;
-        this.ensureMemberRecord(team, live);
-      } else {
-        assigneeName = String(assignee).trim();
-      }
+  resolveMemberEndpoint(project, team, ref) {
+    const raw = String(ref || '').trim();
+    if (!raw) return { id: '', name: '' };
+    const lower = raw.toLowerCase();
+    if (lower === 'user' || lower === 'human' || raw === '人类') {
+      return { id: '__user__', name: 'USER' };
     }
-    const task = this.createTaskInternal(team, { title, description, status, assigneeId, assigneeName, dependsOn });
+    if ((lower === 'supervisor' || lower === 'lead' || raw === '主管') && team.supervisorId) {
+      const supLive = this.findLiveSessionByIdOrRef(team.supervisorId);
+      const supMeta = team.members?.[team.supervisorId];
+      return { id: team.supervisorId, name: supLive?.name || supMeta?.name || team.supervisorId };
+    }
+    const live = this.findLiveSessionByIdOrRef(raw);
+    if (live) {
+      this.projectStore.assign(live, project.id);
+      this.ensureMemberRecord(team, live);
+      return { id: sessionProjectIdentity(live), name: live.name };
+    }
+    const stored = Object.values(team.members || {}).find(
+      (m) => m && (m.id === raw || String(m.name || '').toLowerCase() === lower),
+    );
+    if (stored) return { id: stored.id, name: stored.name || raw };
+    return { id: '', name: raw };
+  }
+
+  addTask(projectId, { title, description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', actor = 'user' } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    const ass = this.resolveMemberEndpoint(project, team, assignee);
+    const dst = this.resolveMemberEndpoint(project, team, deliverTo);
+    const task = this.createTaskInternal(team, {
+      title,
+      description,
+      status,
+      assigneeId: ass.id,
+      assigneeName: ass.name,
+      dependsOn,
+      deliverable,
+      deliverToId: dst.id,
+      deliverTo: dst.name,
+    });
     this.pushFeed(team, {
       type: 'board',
       from: actor,
-      to: assigneeName,
+      to: ass.name,
       taskId: task.id,
-      text: `新增任务 ${task.id}: ${task.title}`,
+      text: `新增任务 ${task.id}: ${task.title}${dst.name ? ` (交付 → ${dst.name})` : ''}`,
     });
     this.changed(project.id);
     return { task, team: this.snapshotProject(project.id) };
@@ -1290,24 +1327,29 @@ export class TeamCoordinator extends EventEmitter {
       task.status = st;
     }
     if (patch.summary !== undefined) task.summary = String(patch.summary || '').trim().slice(0, 1500);
+    if (patch.deliverable !== undefined) task.deliverable = String(patch.deliverable || '').trim().slice(0, 160);
     if (patch.assignee !== undefined) {
       if (!patch.assignee) {
         task.assigneeId = '';
         task.assigneeName = '';
       } else {
-        const live = this.findLiveSessionByIdOrRef(patch.assignee);
-        if (live) {
-          this.projectStore.assign(live, project.id);
-          task.assigneeId = sessionProjectIdentity(live);
-          task.assigneeName = live.name;
-          this.ensureMemberRecord(team, live);
-        } else {
-          task.assigneeName = String(patch.assignee).trim();
-        }
+        const ass = this.resolveMemberEndpoint(project, team, patch.assignee);
+        task.assigneeId = ass.id;
+        task.assigneeName = ass.name;
+      }
+    }
+    if (patch.deliverTo !== undefined) {
+      if (!patch.deliverTo) {
+        task.deliverToId = '';
+        task.deliverTo = '';
+      } else {
+        const dst = this.resolveMemberEndpoint(project, team, patch.deliverTo);
+        task.deliverToId = dst.id;
+        task.deliverTo = dst.name;
       }
     }
     if (Array.isArray(patch.dependsOn)) {
-      task.dependsOn = patch.dependsOn.map((x) => String(x).trim().toUpperCase()).filter(Boolean);
+      task.dependsOn = [...new Set(patch.dependsOn.map((x) => String(x).trim().toUpperCase()).filter(Boolean))];
     }
     if (patch.resetRounds) task.rounds = 0;
     task.updatedAt = Date.now();
@@ -1952,6 +1994,244 @@ export class TeamCoordinator extends EventEmitter {
     return out.sort((a, b) => (b.retiredAt || 0) - (a.retiredAt || 0));
   }
 
+  buildDeliveryGraph(projectId, { team, members = [], retiredMembers = [] } = {}) {
+    const tasks = Array.isArray(team?.tasks) ? team.tasks : [];
+    const nodeMap = new Map();
+    const nameToId = new Map();
+
+    const registerNode = (node) => {
+      if (!node?.id) return;
+      if (!nodeMap.has(node.id)) {
+        nodeMap.set(node.id, {
+          id: node.id,
+          key: node.key || '',
+          name: node.name || node.id,
+          kind: node.kind || '',
+          role: node.role || '',
+          status: node.status || 'idle',
+          online: Boolean(node.online),
+          retired: Boolean(node.retired),
+          resumable: Boolean(node.resumable),
+          virtual: Boolean(node.virtual),
+          isSupervisor: Boolean(node.isSupervisor),
+          ephemeral: Boolean(node.ephemeral),
+          humanTakeover: Boolean(node.humanTakeover),
+          openTasks: [],
+          doneCount: 0,
+          openCount: 0,
+          blockedCount: 0,
+          inCount: 0,
+          outCount: 0,
+        });
+      }
+      const lower = String(node.name || '').trim().toLowerCase();
+      if (lower && !nameToId.has(lower)) nameToId.set(lower, node.id);
+    };
+
+    for (const m of members) registerNode({ ...m, online: true, retired: false, virtual: false });
+    for (const r of retiredMembers) {
+      registerNode({
+        id: r.id,
+        key: '',
+        name: r.name,
+        kind: r.agent || '',
+        role: r.role || 'Worker',
+        status: 'retired',
+        online: false,
+        retired: true,
+        resumable: Boolean(r.resumable),
+        isSupervisor: false,
+        ephemeral: true,
+      });
+    }
+
+    const supervisorId = team?.supervisorId || '';
+    if (supervisorId && !nodeMap.has(supervisorId)) {
+      const supMeta = team?.members?.[supervisorId];
+      registerNode({
+        id: supervisorId,
+        key: '',
+        name: supMeta?.name || supervisorId,
+        kind: supMeta?.agent || '',
+        role: 'Supervisor',
+        status: 'offline',
+        online: false,
+        isSupervisor: true,
+      });
+    }
+
+    const resolveEndpointId = (idHint, nameHint, { createNamed = true } = {}) => {
+      const id = String(idHint || '').trim();
+      if (id === '__user__') {
+        registerNode({ id: '__user__', name: 'USER / 人类验收', role: 'Owner', status: 'idle', online: true, virtual: true });
+        return '__user__';
+      }
+      if (id && nodeMap.has(id)) return id;
+      const rawName = String(nameHint || '').trim();
+      const lower = rawName.toLowerCase();
+      if (lower && nameToId.has(lower)) return nameToId.get(lower);
+      if (id && team?.members?.[id]) {
+        const meta = team.members[id];
+        registerNode({
+          id,
+          name: meta.name || rawName || id,
+          kind: meta.agent || '',
+          role: meta.role || 'Worker',
+          status: meta.retired ? 'retired' : 'offline',
+          online: false,
+          retired: Boolean(meta.retired),
+          ephemeral: meta.spawnedBy === 'supervisor',
+          isSupervisor: id === supervisorId,
+        });
+        return id;
+      }
+      if (rawName && createNamed) {
+        if (lower === 'user' || lower === 'human' || rawName === '人类') {
+          registerNode({ id: '__user__', name: 'USER / 人类验收', role: 'Owner', status: 'idle', online: true, virtual: true });
+          return '__user__';
+        }
+        const vid = `named:${lower}`;
+        registerNode({ id: vid, name: rawName, role: 'Session', status: 'offline', online: false, virtual: true });
+        return vid;
+      }
+      return '';
+    };
+
+    const isTaskOpen = (t) => t && t.status !== 'done' && t.status !== 'cancelled';
+    const taskById = new Map(tasks.map((t) => [String(t.id || '').toUpperCase(), t]));
+    const downstreamByDep = new Map();
+    for (const t of tasks) {
+      if (t.status === 'cancelled') continue;
+      for (const dep of t.dependsOn || []) {
+        const key = String(dep || '').toUpperCase();
+        if (!key) continue;
+        if (!downstreamByDep.has(key)) downstreamByDep.set(key, []);
+        downstreamByDep.get(key).push(t);
+      }
+    }
+
+    const edges = [];
+    const taskDeliveries = new Map();
+    const taskDeps = new Map();
+
+    for (const t of tasks) {
+      const depList = (t.dependsOn || []).map((depId) => {
+        const dep = taskById.get(String(depId || '').toUpperCase());
+        return dep
+          ? { id: dep.id, status: dep.status, assigneeName: dep.assigneeName || '', title: cleanText(dep.title, 60) }
+          : { id: String(depId || '').toUpperCase(), status: 'unknown', assigneeName: '', title: '' };
+      });
+      taskDeps.set(t.id, depList);
+      if (t.status === 'cancelled') continue;
+
+      let fromId = resolveEndpointId(t.assigneeId, t.assigneeName, { createNamed: true });
+      if (!fromId && isTaskOpen(t)) {
+        registerNode({ id: '__unassigned__', name: '待认领 / UNASSIGNED', role: 'Queue', status: 'idle', online: false, virtual: true });
+        fromId = '__unassigned__';
+      }
+      const fromNode = fromId ? nodeMap.get(fromId) : null;
+      if (fromNode) {
+        if (isTaskOpen(t)) {
+          fromNode.openCount += 1;
+          if (t.status === 'blocked') fromNode.blockedCount += 1;
+          fromNode.openTasks.push({ id: t.id, status: t.status, title: cleanText(t.title, 64), deliverable: cleanText(t.deliverable || t.title, 48) });
+        } else if (t.status === 'done') {
+          fromNode.doneCount += 1;
+        }
+      }
+      if (!fromId) continue;
+
+      const targets = [];
+      const seenTargets = new Set();
+      const pushTarget = (toId, reason, downstreamTask = null) => {
+        if (!toId || toId === fromId) return;
+        const sig = `${toId}:${downstreamTask?.id || ''}:${reason}`;
+        if (seenTargets.has(sig)) return;
+        seenTargets.add(sig);
+        targets.push({ toId, reason, downstreamTask });
+      };
+
+      // 1) Explicit deliverTo target
+      if (t.deliverToId || t.deliverTo) {
+        const explicitTo = resolveEndpointId(t.deliverToId, t.deliverTo, { createNamed: true });
+        pushTarget(explicitTo, 'explicit', null);
+      }
+
+      // 2) Cross-session downstream dependency handoff (this task feeds another session's task)
+      const consumers = downstreamByDep.get(String(t.id || '').toUpperCase()) || [];
+      for (const dt of consumers) {
+        const downId = resolveEndpointId(dt.assigneeId, dt.assigneeName, { createNamed: true });
+        if (downId && downId !== fromId) {
+          pushTarget(downId, 'handoff', dt);
+        }
+      }
+
+      // 3) Default terminal deliverable return to Supervisor (or User when no supervisor)
+      if (!targets.length) {
+        if (supervisorId && fromId !== supervisorId) {
+          pushTarget(supervisorId, 'report', null);
+        } else if (!supervisorId && fromId !== '__unassigned__') {
+          const userId = resolveEndpointId('__user__', 'USER');
+          pushTarget(userId, 'report', null);
+        }
+      }
+
+      const targetMeta = [];
+      for (const { toId, reason, downstreamTask } of targets) {
+        const toNode = nodeMap.get(toId);
+        if (!toNode) continue;
+        let state = 'pending';
+        if (t.status === 'blocked') state = 'blocked';
+        else if (t.status === 'in_progress' || t.status === 'review') state = 'active';
+        else if (t.status === 'todo') state = 'pending';
+        else if (t.status === 'done') {
+          state = (downstreamTask && isTaskOpen(downstreamTask)) ? 'delivered' : 'done';
+        }
+        const open = state !== 'done';
+        edges.push({
+          id: `${fromId}->${toId}:${t.id}${downstreamTask ? `->${downstreamTask.id}` : ''}`,
+          from: fromId,
+          fromName: fromNode?.name || t.assigneeName || fromId,
+          to: toId,
+          toName: toNode.name,
+          taskId: t.id,
+          taskStatus: t.status,
+          downstreamTaskId: downstreamTask?.id || '',
+          downstreamTitle: downstreamTask ? cleanText(downstreamTask.title, 72) : '',
+          reason,
+          state,
+          open,
+          label: cleanText(t.deliverable || t.title, 44),
+          title: t.title,
+          summary: cleanText(t.summary || '', 160),
+        });
+        targetMeta.push({
+          id: toId,
+          name: toNode.name,
+          isSupervisor: Boolean(toNode.isSupervisor),
+          reason,
+          downstreamTaskId: downstreamTask?.id || '',
+          state,
+        });
+      }
+      taskDeliveries.set(t.id, targetMeta);
+    }
+
+    for (const e of edges) {
+      const f = nodeMap.get(e.from);
+      const t = nodeMap.get(e.to);
+      if (f) f.outCount += 1;
+      if (t) t.inCount += 1;
+    }
+
+    const nodes = [...nodeMap.values()].sort((a, b) => {
+      if (a.isSupervisor !== b.isSupervisor) return a.isSupervisor ? 1 : -1;
+      if (a.retired !== b.retired) return a.retired ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+    return { nodes, edges, taskDeliveries, taskDeps };
+  }
+
   snapshotProject(projectId) {
     const project = this.projectStore?.get?.(projectId);
     const team = this.data.teams[projectId];
@@ -1959,6 +2239,7 @@ export class TeamCoordinator extends EventEmitter {
     const retiredMembers = this.buildRetiredMembersSnapshot(projectId);
     const supervisor = members.find((m) => m.isSupervisor) || null;
     if (!team) {
+      const graph = this.buildDeliveryGraph(projectId, { team: null, members, retiredMembers });
       return {
         projectId,
         projectName: project?.name || '',
@@ -1971,10 +2252,17 @@ export class TeamCoordinator extends EventEmitter {
         members,
         retiredMembers,
         tasks: [],
+        graph: { nodes: graph.nodes, edges: graph.edges },
         feed: [],
         escalations: [],
       };
     }
+    const graph = this.buildDeliveryGraph(projectId, { team, members, retiredMembers });
+    const enrichedTasks = team.tasks.map((t) => ({
+      ...t,
+      deliverTargets: graph.taskDeliveries.get(t.id) || [],
+      depStates: graph.taskDeps.get(t.id) || [],
+    }));
     return {
       projectId,
       projectName: project?.name || '',
@@ -1986,7 +2274,8 @@ export class TeamCoordinator extends EventEmitter {
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       members,
       retiredMembers,
-      tasks: team.tasks,
+      tasks: enrichedTasks,
+      graph: { nodes: graph.nodes, edges: graph.edges },
       feed: team.feed.slice(-40),
       escalations: team.escalations.filter((e) => !e.resolved),
     };

@@ -1097,6 +1097,8 @@ export function startWebServer({
             description: body.description || '',
             assignee: body.assignee || '',
             dependsOn: body.dependsOn || [],
+            deliverable: body.deliverable || '',
+            deliverTo: body.deliverTo || '',
             status: body.status || 'todo',
             actor: 'user',
           });

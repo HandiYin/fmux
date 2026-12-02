@@ -206,15 +206,15 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       return router.team.inspectWorker({ projectId: project, workerRef, turns, screen, lines });
     },
-    'team.board.add': async ({ project = '', cwd = '', title = '', description = '', assignee = '', dependsOn = [], status = 'todo', actor = 'Supervisor' } = {}) => {
+    'team.board.add': async ({ project = '', cwd = '', title = '', description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef: assignee, cwd });
-      return router.team.addTask(p.id, { title, description, assignee, dependsOn, status, actor });
+      return router.team.addTask(p.id, { title, description, assignee, dependsOn, deliverable, deliverTo, status, actor });
     },
-    'team.board.update': async ({ project = '', cwd = '', taskId = '', title, description, status, summary, assignee, dependsOn, resetRounds = false, actor = 'Supervisor' } = {}) => {
+    'team.board.update': async ({ project = '', cwd = '', taskId = '', title, description, status, summary, assignee, dependsOn, deliverable, deliverTo, resetRounds = false, actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef: assignee || '', cwd });
-      return router.team.updateTask(p.id, taskId, { title, description, status, summary, assignee, dependsOn, resetRounds }, { actor });
+      return router.team.updateTask(p.id, taskId, { title, description, status, summary, assignee, dependsOn, deliverable, deliverTo, resetRounds }, { actor });
     },
     'team.board.delete': async ({ project = '', cwd = '', taskId = '' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');

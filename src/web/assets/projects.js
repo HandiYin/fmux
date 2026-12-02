@@ -18,6 +18,29 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   let hubFetchSeq = 0;
   let projLaunchBusy = false;
   let teamTab = 'tasks'; // 'tasks' | 'feed'
+  const FLOW_POS_KEY = 'fmux_flow_pos_v1';
+  const flowState = {
+    projectId: '',
+    scope: 'open', // 'open' | 'all'
+    userChoseScope: false,
+    selectedNodeId: '',
+    selectedEdgeId: '',
+    hoverEdgeId: '',
+    dragging: false,
+    positions: new Map(), // nodeId -> { x, y }
+    lastModel: null, // { projId, nodes, bundles, nodeById, stageW, stageH, team }
+  };
+  const loadFlowCustomPos = (projId) => {
+    const all = LS.get(FLOW_POS_KEY, {}) || {};
+    const entry = all[projId];
+    return (entry && typeof entry === 'object') ? entry : {};
+  };
+  const saveFlowCustomPos = (projId, posObj) => {
+    const all = LS.get(FLOW_POS_KEY, {}) || {};
+    if (!posObj || !Object.keys(posObj).length) delete all[projId];
+    else all[projId] = posObj;
+    LS.set(FLOW_POS_KEY, all);
+  };
   const shortModelName = (m) => String(m || '').replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '');
   const projHist = {
     mode: 'new', // 'new' | 'history'
@@ -722,13 +745,22 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       projHist.total = 0;
       projHist.folderTotal = 0;
       if ($('projHistSearch')) $('projHistSearch').value = '';
+      flowState.projectId = projectId;
+      flowState.selectedNodeId = '';
+      flowState.selectedEdgeId = '';
+      flowState.hoverEdgeId = '';
+      flowState.userChoseScope = false;
+      flowState.scope = 'open';
     }
     renderSessions();
     renderWorkspace();
     fetchProjectHubContext(projectId, { force: true });
     loadProjectHistory({ append: false, silentCountOnly: projHist.mode !== 'history' });
     if (focusLaunch) {
-      setTimeout(() => $('projLaunchPrompt')?.focus(), 40);
+      setTimeout(() => {
+        $('projLaunchForm')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        $('projLaunchPrompt')?.focus();
+      }, 40);
     }
   }
 
@@ -1825,6 +1857,661 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
   }
 
+  // ---- Dynamic Delivery Topology Node Graph (Who Delivers What To Whom) ----
+  const FLOW_NODE_W = 198;
+  const FLOW_NODE_H = 86;
+  const FLOW_COL_GAP = 156;
+  const FLOW_ROW_GAP = 22;
+  const FLOW_PAD_X = 24;
+  const FLOW_PAD_Y = 20;
+  const EDGE_STATE_RANK = { blocked: 4, active: 3, pending: 2, delivered: 1, done: 0 };
+  const EDGE_STATE_LABEL = {
+    active: '交付中',
+    pending: '待交付',
+    blocked: '阻塞',
+    delivered: '已交付下游',
+    done: '已完成交付',
+  };
+  const TASK_STATUS_ORDER = { blocked: 0, in_progress: 1, review: 2, todo: 3, done: 4, cancelled: 5 };
+  const TASK_STATUS_LABEL = {
+    blocked: '阻塞',
+    in_progress: '进行中',
+    review: '待审',
+    todo: '待办',
+    done: '已完成',
+    cancelled: '已取消',
+  };
+
+  function bundleFlowEdges(edges) {
+    const map = new Map();
+    for (const e of edges) {
+      const k = `${e.from}=>${e.to}`;
+      if (!map.has(k)) {
+        map.set(k, {
+          id: k,
+          from: e.from,
+          fromName: e.fromName,
+          to: e.to,
+          toName: e.toName,
+          items: [],
+          state: e.state || 'pending',
+        });
+      }
+      const b = map.get(k);
+      b.items.push(e);
+      if ((EDGE_STATE_RANK[e.state] ?? 0) > (EDGE_STATE_RANK[b.state] ?? 0)) {
+        b.state = e.state;
+      }
+    }
+    const bundles = [...map.values()];
+    const pairKeys = new Set(bundles.map((b) => b.id));
+    for (const b of bundles) {
+      b.items.sort((a, c) => (EDGE_STATE_RANK[c.state] ?? 0) - (EDGE_STATE_RANK[a.state] ?? 0));
+      b.primary = b.items[0];
+      b.hasReverse = pairKeys.has(`${b.to}=>${b.from}`);
+      if (b.items.length === 1) {
+        const txt = String(b.primary.label || b.primary.title || '').trim();
+        b.pillText = `${b.primary.taskId} · ${txt.length > 18 ? `${txt.slice(0, 17)}…` : txt}`;
+      } else {
+        const ids = b.items.slice(0, 2).map((x) => x.taskId).join('·');
+        const extra = b.items.length > 2 ? ` +${b.items.length - 2}` : '';
+        const ptxt = String(b.primary.label || '').trim();
+        b.pillText = `${ids}${extra}${ptxt ? ` · ${ptxt.length > 11 ? `${ptxt.slice(0, 10)}…` : ptxt}` : ''}`;
+      }
+    }
+    return bundles;
+  }
+
+  function computeFlowAutoLayout(nodes, bundles) {
+    const outMap = new Map(nodes.map((n) => [n.id, []]));
+    const inDeg = new Map(nodes.map((n) => [n.id, 0]));
+    const connected = new Set();
+    for (const b of bundles) {
+      if (!outMap.has(b.from) || !outMap.has(b.to) || b.from === b.to) continue;
+      outMap.get(b.from).push(b.to);
+      inDeg.set(b.to, (inDeg.get(b.to) || 0) + 1);
+      connected.add(b.from);
+      connected.add(b.to);
+    }
+
+    const activeNodes = nodes.filter((n) => connected.has(n.id) || n.isSupervisor);
+    const standbyNodes = nodes.filter((n) => !connected.has(n.id) && !n.isSupervisor);
+
+    // Longest-path layering (cycle-safe) so deliveries flow cleanly Left -> Right toward Lead
+    const layer = new Map();
+    const sources = activeNodes.filter((n) => (inDeg.get(n.id) || 0) === 0);
+    const seeds = sources.length ? sources : activeNodes.slice(0, 1);
+    const maxCap = Math.max(1, activeNodes.length + 1);
+    const queue = [];
+    for (const s of seeds) {
+      layer.set(s.id, 0);
+      queue.push(s.id);
+    }
+    let guard = 0;
+    while (queue.length && guard < maxCap * maxCap * 2) {
+      guard += 1;
+      const u = queue.shift();
+      const lu = layer.get(u) || 0;
+      for (const v of outMap.get(u) || []) {
+        const nextL = Math.min(maxCap, lu + 1);
+        if ((layer.get(v) ?? -1) < nextL) {
+          layer.set(v, nextL);
+          queue.push(v);
+        }
+      }
+    }
+    for (const n of activeNodes) {
+      if (!layer.has(n.id)) layer.set(n.id, 0);
+    }
+    // Keep Supervisor pinned to the rightmost active column as the convergence hub
+    const maxNonSup = Math.max(0, ...activeNodes.filter((n) => !n.isSupervisor).map((n) => layer.get(n.id) || 0));
+    for (const n of activeNodes) {
+      if (n.isSupervisor) {
+        const cur = layer.get(n.id) || 0;
+        const target = activeNodes.length > 1 ? Math.max(cur, maxNonSup + (connected.has(n.id) ? 1 : 0)) : 0;
+        layer.set(n.id, target);
+      }
+    }
+
+    const cols = new Map();
+    for (const n of activeNodes) {
+      const c = layer.get(n.id) || 0;
+      if (!cols.has(c)) cols.set(c, []);
+      cols.get(c).push(n);
+    }
+    const sortedCols = [...cols.keys()].sort((a, b) => a - b);
+    const colIndex = new Map(sortedCols.map((c, idx) => [c, idx]));
+
+    let maxRows = 1;
+    for (const arr of cols.values()) {
+      arr.sort((a, b) => (b.openCount - a.openCount) || a.name.localeCompare(b.name));
+      maxRows = Math.max(maxRows, arr.length);
+    }
+
+    const mainH = maxRows * FLOW_NODE_H + Math.max(0, maxRows - 1) * FLOW_ROW_GAP;
+    const pos = new Map();
+    for (const c of sortedCols) {
+      const arr = cols.get(c);
+      const ci = colIndex.get(c);
+      const colH = arr.length * FLOW_NODE_H + Math.max(0, arr.length - 1) * FLOW_ROW_GAP;
+      const startY = FLOW_PAD_Y + Math.round((mainH - colH) / 2);
+      arr.forEach((n, rowIdx) => {
+        pos.set(n.id, {
+          x: FLOW_PAD_X + ci * (FLOW_NODE_W + FLOW_COL_GAP),
+          y: startY + rowIdx * (FLOW_NODE_H + FLOW_ROW_GAP),
+        });
+      });
+    }
+
+    // Arrange standby sessions neatly in a bottom row
+    let standbyBottom = FLOW_PAD_Y + mainH;
+    if (standbyNodes.length) {
+      const startY = activeNodes.length ? (FLOW_PAD_Y + mainH + 26) : FLOW_PAD_Y;
+      const perRow = Math.max(2, sortedCols.length || 3);
+      standbyNodes.forEach((n, idx) => {
+        const r = Math.floor(idx / perRow);
+        const c = idx % perRow;
+        const y = startY + r * (FLOW_NODE_H + 16);
+        pos.set(n.id, {
+          x: FLOW_PAD_X + c * (FLOW_NODE_W + 24),
+          y,
+        });
+        standbyBottom = Math.max(standbyBottom, y + FLOW_NODE_H);
+      });
+    }
+
+    let maxX = FLOW_PAD_X + FLOW_NODE_W;
+    let maxY = standbyBottom;
+    for (const p of pos.values()) {
+      maxX = Math.max(maxX, p.x + FLOW_NODE_W);
+      maxY = Math.max(maxY, p.y + FLOW_NODE_H);
+    }
+    return {
+      pos,
+      stageW: Math.max(560, maxX + FLOW_PAD_X),
+      stageH: Math.max(176, maxY + FLOW_PAD_Y),
+    };
+  }
+
+  function updateFlowInspector() {
+    const el = $('projFlowInspector');
+    const model = flowState.lastModel;
+    if (!el || !model) return;
+    const { projId, bundles, nodeById, team } = model;
+    const activeEdgeId = flowState.hoverEdgeId || flowState.selectedEdgeId;
+    const edge = activeEdgeId ? bundles.find((b) => b.id === activeEdgeId) : null;
+    if (edge) {
+      const fromNode = nodeById.get(edge.from);
+      const toNode = nodeById.get(edge.to);
+      const stLbl = EDGE_STATE_LABEL[edge.state] || edge.state;
+      const details = edge.items.map((it) => `${it.taskId} [${TASK_STATUS_LABEL[it.taskStatus] || it.taskStatus}] ${it.title}${it.downstreamTaskId ? ` → 支撑 ${it.downstreamTaskId}` : ''}`).join(' ｜ ');
+      const primaryOpen = edge.items.find((it) => it.taskStatus !== 'done' && it.taskStatus !== 'cancelled');
+      el.innerHTML = `<div class="pfi-main">
+        <span class="pfi-tag st-${esc(edge.state)}">${esc(stLbl)}</span>
+        <strong class="pfi-route">${esc(edge.fromName)} ──▶ ${esc(edge.toName)}</strong>
+        <span class="pfi-text" title="${esc(details)}">${esc(details)}</span>
+      </div>
+      <div class="pfi-acts">
+        ${fromNode?.key ? `<button type="button" class="btn xs ghost" data-pfjump="${esc(fromNode.key)}">交付方 ↗</button>` : ''}
+        ${toNode?.key ? `<button type="button" class="btn xs ghost" data-pfjump="${esc(toNode.key)}">接收方 ↗</button>` : ''}
+        ${primaryOpen ? `<button type="button" class="btn xs cyan" data-pfdone="${esc(primaryOpen.taskId)}">✓ 完成 ${esc(primaryOpen.taskId)}</button>` : ''}
+        ${flowState.selectedEdgeId ? '<button type="button" class="btn xs ghost" id="pfiClear">×</button>' : ''}
+      </div>`;
+      el.querySelectorAll('[data-pfjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.pfjump); });
+      el.querySelectorAll('[data-pfdone]').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(b.dataset.pfdone)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'done' }),
+            });
+            if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+          } catch (err) { alert(err.message); }
+        };
+      });
+      if ($('pfiClear')) $('pfiClear').onclick = () => { flowState.selectedEdgeId = ''; renderFlowVisualHighlight(); updateFlowInspector(); };
+      return;
+    }
+
+    const selNode = flowState.selectedNodeId ? nodeById.get(flowState.selectedNodeId) : null;
+    if (selNode) {
+      const outEdges = bundles.filter((b) => b.from === selNode.id);
+      const inEdges = bundles.filter((b) => b.to === selNode.id);
+      const outDesc = outEdges.length
+        ? `交付 → ${outEdges.map((b) => `${b.toName}(${b.items.map((x) => x.taskId).join(',')})`).join('、')}`
+        : '暂无对外交付';
+      const inDesc = inEdges.length
+        ? `接收 ← ${inEdges.map((b) => `${b.fromName}(${b.items.map((x) => x.taskId).join(',')})`).join('、')}`
+        : '';
+      el.innerHTML = `<div class="pfi-main">
+        <span class="pfi-tag st-${selNode.isSupervisor ? 'lead' : (selNode.status === 'working' ? 'active' : 'pending')}">${selNode.isSupervisor ? '◆ LEAD' : esc(selNode.role || 'WORKER')}</span>
+        <strong class="pfi-route">${esc(selNode.name)}</strong>
+        <span class="pfi-text">${esc([outDesc, inDesc].filter(Boolean).join(' ｜ '))}</span>
+      </div>
+      <div class="pfi-acts">
+        ${selNode.key ? `<button type="button" class="btn xs cyan" data-pfjump="${esc(selNode.key)}">打开会话 ↗</button>` : ''}
+        ${selNode.retired && selNode.resumable ? `<button type="button" class="btn xs cyan" data-pfrevive="${esc(selNode.name)}">↻ 恢复历史</button>` : ''}
+        <button type="button" class="btn xs ghost" id="pfiClearNode">清除筛选 ×</button>
+      </div>`;
+      el.querySelectorAll('[data-pfjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.pfjump); });
+      el.querySelectorAll('[data-pfrevive]').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/revive`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ workerRef: b.dataset.pfrevive }),
+            });
+            if (r.team) state.teams = { ...(state.teams || {}), [projId]: r.team };
+            if (r.session?.key) { registerRecentlyCreated?.(r.session); selectSessionKey(r.session.key); }
+            else renderProjectHub();
+          } catch (err) { alert(err.message); }
+        };
+      });
+      if ($('pfiClearNode')) $('pfiClearNode').onclick = () => { flowState.selectedNodeId = ''; renderProjectHub(); };
+      return;
+    }
+
+    const activeCnt = bundles.filter((b) => b.state === 'active').length;
+    const blockedCnt = bundles.filter((b) => b.state === 'blocked').length;
+    const pendingCnt = bundles.filter((b) => b.state === 'pending' || b.state === 'delivered').length;
+    const totalEdges = (team?.graph?.edges || []).length;
+    const summaryParts = [];
+    if (activeCnt) summaryParts.push(`正在交付 ${activeCnt} 条`);
+    if (blockedCnt) summaryParts.push(`阻塞 ${blockedCnt} 条`);
+    if (pendingCnt) summaryParts.push(`待交付 ${pendingCnt} 条`);
+    const hint = totalEdges
+      ? `${summaryParts.length ? `${summaryParts.join(' · ')} · ` : ''}拖动节点调整拓扑，点击节点筛选下方任务，双击节点进入会话`
+      : '添加带执行者/交付目标或前置依赖的任务后，将在此实时绘制各 Session 间的动态交付流';
+    el.innerHTML = `<div class="pfi-main"><span class="pfi-text">${esc(hint)}</span></div>`;
+  }
+
+  function renderFlowVisualHighlight() {
+    const svg = $('projFlowSvg');
+    const edgeLayer = $('projFlowEdges');
+    const nodeLayer = $('projFlowNodes');
+    if (!svg || !edgeLayer || !nodeLayer) return;
+    const focusNode = flowState.selectedNodeId;
+    const focusEdge = flowState.hoverEdgeId || flowState.selectedEdgeId;
+    const model = flowState.lastModel;
+    const connectedNodes = new Set();
+    if (focusEdge && model) {
+      const b = model.bundles.find((x) => x.id === focusEdge);
+      if (b) { connectedNodes.add(b.from); connectedNodes.add(b.to); }
+    } else if (focusNode && model) {
+      connectedNodes.add(focusNode);
+      for (const b of model.bundles) {
+        if (b.from === focusNode || b.to === focusNode) {
+          connectedNodes.add(b.from);
+          connectedNodes.add(b.to);
+        }
+      }
+    }
+    const dimming = Boolean(focusNode || focusEdge);
+    nodeLayer.querySelectorAll('.pflow-node').forEach((el) => {
+      const id = el.dataset.nid;
+      el.classList.toggle('is-selected', id === focusNode);
+      el.classList.toggle('is-dim', dimming && !connectedNodes.has(id));
+    });
+    svg.querySelectorAll('.pflow-wire-grp').forEach((g) => {
+      const eid = g.dataset.eid;
+      const b = model?.bundles.find((x) => x.id === eid);
+      const hit = focusEdge ? eid === focusEdge : (focusNode && b && (b.from === focusNode || b.to === focusNode));
+      g.classList.toggle('is-selected', Boolean(hit));
+      g.classList.toggle('is-dim', dimming && !hit);
+    });
+    edgeLayer.querySelectorAll('.pflow-edge-pill').forEach((pill) => {
+      const eid = pill.dataset.eid;
+      const b = model?.bundles.find((x) => x.id === eid);
+      const hit = focusEdge ? eid === focusEdge : (focusNode && b && (b.from === focusNode || b.to === focusNode));
+      pill.classList.toggle('is-selected', Boolean(hit));
+      pill.classList.toggle('is-dim', dimming && !hit);
+    });
+  }
+
+  function drawFlowWires() {
+    const svg = $('projFlowSvg');
+    const edgeLayer = $('projFlowEdges');
+    const stage = $('projFlowStage');
+    const model = flowState.lastModel;
+    if (!svg || !edgeLayer || !stage || !model) return;
+    const { bundles, nodes } = model;
+
+    // Dynamically expand stage bounds if user dragged a node further out
+    let stageW = model.stageW;
+    let stageH = model.stageH;
+    for (const n of nodes) {
+      const p = flowState.positions.get(n.id);
+      if (!p) continue;
+      stageW = Math.max(stageW, p.x + FLOW_NODE_W + FLOW_PAD_X);
+      stageH = Math.max(stageH, p.y + FLOW_NODE_H + FLOW_PAD_Y);
+    }
+    stage.style.width = `${Math.round(stageW)}px`;
+    stage.style.height = `${Math.round(stageH)}px`;
+    svg.setAttribute('viewBox', `0 0 ${Math.round(stageW)} ${Math.round(stageH)}`);
+    svg.setAttribute('width', String(Math.round(stageW)));
+    svg.setAttribute('height', String(Math.round(stageH)));
+
+    const markerDefs = [
+      ['active', 'var(--cyan)'],
+      ['pending', 'var(--amber)'],
+      ['blocked', 'var(--red)'],
+      ['delivered', 'var(--green)'],
+      ['done', 'var(--muted)'],
+    ].map(([st, col]) => `<marker id="pf-arrow-${st}" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="${col}"/></marker>`).join('');
+
+    const svgParts = [`<defs>${markerDefs}</defs>`];
+    const pillPositions = new Map();
+
+    for (const b of bundles) {
+      const pf = flowState.positions.get(b.from);
+      const pt = flowState.positions.get(b.to);
+      if (!pf || !pt) continue;
+      const cfX = pf.x + FLOW_NODE_W / 2;
+      const cfY = pf.y + FLOW_NODE_H / 2;
+      const ctX = pt.x + FLOW_NODE_W / 2;
+      const ctY = pt.y + FLOW_NODE_H / 2;
+      const dx = ctX - cfX;
+      const dy = ctY - cfY;
+
+      let x1; let y1; let x2; let y2; let c1x; let c1y; let c2x; let c2y;
+      const revSign = b.hasReverse ? (b.from < b.to ? -1 : 1) : 0;
+      const revOffset = revSign * 26;
+
+      if (Math.abs(dx) >= Math.abs(dy) * 0.65) {
+        const goRight = dx >= 0;
+        x1 = goRight ? (pf.x + FLOW_NODE_W) : pf.x;
+        y1 = cfY + revOffset * 0.35;
+        x2 = goRight ? pt.x : (pt.x + FLOW_NODE_W);
+        y2 = ctY + revOffset * 0.35;
+        const bend = Math.max(48, Math.min(180, Math.abs(x2 - x1) * 0.45));
+        c1x = x1 + (goRight ? bend : -bend);
+        c1y = y1 + revOffset;
+        c2x = x2 + (goRight ? -bend : bend);
+        c2y = y2 + revOffset;
+      } else {
+        const goDown = dy >= 0;
+        x1 = cfX + revOffset * 0.35;
+        y1 = goDown ? (pf.y + FLOW_NODE_H) : pf.y;
+        x2 = ctX + revOffset * 0.35;
+        y2 = goDown ? pt.y : (pt.y + FLOW_NODE_H);
+        const bend = Math.max(42, Math.min(140, Math.abs(y2 - y1) * 0.45));
+        c1x = x1 + revOffset;
+        c1y = y1 + (goDown ? bend : -bend);
+        c2x = x2 + revOffset;
+        c2y = y2 + (goDown ? -bend : bend);
+      }
+
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      const midX = 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2;
+      const midY = 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2;
+      pillPositions.set(b.id, { x: midX, y: midY });
+
+      const flowOverlay = b.state === 'active'
+        ? `<path class="pflow-wire-pulse" d="${d}" fill="none"/>`
+        : '';
+      svgParts.push(`<g class="pflow-wire-grp st-${esc(b.state)}" data-eid="${esc(b.id)}">
+        <path class="pflow-wire-hit" d="${d}" fill="none"/>
+        <path class="pflow-wire-base" d="${d}" fill="none" marker-end="url(#pf-arrow-${esc(b.state)})"/>
+        ${flowOverlay}
+      </g>`);
+    }
+    svg.innerHTML = svgParts.join('');
+
+    svg.querySelectorAll('.pflow-wire-grp').forEach((g) => {
+      g.onmouseenter = () => { flowState.hoverEdgeId = g.dataset.eid; renderFlowVisualHighlight(); updateFlowInspector(); };
+      g.onmouseleave = () => { if (flowState.hoverEdgeId === g.dataset.eid) { flowState.hoverEdgeId = ''; renderFlowVisualHighlight(); updateFlowInspector(); } };
+      g.onclick = (e) => {
+        e.stopPropagation();
+        flowState.selectedEdgeId = flowState.selectedEdgeId === g.dataset.eid ? '' : g.dataset.eid;
+        renderFlowVisualHighlight();
+        updateFlowInspector();
+      };
+    });
+
+    edgeLayer.querySelectorAll('.pflow-edge-pill').forEach((pill) => {
+      const p = pillPositions.get(pill.dataset.eid);
+      if (p) {
+        pill.style.left = `${Math.round(p.x)}px`;
+        pill.style.top = `${Math.round(p.y)}px`;
+      }
+    });
+    renderFlowVisualHighlight();
+  }
+
+  function renderProjectFlowGraph(projId, team) {
+    const card = $('projFlowCard');
+    const nodeLayer = $('projFlowNodes');
+    const edgeLayer = $('projFlowEdges');
+    const stage = $('projFlowStage');
+    if (!card || !nodeLayer || !edgeLayer || !stage) return;
+    if (flowState.dragging) return;
+
+    const rawGraph = team?.graph || { nodes: [], edges: [] };
+    const allNodes = Array.isArray(rawGraph.nodes) ? rawGraph.nodes : [];
+    const allEdges = Array.isArray(rawGraph.edges) ? rawGraph.edges : [];
+    const openEdges = allEdges.filter((e) => e.open);
+
+    if (!flowState.userChoseScope) {
+      flowState.scope = (openEdges.length > 0 || !allEdges.length) ? 'open' : 'all';
+    }
+    const useOpen = flowState.scope === 'open';
+    const openBtn = $('projFlowScopeOpen');
+    const allBtn = $('projFlowScopeAll');
+    if (openBtn) {
+      openBtn.classList.toggle('active', useOpen);
+      openBtn.textContent = `OPEN 未完成 (${openEdges.length})`;
+      openBtn.onclick = () => { flowState.scope = 'open'; flowState.userChoseScope = true; renderProjectHub(); };
+    }
+    if (allBtn) {
+      allBtn.classList.toggle('active', !useOpen);
+      allBtn.textContent = `ALL 全部 (${allEdges.length})`;
+      allBtn.onclick = () => { flowState.scope = 'all'; flowState.userChoseScope = true; renderProjectHub(); };
+    }
+    if ($('projFlowReset')) {
+      $('projFlowReset').onclick = () => {
+        saveFlowCustomPos(projId, null);
+        flowState.positions.clear();
+        flowState.selectedNodeId = '';
+        flowState.selectedEdgeId = '';
+        if (nodeLayer) nodeLayer.dataset.sig = '';
+        renderProjectHub();
+      };
+    }
+
+    const visibleEdges = useOpen ? openEdges : allEdges;
+    const edgeNodeIds = new Set();
+    for (const e of visibleEdges) { edgeNodeIds.add(e.from); edgeNodeIds.add(e.to); }
+    const visibleNodes = allNodes.filter((n) => {
+      if (!useOpen) return true;
+      if (edgeNodeIds.has(n.id) || n.isSupervisor) return true;
+      return !n.retired && !n.virtual;
+    });
+
+    if (!visibleNodes.length) {
+      nodeLayer.dataset.sig = '';
+      nodeLayer.innerHTML = '<div class="pflow-empty">暂无项目会话节点 · 点击上方「+ SUPERVISOR」或下方「+ NEW」启动会话</div>';
+      edgeLayer.innerHTML = '';
+      if ($('projFlowSvg')) $('projFlowSvg').innerHTML = '';
+      stage.style.width = '100%';
+      stage.style.height = '130px';
+      flowState.lastModel = { projId, nodes: [], bundles: [], nodeById: new Map(), stageW: 560, stageH: 130, team };
+      updateFlowInspector();
+      return;
+    }
+
+    const bundles = bundleFlowEdges(visibleEdges);
+    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+    if (flowState.selectedNodeId && !nodeById.has(flowState.selectedNodeId)) flowState.selectedNodeId = '';
+    if (flowState.selectedEdgeId && !bundles.some((b) => b.id === flowState.selectedEdgeId)) flowState.selectedEdgeId = '';
+
+    const sig = JSON.stringify({
+      projId,
+      scope: flowState.scope,
+      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '']),
+      bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
+    });
+
+    const layout = computeFlowAutoLayout(visibleNodes, bundles);
+    const customPos = loadFlowCustomPos(projId);
+    const nextPos = new Map();
+    for (const n of visibleNodes) {
+      const saved = customPos[n.id];
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+        nextPos.set(n.id, { x: saved.x, y: saved.y });
+      } else {
+        nextPos.set(n.id, layout.pos.get(n.id) || { x: FLOW_PAD_X, y: FLOW_PAD_Y });
+      }
+    }
+    flowState.positions = nextPos;
+    flowState.lastModel = { projId, nodes: visibleNodes, bundles, nodeById, stageW: layout.stageW, stageH: layout.stageH, team };
+
+    if (nodeLayer.dataset.sig !== sig) {
+      nodeLayer.dataset.sig = sig;
+      nodeLayer.innerHTML = visibleNodes.map((n) => {
+        const p = nextPos.get(n.id) || { x: FLOW_PAD_X, y: FLOW_PAD_Y };
+        const stCls = n.retired ? 'st-retired' : `st-${n.status || 'idle'}`;
+        const stLabel = n.retired
+          ? (n.resumable ? 'RETIRED' : 'OFFLINE')
+          : (n.virtual ? 'QUEUE' : (STATUS_LABEL[n.status] || n.status || 'READY'));
+        const topTask = n.openTasks?.[0] || null;
+        const bodyTxt = topTask
+          ? `<span class="pfn-tid">${esc(topTask.id)}</span> ${esc(topTask.deliverable || topTask.title)}`
+          : (n.isSupervisor
+            ? `统筹调度 · ${n.inCount ? `接收 ${n.inCount} 条交付` : '待派发'}`
+            : (n.doneCount ? `已完成 ${n.doneCount} 项交付` : (n.role || '待命')));
+        const badgeHtml = n.isSupervisor
+          ? '<span class="pfn-tag lead">◆ LEAD</span>'
+          : (n.humanTakeover
+            ? '<span class="pfn-tag human">MANUAL</span>'
+            : (n.ephemeral ? '<span class="pfn-tag tmp">TMP</span>' : ''));
+        const openBtnHtml = n.key
+          ? `<button type="button" class="pfn-open-btn" data-nopen="${esc(n.key)}" title="进入 ${esc(n.name)} 会话">↗</button>`
+          : (n.retired && n.resumable
+            ? `<button type="button" class="pfn-open-btn" data-nrevive="${esc(n.name)}" title="从历史对话恢复 ${esc(n.name)}">↻</button>`
+            : '');
+        return `<div class="pflow-node ${stCls}${n.isSupervisor ? ' is-lead' : ''}${n.retired ? ' is-retired' : ''}${n.virtual ? ' is-virtual' : ''}" data-nid="${esc(n.id)}" style="left:${Math.round(p.x)}px;top:${Math.round(p.y)}px">
+          <div class="pfn-head">
+            <span class="pfn-dot" aria-hidden="true"></span>
+            <span class="pfn-name" title="${esc(n.name)}">${esc(n.name)}</span>
+            ${badgeHtml}
+            ${openBtnHtml}
+          </div>
+          <div class="pfn-body" title="${esc(topTask ? `${topTask.id}: ${topTask.title}` : (n.role || n.name))}">${bodyTxt}</div>
+          <div class="pfn-foot">
+            <span class="pfn-st">${esc(stLabel)}</span>
+            <span class="pfn-cnt">${n.openCount ? `待办 ${n.openCount}` : ''}${n.openCount && n.doneCount ? ' · ' : ''}${n.doneCount ? `✓${n.doneCount}` : (!n.openCount ? (n.kind ? String(n.kind).toUpperCase() : '') : '')}</span>
+          </div>
+        </div>`;
+      }).join('');
+
+      edgeLayer.innerHTML = bundles.map((b) => {
+        const tip = b.items.map((it) => `${it.taskId} [${TASK_STATUS_LABEL[it.taskStatus] || it.taskStatus}] ${it.title}`).join('\n');
+        return `<button type="button" class="pflow-edge-pill st-${esc(b.state)}" data-eid="${esc(b.id)}" title="${esc(tip)}">
+          <span class="pfp-dot" aria-hidden="true"></span>
+          <span class="pfp-txt">${esc(b.pillText)}</span>
+        </button>`;
+      }).join('');
+
+      edgeLayer.querySelectorAll('.pflow-edge-pill').forEach((pill) => {
+        pill.onmouseenter = () => { flowState.hoverEdgeId = pill.dataset.eid; renderFlowVisualHighlight(); updateFlowInspector(); };
+        pill.onmouseleave = () => { if (flowState.hoverEdgeId === pill.dataset.eid) { flowState.hoverEdgeId = ''; renderFlowVisualHighlight(); updateFlowInspector(); } };
+        pill.onclick = (e) => {
+          e.stopPropagation();
+          flowState.selectedEdgeId = flowState.selectedEdgeId === pill.dataset.eid ? '' : pill.dataset.eid;
+          renderFlowVisualHighlight();
+          updateFlowInspector();
+        };
+      });
+
+      nodeLayer.querySelectorAll('[data-nopen]').forEach((b) => {
+        b.onclick = (e) => { e.stopPropagation(); selectSessionKey(b.dataset.nopen); };
+      });
+      nodeLayer.querySelectorAll('[data-nrevive]').forEach((b) => {
+        b.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/revive`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ workerRef: b.dataset.nrevive }),
+            });
+            if (r.team) state.teams = { ...(state.teams || {}), [projId]: r.team };
+            if (r.session?.key) { registerRecentlyCreated?.(r.session); selectSessionKey(r.session.key); }
+            else renderProjectHub();
+          } catch (err) { alert(err.message); }
+        };
+      });
+
+      // Drag & click handling on each session node
+      nodeLayer.querySelectorAll('.pflow-node').forEach((el) => {
+        const nid = el.dataset.nid;
+        const nodeObj = nodeById.get(nid);
+        el.ondblclick = (e) => {
+          if (e.target.closest('button')) return;
+          if (nodeObj?.key) selectSessionKey(nodeObj.key);
+        };
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0 || e.target.closest('button')) return;
+          e.preventDefault();
+          const startPos = flowState.positions.get(nid) || { x: 0, y: 0 };
+          const drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: startPos.x, oy: startPos.y, moved: false };
+          el.setPointerCapture?.(e.pointerId);
+          const onMove = (me) => {
+            if (me.pointerId !== drag.id) return;
+            const ddx = me.clientX - drag.sx;
+            const ddy = me.clientY - drag.sy;
+            if (!drag.moved && Math.hypot(ddx, ddy) >= 4) {
+              drag.moved = true;
+              flowState.dragging = true;
+              el.classList.add('is-dragging');
+            }
+            if (!drag.moved) return;
+            const nx = Math.max(8, Math.round(drag.ox + ddx));
+            const ny = Math.max(8, Math.round(drag.oy + ddy));
+            flowState.positions.set(nid, { x: nx, y: ny });
+            el.style.left = `${nx}px`;
+            el.style.top = `${ny}px`;
+            drawFlowWires();
+          };
+          const onUp = (ue) => {
+            if (ue.pointerId !== drag.id) return;
+            el.removeEventListener('pointermove', onMove);
+            el.removeEventListener('pointerup', onUp);
+            el.removeEventListener('pointercancel', onUp);
+            el.classList.remove('is-dragging');
+            if (drag.moved) {
+              flowState.dragging = false;
+              const cur = loadFlowCustomPos(projId);
+              const latest = flowState.positions.get(nid);
+              if (latest) cur[nid] = latest;
+              saveFlowCustomPos(projId, cur);
+            } else {
+              flowState.selectedEdgeId = '';
+              flowState.selectedNodeId = flowState.selectedNodeId === nid ? '' : nid;
+              renderProjectHub();
+            }
+          };
+          el.addEventListener('pointermove', onMove);
+          el.addEventListener('pointerup', onUp);
+          el.addEventListener('pointercancel', onUp);
+        });
+      });
+
+      stage.onclick = (e) => {
+        if (e.target.closest('.pflow-node, .pflow-edge-pill, .pflow-wire-grp')) return;
+        if (flowState.selectedNodeId || flowState.selectedEdgeId) {
+          flowState.selectedNodeId = '';
+          flowState.selectedEdgeId = '';
+          renderProjectHub();
+        }
+      };
+    }
+    drawFlowWires();
+    updateFlowInspector();
+  }
+
   function renderProjectTeam(projId, project, activeSessions) {
     const card = $('projTeamCard');
     if (!card || !projId) return;
@@ -1836,12 +2523,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       supervisorName: '',
       autoDispatch: true,
       members: [],
+      retiredMembers: [],
       tasks: [],
+      graph: { nodes: [], edges: [] },
       feed: [],
       escalations: [],
     };
     const leadChip = $('projTeamLeadChip');
     const autoChip = $('projTeamAutoChip');
+    const progBadge = $('projTeamProgressBadge');
     const toggleBtn = $('projTeamToggleAuto');
     const workerBtn = $('projTeamSpawnWorker');
     const tabsEl = $('projTeamTabs');
@@ -1852,14 +2542,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const tasks = Array.isArray(team.tasks) ? team.tasks : [];
     const feed = Array.isArray(team.feed) ? team.feed : [];
     const escs = Array.isArray(team.escalations) ? team.escalations : [];
-    const isExpanded = Boolean(team.supervisorId || tasks.length || escs.length);
+    const graphNodes = Array.isArray(team.graph?.nodes) ? team.graph.nodes : [];
+    const isExpanded = Boolean(team.supervisorId || tasks.length || escs.length || graphNodes.length || (activeSessions || []).length);
 
     card.classList.toggle('collapsed', !isExpanded);
     if (bodyEl) bodyEl.style.display = isExpanded ? '' : 'none';
     if (tabsEl) tabsEl.style.display = isExpanded ? 'inline-flex' : 'none';
     if (workerBtn) workerBtn.style.display = isExpanded ? '' : 'none';
-    if (toggleBtn) toggleBtn.style.display = isExpanded ? '' : 'none';
-    if (autoChip) autoChip.style.display = isExpanded ? '' : 'none';
+    if (toggleBtn) toggleBtn.style.display = team.supervisorId ? '' : 'none';
+    if (autoChip) autoChip.style.display = team.supervisorId ? '' : 'none';
     if (tasksPane) tasksPane.style.display = teamTab === 'tasks' ? '' : 'none';
     if (feedPane) feedPane.style.display = teamTab === 'feed' ? '' : 'none';
     tabsEl?.querySelectorAll('.team-tab').forEach((b) => {
@@ -1875,7 +2566,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         leadChip.title = '点击进入主管会话';
         leadChip.onclick = team.supervisorKey ? () => selectSessionKey(team.supervisorKey) : null;
       } else {
-        leadChip.textContent = '未启用';
+        leadChip.textContent = '未指定主管';
         leadChip.className = 'u-chip';
         leadChip.style.cursor = '';
         leadChip.title = '点右侧启动主管，或在下方会话卡片点「设主管」';
@@ -1892,16 +2583,42 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       toggleBtn.onclick = () => toggleProjectAutoDispatch(projId, !team.autoDispatch);
     }
 
-    // Populate worker dropdown for inline Add Task form
+    // Populate inline Add Task selects (Assignee, DeliverTo, DependsOn)
+    const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor);
+    const allAgents = (activeSessions || []).filter((s) => s.kind !== 'shell');
     const sel = $('projTeamTaskAssignee');
     if (sel) {
-      const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor);
       const optSig = workers.map((w) => `${w.key}:${w.name}`).join('|');
       if (sel.dataset.sig !== optSig) {
         const prevVal = sel.value;
         sel.dataset.sig = optSig;
-        sel.innerHTML = '<option value="">待认领</option>' + workers.map((w) => `<option value="${esc(w.key)}">@${esc(w.name)}</option>`).join('');
+        sel.innerHTML = '<option value="">执行: 待认领</option>' + workers.map((w) => `<option value="${esc(w.key)}">执行: @${esc(w.name)}</option>`).join('');
         if ([...sel.options].some((o) => o.value === prevVal)) sel.value = prevVal;
+      }
+    }
+    const dstSel = $('projTeamTaskDeliverTo');
+    if (dstSel) {
+      const optSig = `${team.supervisorName || ''}|${allAgents.map((w) => `${w.key}:${w.name}`).join('|')}`;
+      if (dstSel.dataset.sig !== optSig) {
+        const prevVal = dstSel.value;
+        dstSel.dataset.sig = optSig;
+        const leadOpt = team.supervisorName ? `交付: ◆ ${team.supervisorName}` : '交付: 默认主管';
+        dstSel.innerHTML = `<option value="">${esc(leadOpt)}</option>`
+          + allAgents.map((w) => `<option value="${esc(w.key)}">交付 → @${esc(w.name)}</option>`).join('')
+          + '<option value="user">交付 → 人类验收</option>';
+        if ([...dstSel.options].some((o) => o.value === prevVal)) dstSel.value = prevVal;
+      }
+    }
+    const depSel = $('projTeamTaskDepends');
+    if (depSel) {
+      const openOrRecent = tasks.filter((t) => t.status !== 'cancelled').slice(-16);
+      const depSig = openOrRecent.map((t) => `${t.id}:${t.status}`).join('|');
+      if (depSel.dataset.sig !== depSig) {
+        const prevVal = depSel.value;
+        depSel.dataset.sig = depSig;
+        depSel.innerHTML = '<option value="">前置: 无</option>'
+          + [...openOrRecent].reverse().map((t) => `<option value="${esc(t.id)}">前置: ${esc(t.id)} (${esc(TASK_STATUS_LABEL[t.status] || t.status)})</option>`).join('');
+        if ([...depSel.options].some((o) => o.value === prevVal)) depSel.value = prevVal;
       }
     }
 
@@ -1934,69 +2651,193 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     }
 
-    // Shared Task Board
-    const doneCnt = tasks.filter((t) => t.status === 'done').length;
-    if ($('projTeamTaskStat')) $('projTeamTaskStat').textContent = tasks.length ? `${doneCnt}/${tasks.length}` : '0';
-    const taskWrap = $('projTeamTasks');
-    if (taskWrap) {
-      const tSig = JSON.stringify(tasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary]));
-      if (taskWrap.dataset.sig !== tSig) {
-        taskWrap.dataset.sig = tSig;
-        if (!tasks.length) {
-          taskWrap.innerHTML = '<div class="team-empty">暂无任务卡</div>';
-        } else {
-          const stCls = (st) => (st === 'done' ? 'st-idle' : st === 'blocked' ? 'st-blocked' : st === 'in_progress' ? 'st-working' : st === 'review' ? 'st-background' : '');
-          taskWrap.innerHTML = [...tasks].reverse().map((t) => `<div class="team-task-row st-${esc(t.status)}">
-            <div class="team-task-main">
-              <div class="team-task-top">
-                <span class="team-task-id">${esc(t.id)}</span>
-                <span class="u-chip ${stCls(t.status)}">${esc(String(t.status || 'todo').toUpperCase())}</span>
-                ${t.assigneeName ? `<span class="team-task-who">@${esc(t.assigneeName)}</span>` : ''}
-                ${t.rounds > 0 ? `<span class="team-task-rounds">R${t.rounds}</span>` : ''}
-              </div>
-              <div class="team-task-title">${esc(t.title)}</div>
-              ${t.summary ? `<div class="team-task-sum">${esc(t.summary.slice(0, 120))}</div>` : ''}
-            </div>
-            <div class="team-task-btns">
-              ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="dispatch" data-tid="${esc(t.id)}" title="派发给 Worker 执行">派发</button>` : ''}
-              ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="done" data-tid="${esc(t.id)}" title="标记已完成">✓</button>` : `<button type="button" class="btn xs ghost" data-tact="reopen" data-tid="${esc(t.id)}" title="重新打开">↻</button>`}
-              <button type="button" class="btn xs ghost" data-tact="del" data-tid="${esc(t.id)}" title="删除任务">×</button>
-            </div>
-          </div>`).join('');
-          taskWrap.querySelectorAll('[data-tact]').forEach((btn) => {
-            btn.onclick = async () => {
-              const tid = btn.dataset.tid;
-              const act = btn.dataset.tact;
-              const taskObj = tasks.find((x) => x.id === tid);
-              try {
-                if (act === 'done' || act === 'reopen') {
-                  const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ status: act === 'done' ? 'done' : 'todo', resetRounds: act === 'reopen' }),
-                  });
-                  if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
-                } else if (act === 'del') {
-                  const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, { method: 'DELETE' });
-                  if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
-                } else if (act === 'dispatch') {
-                  const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor);
-                  const defName = taskObj?.assigneeName || workers[0]?.name || '';
-                  const target = prompt(`派发任务 ${tid}「${taskObj?.title || ''}」给哪个 Worker？（输入会话名）`, defName);
-                  if (!target || !target.trim()) return;
-                  const instr = prompt('补充执行要求（留空则按任务描述执行）：', taskObj?.description || taskObj?.title || '');
-                  if (instr === null) return;
-                  const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ workerRef: target.trim(), taskId: tid, instruction: instr.trim() || taskObj?.title || '', force: true }),
-                  });
-                  if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
-                }
-              } catch (err) { alert(err.message); }
-            };
-          });
-        }
+    // Dynamic Delivery Topology Node Graph
+    if (isExpanded && teamTab === 'tasks') {
+      renderProjectFlowGraph(projId, team);
+    }
+
+    // Task KPIs & Progress Bar
+    const nonCancelled = tasks.filter((t) => t.status !== 'cancelled');
+    const doneTasksAll = tasks.filter((t) => t.status === 'done' || t.status === 'cancelled');
+    const openTasksAll = tasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
+    const nDone = tasks.filter((t) => t.status === 'done').length;
+    const nProg = tasks.filter((t) => t.status === 'in_progress').length;
+    const nRev = tasks.filter((t) => t.status === 'review').length;
+    const nBlk = tasks.filter((t) => t.status === 'blocked').length;
+    const nTodo = tasks.filter((t) => t.status === 'todo').length;
+    const pct = nonCancelled.length ? Math.round((nDone / nonCancelled.length) * 100) : 0;
+
+    if ($('projTeamTaskStat')) $('projTeamTaskStat').textContent = nonCancelled.length ? `${nDone}/${nonCancelled.length}` : '0';
+    if (progBadge) {
+      if (nonCancelled.length) {
+        progBadge.style.display = '';
+        progBadge.textContent = `${nDone}/${nonCancelled.length} · ${pct}%`;
+      } else {
+        progBadge.style.display = 'none';
+      }
+    }
+    const barEl = $('projTeamProgressBar');
+    if (barEl) {
+      const tot = Math.max(1, nonCancelled.length);
+      const segs = nonCancelled.length
+        ? [
+            nDone ? `<span class="tpb-seg done" style="width:${(nDone / tot) * 100}%"></span>` : '',
+            (nProg + nRev) ? `<span class="tpb-seg active" style="width:${((nProg + nRev) / tot) * 100}%"></span>` : '',
+            nBlk ? `<span class="tpb-seg blocked" style="width:${(nBlk / tot) * 100}%"></span>` : '',
+            nTodo ? `<span class="tpb-seg todo" style="width:${(nTodo / tot) * 100}%"></span>` : '',
+          ].join('')
+        : '<span class="tpb-seg empty" style="width:100%"></span>';
+      if (barEl.dataset.sig !== segs) { barEl.dataset.sig = segs; barEl.innerHTML = segs; }
+    }
+    const kpiEl = $('projTeamKpis');
+    if (kpiEl) {
+      const kpiHtml = [
+        `<span class="tkpi st-active">进行中 <strong>${nProg + nRev}</strong></span>`,
+        `<span class="tkpi st-todo">待办 <strong>${nTodo}</strong></span>`,
+        nBlk ? `<span class="tkpi st-blocked">阻塞 <strong>${nBlk}</strong></span>` : '',
+        `<span class="tkpi st-done">已完成 <strong>${nDone}</strong></span>`,
+      ].filter(Boolean).join('');
+      if (kpiEl.dataset.sig !== kpiHtml) { kpiEl.dataset.sig = kpiHtml; kpiEl.innerHTML = kpiHtml; }
+    }
+
+    // Optional selected-node filter pill
+    const selNode = flowState.selectedNodeId
+      ? (graphNodes.find((n) => n.id === flowState.selectedNodeId) || null)
+      : null;
+    const nfEl = $('projTeamNodeFilter');
+    if (nfEl) {
+      if (selNode) {
+        nfEl.style.display = 'inline-flex';
+        nfEl.innerHTML = `<span>已筛选节点: <strong>@${esc(selNode.name)}</strong></span><button type="button" class="tnf-clear" title="显示全部任务">×</button>`;
+        nfEl.querySelector('.tnf-clear').onclick = () => { flowState.selectedNodeId = ''; renderProjectHub(); };
+      } else {
+        nfEl.style.display = 'none';
+        nfEl.innerHTML = '';
+      }
+    }
+
+    const matchesFilter = (t) => {
+      if (!selNode) return true;
+      const nm = String(selNode.name || '').toLowerCase();
+      if (t.assigneeId === selNode.id || String(t.assigneeName || '').toLowerCase() === nm) return true;
+      return (t.deliverTargets || []).some((d) => d.id === selNode.id || String(d.name || '').toLowerCase() === nm);
+    };
+
+    const openTasks = openTasksAll
+      .filter(matchesFilter)
+      .sort((a, b) => (TASK_STATUS_ORDER[a.status] ?? 9) - (TASK_STATUS_ORDER[b.status] ?? 9) || (b.updatedAt || 0) - (a.updatedAt || 0));
+    const doneTasks = doneTasksAll
+      .filter(matchesFilter)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+    if ($('projTeamOpenCnt')) $('projTeamOpenCnt').textContent = String(openTasks.length);
+    if ($('projTeamDoneCnt')) $('projTeamDoneCnt').textContent = String(doneTasks.length);
+
+    const liveKeyByName = new Map((activeSessions || []).map((s) => [String(s.name || '').toLowerCase(), s.key]));
+    const liveKeyById = new Map(graphNodes.filter((n) => n.key).map((n) => [n.id, n.key]));
+    const stCls = (st) => (st === 'done' ? 'st-idle' : st === 'blocked' ? 'st-blocked' : st === 'in_progress' ? 'st-working' : st === 'review' ? 'st-background' : '');
+
+    const renderTaskCardHtml = (t) => {
+      const fromKey = liveKeyById.get(t.assigneeId) || liveKeyByName.get(String(t.assigneeName || '').toLowerCase()) || '';
+      const fromLabel = t.assigneeName ? `@${t.assigneeName}` : '待认领';
+      const fromChip = fromKey
+        ? `<button type="button" class="team-route-who clickable" data-tjump="${esc(fromKey)}" title="进入 ${esc(t.assigneeName)} 会话">${esc(fromLabel)}</button>`
+        : `<span class="team-route-who">${esc(fromLabel)}</span>`;
+      const targets = Array.isArray(t.deliverTargets) ? t.deliverTargets : [];
+      const routeHtml = targets.length
+        ? `<span class="team-route">${fromChip}<span class="team-route-arr" aria-hidden="true">──▶</span>${targets.map((dst) => {
+            const dKey = liveKeyById.get(dst.id) || liveKeyByName.get(String(dst.name || '').toLowerCase()) || '';
+            const lbl = `${dst.isSupervisor ? '◆ ' : '@'}${dst.name}${dst.downstreamTaskId ? ` (${dst.downstreamTaskId})` : ''}`;
+            return dKey
+              ? `<button type="button" class="team-route-who dst clickable" data-tjump="${esc(dKey)}" title="交付接收方 · 点击进入会话">${esc(lbl)}</button>`
+              : `<span class="team-route-who dst">${esc(lbl)}</span>`;
+          }).join('<span class="team-route-sep">/</span>')}</span>`
+        : `<span class="team-route">${fromChip}</span>`;
+
+      const depsHtml = (t.depStates || []).length
+        ? `<div class="team-task-deps">${t.depStates.map((d) => `<span class="team-dep-chip st-${esc(d.status)}" title="${esc(d.title || d.id)}">前置 ${esc(d.id)} · ${esc(TASK_STATUS_LABEL[d.status] || d.status)}</span>`).join('')}</div>`
+        : '';
+
+      return `<div class="team-task-row st-${esc(t.status)}">
+        <div class="team-task-main">
+          <div class="team-task-top">
+            <span class="team-task-id">${esc(t.id)}</span>
+            <span class="u-chip ${stCls(t.status)}">${esc(TASK_STATUS_LABEL[t.status] || String(t.status || 'todo').toUpperCase())}</span>
+            ${routeHtml}
+            ${t.rounds > 0 ? `<span class="team-task-rounds">R${t.rounds}</span>` : ''}
+          </div>
+          <div class="team-task-title">${esc(t.title)}</div>
+          ${t.deliverable && t.deliverable !== t.title ? `<div class="team-task-deliv">交付物: ${esc(t.deliverable)}</div>` : ''}
+          ${depsHtml}
+          ${t.summary ? `<div class="team-task-sum">${esc(t.summary.slice(0, 140))}</div>` : ''}
+        </div>
+        <div class="team-task-btns">
+          ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="dispatch" data-tid="${esc(t.id)}" title="派发给 Worker 执行">派发</button>` : ''}
+          ${t.status !== 'done' ? `<button type="button" class="btn xs ghost" data-tact="done" data-tid="${esc(t.id)}" title="标记已完成">✓</button>` : `<button type="button" class="btn xs ghost" data-tact="reopen" data-tid="${esc(t.id)}" title="重新打开">↻</button>`}
+          <button type="button" class="btn xs ghost" data-tact="del" data-tid="${esc(t.id)}" title="删除任务">×</button>
+        </div>
+      </div>`;
+    };
+
+    const bindTaskListEvents = (container) => {
+      container.querySelectorAll('[data-tjump]').forEach((btn) => {
+        btn.onclick = (e) => { e.stopPropagation(); selectSessionKey(btn.dataset.tjump); };
+      });
+      container.querySelectorAll('[data-tact]').forEach((btn) => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tid;
+          const act = btn.dataset.tact;
+          const taskObj = tasks.find((x) => x.id === tid);
+          try {
+            if (act === 'done' || act === 'reopen') {
+              const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: act === 'done' ? 'done' : 'todo', resetRounds: act === 'reopen' }),
+              });
+              if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+            } else if (act === 'del') {
+              const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, { method: 'DELETE' });
+              if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+            } else if (act === 'dispatch') {
+              const defName = taskObj?.assigneeName || workers[0]?.name || '';
+              const target = prompt(`派发任务 ${tid}「${taskObj?.title || ''}」给哪个 Worker？（输入会话名）`, defName);
+              if (!target || !target.trim()) return;
+              const instr = prompt('补充执行要求（留空则按任务描述执行）：', taskObj?.description || taskObj?.title || '');
+              if (instr === null) return;
+              const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ workerRef: target.trim(), taskId: tid, instruction: instr.trim() || taskObj?.title || '', force: true }),
+              });
+              if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
+            }
+          } catch (err) { alert(err.message); }
+        };
+      });
+    };
+
+    const openWrap = $('projTeamTasks');
+    if (openWrap) {
+      const oSig = JSON.stringify([selNode?.id || '', openTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary, t.deliverable, t.deliverTargets, t.depStates])]);
+      if (openWrap.dataset.sig !== oSig) {
+        openWrap.dataset.sig = oSig;
+        openWrap.innerHTML = openTasks.length
+          ? openTasks.map(renderTaskCardHtml).join('')
+          : `<div class="team-empty">${selNode ? `@${esc(selNode.name)} 暂无未完成任务` : '🎉 所有任务均已完成'}</div>`;
+        bindTaskListEvents(openWrap);
+      }
+    }
+
+    const doneWrap = $('projTeamTasksDone');
+    if (doneWrap) {
+      const dSig = JSON.stringify([selNode?.id || '', doneTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.summary, t.deliverTargets])]);
+      if (doneWrap.dataset.sig !== dSig) {
+        doneWrap.dataset.sig = dSig;
+        doneWrap.innerHTML = doneTasks.length
+          ? doneTasks.map(renderTaskCardHtml).join('')
+          : `<div class="team-empty">${selNode ? `@${esc(selNode.name)} 暂无已完成任务` : '暂无已完成交付'}</div>`;
+        bindTaskListEvents(doneWrap);
       }
     }
 
@@ -2010,7 +2851,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         if (!feed.length) {
           feedWrap.innerHTML = '<div class="team-empty">暂无调度动态</div>';
         } else {
-          const tag = { assign: 'ASSIGN', report: 'REPORT', turn_end: 'DONE', blocked: 'BLOCK', spawn: 'SPAWN', ask_user: 'ASK', takeover: 'MANUAL', handback: 'RELEASE', supervisor: 'LEAD', pause: 'MODE', board: 'BOARD' };
+          const tag = { assign: 'ASSIGN', report: 'REPORT', turn_end: 'DONE', blocked: 'BLOCK', spawn: 'SPAWN', retire: 'RETIRE', revive: 'REVIVE', ask_user: 'ASK', takeover: 'MANUAL', handback: 'RELEASE', supervisor: 'LEAD', pause: 'MODE', board: 'BOARD' };
           feedWrap.innerHTML = [...feed].reverse().slice(0, 30).map((ev) => {
             const tm = new Date(ev.ts).toTimeString().slice(0, 8);
             const who = ev.to ? `${ev.from} → ${ev.to}` : ev.from;
@@ -2095,15 +2936,23 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const projId = state.selectedProjectId;
       const titleEl = $('projTeamTaskTitle');
       const assEl = $('projTeamTaskAssignee');
+      const dstEl = $('projTeamTaskDeliverTo');
+      const depEl = $('projTeamTaskDepends');
       const title = titleEl?.value.trim() || '';
       if (!projId || !title) return;
       try {
         const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title, assignee: assEl?.value || '' }),
+          body: JSON.stringify({
+            title,
+            assignee: assEl?.value || '',
+            deliverTo: dstEl?.value || '',
+            dependsOn: depEl?.value ? [depEl.value] : [],
+          }),
         });
         if (titleEl) titleEl.value = '';
+        if (depEl) depEl.value = '';
         if (res.team) {
           state.teams = { ...(state.teams || {}), [projId]: res.team };
           renderProjectHub();

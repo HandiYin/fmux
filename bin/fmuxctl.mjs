@@ -334,11 +334,18 @@ async function main() {
         if (op === 'add') {
           const description = take(args, '--desc') || '';
           const assignee = take(args, '--assignee') || '';
-          const depsRaw = take(args, '--depends') || '';
+          const deliverable = take(args, '--deliverable') || '';
+          const deliverTo = take(args, '--deliver-to') || '';
+          const depsRaw = [];
+          while (true) {
+            const d = take(args, '--depends');
+            if (!d) break;
+            depsRaw.push(...d.split(',').map((s) => s.trim()).filter(Boolean));
+          }
           const status = take(args, '--status') || 'todo';
-          const dependsOn = depsRaw ? depsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+          const dependsOn = [...new Set(depsRaw)];
           const title = args.join(' ');
-          return console.log(JSON.stringify(await call('team.board.add', { project, cwd, title, description, assignee, dependsOn, status }), null, 2));
+          return console.log(JSON.stringify(await call('team.board.add', { project, cwd, title, description, assignee, dependsOn, deliverable, deliverTo, status }), null, 2));
         }
         if (op === 'update' || op === 'done' || op === 'block') {
           const taskId = args.shift();
@@ -346,9 +353,18 @@ async function main() {
           const status = op === 'done' ? 'done' : op === 'block' ? 'blocked' : take(args, '--status');
           const summary = take(args, '--summary') ?? (op !== 'update' && args.length ? args.join(' ') : undefined);
           const assignee = take(args, '--assignee');
+          const deliverable = take(args, '--deliverable');
+          const deliverTo = take(args, '--deliver-to');
+          const depsRaw = [];
+          while (true) {
+            const d = take(args, '--depends');
+            if (!d) break;
+            depsRaw.push(...d.split(',').map((s) => s.trim()).filter(Boolean));
+          }
+          const dependsOn = depsRaw.length ? [...new Set(depsRaw)] : undefined;
           const title = take(args, '--title');
           const resetRounds = has(args, '--reset-rounds');
-          return console.log(JSON.stringify(await call('team.board.update', { project, cwd, taskId, status, summary, assignee, title, resetRounds }), null, 2));
+          return console.log(JSON.stringify(await call('team.board.update', { project, cwd, taskId, status, summary, assignee, dependsOn, deliverable, deliverTo, title, resetRounds }), null, 2));
         }
         if (op === 'rm' || op === 'delete') {
           const taskId = args.shift();

@@ -119,6 +119,99 @@
         <button id="projHubEditBtn" type="button" class="btn ghost xs">EDIT</button>
       </div>
 
+      <section id="projTeamCard" class="proj-team-card collapsed">
+        <div class="proj-team-head">
+          <div class="proj-team-title">
+            <span class="proj-team-kicker">BOARD // 项目看板</span>
+            <span id="projTeamLeadChip" class="u-chip">未指定主管</span>
+            <span id="projTeamAutoChip" class="u-chip st-idle" style="display:none">AUTO</span>
+            <span id="projTeamProgressBadge" class="team-prog-badge" style="display:none"></span>
+          </div>
+          <div class="proj-team-actions">
+            <div id="projTeamTabs" class="team-tabs" style="display:none">
+              <button type="button" class="team-tab active" data-ttab="tasks">BOARD <span id="projTeamTaskStat">0</span></button>
+              <button type="button" class="team-tab" data-ttab="feed">FEED <span id="projTeamFeedStat">0</span></button>
+            </div>
+            <button id="projTeamSpawnLead" type="button" class="btn xs btn-lead" title="启动带团队协同协议的主管会话">
+              <svg class="ico-lead" viewBox="0 0 12 12" fill="none" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" stroke="currentColor" stroke-width="1.3"/><rect x="4.8" y="4.8" width="2.4" height="2.4" fill="currentColor"/></svg>
+              <span>+ SUPERVISOR</span>
+            </button>
+            <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" style="display:none" title="拉起新的 Worker 会话（可选 Git Worktree）">+ WORKER</button>
+            <button id="projTeamToggleAuto" type="button" class="btn xs ghost" style="display:none" title="暂停或恢复主管自动调度">PAUSE</button>
+          </div>
+        </div>
+        <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
+        <div id="projTeamBody" class="team-body" style="display:none">
+          <div id="projTeamTasksPane" class="team-pane">
+            <!-- Dynamic Delivery Topology Node Graph -->
+            <div id="projFlowCard" class="proj-flow-card">
+              <div class="proj-flow-head">
+                <div class="proj-flow-title">
+                  <span class="proj-flow-kicker">DELIVERY GRAPH // 交付关系图</span>
+                  <div class="proj-flow-legend">
+                    <span class="pfl-item st-active"><i class="pfl-dot"></i>交付中</span>
+                    <span class="pfl-item st-pending"><i class="pfl-dot"></i>待交付</span>
+                    <span class="pfl-item st-blocked"><i class="pfl-dot"></i>阻塞</span>
+                    <span class="pfl-item st-done"><i class="pfl-dot"></i>已交付</span>
+                  </div>
+                </div>
+                <div class="proj-flow-ctrls">
+                  <div class="proj-flow-scope" role="group" aria-label="拓扑图范围">
+                    <button id="projFlowScopeOpen" type="button" class="pfl-scope-btn active" data-fscope="open">OPEN 未完成</button>
+                    <button id="projFlowScopeAll" type="button" class="pfl-scope-btn" data-fscope="all">ALL 全部</button>
+                  </div>
+                  <button id="projFlowReset" type="button" class="btn xs ghost" title="重置节点自动布局">RESET</button>
+                </div>
+              </div>
+              <div id="projFlowViewport" class="proj-flow-viewport">
+                <div id="projFlowStage" class="proj-flow-stage">
+                  <svg id="projFlowSvg" class="proj-flow-svg" aria-hidden="true"></svg>
+                  <div id="projFlowEdges" class="proj-flow-edges"></div>
+                  <div id="projFlowNodes" class="proj-flow-nodes"></div>
+                </div>
+              </div>
+              <div id="projFlowInspector" class="proj-flow-inspector"></div>
+            </div>
+
+            <!-- Progress Strip & Inline Add Task -->
+            <div class="team-board-bar">
+              <div id="projTeamProgressBar" class="team-prog-bar" aria-hidden="true"></div>
+              <div id="projTeamKpis" class="team-kpis"></div>
+              <div id="projTeamNodeFilter" class="team-node-filter" style="display:none"></div>
+            </div>
+
+            <form id="projTeamAddTaskForm" class="team-add-task">
+              <input id="projTeamTaskTitle" type="text" placeholder="新增待完成任务 / 交付物…" maxlength="120" autocomplete="off" />
+              <select id="projTeamTaskAssignee" title="执行者 Session"><option value="">执行: 待认领</option></select>
+              <select id="projTeamTaskDeliverTo" title="交付目标 Session（默认交付给主管）"><option value="">交付: 默认主管</option></select>
+              <select id="projTeamTaskDepends" title="前置依赖任务（可选）"><option value="">前置: 无</option></select>
+              <button type="submit" class="btn xs solid">+ ADD</button>
+            </form>
+
+            <!-- Split Task Columns: Open (Pending/In-Progress/Blocked) vs Completed -->
+            <div class="team-task-split">
+              <div class="team-task-col is-open">
+                <div class="team-col-head">
+                  <span class="team-col-title"><i class="tcol-dot open"></i>待完成 / 进行中 <strong id="projTeamOpenCnt">0</strong></span>
+                  <span class="team-col-sub">未完成任务按优先级置顶</span>
+                </div>
+                <div id="projTeamTasks" class="team-task-list"></div>
+              </div>
+              <div class="team-task-col is-done">
+                <div class="team-col-head">
+                  <span class="team-col-title"><i class="tcol-dot done"></i>已完成交付 <strong id="projTeamDoneCnt">0</strong></span>
+                  <span class="team-col-sub">已验收产出归档</span>
+                </div>
+                <div id="projTeamTasksDone" class="team-task-list"></div>
+              </div>
+            </div>
+          </div>
+          <div id="projTeamFeedPane" class="team-pane" style="display:none">
+            <div id="projTeamFeed" class="team-feed-list"></div>
+          </div>
+        </div>
+      </section>
+
       <form id="projLaunchForm" class="proj-launch-card">
         <div class="proj-launch-top">
           <div class="proj-launch-modes">
@@ -148,42 +241,6 @@
           <button id="projLaunchSubmit" type="submit" class="btn solid xs">LAUNCH ↗</button>
         </div>
       </form>
-
-      <section id="projTeamCard" class="proj-team-card collapsed">
-        <div class="proj-team-head">
-          <div class="proj-team-title">
-            <span class="proj-team-kicker">TEAM</span>
-            <span id="projTeamLeadChip" class="u-chip">未指定主管</span>
-            <span id="projTeamAutoChip" class="u-chip st-idle" style="display:none">AUTO</span>
-          </div>
-          <div class="proj-team-actions">
-            <div id="projTeamTabs" class="team-tabs" style="display:none">
-              <button type="button" class="team-tab active" data-ttab="tasks">TASKS <span id="projTeamTaskStat">0</span></button>
-              <button type="button" class="team-tab" data-ttab="feed">FEED <span id="projTeamFeedStat">0</span></button>
-            </div>
-            <button id="projTeamSpawnLead" type="button" class="btn xs btn-lead" title="启动带团队协同协议的主管会话">
-              <svg class="ico-lead" viewBox="0 0 12 12" fill="none" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" stroke="currentColor" stroke-width="1.3"/><rect x="4.8" y="4.8" width="2.4" height="2.4" fill="currentColor"/></svg>
-              <span>+ SUPERVISOR</span>
-            </button>
-            <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" style="display:none" title="拉起新的 Worker 会话（可选 Git Worktree）">+ WORKER</button>
-            <button id="projTeamToggleAuto" type="button" class="btn xs ghost" style="display:none" title="暂停或恢复主管自动调度">PAUSE</button>
-          </div>
-        </div>
-        <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
-        <div id="projTeamBody" class="team-body" style="display:none">
-          <div id="projTeamTasksPane" class="team-pane">
-            <form id="projTeamAddTaskForm" class="team-add-task">
-              <input id="projTeamTaskTitle" type="text" placeholder="新增任务卡…" maxlength="120" autocomplete="off" />
-              <select id="projTeamTaskAssignee" title="可选指派 Worker"><option value="">待认领</option></select>
-              <button type="submit" class="btn xs solid">+ ADD</button>
-            </form>
-            <div id="projTeamTasks" class="team-task-list"></div>
-          </div>
-          <div id="projTeamFeedPane" class="team-pane" style="display:none">
-            <div id="projTeamFeed" class="team-feed-list"></div>
-          </div>
-        </div>
-      </section>
 
       <div class="proj-hub-grid">
         <div class="proj-hub-col">

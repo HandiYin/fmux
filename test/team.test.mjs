@@ -71,10 +71,15 @@ test('Project Team end-to-end: Supervisor spawn, Worktree workers, coalesced wak
   const base = `http://127.0.0.1:${web.port}`;
   const headers = { Authorization: 'Bearer team-tok', 'Content-Type': 'application/json' };
 
-  // 0) UI renders Team Hub & Workspace Header controls
+  // 0) UI renders Team Hub, Dynamic Delivery Node Graph, Split Task Board & Workspace Header controls
   const html = await (await fetch(`${base}/`, { headers: { Authorization: 'Bearer team-tok' } })).text();
   assert.match(html, /id="projTeamCard"/);
+  assert.match(html, /id="projFlowCard"/);
+  assert.match(html, /id="projFlowSvg"/);
+  assert.match(html, /id="projFlowNodes"/);
   assert.match(html, /id="projTeamTasks"/);
+  assert.match(html, /id="projTeamTasksDone"/);
+  assert.match(html, /id="projTeamTaskDeliverTo"/);
   assert.match(html, /id="projTeamFeed"/);
   assert.match(html, /id="wsTeamBadge"/);
   assert.match(html, /id="wsTeamActionBtn"/);
@@ -636,4 +641,83 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
   h.router.registry.emit('status', idleWorker, 'working');
   await sleep(40);
   assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, sendsAfterManual, 'manual xhigh override should not be fought');
+});
+
+test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-graph-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoDir = path.join(tmp, 'graph-proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({ key: '%1', name: 'g-lead', tmuxSession: 'g-lead', kind: 'agy', cwd: repoDir, status: 'idle' });
+  const wA = session({ key: '%2', name: 'worker-a', tmuxSession: 'worker-a', kind: 'agy', cwd: repoDir, status: 'working' });
+  const wB = session({ key: '%3', name: 'worker-b', tmuxSession: 'worker-b', kind: 'agy', cwd: repoDir, status: 'idle' });
+  const h = harness({ sessions: [lead, wA, wB] });
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'g-tok', quotaProbe: false, teamModelSyncDelayMs: -1, queueVerifyMs: 5000 };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer g-tok', 'Content-Type': 'application/json' };
+
+  const pRes = await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'GraphProj', rootCwd: repoDir }),
+  })).json();
+  const pid = pRes.project.id;
+
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
+  });
+
+  // T-01 on worker-a (in_progress) feeds T-02 on worker-b via dependsOn -> handoff edge worker-a -> worker-b (state=active)
+  const t1 = await (await fetch(`${base}/api/projects/${pid}/team/tasks`, {
+    method: 'POST', headers, body: JSON.stringify({ title: '产出数据包', deliverable: 'DiffSim数据包', assignee: 'worker-a', status: 'in_progress' }),
+  })).json();
+  assert.equal(t1.ok, true);
+
+  // T-02 on worker-b (todo) depends on T-01 and delivers explicitly to g-lead
+  const t2 = await (await fetch(`${base}/api/projects/${pid}/team/tasks`, {
+    method: 'POST', headers, body: JSON.stringify({ title: '合并成包验收', assignee: 'worker-b', dependsOn: ['T-01'], deliverTo: 'g-lead', status: 'todo' }),
+  })).json();
+  assert.equal(t2.ok, true);
+
+  // T-03 on worker-b (done) with no explicit deliverTo -> implicit done edge worker-b -> g-lead
+  const t3 = await (await fetch(`${base}/api/projects/${pid}/team/tasks`, {
+    method: 'POST', headers, body: JSON.stringify({ title: '编写校验脚本', assignee: 'worker-b', status: 'done' }),
+  })).json();
+  assert.equal(t3.ok, true);
+
+  const snap = t3.team;
+  assert.ok(snap.graph);
+  assert.equal(snap.graph.nodes.length, 3);
+  const handoffEdge = snap.graph.edges.find((e) => e.taskId === 'T-01');
+  assert.ok(handoffEdge, 'T-01 should have a handoff edge to worker-b');
+  assert.equal(handoffEdge.fromName, 'worker-a');
+  assert.equal(handoffEdge.toName, 'worker-b');
+  assert.equal(handoffEdge.downstreamTaskId, 'T-02');
+  assert.equal(handoffEdge.state, 'active');
+  assert.equal(handoffEdge.open, true);
+  assert.equal(handoffEdge.label, 'DiffSim数据包');
+
+  const leadEdge = snap.graph.edges.find((e) => e.taskId === 'T-02');
+  assert.ok(leadEdge);
+  assert.equal(leadEdge.fromName, 'worker-b');
+  assert.equal(leadEdge.toName, 'g-lead');
+  assert.equal(leadEdge.state, 'pending');
+  assert.equal(leadEdge.open, true);
+
+  const doneEdge = snap.graph.edges.find((e) => e.taskId === 'T-03');
+  assert.ok(doneEdge);
+  assert.equal(doneEdge.toName, 'g-lead');
+  assert.equal(doneEdge.state, 'done');
+  assert.equal(doneEdge.open, false);
+
+  const task2 = snap.tasks.find((x) => x.id === 'T-02');
+  assert.equal(task2.depStates.length, 1);
+  assert.equal(task2.depStates[0].id, 'T-01');
+  assert.equal(task2.depStates[0].status, 'in_progress');
+  assert.equal(task2.deliverTargets[0].name, 'g-lead');
 });
