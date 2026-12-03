@@ -1659,4 +1659,16 @@ test('Token efficiency optimizations: empty-turn guard, taskId report fallback, 
   const revOut = await web.team.reviveWorker(pid, 'old-heavy-worker', { prompt: '执行新任务', force: true });
   assert.equal(revOut.resumedHistory, false, 'stale >500KB transcript retired >=30m ago must start fresh instead of cold-cache replay');
   assert.doesNotMatch(spawnedCmds.at(-1), /-r\s+aaaaaaaa-/);
+
+  // 7) ask-user escalations resolve paneId sender and auto-clear on human reply or subsequent Supervisor turn_end
+  const esc1 = await h.router.api['team.ask_user']({ project: pid, from: '%1', question: '是否采用方案 A？' });
+  assert.equal(esc1.escalation.from, 'opt-lead', 'paneId %1 must resolve to Lead name');
+  assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 1);
+  web.team.onHumanMessage(lead, '同意方案 A，直接推进');
+  assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 0, 'human reply to Lead must auto-resolve non-council escalation');
+
+  const esc2 = await h.router.api['team.ask_user']({ project: pid, from: 'opt-lead', question: '请确认终端操作' });
+  assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 1);
+  web.team.onSupervisorTurnEnd(pid, teamObj, lead, { startedAt: esc2.escalation.ts + 5000, texts: ['已收到确认继续执行'] });
+  assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 0, 'subsequent Supervisor turn_end must auto-clear stale non-council escalation');
 });

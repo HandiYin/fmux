@@ -2237,6 +2237,28 @@ export class TeamCoordinator extends EventEmitter {
     const { projectId, team, sid } = found;
     if (!team.supervisorId) return null;
 
+    // Auto-resolve pending non-council `ask-user` escalations when the human directly replies to Supervisor (or sender).
+    const cleanReply = String(text || '').trim();
+    if (cleanReply && !cleanReply.startsWith('/') && Array.isArray(team.escalations) && team.escalations.length) {
+      const councilEscIds = new Set(
+        (team.councils || [])
+          .filter((c) => c && (c.status === 'open' || c.status === 'escalated') && c.escalationId)
+          .map((c) => c.escalationId),
+      );
+      let resolvedAny = false;
+      const now = Date.now();
+      for (const esc of team.escalations) {
+        if (!esc || esc.resolved || councilEscIds.has(esc.id)) continue;
+        if (sid === team.supervisorId || esc.from === session.name || esc.from === session.tmuxSession) {
+          esc.resolved = true;
+          esc.resolvedAt = now;
+          esc.resolvedBy = 'human_reply';
+          resolvedAny = true;
+        }
+      }
+      if (resolvedAny) this.changed(projectId);
+    }
+
     // Human sent a message to Project Supervisor: trigger Dual-Leader Council ONLY when
     // (a) user pressed ◎ COUNCIL button (`council: true`) / `[council]` tag,
     // (b) message involves commit / PR (when autoCouncilMode !== 'off'), or
@@ -2620,7 +2642,8 @@ export class TeamCoordinator extends EventEmitter {
     const q = String(question || '').trim();
     if (!q) throw new TeamError(400, '请提供需要人类确认的问题内容。');
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
-    const sender = String(from || supLive?.name || 'Supervisor').trim();
+    const fromSess = from ? this.findLiveSessionByIdOrRef(from, { allowFuzzy: false }) : null;
+    const sender = String(fromSess?.name || (from && !/^%\d+$/.test(String(from).trim()) ? from : '') || supLive?.name || 'Supervisor').trim();
     const esc = {
       id: uid('esc'),
       ts: Date.now(),
@@ -3563,12 +3586,34 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   onSupervisorTurnEnd(projectId, team, session, turn) {
-    if (!team || !team.activeProposition) return;
+    if (!team) return;
+    // If Supervisor completed a brand-new turn that started AFTER an open non-council `ask-user` escalation
+    // (e.g. human answered directly in tmux terminal), auto-clear the stale INTERVENE escalation!
+    const turnStartedAt = Number(turn?.startedAt || 0);
+    if (turnStartedAt > 0 && Array.isArray(team.escalations) && team.escalations.length) {
+      const councilEscIds = new Set(
+        (team.councils || [])
+          .filter((c) => c && (c.status === 'open' || c.status === 'escalated') && c.escalationId)
+          .map((c) => c.escalationId),
+      );
+      let cleared = false;
+      const now = Date.now();
+      for (const esc of team.escalations) {
+        if (!esc || esc.resolved || councilEscIds.has(esc.id)) continue;
+        if (esc.ts && turnStartedAt > esc.ts + 2000) {
+          esc.resolved = true;
+          esc.resolvedAt = now;
+          esc.resolvedBy = 'supervisor_next_turn';
+          cleared = true;
+        }
+      }
+      if (cleared) this.changed(projectId);
+    }
+    if (!team.activeProposition) return;
     if (session.status === 'blocked' || session.status === 'background' || session.dialog) return;
     if (runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
     if (this.hasPendingQueue?.(session, { queuedOnly: true })) return;
     const prop = team.activeProposition;
-    const turnStartedAt = Number(turn?.startedAt || 0);
     if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt) return;
     const text = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
     if (!text) return;
