@@ -1532,16 +1532,30 @@ test('Adversarial review regressions: turn.texts trigger, paneId lookup, commit/
   assert.equal(stApproved.activeProposition.stage, 'executing', 'Reviewer fallback verdict via turn.texts must approve Plan Council');
 });
 
-test('Token efficiency optimizations: empty-turn guard, taskId report fallback, watchdog rework silence & repeat cap, single-phase commit_pr, cold-cache fresh revive, and PROJECT.md tail slice', async (t) => {
-  const { buildProjectInjectPrompt } = await import('../src/web/projects.mjs');
+test('Token efficiency optimizations: empty-turn guard, taskId report fallback, watchdog rework silence & repeat cap, single-phase commit_pr, cold-cache fresh revive, and PROJECT.md head+tail slice & rolling milestones', async (t) => {
+  const { buildProjectInjectPrompt, pruneHandoffMilestones } = await import('../src/web/projects.mjs');
   const { evaluateTeamStalls } = await import('../src/team-ledger.mjs');
 
-  // 1) PROJECT.md slices from tail (latest milestones) instead of oldest head
-  const oldHead = `VERY_OLD_HEAD_MARKER\n${'x'.repeat(6500)}`;
+  // 1) PROJECT.md preserves BOTH head (goals/map) and tail (latest milestones), omitting middle bloat
+  const goalHead = `# Project Goal\nNORTH_STAR_GOAL_MARKER\n${'a'.repeat(1000)}`;
+  const middleBloat = `${'m'.repeat(3000)}\nOLD_MIDDLE_BLOAT_MARKER\n${'n'.repeat(4500)}`;
   const freshTail = 'LATEST_MILESTONE_999';
-  const injected = buildProjectInjectPrompt({ project: { name: 'P' }, contextText: `${oldHead}\n${freshTail}`, userPrompt: 'go' });
+  const injected = buildProjectInjectPrompt({ project: { name: 'P' }, contextText: `${goalHead}\n${middleBloat}\n${freshTail}`, userPrompt: 'go' });
+  assert.ok(injected.includes('NORTH_STAR_GOAL_MARKER'), 'PROJECT.md injection must preserve top goals/map');
   assert.ok(injected.includes(freshTail), 'PROJECT.md injection must preserve latest tail milestones');
-  assert.equal(injected.includes('VERY_OLD_HEAD_MARKER'), false);
+  assert.equal(injected.includes('OLD_MIDDLE_BLOAT_MARKER'), false, 'middle bloat must be omitted');
+  assert.ok(injected.includes('建议控制在 8KB 以内'), 'oversized PROJECT.md (>8KB) should include gentle compression hint');
+
+  // 1b) Rolling Handoff milestone window keeps latest N while preserving top sections untouched
+  let rolling = '# P\n\n## Goal\nKeep me intact\n\n## Milestones\n';
+  for (let i = 1; i <= 7; i++) {
+    rolling += `\n### [2026-12-03 10:0${i}] Handoff: \`s-v${i}\` → \`s-v${i + 1}\`\n\nSummary ${i}\n`;
+  }
+  const pruned = pruneHandoffMilestones(rolling, 5);
+  assert.ok(pruned.includes('Keep me intact'), 'top Goal section must stay untouched');
+  assert.equal(pruned.includes('Summary 1'), false);
+  assert.equal(pruned.includes('Summary 2'), false);
+  assert.ok(pruned.includes('Summary 3') && pruned.includes('Summary 7'), 'latest 5 handoff milestones must be retained');
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-token-opt-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

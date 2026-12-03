@@ -177,6 +177,63 @@ export async function removeProjectWorktree(rootCwd, wtPath, branch = '') {
   }
 }
 
+const INJECT_MAX_CHARS = 6000;
+const INJECT_HEAD_CHARS = 2400;
+const INJECT_TAIL_CHARS = 3400;
+const CONTEXT_WARN_BYTES = 8 * 1024;
+const MAX_HANDOFF_MILESTONES = 5;
+const HANDOFF_MILESTONE_RE = /^### \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] Handoff:/;
+
+export function sliceProjectContextForInject(rawText, { maxChars = INJECT_MAX_CHARS, headChars = INJECT_HEAD_CHARS, tailChars = INJECT_TAIL_CHARS } = {}) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  let out = trimmed;
+  if (trimmed.length > maxChars) {
+    let head = trimmed.slice(0, headChars);
+    const lastNl = head.lastIndexOf('\n');
+    if (lastNl > Math.floor(headChars * 0.6)) head = head.slice(0, lastNl);
+
+    let tail = trimmed.slice(-tailChars);
+    const firstNl = tail.indexOf('\n');
+    if (firstNl >= 0 && firstNl < Math.floor(tailChars * 0.25)) tail = tail.slice(firstNl + 1);
+
+    out = `${head.trimEnd()}\n\n…（中间较早内容已省略，完整版见 .fmux/PROJECT.md）…\n\n${tail.trimStart()}`;
+  }
+  const bytes = Buffer.byteLength(trimmed, 'utf8');
+  if (bytes > CONTEXT_WARN_BYTES) {
+    out += `\n\n> 提示：PROJECT.md 当前约 ${(bytes / 1024).toFixed(1)}KB（建议控制在 8KB 以内），请 Lead 适时原地刷新「当前阶段」并压缩早期记录。`;
+  }
+  return out;
+}
+
+export function pruneHandoffMilestones(content, maxKeep = MAX_HANDOFF_MILESTONES) {
+  const text = String(content || '');
+  if (!text || !Number.isFinite(maxKeep) || maxKeep < 1) return text;
+  const lines = text.split('\n');
+  const blocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (HANDOFF_MILESTONE_RE.test(lines[i])) {
+      let end = lines.length;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^#{1,3}\s/.test(lines[j])) {
+          end = j;
+          break;
+        }
+      }
+      blocks.push({ start: i, end });
+    }
+  }
+  if (blocks.length <= maxKeep) return text;
+  const toRemove = blocks.slice(0, blocks.length - maxKeep);
+  const removeRanges = toRemove.map((b) => [b.start, b.end]);
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (removeRanges.some(([s, e]) => i >= s && i < e)) continue;
+    kept.push(lines[i]);
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+}
+
 export function buildProjectInjectPrompt({ project, contextText = '', userPrompt = '', siblings = [] }) {
   const sections = [];
   if (project) {
@@ -186,12 +243,9 @@ export function buildProjectInjectPrompt({ project, contextText = '', userPrompt
     if (project.instructions?.trim()) header.push(`\n## Project Instructions\n${project.instructions.trim()}`);
     sections.push(header.join('\n'));
   }
-  const trimmedCtx = String(contextText || '').trim();
-  if (trimmedCtx) {
-    const recentCtx = trimmedCtx.length > 6000
-      ? `…（已略去较早记录）\n${trimmedCtx.slice(-5980)}`
-      : trimmedCtx;
-    sections.push(`## Shared Project Memory (PROJECT.md)\n${recentCtx}`);
+  const slicedCtx = sliceProjectContextForInject(contextText);
+  if (slicedCtx) {
+    sections.push(`## Shared Project Memory (PROJECT.md)\n${slicedCtx}`);
   }
   const activeSibs = (siblings || []).filter((s) => s && !s.hidden && !s.isBtwBranch).slice(0, 6);
   if (activeSibs.length) {
@@ -324,7 +378,7 @@ export function createProjectStore(stateDir) {
     return { path: ctxPath, content, updatedAt: now };
   }
 
-  function appendMilestone(id, entryMarkdown) {
+  function appendMilestone(id, entryMarkdown, { maxHandoffMilestones = MAX_HANDOFF_MILESTONES } = {}) {
     const block = String(entryMarkdown || '').trim();
     if (!block) return null;
     const project = requireProject(id);
@@ -332,7 +386,8 @@ export function createProjectStore(stateDir) {
     const base = cur.content.trim()
       ? cur.content.trimEnd()
       : `# ${project.name}\n${project.description ? `\n> ${project.description}\n` : ''}\n## Shared Context & Milestones`;
-    const next = `${base}\n\n${block}\n`;
+    const combined = `${base}\n\n${block}\n`;
+    const next = pruneHandoffMilestones(combined, maxHandoffMilestones);
     return writeContext(id, next);
   }
 
