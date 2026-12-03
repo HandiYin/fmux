@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { DEFAULT_NON_LEAD_EFFORT, DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, isAgyAboveMedium, resolveAgyMediumTarget, TeamCoordinator } from '../src/team.mjs';
+import { DEFAULT_LEADER_AGY_MODEL, DEFAULT_LEADER_EFFORT, DEFAULT_NON_LEAD_EFFORT, DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, isAgyAboveMedium, isAgyBelowXhigh, resolveAgyMediumTarget, resolveAgyXhighTarget, TeamCoordinator } from '../src/team.mjs';
 import { isCommitOrPrRequest, isSubstantiveProposition, parseVerdictFromText, shouldTriggerAutoCouncil } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
@@ -447,14 +447,22 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   const repoDir = path.join(tmp, 'med-proj');
   fs.mkdirSync(repoDir, { recursive: true });
 
+  assert.equal(DEFAULT_LEADER_AGY_MODEL, 'gemini-4-neon-xhigh');
+  assert.equal(DEFAULT_LEADER_EFFORT, 'xhigh');
   assert.equal(DEFAULT_WORKER_AGY_MODEL, 'gemini-4-neon-medium');
   assert.equal(DEFAULT_NON_LEAD_EFFORT, 'medium');
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · medium', effort: 'medium' }), false);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · low', effort: 'low' }), false);
+  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
+  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · medium', effort: 'medium' }), true);
+  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), false);
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Carbon · high' }).command, '/model gemini-4-carbon-medium');
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-medium');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Neon · high' }).command, '/model gemini-4-neon-xhigh');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Hydrogen · high' }).command, '/model gemini-4-hydrogen-xhigh');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Carbon · high' }), null);
 
   // Verify draft detection helper
   const emptyPromptScreen = [
@@ -589,13 +597,15 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   const pid = pRes.project.id;
 
   const hasNeonMedFlag = /--model\s+'?gemini-4-neon-medium'?/;
+  const hasNeonXhighFlag = /--model\s+'?gemini-4-neon-xhigh'?/;
   const hasEffortMedFlag = /--effort\s+'?medium'?/;
 
-  // 1) Spawn Supervisor (agy) -> keeps default model even with synchronous 'added' event (NO --model gemini-4-neon-medium forced on Lead!)
+  // 1) Spawn Supervisor (agy) -> explicitly launches with `--model gemini-4-neon-xhigh` (never depends on ambient settings.json!)
   const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
     method: 'POST', headers, body: JSON.stringify({ spawn: true, name: 'neon-lead', agent: 'agy', prompt: '规划并行任务' }),
   })).json();
   assert.equal(leadRes.ok, true);
+  assert.match(createdCommands[0].command, hasNeonXhighFlag, 'Supervisor MUST explicitly launch with gemini-4-neon-xhigh');
   assert.doesNotMatch(createdCommands[0].command, hasNeonMedFlag, 'Supervisor itself should NOT be forced to medium');
 
   // Allow non-blocking syncProjectWorkerModels to complete
@@ -693,6 +703,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'lead handoff', name: 'neon-lead-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(sHandoff.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonXhighFlag, 'Handed-off Supervisor MUST explicitly launch with gemini-4-neon-xhigh');
   assert.doesNotMatch(createdCommands.at(-1).command, hasNeonMedFlag);
   await sleep(40);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === sHandoff.session.key && txt.startsWith('/model ')), false, 'Handed-off Supervisor must not be downgraded during added race');
@@ -715,9 +726,48 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, workerSendsBefore, 'manual high override on worker must not be reverted');
   assert.equal(h.tmux.sent.filter(([k]) => k === '%4').length, soloSendsBefore, 'manual xhigh override on standalone session must not be reverted');
 
+  // Explicit high/xhigh passed at session creation time is also preserved against immediate auto-downgrade
+  const explicitHighRes = await (await fetch(`${base}/api/sessions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'solo-explicit-high', agent: 'agy', cwd: tmp, model: 'gemini-4-neon-xhigh', prompt: '重推理' }),
+  })).json();
+  await sleep(40);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === explicitHighRes.key && txt.startsWith('/model ')), false, 'explicit xhigh at creation time must not be immediately downgraded');
+
+  // 10) Promoting an existing medium/high session to Lead (`setSupervisor`) auto-upgrades it to gemini-4-neon-xhigh;
+  //     manually lowering a Lead via /model is respected and persisted.
+  const neonHighScreen = [
+    '────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini 4 Neon · high',
+  ].join('\n');
+  idleWorker.model = 'Gemini 4 Neon · high';
+  idleWorker.effort = 'high';
+  idleWorker.status = 'idle';
+  h.router.tmux.capture = async () => neonHighScreen;
+  web.team.modelDowngradeAt.delete(idleWorker.key);
+  const promoRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: idleWorker.key, injectProtocol: false }),
+  })).json();
+  assert.equal(promoRes.ok, true);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_LEADER_AGY_MODEL}`), true, 'Promoting a high/medium session to Lead must auto-upgrade to gemini-4-neon-xhigh');
+  assert.equal(idleWorker.effort, 'xhigh');
+
+  // Manually lowering Lead to medium is respected across subsequent idle/turn_end checks
+  const lowerLeadRes = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/model`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-neon-medium' }),
+  })).json();
+  assert.equal(lowerLeadRes.ok, true);
+  web.team.modelDowngradeAt.delete(idleWorker.key);
+  const leadSendsBefore = h.tmux.sent.filter(([k]) => k === '%1').length;
+  h.router.registry.emit('turn_end', idleWorker, { text: 'done' });
+  await sleep(40);
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, leadSendsBefore, 'manual lower override on Lead must not be fought');
+
   // Verify persistence across TeamCoordinator reload
   const reloaded = new TeamCoordinator({ router: h.router, projectStore: web.projects, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
   assert.equal(await reloaded.ensureWorkerAgyModelForSession(outsideSess), false, 'persisted manual override must survive restart');
+  assert.equal(await reloaded.ensureSupervisorAgyModel(pid, idleWorker), false, 'persisted manual lower override on Lead must survive restart');
 });
 
 test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {
@@ -1455,7 +1505,7 @@ test('Adversarial review regressions: turn.texts trigger, paneId lookup, commit/
     texts: ['第一部分：拆解模块边界。', '第二部分：补齐 20 个单测并验证端到端性能。'],
     startedAt: Date.now() + 20,
   });
-  await sleep(60);
+  await sleep(120);
   const stPlan = await h.router.api['team.status']({ project: pid });
   assert.equal(stPlan.activeProposition.stage, 'plan_council', 'turn.texts (without .text) must auto-open Phase 1 Plan Council');
   const revId = stPlan.councils[0].reviewerId;

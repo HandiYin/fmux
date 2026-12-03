@@ -1365,13 +1365,17 @@ export function startWebServer({
             });
             const existingTeam = targetProject ? teamCoordinator.getTeam(targetProject.id) : null;
             const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
-            const defaultModel = (!body.model && !body.effort && agent === 'agy' && !isSupervisorHandoff)
-              ? teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' })
+            const defaultModel = (!body.model && !body.effort && agent === 'agy')
+              ? (isSupervisorHandoff
+                ? teamCoordinator.defaultLeaderAgyModel()
+                : teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' }))
               : '';
-            const defaultEffort = (!body.effort && !isSupervisorHandoff)
-              ? (agent === 'agy'
-                ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
-                : teamCoordinator.defaultNonLeadEffort({ agent }))
+            const defaultEffort = !body.effort
+              ? (isSupervisorHandoff
+                ? teamCoordinator.defaultLeaderEffort({ agent })
+                : (agent === 'agy'
+                  ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+                  : teamCoordinator.defaultNonLeadEffort({ agent })))
               : '';
             if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, true);
             let created;

@@ -143,25 +143,37 @@ async function createSessionOnce(router, {
   const base = [baseRaw, ...modelFlags].filter(Boolean).join(' ').trim();
   const promptPart = prompt ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(prompt)}` : quoteArg(prompt)) : '';
   const command = base ? (promptPart ? `${base} ${promptPart}` : base) : prompt;
-  if (exists) {
-    if (!router.registry.replaceSession) throw new Error('当前 registry 不支持替换同名会话');
-    await router.registry.replaceSession({ name, cwd: dir, command, agent });
-  } else {
-    await router.tmux.newSession({ name, cwd: dir, command });
-  }
-  await router.registry.poll();
-  const session = router.registry.list().find((s) => s.tmuxSession === name);
-  if (!session) throw new Error('会话创建后没有出现在 tmux 里');
-  if (agent === 'agy') {
-    if (finalModel && !session.model) {
-      session.model = finalModel === 'gemini-4-neon-medium'
-        ? 'Gemini 4 Neon · medium'
-        : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel);
+  const isExplicitManualModel = Boolean(!keepDefaultModel && (cleanModel || cleanEffort));
+  if (isExplicitManualModel) router.team?.trackPendingManualModelName?.(name, true);
+  let session;
+  try {
+    if (exists) {
+      if (!router.registry.replaceSession) throw new Error('当前 registry 不支持替换同名会话');
+      await router.registry.replaceSession({ name, cwd: dir, command, agent });
+    } else {
+      await router.tmux.newSession({ name, cwd: dir, command });
     }
-    if (finalEffort && !session.effort) session.effort = finalEffort;
-  } else if (agent === 'claude') {
-    if (finalModel && !session.model) session.model = finalModel;
-    if (finalEffort && !session.effort) session.effort = finalEffort;
+    await router.registry.poll();
+    session = router.registry.list().find((s) => s.tmuxSession === name);
+    if (!session) throw new Error('会话创建后没有出现在 tmux 里');
+    if (agent === 'agy') {
+      if (finalModel && !session.model) {
+        session.model = finalModel === 'gemini-4-neon-xhigh'
+          ? 'Gemini 4 Neon · xhigh'
+          : (finalModel === 'gemini-4-neon-medium'
+            ? 'Gemini 4 Neon · medium'
+            : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel));
+      }
+      if (finalEffort && !session.effort) session.effort = finalEffort;
+    } else if (agent === 'claude') {
+      if (finalModel && !session.model) session.model = finalModel;
+      if (finalEffort && !session.effort) session.effort = finalEffort;
+    }
+    if (isExplicitManualModel && router.team?.markManualModelOverride) {
+      router.team.markManualModelOverride(session, { model: cleanModel, effort: cleanEffort });
+    }
+  } finally {
+    if (isExplicitManualModel) router.team?.trackPendingManualModelName?.(name, false);
   }
   router.registry.setLaunchPolicy?.(session, { agent, yolo });
   log('info', 'session.new', { name, agent, cwd: dir, resume, yolo, ...(finalModel ? { model: finalModel } : {}), ...(finalEffort ? { effort: finalEffort } : {}) });
