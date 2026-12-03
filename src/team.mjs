@@ -71,7 +71,10 @@ const MAX_ESCALATIONS = 40;
 const MAX_COUNCILS = 40;
 const MAX_LEDGER_ITEMS = 80;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 3000;
-const DEFAULT_RETIRE_GRACE_MS = 15000;
+const DEFAULT_RETIRE_GRACE_MS = 300000;
+const REVIVE_FRESH_AFTER_MS = 30 * 60 * 1000;
+const REVIVE_FRESH_MAX_BYTES = 500 * 1024;
+const MAX_WATCHDOG_REPEATS = 2;
 const DEFAULT_MAX_AUTO_ROUNDS = 4;
 const RESUMABLE_AGENTS = new Set(['agy', 'claude', 'codex', 'dsh']);
 const DSH_TRANSCRIPT_ID_RE = /[/\\]\.dsh[/\\]sessions[/\\][^/\\]+[/\\]([^/\\]+)[/\\]/;
@@ -274,6 +277,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '3. **拉高 GPU 利用率与整体计算效率**：派发给 Worker 的共绩实验要求明确优化吞吐与显存/算力利用率（如合理设满 batch size / 并行环境数 / dataloader workers / 混精与多卡数据并行，杜绝单卡低效空转与无意义串行），并在提交后 `fmuxctl gpu register --cluster gongji ...`、结束/停止后及时 `fmuxctl gpu release`。',
     '',
     '### 协作安全边界',
+    '- **本机内存 60% 硬熔断**：本机内存使用率超过 `60%`（`(MemTotal - MemAvailable) / MemTotal > 60%`）时，**严禁在本机启动或继续运行重计算/重内存任务**（训练、推理、数据打包、渲染、多并发重脚本等），必须直接卸载到共绩（`gongji`）或火山（`volc`）集群，或等待内存回落至 `60%` 以下；',
     '- 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
     '- 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
     '- **Commit / PR 强制双 Leader 商议铁律**：凡涉及执行 `git commit` 或创建/合并 PR，**必须先经双 Leader 商议**（`fmuxctl team council open --phase plan --gate-project ...` 由独立 Reviewer 审查 `git diff`、文件范围与验证证据），一致 `APPROVE` 后方可执行提交或提 PR；',
@@ -444,6 +448,7 @@ export class TeamCoordinator extends EventEmitter {
     this.startupModelSyncTimer = null;
     this.watchdogTimer = null;
     this.watchdogNotified = new Map(); // `${projectId}:${sig}` -> ts
+    this.watchdogRepeatCounts = new Map(); // `${projectId}:${sig}` -> emit count (capped at MAX_WATCHDOG_REPEATS)
     const cfgSyncDelay = router?.cfg?.web?.teamModelSyncDelayMs;
     this.modelSyncDelayMs = typeof cfgSyncDelay === 'number' && Number.isFinite(cfgSyncDelay)
       ? cfgSyncDelay
@@ -1681,6 +1686,7 @@ export class TeamCoordinator extends EventEmitter {
     }
 
     const cleanReason = String(reason || (auto ? '任务完成且无后续待办（自动回收）' : '主管确认生命周期结束')).trim();
+    if (live?.transcript) member.transcriptPath = live.transcript;
     member.retired = true;
     member.retiredAt = Date.now();
     member.retireReason = cleanReason;
@@ -1743,7 +1749,16 @@ export class TeamCoordinator extends EventEmitter {
     const agent = String(retired.agent || 'agy').trim() || 'agy';
     const hasSavedCwd = retired.cwd && fs.existsSync(expandHome(retired.cwd));
     const targetCwd = hasSavedCwd ? retired.cwd : (project.rootCwd || '~');
-    const canResumeHistory = Boolean(retired.conversationId && RESUMABLE_AGENTS.has(agent.toLowerCase()));
+    let canResumeHistory = Boolean(retired.conversationId && RESUMABLE_AGENTS.has(agent.toLowerCase()));
+    // Avoid cold-cache replaying megabytes of stale transcript hours later when KV cache has expired.
+    if (canResumeHistory && !retired.isReviewer && retired.retiredAt && (Date.now() - retired.retiredAt) >= REVIVE_FRESH_AFTER_MS) {
+      const trPath = retired.transcriptPath || '';
+      if (trPath) {
+        try {
+          if (fs.statSync(trPath).size >= REVIVE_FRESH_MAX_BYTES) canResumeHistory = false;
+        } catch {}
+      }
+    }
     const resumeSpec = canResumeHistory ? `${agent}:${retired.conversationId}` : 'new';
 
     let finalPrompt = String(prompt || '').trim();
@@ -2471,16 +2486,23 @@ export class TeamCoordinator extends EventEmitter {
   async reportProgress({ projectId = '', workerRef = '', taskId = '', status = 'done', summary = '', artifacts = [], evidence = '', cwd = '' } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef, cwd });
     const { team } = this.ensureTeam(project.id);
-    const worker = workerRef
+    let worker = workerRef
       ? (this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false }) || this.findLiveSessionByIdOrRef(workerRef))
       : null;
-    const sid = worker ? sessionProjectIdentity(worker) : '';
-    const member = worker ? this.ensureMemberRecord(team, worker) : null;
 
     let task = null;
     if (taskId) {
       task = team.tasks.find((t) => t.id.toUpperCase() === String(taskId).trim().toUpperCase()) || null;
     }
+    // Fallback: when `FMUX_SESSION` / `TMUX_PANE` wasn't passed in worker env, resolve worker via task.assigneeId
+    // so `member.lastReportedAt` / `lastReportedTurnStartedAt` are properly recorded (preventing duplicate `turn_end` wakeups!).
+    if (!worker && task?.assigneeId) {
+      worker = this.findLiveSessionByIdOrRef(task.assigneeId, { allowFuzzy: false })
+        || (task.assigneeName ? this.findLiveSessionByIdOrRef(task.assigneeName, { allowFuzzy: false }) : null);
+    }
+    const sid = worker ? sessionProjectIdentity(worker) : (task?.assigneeId || '');
+    const member = worker ? this.ensureMemberRecord(team, worker) : (sid ? (team.members[sid] || null) : null);
+
     if (!task && member?.lastAssignedTaskId) {
       const lastTask = team.tasks.find((t) => t.id === member.lastAssignedTaskId) || null;
       if (lastTask && lastTask.status !== 'done' && lastTask.status !== 'cancelled') task = lastTask;
@@ -2516,7 +2538,7 @@ export class TeamCoordinator extends EventEmitter {
       member.lastSummary = cleanText(cleanSummary, 420);
     }
 
-    const fromName = worker?.name || (workerRef && !/^%\d+$/.test(workerRef) ? workerRef : 'Worker');
+    const fromName = worker?.name || member?.name || task?.assigneeName || (workerRef && !/^%\d+$/.test(workerRef) ? workerRef : 'Worker');
     this.pushFeed(team, {
       type: 'report',
       from: fromName,
@@ -2882,7 +2904,10 @@ export class TeamCoordinator extends EventEmitter {
     const id = `C-${String(team.nextCouncilSeq++).padStart(2, '0')}`;
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
     const leadName = supLive?.name || team.members?.[team.supervisorId]?.name || actor || 'Supervisor';
-    const cleanBrief = String(brief || '').trim().slice(0, 6000);
+    const rawBrief = String(brief || '').trim();
+    const cleanBrief = rawBrief.length > 12000
+      ? `${rawBrief.slice(0, 11920)}\n\n[...超过 12,000 字已截断，请按需用只读工具核查完整文件/最新回复]`
+      : rawBrief;
 
     const council = {
       id,
@@ -3410,6 +3435,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     const liveAll = this.liveSessions();
     const emitted = [];
+    const activeKeys = new Set();
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.supervisorId) continue;
       const alerts = evaluateTeamStalls({
@@ -3422,9 +3448,13 @@ export class TeamCoordinator extends EventEmitter {
       let projectChanged = false;
       for (const a of alerts) {
         const key = `${projectId}:${a.sig}`;
+        activeKeys.add(key);
+        const prevCount = this.watchdogRepeatCounts.get(key) || 0;
+        if (prevCount >= MAX_WATCHDOG_REPEATS) continue;
         const lastAt = this.watchdogNotified.get(key) || 0;
         if (now - lastAt < WATCHDOG_ALERT_COOLDOWN_MS) continue;
         this.watchdogNotified.set(key, now);
+        this.watchdogRepeatCounts.set(key, prevCount + 1);
         emitted.push({ projectId, ...a });
         projectChanged = true;
         this.pushFeed(team, {
@@ -3447,6 +3477,9 @@ export class TeamCoordinator extends EventEmitter {
         }
       }
       if (projectChanged) this.changed(projectId);
+    }
+    for (const k of [...this.watchdogRepeatCounts.keys()]) {
+      if (!activeKeys.has(k)) this.watchdogRepeatCounts.delete(k);
     }
     return emitted;
   }
@@ -3483,6 +3516,20 @@ export class TeamCoordinator extends EventEmitter {
       shouldOpen = !anyOpenTask && afterReject && looksDone;
     }
     if (!shouldOpen) return false;
+
+    // Commit/PR auto-triggered propositions only require the Phase 1 Diff+Verification Council;
+    // avoid spawning a redundant second cold-cache Acceptance Reviewer after a single commit/PR!
+    if (prop.triggerReason === 'commit_pr') {
+      prop.stage = 'accepted';
+      prop.completedAt = Date.now();
+      this.pushFeed(team, {
+        type: 'council',
+        from: 'system',
+        text: `命题 ${prop.id} (Commit/PR 单阶段评审) 已执行收尾，自动标记验收完成`,
+      });
+      this.changed(projectId);
+      return false;
+    }
 
     this.autoCouncilInflight.add(projectId);
     try {
@@ -3523,7 +3570,7 @@ export class TeamCoordinator extends EventEmitter {
     const prop = team.activeProposition;
     const turnStartedAt = Number(turn?.startedAt || 0);
     if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt) return;
-    const text = cleanText(extractTurnText(turn, session.lastText || ''), 4500);
+    const text = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
     if (!text) return;
 
     // Phase 1: Lead finished drafting implementation plan for a council-engaged proposition -> auto-open Plan Council
@@ -3532,7 +3579,7 @@ export class TeamCoordinator extends EventEmitter {
       this.autoCouncilInflight.add(projectId);
       const isCommitPr = prop.triggerReason === 'commit_pr';
       const topicPrefix = isCommitPr ? '[Commit/PR 评审]' : '[实现评审]';
-      const brief = `### 原始用户命题 (${prop.id}${isCommitPr ? ' · Commit/PR 自动触发' : ''})\n${cleanText(prop.prompt, 1800)}\n\n### 主 Leader 方案\n${cleanText(text, 4000)}`;
+      const brief = `### 原始用户命题 (${prop.id}${isCommitPr ? ' · Commit/PR 自动触发' : ''})\n${cleanText(prop.prompt, 1800)}\n\n### 主 Leader 方案\n${cleanText(text, 10000)}`;
       Promise.resolve(this.openCouncil(projectId, {
         phase: 'plan',
         propositionId: prop.id,
@@ -3680,7 +3727,12 @@ export class TeamCoordinator extends EventEmitter {
     // If worker yielded to sleep while still running background commands / timers / subagents, it is NOT done yet!
     if (session.status === 'background' || runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
 
-    const snippet = cleanText(extractTurnText(turn, session.lastText || ''), 700) || '(该轮已结束，无文本输出)';
+    // Guard against empty/intermediate turns with no text and no tool calls (prevents false premature Lead wakeups).
+    const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
+    const hadTools = Array.isArray(turn?.tools) && turn.tools.length > 0;
+    if (!rawSnippet && !hadTools) return;
+
+    const snippet = rawSnippet || '(该轮已完成工具调用，无附加文本输出)';
     activeTask.status = 'review';
     activeTask.summary = snippet;
     activeTask.updatedAt = Date.now();
@@ -3852,12 +3904,10 @@ export class TeamCoordinator extends EventEmitter {
     const hasActiveWaiter = Boolean(this.eventWaiters.get(projectId)?.size);
     const baseDelay = Number.isFinite(Number(team.wakeupDebounceMs)) ? Math.max(0, Number(team.wakeupDebounceMs)) : this.defaultDebounceMs;
     const sup = this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false });
-    // If an out-of-band waiter is already attached, deliver rapidly (<=300ms coalesce window).
+    // Keep full coalesce window (e.g. 3000ms) even with an active waiter so parallel worker completions batch into 1 XHIGH turn!
     // If Lead is currently mid-turn (`working`) without a waiter, hold briefly so Lead can re-arm `team.wait` instead of getting spammed in tmux!
     let delay = baseDelay;
-    if (hasActiveWaiter) {
-      delay = Math.min(baseDelay, 300);
-    } else if (sup && sup.status === 'working') {
+    if (!hasActiveWaiter && sup && sup.status === 'working') {
       const recentWait = (Date.now() - (this.lastWaitAt.get(projectId) || 0)) < 120_000;
       delay = recentWait ? Math.max(baseDelay, 30000) : Math.max(baseDelay, 8000);
     }

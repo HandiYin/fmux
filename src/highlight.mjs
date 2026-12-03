@@ -179,9 +179,14 @@ export function createHighlighter({
     }
   }
 
+  function stripFencedCodeForHighlight(text) {
+    return String(text || '').replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, '$1[code]');
+  }
+
   async function callDeepSeek(text, marksOnly, keyVal) {
     const isLong = text.length >= 260 && !marksOnly;
-    const prompt = `Reply with JSON only: ${isLong ? `{"tldr": "...", "marks": [...]}\n${HL_TLDR}` : '{"marks": [...]}\n'}${HL_MARKS}\n\nMESSAGE:\n${text.slice(0, 12000)}`;
+    const stripped = stripFencedCodeForHighlight(text);
+    const prompt = `Reply with JSON only: ${isLong ? `{"tldr": "...", "marks": [...]}\n${HL_TLDR}` : '{"marks": [...]}\n'}${HL_MARKS}\n\nMESSAGE:\n${stripped.slice(0, 12000)}`;
     const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
     const tryModels = model === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [model];
     let lastErr;
@@ -223,7 +228,12 @@ export function createHighlighter({
       const raw = String(text || '');
       if (raw.trim().length < 40) return { marks: [], tldr: '', source: 'short' };
       const key = cacheKeyOf(raw, marksOnly);
-      if (cache.has(key)) return cache.get(key);
+      if (cache.has(key)) {
+        const hit = cache.get(key);
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
 
       const resolvedKey = enabled ? resolveDeepSeekKey(apiKey) : '';
       if (!resolvedKey) {

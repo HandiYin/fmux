@@ -395,11 +395,11 @@ export class SessionQueueManager {
 
   hasMatchingUserSegment(session, item) {
     if (!session?.transcript || !adapters[session.kind]) return false;
-    const needle = normPrompt(item.text);
-    if (!needle) return true;
+    const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
+    if (!candidates.length) return true;
     const base = item.baseSize || 0;
     const segs = readUserSegmentsSince(session.transcript, session.kind, base);
-    return segs.some((seg) => seg.endOffset > base && matchPromptInSegment(needle, seg.normText, 0) >= 0);
+    return segs.some((seg) => seg.endOffset > base && candidates.some((needle) => matchPromptInSegment(needle, seg.normText, 0) >= 0));
   }
 
   // Called when the agent finishes a turn: clear injected items ONLY if a matching USER_INPUT
@@ -458,13 +458,17 @@ export class SessionQueueManager {
       if (segs.length) {
         const segCursor = new Map();
         for (const item of injected) {
-          const needle = normPrompt(item.text);
-          if (!needle) { removeIds.add(item.id); continue; }
+          const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
+          if (!candidates.length) { removeIds.add(item.id); continue; }
           for (let si = 0; si < segs.length; si++) {
             const seg = segs[si];
             if (seg.endOffset <= (item.baseSize || 0)) continue;
             const fromIdx = segCursor.get(si) || 0;
-            const nextCursor = matchPromptInSegment(needle, seg.normText, fromIdx);
+            let nextCursor = -1;
+            for (const needle of candidates) {
+              nextCursor = matchPromptInSegment(needle, seg.normText, fromIdx);
+              if (nextCursor >= 0) break;
+            }
             if (nextCursor >= 0) {
               segCursor.set(si, nextCursor);
               removeIds.add(item.id);
@@ -578,8 +582,10 @@ export class SessionQueueManager {
     }
     if (findDialog(screen)) return;
 
+    const checkTexts = [...new Set([item._deliveredText, item.text].filter(Boolean))];
+
     // Case 1: Prompt text (or `[Pasted text #N]`) is visibly sitting inside the bottom `>` input box -> press Enter only!
-    if (promptVisibleInInputBox(screen, item.text) && (item.enterRetries || 0) < 2 && this.router.tmux?.sendKeys) {
+    if (checkTexts.some((t) => promptVisibleInInputBox(screen, t)) && (item.enterRetries || 0) < 2 && this.router.tmux?.sendKeys) {
       item.enterRetries = (item.enterRetries || 0) + 1;
       item.injectedAt = Date.now();
       log('warn', 'web.queue_recover_enter', { session: session.name, chars: item.text.length, attempt: item.enterRetries });
@@ -591,7 +597,7 @@ export class SessionQueueManager {
     // Case 2: TUI is genuinely working, already accepted the prompt into scrollback/internal queue,
     // or was explicitly injected while busy -> DO NOT duplicate-paste; re-check later or at turn_end!
     const busyOrQueued = isScreenBusyOrQueued(session, screen);
-    const visibleAbove = promptAlreadyVisibleInPane(screen, item.text);
+    const visibleAbove = checkTexts.some((t) => promptAlreadyVisibleInPane(screen, t));
     if (busyOrQueued || visibleAbove || item.injectedWhileBusy) {
       const checks = (item.busyChecks || 0) + 1;
       item.busyChecks = checks;

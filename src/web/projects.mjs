@@ -179,7 +179,10 @@ export function buildProjectInjectPrompt({ project, contextText = '', userPrompt
   }
   const trimmedCtx = String(contextText || '').trim();
   if (trimmedCtx) {
-    sections.push(`## Shared Project Memory (PROJECT.md)\n${trimmedCtx.slice(0, 6000)}`);
+    const recentCtx = trimmedCtx.length > 6000
+      ? `…（已略去较早记录）\n${trimmedCtx.slice(-5980)}`
+      : trimmedCtx;
+    sections.push(`## Shared Project Memory (PROJECT.md)\n${recentCtx}`);
   }
   const activeSibs = (siblings || []).filter((s) => s && !s.hidden && !s.isBtwBranch).slice(0, 6);
   if (activeSibs.length) {

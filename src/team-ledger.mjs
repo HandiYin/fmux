@@ -117,10 +117,25 @@ export function evaluateTeamStalls({
   const taskById = new Map((team.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
   const alerts = [];
 
-  // 1) Stalled open Council (monitored even when autoDispatch is paused so hard-gated councils never deadlock!)
+  // Pre-compute whether any assigned worker is actively busy (working/background/running tasks),
+  // so we never falsely nag Lead about a council while rework workers are actively executing!
+  let anyWorkerActivelyWorking = false;
+  for (const t of team.tasks || []) {
+    if (t.status !== 'in_progress') continue;
+    const worker = (t.assigneeId && bySid.get(t.assigneeId)) || (t.assigneeName && byName.get(String(t.assigneeName).toLowerCase())) || null;
+    if (worker && isSessionBusy(worker)) {
+      anyWorkerActivelyWorking = true;
+      break;
+    }
+  }
+
+  // 1) Stalled open Council (monitored even when autoDispatch is paused for Lead recovery,
+  //    but respects autoDispatch === false for Reviewer reminders and stays silent while rework workers are busy!)
   for (const c of team.councils || []) {
     if (c.status !== 'open') continue;
     const waitingOn = c.waitingOn || 'reviewer';
+    if (!autoDispatch && waitingOn === 'reviewer') continue;
+    if (waitingOn === 'lead' && anyWorkerActivelyWorking) continue;
     const target = waitingOn === 'reviewer'
       ? (bySid.get(c.reviewerId) || byName.get(String(c.reviewerName || '').toLowerCase()) || null)
       : sup;
@@ -172,7 +187,6 @@ export function evaluateTeamStalls({
   if (!autoDispatch) return alerts;
 
   // 2) Stalled in_progress task where assigned worker is idle > stallIdleMs
-  let anyWorkerActivelyWorking = false;
   for (const t of team.tasks || []) {
     if (t.status !== 'in_progress') continue;
     const worker = (t.assigneeId && bySid.get(t.assigneeId)) || (t.assigneeName && byName.get(String(t.assigneeName).toLowerCase())) || null;

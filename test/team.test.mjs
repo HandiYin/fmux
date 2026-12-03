@@ -1529,3 +1529,134 @@ test('Adversarial review regressions: turn.texts trigger, paneId lookup, commit/
   const stApproved = await h.router.api['team.status']({ project: pid });
   assert.equal(stApproved.activeProposition.stage, 'executing', 'Reviewer fallback verdict via turn.texts must approve Plan Council');
 });
+
+test('Token efficiency optimizations: empty-turn guard, taskId report fallback, watchdog rework silence & repeat cap, single-phase commit_pr, cold-cache fresh revive, and PROJECT.md tail slice', async (t) => {
+  const { buildProjectInjectPrompt } = await import('../src/web/projects.mjs');
+  const { evaluateTeamStalls } = await import('../src/team-ledger.mjs');
+
+  // 1) PROJECT.md slices from tail (latest milestones) instead of oldest head
+  const oldHead = `VERY_OLD_HEAD_MARKER\n${'x'.repeat(6500)}`;
+  const freshTail = 'LATEST_MILESTONE_999';
+  const injected = buildProjectInjectPrompt({ project: { name: 'P' }, contextText: `${oldHead}\n${freshTail}`, userPrompt: 'go' });
+  assert.ok(injected.includes(freshTail), 'PROJECT.md injection must preserve latest tail milestones');
+  assert.equal(injected.includes('VERY_OLD_HEAD_MARKER'), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-token-opt-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({ key: '%1', name: 'opt-lead', tmuxSession: 'opt-lead', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 900000 });
+  const w1 = session({ key: '%2', name: 'opt-w1', tmuxSession: 'opt-w1', kind: 'agy', cwd: repoDir, status: 'idle', statusSince: Date.now() - 900000 });
+  const h = harness({ sessions: [lead, w1] });
+  let seq = 50;
+  const spawnedCmds = [];
+  h.router.tmux.newSession = async (opts) => {
+    spawnedCmds.push(opts.command);
+    const key = `%${++seq}`;
+    const next = session({ key, name: opts.name, tmuxSession: opts.name, kind: 'agy', cwd: opts.cwd, status: 'idle', statusSince: Date.now() - 900000 });
+    h.router.registry.sessions.set(key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', continue: 'agy {flags} -c', resume: 'agy {flags} -r {id}', promptFlag: '-i' };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'opt-tok', quotaProbe: false, teamWakeupDebounceMs: 20, teamModelSyncDelayMs: -1, teamWatchdogIntervalMs: -1, queueVerifyMs: 5000 };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer opt-tok', 'Content-Type': 'application/json' };
+  const pid = (await (await fetch(`${base}/api/projects`, { method: 'POST', headers, body: JSON.stringify({ name: 'OptProj', rootCwd: repoDir }) })).json()).project.id;
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, { method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }) });
+
+  // 2) Empty turn_end (no text, no tools) must NOT flip task to review or wake Lead
+  await h.router.api['team.assign']({ project: pid, workerRef: 'opt-w1', title: '长任务', instruction: '开始执行' });
+  const leadSendsBeforeEmpty = h.tmux.sent.filter(([k]) => k === '%1').length;
+  w1.lastText = '';
+  h.router.registry.emit('turn_end', w1, { texts: [], tools: [] });
+  await sleep(40);
+  const stAfterEmpty = await h.router.api['team.status']({ project: pid });
+  assert.equal(stAfterEmpty.tasks[0].status, 'in_progress', 'empty turn_end must not prematurely flip task to review');
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, leadSendsBeforeEmpty, 'empty turn_end must not wake Lead');
+
+  // 3) reportProgress without workerRef resolves worker via task.assigneeId and prevents duplicate turn_end wakeup
+  const repRes = await h.router.api['team.report']({ project: pid, workerRef: '', taskId: 'T-01', status: 'in_progress', summary: '阶段进度汇报' });
+  assert.equal(repRes.ok, true);
+  const stAfterRep = await h.router.api['team.status']({ project: pid });
+  assert.equal(stAfterRep.feed.at(-1).from, 'opt-w1', 'reportProgress without workerRef must resolve assignee name');
+  await sleep(40);
+  const leadSendsAfterReport = h.tmux.sent.filter(([k]) => k === '%1').length;
+  h.router.registry.emit('turn_end', w1, { texts: ['阶段进度汇报'] });
+  await sleep(40);
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, leadSendsAfterReport, 'recent report via taskId fallback must suppress duplicate turn_end wakeup');
+
+  // 4) Watchdog stays silent on waitingOn=lead while rework worker is busy, respects autoDispatch=false for reviewer, and caps repeats at 2
+  const fakeTeam = {
+    supervisorId: '%1',
+    autoDispatch: true,
+    members: { '%1': { name: 'opt-lead' }, '%2': { name: 'opt-w1' } },
+    tasks: [{ id: 'T-01', status: 'in_progress', assigneeId: '%2', assigneeName: 'opt-w1', updatedAt: Date.now() - 900000 }],
+    councils: [{ id: 'C-01', phase: 'accept', status: 'open', waitingOn: 'lead', round: 1, maxRounds: 5, topic: '验收', updatedAt: Date.now() - 900000 }],
+  };
+  const busyW1 = { ...w1, status: 'working' };
+  const alertsWhileRework = evaluateTeamStalls({ team: fakeTeam, liveSessions: [lead, busyW1], resolveIdentity: (s) => s.key, now: Date.now(), stallIdleMs: 60000 });
+  assert.equal(alertsWhileRework.length, 0, 'Watchdog must NOT nag Lead while rework worker is actively working');
+
+  const pausedTeam = {
+    supervisorId: '%1',
+    autoDispatch: false,
+    members: { '%1': { name: 'opt-lead' }, '%9': { name: 'rev-1', isReviewer: true } },
+    tasks: [],
+    councils: [{ id: 'C-02', phase: 'plan', status: 'open', waitingOn: 'reviewer', reviewerId: '%9', reviewerName: 'rev-1', round: 1, maxRounds: 5, topic: '评审', updatedAt: Date.now() - 900000 }],
+  };
+  const revIdle = session({ key: '%9', name: 'rev-1', kind: 'agy', status: 'idle', statusSince: Date.now() - 900000 });
+  const alertsWhenPaused = evaluateTeamStalls({ team: pausedTeam, liveSessions: [lead, revIdle], resolveIdentity: (s) => s.key, now: Date.now(), stallIdleMs: 60000 });
+  assert.equal(alertsWhenPaused.length, 0, 'Watchdog must NOT wake Reviewer when autoDispatch is paused');
+
+  // Watchdog repeat cap (max 2 alerts per signature)
+  const t0 = Date.now();
+  const teamObj = web.team.getTeam(pid);
+  teamObj.tasks[0].updatedAt = t0 - 900000;
+  for (const m of Object.values(teamObj.members || {})) {
+    if (m.lastDispatchedAt) m.lastDispatchedAt = t0 - 900000;
+  }
+  w1.status = 'idle';
+  w1.statusSince = t0 - 900000;
+  const e1 = await web.team.runWatchdog({ now: t0, stallIdleMs: 60000 });
+  const e2 = await web.team.runWatchdog({ now: t0 + 11 * 60000, stallIdleMs: 60000 });
+  const e3 = await web.team.runWatchdog({ now: t0 + 22 * 60000, stallIdleMs: 60000 });
+  assert.equal(e1.length >= 1 && e2.length >= 1, true);
+  assert.equal(e3.length, 0, 'Watchdog must stop repeating after MAX_WATCHDOG_REPEATS (2)');
+
+  // 5) commit_pr proposition completes in 1 single phase (NO second cold-cache Acceptance Council!)
+  teamObj.activeProposition = { id: 'P-99', prompt: 'git commit 提交', triggerReason: 'commit_pr', stage: 'executing', planCouncilId: 'C-01', acceptCouncilId: '', taskIds: ['T-01'], startedAt: t0 - 10000 };
+  teamObj.tasks[0].status = 'done';
+  const openedAccept = await web.team.maybeTriggerAcceptanceCouncil(pid, { supervisorSummary: '已完成提交并全部通过', fromSupervisorTurnEnd: true });
+  assert.equal(openedAccept, false, 'commit_pr must NOT open a redundant Phase 2 Acceptance Council');
+  assert.equal(teamObj.activeProposition.stage, 'accepted');
+
+  // 6) Cold-cache revive skips `-r <uuid>` when retired >= 30m ago and transcript >= 500 KB
+  const bigTr = path.join(tmp, 'big-transcript.jsonl');
+  fs.writeFileSync(bigTr, 'x'.repeat(520 * 1024));
+  teamObj.members['retired-big'] = {
+    id: 'retired-big',
+    name: 'old-heavy-worker',
+    role: 'Worker',
+    spawnedBy: 'supervisor',
+    agent: 'agy',
+    cwd: repoDir,
+    conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    transcriptPath: bigTr,
+    retired: true,
+    retiredAt: Date.now() - 45 * 60 * 1000,
+    lastSummary: '上次完成第一阶段',
+  };
+  const revOut = await web.team.reviveWorker(pid, 'old-heavy-worker', { prompt: '执行新任务', force: true });
+  assert.equal(revOut.resumedHistory, false, 'stale >500KB transcript retired >=30m ago must start fresh instead of cold-cache replay');
+  assert.doesNotMatch(spawnedCmds.at(-1), /-r\s+aaaaaaaa-/);
+});

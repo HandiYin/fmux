@@ -179,7 +179,10 @@ export class OpsEngine extends EventEmitter {
     try {
       let targetSession = hb.targetMode === 'session' && hb.targetRef ? this.router.registry.resolve(hb.targetRef) : null;
       let actionNote = '';
-      if (targetSession) {
+      if (hb.targetMode === 'session') {
+        if (!targetSession) {
+          throw new Error(`heartbeat target session is offline or missing: ${hb.targetRef || '(empty)'}`);
+        }
         const sent = await this.router.deliver(targetSession, `[HEARTBEAT:${hb.name}]\n${hb.prompt}`);
         if (!sent) throw new Error(`session ${targetSession.name} is blocked on a dialog`);
         actionNote = `dispatched to ${targetSession.name}`;
