@@ -166,7 +166,19 @@ test('WebMUX /api/state and UI expose distinct attention status across dialogs, 
   assert.equal(byName.get('team-lead')?.attention?.source, 'escalation');
   assert.equal(byName.get('done-agent')?.attention, null);
 
-  // Delivery graph node also carries attention metadata for team-lead!
-  const leadNode = st.teams[pid]?.graph?.nodes?.find((n) => n.name === 'team-lead');
+  // /api/state carries lightweight team summary (no bloated graph/tasks/councils)
+  assert.equal(st.teams[pid]?.summaryOnly, true);
+  assert.equal(st.teams[pid]?.pendingEscalationCount, 1);
+  assert.equal(st.teams[pid]?.graph, undefined);
+
+  // On-demand /api/projects/:id/team returns full detail with delivery graph attention metadata!
+  const teamDetail = (await (await fetch(`${base}/api/projects/${pid}/team`, { headers: { Authorization: 'Bearer attn-tok' } })).json()).team;
+  assert.equal(teamDetail?.summaryOnly, false);
+  const leadNode = teamDetail?.graph?.nodes?.find((n) => n.name === 'team-lead');
   assert.equal(leadNode?.attention?.label, 'INTERVENE');
+
+  // Legacy ?fullTeams=1 still returns full snapshot on demand
+  const stFull = await (await fetch(`${base}/api/state?fullTeams=1`, { headers: { Authorization: 'Bearer attn-tok' } })).json();
+  assert.equal(stFull.teams[pid]?.summaryOnly, false);
+  assert.equal(stFull.teams[pid]?.graph?.nodes?.find((n) => n.name === 'team-lead')?.attention?.label, 'INTERVENE');
 });

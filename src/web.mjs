@@ -325,7 +325,7 @@ export function startWebServer({
   queueMgr.setBeforeInject((s, item) => teamCoordinator.onHumanMessage(s, item.text, { council: Boolean(item.council) }));
   if (ownedTeam) teamCoordinator.wire();
 
-  const snapshot = async () => {
+  const snapshot = async ({ fullTeams = false } = {}) => {
     const rawSessions = await router.api.ls({ stable: true });
     const hidden = getHiddenSet();
     const { byParent, byBranch } = btwMgr.liveState();
@@ -399,7 +399,7 @@ export function startWebServer({
     return {
       sessions,
       projects: projectSnap.projects,
-      teams: teamCoordinator.snapshotAll(),
+      teams: fullTeams ? teamCoordinator.snapshotAll() : teamCoordinator.snapshotAllSummary(),
       status: await router.api.status(),
       agents: Object.keys(cfg.agents || {}),
       ops: opsEngine.snapshot(),
@@ -762,7 +762,8 @@ export function startWebServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/state') {
-        sendJson(res, 200, { ...(await snapshot()), user: auth.user, authMode: auth.mode }, req);
+        const fullTeams = url.searchParams.get('fullTeams') === '1';
+        sendJson(res, 200, { ...(await snapshot({ fullTeams })), user: auth.user, authMode: auth.mode }, req);
         return;
       }
 

@@ -808,6 +808,7 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   save() {
+    this._rev = (this._rev || 0) + 1;
     if (!this.file) return;
     this.compactTeamData();
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
@@ -4784,12 +4785,15 @@ export class TeamCoordinator extends EventEmitter {
     const members = this.buildMembersSnapshot(projectId);
     const retiredMembers = this.buildRetiredMembersSnapshot(projectId);
     const supervisor = members.find((m) => m.isSupervisor) || null;
+    const rev = this._rev || 0;
     if (!team) {
       const graph = this.buildDeliveryGraph(projectId, { team: null, members, retiredMembers });
       return {
         projectId,
         projectName: project?.name || '',
         configured: false,
+        summaryOnly: false,
+        rev,
         supervisorId: '',
         supervisorKey: '',
         supervisorName: '',
@@ -4799,8 +4803,14 @@ export class TeamCoordinator extends EventEmitter {
         activeProposition: null,
         maxAutoRounds: DEFAULT_MAX_AUTO_ROUNDS,
         reviewerModel: DEFAULT_REVIEWER_MODEL,
+        codexReviewerEnabled: this.defaultCodexReviewerEnabled,
+        codexReviewerModel: DEFAULT_CODEX_REVIEWER_MODEL,
         councilMaxRounds: DEFAULT_COUNCIL_MAX_ROUNDS,
         reviewerModelChoices: REVIEWER_MODEL_CHOICES,
+        openCouncilCount: 0,
+        escalatedCouncilCount: 0,
+        pendingEscalationCount: 0,
+        taskCounts: { total: 0, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 },
         members,
         retiredMembers,
         tasks: [],
@@ -4812,7 +4822,13 @@ export class TeamCoordinator extends EventEmitter {
       };
     }
     const graph = this.buildDeliveryGraph(projectId, { team, members, retiredMembers });
+    const taskCounts = { total: team.tasks.length, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 };
     const enrichedTasks = team.tasks.map((t) => {
+      if (t.status === 'todo') taskCounts.todo += 1;
+      else if (t.status === 'in_progress') taskCounts.inProgress += 1;
+      else if (t.status === 'review') taskCounts.review += 1;
+      else if (t.status === 'blocked') taskCounts.blocked += 1;
+      else if (t.status === 'done') taskCounts.done += 1;
       const blocking = this.findBlockingCouncil(team, t.id);
       const pendingDeps = this.getPendingDependencies(team, t);
       const isClosed = t.status === 'done' || t.status === 'cancelled';
@@ -4827,6 +4843,13 @@ export class TeamCoordinator extends EventEmitter {
         readyToDispatch: Boolean(t.status === 'todo' && !blocking && pendingDeps.length === 0 && (t.dependsOn || []).length > 0),
       };
     });
+    let openCouncilCount = 0;
+    let escalatedCouncilCount = 0;
+    for (const c of (team.councils || [])) {
+      if (c?.status === 'open') openCouncilCount += 1;
+      else if (c?.status === 'escalated') escalatedCouncilCount += 1;
+    }
+    const pendingEscalations = team.escalations.filter((e) => !e.resolved);
     const compactCouncils = [...(team.councils || [])].slice(-15).reverse().map((c) => {
       if (!c || c.status === 'open' || c.status === 'escalated') return c;
       return {
@@ -4841,6 +4864,8 @@ export class TeamCoordinator extends EventEmitter {
       projectId,
       projectName: project?.name || '',
       configured: Boolean(team.supervisorId || team.tasks.length || team.feed.length || (team.councils || []).length),
+      summaryOnly: false,
+      rev,
       supervisorId: team.supervisorId || '',
       supervisorKey: supervisor?.key || '',
       supervisorName: supervisor?.name || team.supervisorId || '',
@@ -4854,6 +4879,10 @@ export class TeamCoordinator extends EventEmitter {
       codexReviewerModel: team.codexReviewerModel || DEFAULT_CODEX_REVIEWER_MODEL,
       councilMaxRounds: team.councilMaxRounds || DEFAULT_COUNCIL_MAX_ROUNDS,
       reviewerModelChoices: REVIEWER_MODEL_CHOICES,
+      openCouncilCount,
+      escalatedCouncilCount,
+      pendingEscalationCount: pendingEscalations.length,
+      taskCounts,
       members,
       retiredMembers,
       tasks: enrichedTasks,
@@ -4861,8 +4890,90 @@ export class TeamCoordinator extends EventEmitter {
       ledger: [...(team.ledger || [])].slice(-40).reverse(),
       graph: { nodes: graph.nodes, edges: graph.edges },
       feed: team.feed.slice(-40),
-      escalations: team.escalations.filter((e) => !e.resolved),
+      escalations: pendingEscalations,
     };
+  }
+
+  snapshotProjectSummary(projectId) {
+    const project = this.projectStore?.get?.(projectId);
+    const team = this.data.teams[projectId];
+    const rev = this._rev || 0;
+    if (!team) {
+      return {
+        projectId,
+        projectName: project?.name || '',
+        configured: false,
+        summaryOnly: true,
+        rev,
+        supervisorId: '',
+        supervisorKey: '',
+        supervisorName: '',
+        autoDispatch: true,
+        autoCouncil: true,
+        autoCouncilMode: DEFAULT_AUTO_COUNCIL_MODE,
+        reviewerModel: DEFAULT_REVIEWER_MODEL,
+        codexReviewerEnabled: this.defaultCodexReviewerEnabled,
+        codexReviewerModel: DEFAULT_CODEX_REVIEWER_MODEL,
+        councilMaxRounds: DEFAULT_COUNCIL_MAX_ROUNDS,
+        openCouncilCount: 0,
+        escalatedCouncilCount: 0,
+        pendingEscalationCount: 0,
+        taskCounts: { total: 0, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 },
+      };
+    }
+    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
+    const councils = Array.isArray(team.councils) ? team.councils : [];
+    let openCouncilCount = 0;
+    let escalatedCouncilCount = 0;
+    for (const c of councils) {
+      if (c?.status === 'open') openCouncilCount += 1;
+      else if (c?.status === 'escalated') escalatedCouncilCount += 1;
+    }
+    const escalations = Array.isArray(team.escalations) ? team.escalations : [];
+    let pendingEscalationCount = 0;
+    for (const e of escalations) {
+      if (e && !e.resolved) pendingEscalationCount += 1;
+    }
+    const tasks = Array.isArray(team.tasks) ? team.tasks : [];
+    const taskCounts = { total: tasks.length, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 };
+    for (const t of tasks) {
+      if (!t) continue;
+      if (t.status === 'todo') taskCounts.todo += 1;
+      else if (t.status === 'in_progress') taskCounts.inProgress += 1;
+      else if (t.status === 'review') taskCounts.review += 1;
+      else if (t.status === 'blocked') taskCounts.blocked += 1;
+      else if (t.status === 'done') taskCounts.done += 1;
+    }
+    return {
+      projectId,
+      projectName: project?.name || '',
+      configured: Boolean(team.supervisorId || tasks.length || (team.feed || []).length || councils.length),
+      summaryOnly: true,
+      rev,
+      supervisorId: team.supervisorId || '',
+      supervisorKey: supLive?.key || '',
+      supervisorName: supLive?.name || team.supervisorId || '',
+      autoDispatch: team.autoDispatch !== false,
+      autoCouncil: (team.autoCouncilMode || DEFAULT_AUTO_COUNCIL_MODE) !== 'off',
+      autoCouncilMode: VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE,
+      reviewerModel: team.reviewerModel || DEFAULT_REVIEWER_MODEL,
+      codexReviewerEnabled: typeof team.codexReviewerEnabled === 'boolean' ? team.codexReviewerEnabled : this.defaultCodexReviewerEnabled,
+      codexReviewerModel: team.codexReviewerModel || DEFAULT_CODEX_REVIEWER_MODEL,
+      councilMaxRounds: team.councilMaxRounds || DEFAULT_COUNCIL_MAX_ROUNDS,
+      openCouncilCount,
+      escalatedCouncilCount,
+      pendingEscalationCount,
+      taskCounts,
+    };
+  }
+
+  snapshotAllSummary() {
+    const out = {};
+    const projects = this.allProjects();
+    for (const p of projects) {
+      out[p.id] = this.snapshotProjectSummary(p.id);
+    }
+    return out;
   }
 
   snapshotAll() {

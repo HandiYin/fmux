@@ -20,6 +20,9 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   let hubEditMode = false;
   let hubAgent = LS.get('fmux_deploy_agent', 'agy') || 'agy';
   let hubFetchSeq = 0;
+  let teamFetchSeq = 0;
+  const teamFetchInflight = new Map();
+  const teamFetchMeta = new Map(); // projectId -> { fetchedAt, sessSig, rev }
   let projLaunchBusy = false;
   let teamTab = 'tasks'; // 'tasks' | 'feed'
   const FLOW_POS_KEY = 'fmux_flow_pos_v1';
@@ -471,9 +474,14 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       // Compact aggregate counter (shows attention/council/active indicator only when needed)
       const attnSess = pSessions.filter((x) => getDisplayStatus(x) === 'attention');
       const nRun = pSessions.filter((x) => x.status === 'working').length;
-      const pCouncils = (state.teams?.[p.id]?.councils || []);
-      const nEsc = pCouncils.filter((c) => c.status === 'escalated').length;
-      const nDisc = pCouncils.filter((c) => c.status === 'open').length;
+      const pTeam = state.teams?.[p.id];
+      const pCouncils = pTeam?.councils || [];
+      const nEsc = typeof pTeam?.escalatedCouncilCount === 'number'
+        ? pTeam.escalatedCouncilCount
+        : pCouncils.filter((c) => c.status === 'escalated').length;
+      const nDisc = typeof pTeam?.openCouncilCount === 'number'
+        ? pTeam.openCouncilCount
+        : pCouncils.filter((c) => c.status === 'open').length;
       const pillParts = [];
       if (attnSess.length) {
         const tip = attnSess.map((x) => `${x.name} (${getDisplayStatusLabel(x, { detailed: true })})`).join('、');
@@ -778,6 +786,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     renderSessions();
     renderWorkspace();
     fetchProjectHubContext(projectId, { force: true });
+    fetchProjectTeam(projectId, { force: true });
     loadProjectHistory({ append: false, silentCountOnly: projHist.mode !== 'history' });
     if (focusLaunch) {
       setTimeout(() => {
@@ -812,6 +821,44 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     } catch {}
   }
 
+  async function fetchProjectTeam(projectId, { force = false, sessSig = '' } = {}) {
+    if (!projectId) return;
+    const existing = state.teams?.[projectId];
+    const meta = teamFetchMeta.get(projectId);
+    const now = Date.now();
+    const needsForSummary = !existing || existing.summaryOnly;
+    const needsForRev = Boolean(existing && !existing.summaryOnly && existing._summaryRev !== undefined && existing._summaryRev !== existing.rev);
+    const needsForSess = Boolean(sessSig && meta?.sessSig && meta.sessSig !== sessSig && (now - (meta.fetchedAt || 0) > 1200));
+    if (!force && !needsForSummary && !needsForRev && !needsForSess) return;
+    if (teamFetchInflight.has(projectId)) return teamFetchInflight.get(projectId);
+    const seq = ++teamFetchSeq;
+    const req = (async () => {
+      try {
+        const data = await api(`/api/projects/${encodeURIComponent(projectId)}/team`);
+        if (!data?.team) return;
+        const curSummaryRev = state.teams?.[projectId]?._summaryRev;
+        state.teams = {
+          ...(state.teams || {}),
+          [projectId]: {
+            ...data.team,
+            _summaryRev: typeof curSummaryRev === 'number' && curSummaryRev > (data.team.rev || 0) ? curSummaryRev : data.team.rev,
+          },
+        };
+        teamFetchMeta.set(projectId, { fetchedAt: Date.now(), sessSig: sessSig || meta?.sessSig || '', rev: data.team.rev || 0 });
+        if (state.selectedProjectId === projectId && seq === teamFetchSeq) renderProjectHub();
+      } catch {}
+      finally {
+        teamFetchInflight.delete(projectId);
+        const latest = state.teams?.[projectId];
+        if (state.selectedProjectId === projectId && latest && !latest.summaryOnly && latest._summaryRev !== undefined && latest._summaryRev !== latest.rev) {
+          fetchProjectTeam(projectId, { force: true, sessSig });
+        }
+      }
+    })();
+    teamFetchInflight.set(projectId, req);
+    return req;
+  }
+
   function renderProjectHub() {
     const hub = $('projectHub');
     if (!hub) return;
@@ -827,6 +874,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const allSessions = (state.sessions || []).filter((s) => s.projectId === projId);
     const activeSessions = allSessions.filter((s) => !s.hidden);
+    const teamSessSig = activeSessions.map((s) => `${s.key}:${s.status}:${s.attention?.kind || ''}:${s.team?.activeTaskId || ''}:${s.team?.discussing?.round || 0}`).join('|');
+    fetchProjectTeam(projId, { sessSig: teamSessSig });
     const archivedSessions = allSessions.filter((s) => s.hidden);
     const git = ctxData?.gitInfo;
 

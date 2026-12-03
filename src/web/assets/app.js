@@ -1265,7 +1265,9 @@ function syncCouncilButton(s) {
   }
   const team = (state.teams || {})[s.team.projectId] || null;
   const mode = team?.autoCouncilMode || 'commit_pr';
-  const hasOpenCouncil = (team?.councils || []).some((c) => c.status === 'open' || c.status === 'escalated');
+  const hasOpenCouncil = (typeof team?.openCouncilCount === 'number' || typeof team?.escalatedCouncilCount === 'number')
+    ? ((team.openCouncilCount || 0) + (team.escalatedCouncilCount || 0)) > 0
+    : (team?.councils || []).some((c) => c.status === 'open' || c.status === 'escalated');
   const draftTxt = ($('input')?.value || '').trim();
   const suppressed = /\[no-council\]|#quick\b/i.test(draftTxt) || draftTxt.startsWith('/');
   const armed = !suppressed && state.councilArmedKeys.has(s.key);
@@ -3385,7 +3387,37 @@ function connectSSE() {
     }
     state.sessions = merged;
     if (Array.isArray(data.projects)) state.projects = data.projects;
-    if (data.teams && typeof data.teams === 'object') state.teams = data.teams;
+    if (data.teams && typeof data.teams === 'object') {
+      const prevTeams = state.teams || {};
+      const nextTeams = {};
+      for (const [pid, incomingTeam] of Object.entries(data.teams)) {
+        const prev = prevTeams[pid];
+        if (incomingTeam?.summaryOnly && prev && !prev.summaryOnly) {
+          nextTeams[pid] = {
+            ...prev,
+            configured: incomingTeam.configured,
+            supervisorId: incomingTeam.supervisorId,
+            supervisorKey: incomingTeam.supervisorKey,
+            supervisorName: incomingTeam.supervisorName,
+            autoDispatch: incomingTeam.autoDispatch,
+            autoCouncil: incomingTeam.autoCouncil,
+            autoCouncilMode: incomingTeam.autoCouncilMode,
+            reviewerModel: incomingTeam.reviewerModel,
+            codexReviewerEnabled: incomingTeam.codexReviewerEnabled,
+            codexReviewerModel: incomingTeam.codexReviewerModel,
+            councilMaxRounds: incomingTeam.councilMaxRounds,
+            openCouncilCount: incomingTeam.openCouncilCount,
+            escalatedCouncilCount: incomingTeam.escalatedCouncilCount,
+            pendingEscalationCount: incomingTeam.pendingEscalationCount,
+            taskCounts: incomingTeam.taskCounts,
+            _summaryRev: incomingTeam.rev,
+          };
+        } else {
+          nextTeams[pid] = incomingTeam;
+        }
+      }
+      state.teams = nextTeams;
+    }
     state.status = data.status || null;
     state.agents = data.agents || [];
     if (data.ops) state.ops = data.ops;
