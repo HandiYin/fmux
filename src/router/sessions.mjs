@@ -64,6 +64,7 @@ async function createSessionOnce(router, {
   exactResume = false,
   model = '',
   effort = '',
+  keepDefaultModel = false,
 }) {
   const cleanModel = String(model || '').trim();
   const cleanEffort = String(effort || '').trim().toLowerCase();
@@ -118,11 +119,26 @@ async function createSessionOnce(router, {
   const exists = router.registry.list().some((s) => s.tmuxSession === name);
   if (exists && router.cfg.sessions?.onConflict !== 'replace-idle') throw new Error(`已有叫 ${name} 的会话`);
   const baseRaw = template.replace('{flags}', yolo ? spec.flags || '' : '').replace('{name}', name).replace(/\s+/g, ' ').trim();
+  let finalModel = cleanModel;
+  let finalEffort = cleanEffort;
+  if (!keepDefaultModel && router.team) {
+    if (agent === 'agy' && !finalModel && !finalEffort && router.team.defaultWorkerAgyModel) {
+      finalModel = router.team.defaultWorkerAgyModel({ cwd: dir }) || '';
+      if (finalModel && router.team.defaultNonLeadEffort) {
+        finalEffort = router.team.defaultNonLeadEffort({ agent }) || '';
+      }
+    } else if (agent === 'claude' && !finalEffort && router.team.defaultNonLeadEffort) {
+      finalEffort = router.team.defaultNonLeadEffort({ agent }) || '';
+    }
+  }
   const modelFlags = [];
   if (agent === 'agy') {
-    if (cleanModel) modelFlags.push('--model', quoteArg(cleanModel));
-    const modelAlreadyHasEffort = cleanModel && cleanEffort && cleanModel.toLowerCase().endsWith(`-${cleanEffort}`);
-    if (cleanEffort && !modelAlreadyHasEffort) modelFlags.push('--effort', quoteArg(cleanEffort));
+    if (finalModel) modelFlags.push('--model', quoteArg(finalModel));
+    const modelAlreadyHasEffort = finalModel && finalEffort && finalModel.toLowerCase().endsWith(`-${finalEffort}`);
+    if (finalEffort && !modelAlreadyHasEffort) modelFlags.push('--effort', quoteArg(finalEffort));
+  } else if (agent === 'claude') {
+    if (finalModel) modelFlags.push('--model', quoteArg(finalModel));
+    if (finalEffort) modelFlags.push('--effort', quoteArg(finalEffort));
   }
   const base = [baseRaw, ...modelFlags].filter(Boolean).join(' ').trim();
   const promptPart = prompt ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(prompt)}` : quoteArg(prompt)) : '';
@@ -137,13 +153,18 @@ async function createSessionOnce(router, {
   const session = router.registry.list().find((s) => s.tmuxSession === name);
   if (!session) throw new Error('会话创建后没有出现在 tmux 里');
   if (agent === 'agy') {
-    if (cleanModel && !session.model) {
-      session.model = cleanModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : cleanModel;
+    if (finalModel && !session.model) {
+      session.model = finalModel === 'gemini-4-neon-medium'
+        ? 'Gemini 4 Neon · medium'
+        : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel);
     }
-    if (cleanEffort && !session.effort) session.effort = cleanEffort;
+    if (finalEffort && !session.effort) session.effort = finalEffort;
+  } else if (agent === 'claude') {
+    if (finalModel && !session.model) session.model = finalModel;
+    if (finalEffort && !session.effort) session.effort = finalEffort;
   }
   router.registry.setLaunchPolicy?.(session, { agent, yolo });
-  log('info', 'session.new', { name, agent, cwd: dir, resume, yolo, ...(cleanModel ? { model: cleanModel } : {}), ...(cleanEffort ? { effort: cleanEffort } : {}) });
+  log('info', 'session.new', { name, agent, cwd: dir, resume, yolo, ...(finalModel ? { model: finalModel } : {}), ...(finalEffort ? { effort: finalEffort } : {}) });
   if (spec.autoTrust) autoTrust(router, session.key).catch((err) => log('warn', 'autotrust', { message: err.message }));
   return session;
 }

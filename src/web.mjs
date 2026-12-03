@@ -13,7 +13,7 @@ import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
-import { DEFAULT_WORKER_AGY_EFFORT, DEFAULT_WORKER_AGY_MODEL, TeamCoordinator, TeamError } from './team.mjs';
+import { DEFAULT_WORKER_AGY_EFFORT, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
@@ -829,8 +829,13 @@ export function startWebServer({
         const body = await readJsonBody(req);
         const agent = body.agent || 'agy';
         const cwd = body.cwd || '~';
-        const defaultModel = (!body.model && agent === 'agy')
+        const defaultModel = (!body.model && !body.effort && agent === 'agy')
           ? teamCoordinator.defaultWorkerAgyModel({ cwd })
+          : '';
+        const defaultEffort = !body.effort
+          ? (agent === 'agy'
+            ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+            : teamCoordinator.defaultNonLeadEffort({ agent }))
           : '';
         const created = await router.api.new({
           name: body.name || '',
@@ -839,7 +844,7 @@ export function startWebServer({
           prompt: body.prompt || '',
           resume: body.resume || 'new',
           model: body.model || defaultModel,
-          effort: body.effort || (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : ''),
+          effort: body.effort || defaultEffort,
           yolo: body.yolo !== false,
           attach: body.attach !== false,
         });
@@ -985,8 +990,13 @@ export function startWebServer({
               });
             }
           }
-          const defaultModel = (!body.model && agent === 'agy')
+          const defaultModel = (!body.model && !body.effort && agent === 'agy')
             ? teamCoordinator.defaultWorkerAgyModel({ projectId: projId })
+            : '';
+          const defaultEffort = !body.effort
+            ? (agent === 'agy'
+              ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+              : teamCoordinator.defaultNonLeadEffort({ agent }))
             : '';
           const created = await router.api.new({
             name: String(body.name || '').trim(),
@@ -995,7 +1005,7 @@ export function startWebServer({
             prompt: finalPrompt,
             resume,
             model: body.model || defaultModel,
-            effort: body.effort || (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : ''),
+            effort: body.effort || defaultEffort,
             yolo: true,
           });
           const live = router.registry.sessions.get(created.key) || created;
@@ -1292,7 +1302,7 @@ export function startWebServer({
             return sendJson(res, 400, { error: '请选择目标项目。' });
           }
           const assigned = projectStore.assign(session, rawPid || null);
-          if (assigned) void teamCoordinator.ensureWorkerAgyModel(assigned, session).catch(() => {});
+          void teamCoordinator.ensureWorkerAgyModel(assigned || '', session).catch(() => {});
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, projectId: assigned });
           return;
@@ -1355,26 +1365,40 @@ export function startWebServer({
             });
             const existingTeam = targetProject ? teamCoordinator.getTeam(targetProject.id) : null;
             const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
-            const defaultModel = (!body.model && agent === 'agy' && targetProject && !isSupervisorHandoff)
-              ? teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject.id })
+            const defaultModel = (!body.model && !body.effort && agent === 'agy' && !isSupervisorHandoff)
+              ? teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' })
               : '';
-            const created = await router.api.new({
-              name: nextName,
-              agent,
-              cwd: targetCwd,
-              prompt: launchPrompt,
-              resume: 'new',
-              model: body.model || defaultModel,
-              effort: body.effort || (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : ''),
-              keepDefaultModel: isSupervisorHandoff,
-              yolo: true,
-            });
-            const liveNew = router.registry.sessions.get(created.key) || created;
-            if (targetProject) {
-              projectStore.assign(liveNew, targetProject.id);
-              if (isSupervisorHandoff) {
-                await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
+            const defaultEffort = (!body.effort && !isSupervisorHandoff)
+              ? (agent === 'agy'
+                ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+                : teamCoordinator.defaultNonLeadEffort({ agent }))
+              : '';
+            if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, true);
+            let created;
+            let liveNew;
+            try {
+              created = await router.api.new({
+                name: nextName,
+                agent,
+                cwd: targetCwd,
+                prompt: launchPrompt,
+                resume: 'new',
+                model: body.model || defaultModel,
+                effort: body.effort || defaultEffort,
+                keepDefaultModel: isSupervisorHandoff,
+                yolo: true,
+              });
+              liveNew = router.registry.sessions.get(created.key) || created;
+              if (targetProject) {
+                projectStore.assign(liveNew, targetProject.id);
+                if (isSupervisorHandoff) {
+                  await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
+                }
               }
+            } finally {
+              if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, false);
+            }
+            if (targetProject) {
               if (body.saveToProjectContext !== false) {
                 projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
                   sourceName: session.name,
@@ -1483,14 +1507,18 @@ export function startWebServer({
             if (op === 'open' || op === 'fork') {
               const prompt = String(body.prompt || body.text || '').trim();
               const parentProj = projectStore.resolveForSession(session);
-              const branchModel = (session.kind === 'agy' && parentProj.projectId && teamCoordinator.hasSupervisor(parentProj.projectId))
-                ? DEFAULT_WORKER_AGY_MODEL
+              const branchModel = session.kind === 'agy'
+                ? teamCoordinator.defaultWorkerAgyModel()
+                : '';
+              const branchEffort = session.kind === 'claude'
+                ? teamCoordinator.defaultNonLeadEffort({ agent: 'claude' })
                 : '';
               const out = await btwMgr.openOrFork(session, {
                 fresh: op === 'fork' || Boolean(body.fresh),
                 keepExisting: Boolean(body.keepExisting),
                 prompt,
                 model: branchModel,
+                effort: branchEffort,
               });
               if (parentProj.projectId && out.branch) {
                 try { projectStore.assign(out.branch, parentProj.projectId); } catch {}
@@ -1508,10 +1536,18 @@ export function startWebServer({
               const existing = btwMgr.getBranchForParent(session.key);
               if (!existing) {
                 const parentProj = projectStore.resolveForSession(session);
-                const branchModel = (session.kind === 'agy' && parentProj.projectId && teamCoordinator.hasSupervisor(parentProj.projectId))
-                  ? DEFAULT_WORKER_AGY_MODEL
+                const branchModel = session.kind === 'agy'
+                  ? teamCoordinator.defaultWorkerAgyModel()
                   : '';
-                const out = await btwMgr.openOrFork(session, { fresh: false, prompt: text, model: branchModel });
+                const branchEffort = session.kind === 'claude'
+                  ? teamCoordinator.defaultNonLeadEffort({ agent: 'claude' })
+                  : '';
+                const out = await btwMgr.openOrFork(session, {
+                  fresh: false,
+                  prompt: text,
+                  model: branchModel,
+                  effort: branchEffort,
+                });
                 if (parentProj.projectId && out.branch) {
                   try { projectStore.assign(out.branch, parentProj.projectId); } catch {}
                 }

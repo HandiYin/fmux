@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
+import { DEFAULT_NON_LEAD_EFFORT, DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, isAgyAboveMedium, resolveAgyMediumTarget, TeamCoordinator } from '../src/team.mjs';
 import { isCommitOrPrRequest, isSubstantiveProposition, parseVerdictFromText, shouldTriggerAutoCouncil } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
@@ -440,12 +440,21 @@ test('Ephemeral Lead-spawned workers auto-retire on done, auto-resume history on
   assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), true);
 });
 
-test('Supervised agy subordinate sessions default to gemini-4-neon-high (never xhigh) on launch, revive, fork, handoff, and idle auto-downgrade', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-neon-'));
+test('All non-lead conversations default to medium effort (agy gemini-4-neon-medium / claude --effort medium) while Leads, Reviewers, and manual high/xhigh overrides remain protected', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-med-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-  const repoDir = path.join(tmp, 'neon-proj');
+  const repoDir = path.join(tmp, 'med-proj');
   fs.mkdirSync(repoDir, { recursive: true });
+
+  assert.equal(DEFAULT_WORKER_AGY_MODEL, 'gemini-4-neon-medium');
+  assert.equal(DEFAULT_NON_LEAD_EFFORT, 'medium');
+  assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
+  assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
+  assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · medium', effort: 'medium' }), false);
+  assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · low', effort: 'low' }), false);
+  assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Carbon · high' }).command, '/model gemini-4-carbon-medium');
+  assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-medium');
 
   // Verify draft detection helper
   const emptyPromptScreen = [
@@ -454,16 +463,22 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     '────────────────────────────────────────',
     '? for shortcuts         Gemini 4 Neon · xhigh',
   ].join('\n');
+  const carbonHighScreen = [
+    '────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini 4 Carbon · high',
+  ].join('\n');
   const draftPromptScreen = [
     '────────────────────────────────────────',
     '> 正在输入草稿不要打断',
     '────────────────────────────────────────',
-    '? for shortcuts         Gemini 4 Neon · xhigh',
+    '? for shortcuts         Gemini 4 Neon · high',
   ].join('\n');
   assert.equal(hasAgyPromptDraft(emptyPromptScreen), false);
   assert.equal(hasAgyPromptDraft(draftPromptScreen), true);
 
-  // Pre-existing idle xhigh worker, working xhigh worker, and draft-typing xhigh worker
+  // Pre-existing idle high worker, working xhigh worker, draft-typing high worker, and standalone unassigned Carbon-high session
   const idleWorker = session({
     key: '%1',
     name: 'worker-idle',
@@ -471,8 +486,8 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     kind: 'agy',
     cwd: repoDir,
     status: 'idle',
-    model: 'Gemini 4 Neon · xhigh',
-    effort: 'xhigh',
+    model: 'Gemini 4 Neon · high',
+    effort: 'high',
   });
   const busyWorker = session({
     key: '%2',
@@ -491,8 +506,8 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     kind: 'agy',
     cwd: repoDir,
     status: 'idle',
-    model: 'Gemini 4 Neon · xhigh',
-    effort: 'xhigh',
+    model: 'Gemini 4 Neon · high',
+    effort: 'high',
   });
   const outsideSess = session({
     key: '%4',
@@ -501,8 +516,8 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     kind: 'agy',
     cwd: tmp,
     status: 'idle',
-    model: 'Gemini 4 Neon · xhigh',
-    effort: 'xhigh',
+    model: 'Gemini 4 Carbon · high',
+    effort: 'high',
   });
 
   const h = harness({ sessions: [idleWorker, busyWorker, draftWorker, outsideSess] });
@@ -511,31 +526,35 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
   h.router.tmux.capture = async (key) => {
     if (key === '%3') return draftPromptScreen;
     if (key === '%2') return 'esc to cancel           Gemini 4 Neon · xhigh';
+    if (key === '%4') return carbonHighScreen;
     return emptyPromptScreen;
   };
   h.router.tmux.newSession = async (opts) => {
     createdCommands.push(opts);
     const key = `%${++seqKey}`;
+    const isClaude = /^claude\b/.test(opts.command);
     const resumedMatch = opts.command.match(/-r\s+([0-9a-f-]{36})/i);
     const convId = resumedMatch ? resumedMatch[1] : `22222222-3333-4444-5555-${String(seqKey).padStart(12, '0')}`;
     const trFile = path.join(tmp, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
     fs.mkdirSync(path.dirname(trFile), { recursive: true });
     fs.writeFileSync(trFile, '');
-    const isHigh = opts.command.includes(DEFAULT_WORKER_AGY_MODEL);
+    const isMed = opts.command.includes(DEFAULT_WORKER_AGY_MODEL) || /--effort\s+'?medium'?/.test(opts.command);
     const next = session({
       key,
       name: opts.name,
       tmuxSession: opts.name,
-      kind: 'agy',
+      kind: isClaude ? 'claude' : 'agy',
       cwd: opts.cwd,
       status: 'idle',
       conversationId: convId,
       transcript: trFile,
-      model: isHigh ? 'Gemini 4 Neon · high' : 'Gemini 4 Neon · xhigh',
-      effort: isHigh ? 'high' : 'xhigh',
+      model: isClaude ? '' : (isMed ? 'Gemini 4 Neon · medium' : 'Gemini 4 Neon · xhigh'),
+      effort: isMed ? 'medium' : (isClaude ? '' : 'xhigh'),
       unitId: createdCommands.length + 10,
     });
     h.router.registry.sessions.set(next.key, next);
+    // Simulate real registry emitting 'added' synchronously BEFORE router.api.new() returns!
+    h.router.registry.emit('added', next);
   };
   h.router.tmux.killSession = async (name, { key } = {}) => {
     for (const [k, s] of [...h.router.registry.sessions]) {
@@ -549,6 +568,12 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
     resume: 'agy {flags} -r {id}',
     promptFlag: '-i',
   };
+  h.cfg.agents.claude = {
+    flags: '--dangerously-skip-permissions',
+    command: 'claude {flags}',
+    continue: 'claude {flags} --continue',
+    resume: 'claude {flags} --resume {id}',
+  };
   h.cfg.stateDir = path.join(tmp, 'state');
   h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'neon-tok', quotaProbe: false, teamModelSyncDelayMs: -1, queueVerifyMs: 5000 };
   h.cfg.highlight = { enabled: false };
@@ -559,100 +584,140 @@ test('Supervised agy subordinate sessions default to gemini-4-neon-high (never x
   const headers = { Authorization: 'Bearer neon-tok', 'Content-Type': 'application/json' };
 
   const pRes = await (await fetch(`${base}/api/projects`, {
-    method: 'POST', headers, body: JSON.stringify({ name: 'NeonProj', rootCwd: repoDir }),
+    method: 'POST', headers, body: JSON.stringify({ name: 'MedProj', rootCwd: repoDir }),
   })).json();
   const pid = pRes.project.id;
 
-  const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
-  // 1) Spawn Supervisor (agy) -> keeps default model (NO --model gemini-4-neon-high forced on Lead!)
+  const hasNeonMedFlag = /--model\s+'?gemini-4-neon-medium'?/;
+  const hasEffortMedFlag = /--effort\s+'?medium'?/;
+
+  // 1) Spawn Supervisor (agy) -> keeps default model even with synchronous 'added' event (NO --model gemini-4-neon-medium forced on Lead!)
   const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
     method: 'POST', headers, body: JSON.stringify({ spawn: true, name: 'neon-lead', agent: 'agy', prompt: '规划并行任务' }),
   })).json();
   assert.equal(leadRes.ok, true);
-  assert.doesNotMatch(createdCommands[0].command, hasNeonHighFlag, 'Supervisor itself should NOT be forced off xhigh');
+  assert.doesNotMatch(createdCommands[0].command, hasNeonMedFlag, 'Supervisor itself should NOT be forced to medium');
 
   // Allow non-blocking syncProjectWorkerModels to complete
   await sleep(40);
-  // Pre-existing idle worker (`%1`) MUST automatically switch to gemini-4-neon-high!
+  // Pre-existing idle worker (`%1`, high) MUST automatically switch to gemini-4-neon-medium!
   assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
-  assert.equal(idleWorker.effort, 'high');
-  // Working worker (`%2`), draft-typing worker (`%3`), outside session (`%4`), and Supervisor MUST NOT be touched!
+  assert.equal(idleWorker.effort, 'medium');
+  // Working worker (`%2`), draft-typing worker (`%3`), and Supervisor MUST NOT be touched!
   assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt.startsWith('/model ')), false);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === '%3' && txt.startsWith('/model ')), false);
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%4' && txt.startsWith('/model ')), false);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === leadRes.session.key && txt.startsWith('/model ')), false);
 
-  // 2) Once busyWorker (`%2`) finishes its turn and becomes idle, it auto-switches to gemini-4-neon-high!
+  // 2) Full sync downgrades standalone unassigned non-lead session (`%4`, Carbon high) while preserving Carbon family!
+  const syncedCount = await web.team.syncAllSupervisedWorkerModels();
+  assert.equal(syncedCount, 1);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%4' && txt === '/model gemini-4-carbon-medium'), true);
+  assert.equal(outsideSess.effort, 'medium');
+  assert.equal(outsideSess.model, 'Gemini 4 Carbon · medium');
+  // Supervisor STILL untouched!
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === leadRes.session.key && txt.startsWith('/model ')), false);
+
+  // 3) Once busyWorker (`%2`) finishes its turn and becomes idle, it auto-switches to gemini-4-neon-medium!
   busyWorker.status = 'idle';
   h.router.tmux.capture = async (key) => (key === '%3' ? draftPromptScreen : emptyPromptScreen);
   h.router.registry.emit('turn_end', busyWorker, { text: 'done' });
   await sleep(40);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
-  assert.equal(busyWorker.effort, 'high');
+  assert.equal(busyWorker.effort, 'medium');
 
-  // 3) `team.spawn` agy worker -> launched directly with `--model gemini-4-neon-high`
-  const spawned = await h.router.api['team.spawn']({
-    cwd: repoDir, name: 'neon-w1', agent: 'agy', role: '实验', prompt: '跑实验',
+  // 4) `team.spawn` agy & claude workers -> launched directly with medium effort
+  const spawnedAgy = await h.router.api['team.spawn']({
+    cwd: repoDir, name: 'med-w1', agent: 'agy', role: '实验', prompt: '跑实验',
   });
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
-  assert.equal(spawned.session.effort, 'high');
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.equal(spawnedAgy.session.effort, 'medium');
 
-  // 4) Retire + auto-revive via `team.assign` -> resumed with `--model gemini-4-neon-high`
-  await h.router.api['team.retire']({ cwd: repoDir, workerRef: 'neon-w1', reason: 'done' });
-  await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'neon-w1', instruction: '继续第二批' });
+  const spawnedClaude = await h.router.api['team.spawn']({
+    cwd: repoDir, name: 'med-cl1', agent: 'claude', role: '分析', prompt: '分析代码',
+  });
+  assert.match(createdCommands.at(-1).command, hasEffortMedFlag);
+  assert.equal(spawnedClaude.session.effort, 'medium');
+
+  // 5) Retire + auto-revive via `team.assign` -> resumed with `--model gemini-4-neon-medium`
+  await h.router.api['team.retire']({ cwd: repoDir, workerRef: 'med-w1', reason: 'done' });
+  await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'med-w1', instruction: '继续第二批' });
   assert.match(createdCommands.at(-1).command, /-r\s+[0-9a-f-]{36}/i);
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
 
-  // 5) Project Hub `POST /api/projects/:id/session` & `POST /api/sessions` (with project cwd) -> auto `--model gemini-4-neon-high`
+  // 6) Project Hub & Global `POST /api/sessions` (INCLUDING standalone unassigned cwd & claude!) -> default medium
   const hubNew = await (await fetch(`${base}/api/projects/${pid}/session`, {
     method: 'POST', headers, body: JSON.stringify({ name: 'hub-w', agent: 'agy', prompt: '测试' }),
   })).json();
   assert.equal(hubNew.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
 
-  const globalNew = await (await fetch(`${base}/api/sessions`, {
-    method: 'POST', headers, body: JSON.stringify({ name: 'cwd-w', agent: 'agy', cwd: repoDir, prompt: '测试' }),
+  const standaloneAgy = await (await fetch(`${base}/api/sessions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'solo-agy', agent: 'agy', cwd: tmp, prompt: '独立任务' }),
   })).json();
-  assert.equal(globalNew.name, 'cwd-w');
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.equal(standaloneAgy.name, 'solo-agy');
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
 
-  // 6) BTW fork under supervised project -> launches with `--model gemini-4-neon-high`
-  const btwRes = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/btw`, {
+  const standaloneClaude = await (await fetch(`${base}/api/sessions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'solo-claude', agent: 'claude', cwd: tmp, prompt: '独立分析' }),
+  })).json();
+  assert.equal(standaloneClaude.name, 'solo-claude');
+  assert.match(createdCommands.at(-1).command, hasEffortMedFlag);
+
+  // 7) BTW fork (both from Lead AND from standalone session) -> launches with `--model gemini-4-neon-medium`
+  const btwLeadRes = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/btw`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'fork', prompt: '顺便查个问题' }),
   })).json();
-  assert.equal(btwRes.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.equal(btwLeadRes.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
 
-  // 7) Handoff of a worker -> `--model gemini-4-neon-high`; handoff of Supervisor -> keeps default (NOT downgraded)
+  const btwSoloRes = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/btw`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'fork', prompt: '独立会话分叉' }),
+  })).json();
+  assert.equal(btwSoloRes.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+
+  // 8) Handoff of worker OR standalone session -> `--model gemini-4-neon-medium`; handoff of Supervisor -> keeps default (NOT downgraded)
   const wHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/handoff`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'worker handoff', name: 'worker-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(wHandoff.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonHighFlag);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+
+  const soloHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/handoff`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'solo handoff', name: 'outside-v2', agent: 'agy' }),
+  })).json();
+  assert.equal(soloHandoff.ok, true);
+  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
 
   const sHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/handoff`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'lead handoff', name: 'neon-lead-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(sHandoff.ok, true);
-  assert.doesNotMatch(createdCommands.at(-1).command, hasNeonHighFlag);
-
-  // 8) Moving an outside xhigh session into the supervised project automatically switches it to gemini-4-neon-high
-  const moveRes = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/project`, {
-    method: 'PUT', headers, body: JSON.stringify({ projectId: pid }),
-  })).json();
-  assert.equal(moveRes.ok, true);
+  assert.doesNotMatch(createdCommands.at(-1).command, hasNeonMedFlag);
   await sleep(40);
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%4' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === sHandoff.session.key && txt.startsWith('/model ')), false, 'Handed-off Supervisor must not be downgraded during added race');
 
-  // 9) Manual UI override to xhigh (`POST /api/session/:key/model`) is respected by subsequent status events
-  const manualRes = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/model`, {
+  // 9) Manual UI override to high or xhigh (`POST /api/session/:key/model`) is respected & persisted for BOTH team workers AND standalone sessions
+  const manualWorkerRes = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/model`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-neon-high' }),
+  })).json();
+  assert.equal(manualWorkerRes.ok, true);
+  const manualSoloRes = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/model`, {
     method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-neon-xhigh' }),
   })).json();
-  assert.equal(manualRes.ok, true);
-  const sendsAfterManual = h.tmux.sent.filter(([k]) => k === '%1').length;
+  assert.equal(manualSoloRes.ok, true);
+
+  const workerSendsBefore = h.tmux.sent.filter(([k]) => k === '%1').length;
+  const soloSendsBefore = h.tmux.sent.filter(([k]) => k === '%4').length;
   h.router.registry.emit('status', idleWorker, 'working');
+  h.router.registry.emit('turn_end', outsideSess, { text: 'finished' });
   await sleep(40);
-  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, sendsAfterManual, 'manual xhigh override should not be fought');
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%1').length, workerSendsBefore, 'manual high override on worker must not be reverted');
+  assert.equal(h.tmux.sent.filter(([k]) => k === '%4').length, soloSendsBefore, 'manual xhigh override on standalone session must not be reverted');
+
+  // Verify persistence across TeamCoordinator reload
+  const reloaded = new TeamCoordinator({ router: h.router, projectStore: web.projects, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
+  assert.equal(await reloaded.ensureWorkerAgyModelForSession(outsideSess), false, 'persisted manual override must survive restart');
 });
 
 test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {
@@ -896,7 +961,10 @@ test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict 
   });
   const rev2Sess = h.router.registry.sessions.get(c2.reviewer.key);
   const downgraded = await web.team.ensureWorkerAgyModel(pid, rev2Sess);
-  assert.equal(downgraded, false, 'Council Reviewer with xhigh must NOT be auto-downgraded to neon-high');
+  assert.equal(downgraded, false, 'Council Reviewer with xhigh must NOT be auto-downgraded to medium');
+  // Even if managed-registry rotates a Reviewer's logical session key after restart, matching by name/tmuxSession still protects it
+  const rotatedRev = { ...rev2Sess, key: 'session:rotated-rev-id', logicalId: 'session:rotated-rev-id' };
+  assert.equal(await web.team.ensureWorkerAgyModelForSession(rotatedRev), false, 'Reviewer with rotated logicalId must still be protected by name');
 
   await h.router.api['team.council.verdict']({ cwd: repoDir, councilId: 'C-02', verdict: 'revise', summary: '轮次1异议' });
   await h.router.api['team.council.respond']({ cwd: repoDir, councilId: 'C-02', response: '轮次2回应' });
@@ -1007,7 +1075,7 @@ test('Team 2.0 adversarial guards: verdict parser, state machine races, xhigh ad
   const cB = await h.router.api['team.council.open']({ project: pB, topic: '方案B', brief: '详情', model: 'gemini-4-hydrogen-xhigh' });
   await sleep(30);
   assert.notEqual(cA.reviewer.name, cB.reviewer.name, 'Chinese-named projects must generate distinct Reviewer session names');
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === cA.reviewer.key && /\/model gemini-4-neon-high/.test(txt)), false, 'xhigh Reviewer must never be downgraded during added-event race');
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === cA.reviewer.key && /\/model gemini-4-.*-medium|\/effort medium/.test(txt)), false, 'xhigh Reviewer must never be downgraded during added-event race');
 
   // 3) Out-of-order respond & duplicate verdict & stale Round-1 turn_end guards
   await assert.rejects(

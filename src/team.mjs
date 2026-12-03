@@ -42,9 +42,20 @@ import { expandHome, log, oneLine, sleep } from './util.mjs';
 import { buildProjectInjectPrompt, createProjectWorktree, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
 
 export { DEFAULT_COUNCIL_MAX_ROUNDS, DEFAULT_REVIEWER_MODEL, REVIEWER_MODEL_CHOICES };
-export const DEFAULT_WORKER_AGY_MODEL = 'gemini-4-neon-high';
-export const DEFAULT_WORKER_AGY_EFFORT = 'high';
-const DEFAULT_WORKER_AGY_DISPLAY = 'Gemini 4 Neon · high';
+export const DEFAULT_WORKER_AGY_MODEL = 'gemini-4-neon-medium';
+export const DEFAULT_WORKER_AGY_EFFORT = 'medium';
+export const DEFAULT_NON_LEAD_EFFORT = 'medium';
+const DEFAULT_WORKER_AGY_DISPLAY = 'Gemini 4 Neon · medium';
+const ABOVE_MEDIUM_EFFORTS = new Set(['high', 'xhigh', 'max']);
+const AGY_FAMILY_MEDIUM_MODELS = [
+  { re: /\bgemini[- ]4[- ]neon\b/i, model: 'gemini-4-neon-medium', display: 'Gemini 4 Neon · medium' },
+  { re: /\bgemini[- ]4[- ]carbon\b/i, model: 'gemini-4-carbon-medium', display: 'Gemini 4 Carbon · medium' },
+  { re: /\bgemini[- ]4[- ]argon\b/i, model: 'gemini-4-argon-medium', display: 'Gemini 4 Argon · medium' },
+  { re: /\bgemini[- ]4[- ]hydrogen\b/i, model: 'gemini-4-hydrogen-medium', display: 'Gemini 4 Hydrogen · medium' },
+  { re: /\bgemini[- ]3\.?8[- ]flash\b/i, model: 'gemini-3.8-flash-medium', display: 'Gemini 3.8 Flash · medium' },
+  { re: /\bclaude[- ]opus[- ]5[.-]5\b/i, model: 'claude-opus-5-5-medium', display: 'Claude Opus 5.5 · medium' },
+  { re: /\bclaude[- ]sonnet[- ]5[.-]5\b/i, model: 'claude-sonnet-5-5-medium', display: 'Claude Sonnet 5.5 · medium' },
+];
 const MODEL_DOWNGRADE_COOLDOWN_MS = 30000;
 const DEFAULT_MODEL_SYNC_DELAY_MS = 2500;
 const VALID_TASK_STATUS = new Set(['todo', 'in_progress', 'review', 'blocked', 'done', 'cancelled']);
@@ -60,11 +71,44 @@ const DSH_TRANSCRIPT_ID_RE = /[/\\]\.dsh[/\\]sessions[/\\][^/\\]+[/\\]([^/\\]+)[
 
 const uid = (prefix) => `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 
+export function isEffortAboveMedium(effort) {
+  return ABOVE_MEDIUM_EFFORTS.has(String(effort || '').trim().toLowerCase());
+}
+
 export function isAgyXhigh(session) {
   if (!session || session.kind !== 'agy') return false;
   const eff = String(session.effort || '').trim().toLowerCase();
   if (eff === 'xhigh') return true;
   return /\bxhigh\b/i.test(String(session.model || ''));
+}
+
+export function isAgyAboveMedium(session) {
+  if (!session || session.kind !== 'agy') return false;
+  const eff = String(session.effort || '').trim().toLowerCase();
+  if (eff) return isEffortAboveMedium(eff);
+  return /(?:^|[\s·(-])(xhigh|high|max)(?:$|[\s·)-])/i.test(String(session.model || ''));
+}
+
+export function resolveAgyMediumTarget(session) {
+  const raw = String(session?.model || '').trim();
+  for (const fam of AGY_FAMILY_MEDIUM_MODELS) {
+    if (fam.re.test(raw)) {
+      return { model: fam.model, display: fam.display, command: `/model ${fam.model}` };
+    }
+  }
+  if (/^[A-Za-z0-9._:/-]+-(?:high|xhigh|max)$/i.test(raw)) {
+    const nextModel = raw.replace(/-(?:high|xhigh|max)$/i, '-medium');
+    return { model: nextModel, display: nextModel, command: `/model ${nextModel}` };
+  }
+  if (raw && /·\s*(?:high|xhigh|max)\b/i.test(raw)) {
+    const nextDisplay = raw.replace(/·\s*(?:high|xhigh|max)\b/i, '· medium');
+    return { model: '', display: nextDisplay, command: `/effort ${DEFAULT_WORKER_AGY_EFFORT}` };
+  }
+  return {
+    model: DEFAULT_WORKER_AGY_MODEL,
+    display: DEFAULT_WORKER_AGY_DISPLAY,
+    command: `/model ${DEFAULT_WORKER_AGY_MODEL}`,
+  };
 }
 
 export function hasAgyPromptDraft(screen) {
@@ -205,7 +249,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '### 团队调度命令 (`fmuxctl team`)',
     '- 查看全队状态、任务板与最近产出:',
     '  `fmuxctl team status`',
-    '- 动态拉起新的 Worker 会话（并发改代码务必加 `--worktree`；`agy` Worker 默认自动以 `gemini-4-neon-high` 启动，不占 `xhigh`）:',
+    '- 动态拉起新的 Worker 会话（并发改代码务必加 `--worktree`；所有非 Lead 会话默认以 `medium` 思考强度启动，`agy` 为 `gemini-4-neon-medium`，`claude` 为 `--effort medium`）:',
     '  `fmuxctl team spawn <worker名> --agent agy|claude|codex|dsh --role "<职责>" [--worktree] [--task T-01] [--prompt "<含范围边界与验收标准的任务>"]`',
     '- 给已有空闲 Worker 派发任务（自动记入任务板并走防吞队列投递）:',
     '  `fmuxctl team assign <worker名> [--task T-01] [--title "<短标题>"] "<目标 + 文件边界 + 验收标准>"`',
@@ -339,14 +383,14 @@ export class TeamCoordinator extends EventEmitter {
     super();
     this.router = router;
     this.projectStore = projectStore;
-    this.file = stateDir ? path.join(stateDir, 'teams.json') : '';
+    this.file = (stateDir && stateDir !== '/nonexistent') ? path.join(stateDir, 'teams.json') : '';
     this.deliverToSession = deliverToSession;
     this.defaultDebounceMs = Math.max(0, Number(wakeupDebounceMs) || 0);
     const cfgGrace = router?.cfg?.web?.teamRetireGraceMs;
     this.defaultRetireGraceMs = Number.isFinite(Number(retireGraceMs)) && retireGraceMs !== null
       ? Math.max(0, Number(retireGraceMs))
       : (typeof cfgGrace === 'number' && Number.isFinite(cfgGrace) ? Math.max(0, cfgGrace) : DEFAULT_RETIRE_GRACE_MS);
-    this.data = { version: 1, teams: {} };
+    this.data = { version: 1, teams: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
     this.eventSeq = new Map(); // projectId -> monotonic event seq
@@ -357,7 +401,8 @@ export class TeamCoordinator extends EventEmitter {
     this.hasPendingQueue = null;
     this.modelDowngradeAt = new Map(); // sessionKey -> ts
     this.modelSwitchInflight = new Map(); // sessionKey -> Promise<boolean>
-    this.manualModelOverrides = new Set(); // sid explicitly switched to xhigh by user
+    this.manualModelOverrides = new Set(); // sid explicitly switched above medium by user
+    this.pendingSupervisorNames = new Set(); // in-flight supervisor session names during router.api.new()
     this.pendingReviewerNames = new Set(); // in-flight reviewer session names during router.api.new()
     this.autoCouncilInflight = new Set(); // projectId guard preventing duplicate auto-council triggers
     this.councilInflight = new Set(); // councilId guard preventing concurrent respond races
@@ -389,60 +434,84 @@ export class TeamCoordinator extends EventEmitter {
     this.hasPendingQueue = typeof fn === 'function' ? fn : null;
   }
 
+  trackPendingSupervisorName(name, active = true) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    if (active) this.pendingSupervisorNames.add(clean);
+    else this.pendingSupervisorNames.delete(clean);
+  }
+
+  isLeadOrReviewerSession(session, teamHint = null) {
+    if (!session) return false;
+    const sid = sessionProjectIdentity(session);
+    const sName = String(session.name || '').trim();
+    const sTmux = String(session.tmuxSession || '').trim();
+    if (sid && (this.pendingSupervisorNames.has(sid) || this.pendingReviewerNames.has(sid))) return true;
+    if (sTmux && (this.pendingSupervisorNames.has(sTmux) || this.pendingReviewerNames.has(sTmux))) return true;
+    if (sName && (this.pendingSupervisorNames.has(sName) || this.pendingReviewerNames.has(sName))) return true;
+    const matchesTeamLeadOrRev = (t) => {
+      if (!t) return false;
+      if (sid && t.supervisorId && sid === t.supervisorId) return true;
+      const supName = t.supervisorId ? String(t.members?.[t.supervisorId]?.name || '').trim() : '';
+      if (supName && (supName === sName || supName === sTmux)) return true;
+      if (this.isCouncilReviewer(t, sid, session)) return true;
+      return false;
+    };
+    if (matchesTeamLeadOrRev(teamHint)) return true;
+    for (const t of Object.values(this.data.teams || {})) {
+      if (matchesTeamLeadOrRev(t)) return true;
+    }
+    return false;
+  }
+
   markManualModelOverride(session, { model = '', effort = '' } = {}) {
     if (!session) return;
     const sid = sessionProjectIdentity(session);
     if (!sid) return;
-    const isXhighChoice = String(effort || '').trim().toLowerCase() === 'xhigh'
-      || /\bxhigh\b/i.test(String(model || ''));
-    if (isXhighChoice) this.manualModelOverrides.add(sid);
+    const eff = String(effort || '').trim().toLowerCase();
+    const isAboveMediumChoice = isEffortAboveMedium(eff)
+      || (!eff && /(?:^|[\s·(-])(xhigh|high|max)(?:$|[\s·)-])/i.test(String(model || '')));
+    const had = this.manualModelOverrides.has(sid);
+    if (isAboveMediumChoice) this.manualModelOverrides.add(sid);
     else this.manualModelOverrides.delete(sid);
+    this.data.manualModelOverrides = [...this.manualModelOverrides];
+    let dirty = had !== isAboveMediumChoice;
     const found = this.resolveTeamForSession(session);
     if (found?.team?.members?.[sid]) {
-      found.team.members[sid].manualModelOverride = isXhighChoice;
-      this.save();
+      found.team.members[sid].manualModelOverride = isAboveMediumChoice;
+      dirty = true;
     }
+    if (dirty) this.save();
   }
 
   hasSupervisor(projectId) {
     return Boolean(projectId && this.data.teams[projectId]?.supervisorId);
   }
 
-  defaultWorkerAgyModel({ projectId = '', cwd = '', isSupervisor = false } = {}) {
-    if (isSupervisor) return '';
-    if (projectId && this.hasSupervisor(projectId)) return DEFAULT_WORKER_AGY_MODEL;
-    if (cwd) {
-      const norm = normDir(cwd);
-      const gitRoot = norm ? resolveGitCommonRoot(norm) : '';
-      const candidates = [gitRoot, norm].filter(Boolean);
-      for (const probe of candidates) {
-        let best = null;
-        let bestLen = -1;
-        for (const p of this.allProjects()) {
-          if (p.rootCwd && isSameOrInside(probe, p.rootCwd) && p.rootCwd.length > bestLen) {
-            best = p;
-            bestLen = p.rootCwd.length;
-          }
-        }
-        if (best && this.hasSupervisor(best.id)) return DEFAULT_WORKER_AGY_MODEL;
-      }
-    }
+  defaultWorkerAgyModel({ isSupervisor = false, isReviewer = false } = {}) {
+    if (isSupervisor || isReviewer) return '';
+    return DEFAULT_WORKER_AGY_MODEL;
+  }
+
+  defaultNonLeadEffort({ agent = '', isSupervisor = false, isReviewer = false } = {}) {
+    if (isSupervisor || isReviewer) return '';
+    const norm = String(agent || '').trim().toLowerCase();
+    if (norm === 'agy' || norm === 'claude') return DEFAULT_NON_LEAD_EFFORT;
     return '';
   }
 
   async ensureWorkerAgyModel(projectId, session, { waitAfterMs = 0, ignoreTakeover = false, ignoreQueue = false } = {}) {
     if (!session || session.kind !== 'agy') return false;
-    const team = this.data.teams[projectId];
-    if (!team || !team.supervisorId) return false;
+    const team = projectId ? this.data.teams[projectId] : null;
     const sid = sessionProjectIdentity(session);
-    if (!sid || sid === team.supervisorId) return false;
-    if (this.isCouncilReviewer(team, sid, session)) return false;
-    const member = team.members?.[sid];
+    if (!sid) return false;
+    if (this.isLeadOrReviewerSession(session, team)) return false;
+    const member = team?.members?.[sid] || this.resolveTeamForSession(session)?.team?.members?.[sid] || null;
     if (this.manualModelOverrides.has(sid) || member?.manualModelOverride) return false;
     if (!ignoreTakeover && member?.humanTakeover) return false;
     if (session.status === 'working' || session.status === 'blocked') return false;
     if (!ignoreQueue && this.hasPendingQueue?.(session)) return false;
-    if (!isAgyXhigh(session)) return false;
+    if (!isAgyAboveMedium(session)) return false;
     if (this.modelSwitchInflight.has(session.key)) return this.modelSwitchInflight.get(session.key);
     const lastAt = this.modelDowngradeAt.get(session.key) || 0;
     if (Date.now() - lastAt < MODEL_DOWNGRADE_COOLDOWN_MS) return false;
@@ -453,22 +522,24 @@ export class TeamCoordinator extends EventEmitter {
         if (screen && screen.trim()) {
           const bar = parseAgyStatusBar(screen);
           if (bar?.state === 'working') return false;
-          if (bar?.effort && bar.effort !== 'xhigh') {
+          if (bar?.effort) {
             session.effort = bar.effort;
             if (bar.display) session.model = bar.display;
-            return false;
+            if (!isEffortAboveMedium(bar.effort)) return false;
           }
           if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
         }
       }
-      // Re-check status & queue right before sending in case state changed while capturing
+      // Re-check role, status & queue right before sending in case state changed while capturing
+      if (this.isLeadOrReviewerSession(session, team)) return false;
       if (session.status === 'working' || session.status === 'blocked') return false;
       if (!ignoreQueue && this.hasPendingQueue?.(session)) return false;
+      const target = resolveAgyMediumTarget(session);
       this.modelDowngradeAt.set(session.key, Date.now());
-      await this.router.tmux.sendText(session.key, `/model ${DEFAULT_WORKER_AGY_MODEL}`, { keys: true });
-      session.model = DEFAULT_WORKER_AGY_DISPLAY;
+      await this.router.tmux.sendText(session.key, target.command, { keys: true });
+      session.model = target.display || DEFAULT_WORKER_AGY_DISPLAY;
       session.effort = DEFAULT_WORKER_AGY_EFFORT;
-      log('info', 'team.worker_model_neon_high', { projectId, session: session.name, model: DEFAULT_WORKER_AGY_MODEL });
+      log('info', 'team.non_lead_model_medium', { projectId: projectId || '', session: session.name, command: target.command, model: target.model || session.model });
       if (waitAfterMs > 0) await sleep(waitAfterMs);
       return true;
     })();
@@ -481,24 +552,23 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   async ensureWorkerAgyModelForSession(session, opts = {}) {
-    if (!session || session.kind !== 'agy' || !isAgyXhigh(session)) return false;
+    if (!session || session.kind !== 'agy' || !isAgyAboveMedium(session)) return false;
+    if (this.isLeadOrReviewerSession(session)) return false;
     const found = this.resolveTeamForSession(session);
-    if (!found || !found.team?.supervisorId || found.sid === found.team.supervisorId) return false;
-    return this.ensureWorkerAgyModel(found.projectId, session, opts);
+    return this.ensureWorkerAgyModel(found?.projectId || '', session, opts);
   }
 
   async syncProjectWorkerModels(projectId) {
-    const team = this.data.teams[projectId];
-    if (!team || !team.supervisorId) return 0;
+    const team = projectId ? this.data.teams[projectId] : null;
     let switched = 0;
     for (const s of this.liveSessions()) {
-      if (s.kind !== 'agy' || !isAgyXhigh(s)) continue;
+      if (s.kind !== 'agy' || !isAgyAboveMedium(s)) continue;
+      if (this.isLeadOrReviewerSession(s, team)) continue;
       const proj = this.projectStore?.resolveForSession?.(s);
       const sid = sessionProjectIdentity(s);
-      if (sid === team.supervisorId) continue;
-      if (proj?.projectId !== projectId && !team.members?.[sid]) continue;
+      if (projectId && proj?.projectId !== projectId && !team?.members?.[sid]) continue;
       try {
-        if (await this.ensureWorkerAgyModel(projectId, s)) switched += 1;
+        if (await this.ensureWorkerAgyModel(projectId || '', s)) switched += 1;
       } catch (err) {
         log('warn', 'team.worker_model_sync', { projectId, session: s.name, message: err.message });
       }
@@ -508,9 +578,14 @@ export class TeamCoordinator extends EventEmitter {
 
   async syncAllSupervisedWorkerModels() {
     let total = 0;
-    for (const [projectId, team] of Object.entries(this.data.teams)) {
-      if (!team?.supervisorId) continue;
-      total += await this.syncProjectWorkerModels(projectId);
+    for (const s of this.liveSessions()) {
+      if (s.kind !== 'agy' || !isAgyAboveMedium(s)) continue;
+      if (this.isLeadOrReviewerSession(s)) continue;
+      try {
+        if (await this.ensureWorkerAgyModelForSession(s)) total += 1;
+      } catch (err) {
+        log('warn', 'team.non_lead_model_sync', { session: s.name, message: err.message });
+      }
     }
     return total;
   }
@@ -519,6 +594,11 @@ export class TeamCoordinator extends EventEmitter {
     if (!this.file || !fs.existsSync(this.file)) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      this.manualModelOverrides.clear();
+      this.data.manualModelOverrides = Array.isArray(parsed?.manualModelOverrides)
+        ? [...new Set(parsed.manualModelOverrides.filter(Boolean).map(String))]
+        : [];
+      for (const sid of this.data.manualModelOverrides) this.manualModelOverrides.add(sid);
       if (parsed && typeof parsed.teams === 'object' && parsed.teams) {
         this.data.teams = parsed.teams;
         for (const t of Object.values(this.data.teams)) {
@@ -557,9 +637,11 @@ export class TeamCoordinator extends EventEmitter {
               m.spawnedBy = (sid !== t.supervisorId && leadSpawnedNames.has(String(m.name || '').trim())) ? 'supervisor' : 'user';
             }
             if (typeof m.retired !== 'boolean') m.retired = false;
+            if (m.manualModelOverride) this.manualModelOverrides.add(sid);
           }
         }
       }
+      this.data.manualModelOverrides = [...this.manualModelOverrides];
     } catch (err) {
       log('warn', 'team.load', { message: err.message });
     }
@@ -1040,24 +1122,30 @@ export class TeamCoordinator extends EventEmitter {
 
     const safeBase = String(project.name || 'proj').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 18) || 'proj';
     const finalName = String(name || '').trim() || `${safeBase}-lead`;
-    const created = await this.router.api.new({
-      name: finalName,
-      agent: String(agent || 'agy').trim() || 'agy',
-      cwd: project.rootCwd || '~',
-      prompt: combinedPrompt,
-      resume: 'new',
-      keepDefaultModel: true,
-      yolo: true,
-      attach: false,
-    });
-    const live = this.router.registry.sessions.get(created.key) || created;
-    this.projectStore.assign(live, project.id);
-    const sid = sessionProjectIdentity(live);
-    if (prevSupervisorId && prevSupervisorId !== sid && team.members[prevSupervisorId]?.role === 'Supervisor') {
-      team.members[prevSupervisorId].role = 'Worker';
+    this.trackPendingSupervisorName(finalName, true);
+    let live;
+    try {
+      const created = await this.router.api.new({
+        name: finalName,
+        agent: String(agent || 'agy').trim() || 'agy',
+        cwd: project.rootCwd || '~',
+        prompt: combinedPrompt,
+        resume: 'new',
+        keepDefaultModel: true,
+        yolo: true,
+        attach: false,
+      });
+      live = this.router.registry.sessions.get(created.key) || created;
+      this.projectStore.assign(live, project.id);
+      const sid = sessionProjectIdentity(live);
+      if (prevSupervisorId && prevSupervisorId !== sid && team.members[prevSupervisorId]?.role === 'Supervisor') {
+        team.members[prevSupervisorId].role = 'Worker';
+      }
+      team.supervisorId = sid;
+      this.ensureMemberRecord(team, live, { role: 'Supervisor', humanTakeover: false });
+    } finally {
+      this.trackPendingSupervisorName(finalName, false);
     }
-    team.supervisorId = sid;
-    this.ensureMemberRecord(team, live, { role: 'Supervisor', humanTakeover: false });
     this.pushFeed(team, {
       type: 'supervisor',
       from: 'user',
@@ -1163,10 +1251,16 @@ export class TeamCoordinator extends EventEmitter {
     const safeBase = String(project.name || 'proj').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 14) || 'proj';
     const finalName = String(name || '').trim() || `${safeBase}-w${existingCount + 1}`;
     const normAgent = String(agent || 'codex').trim() || 'codex';
-    const workerModel = normAgent === 'agy' ? (String(model || '').trim() || DEFAULT_WORKER_AGY_MODEL) : String(model || '').trim();
-    const workerEffort = normAgent === 'agy'
-      ? (String(effort || '').trim().toLowerCase() || (workerModel === DEFAULT_WORKER_AGY_MODEL ? DEFAULT_WORKER_AGY_EFFORT : ''))
-      : String(effort || '').trim().toLowerCase();
+    const rawModel = String(model || '').trim();
+    const rawEffort = String(effort || '').trim().toLowerCase();
+    const workerModel = normAgent === 'agy'
+      ? (rawModel || (rawEffort ? '' : DEFAULT_WORKER_AGY_MODEL))
+      : rawModel;
+    const workerEffort = rawEffort || (
+      normAgent === 'agy'
+        ? (workerModel === DEFAULT_WORKER_AGY_MODEL ? DEFAULT_WORKER_AGY_EFFORT : '')
+        : this.defaultNonLeadEffort({ agent: normAgent })
+    );
     let created;
     try {
       created = await this.router.api.new({
@@ -1493,7 +1587,15 @@ export class TeamCoordinator extends EventEmitter {
       finalPrompt = finalPrompt ? `${ctxNote}\n\n${finalPrompt}` : ctxNote;
     }
 
-    const isAgyWorker = agent.toLowerCase() === 'agy' && !retired.isReviewer;
+    const normReviveAgent = agent.toLowerCase();
+    const hasManualOverride = Boolean(retired.manualModelOverride || this.manualModelOverrides.has(retired.id));
+    const reviveModelOpts = (retired.isReviewer || hasManualOverride)
+      ? { keepDefaultModel: true }
+      : (normReviveAgent === 'agy'
+        ? { model: DEFAULT_WORKER_AGY_MODEL, effort: DEFAULT_WORKER_AGY_EFFORT }
+        : (normReviveAgent === 'claude'
+          ? { effort: DEFAULT_NON_LEAD_EFFORT }
+          : { keepDefaultModel: true }));
     if (retired.isReviewer) this.trackPendingReviewerName(retired.name, true);
     let created;
     try {
@@ -1504,7 +1606,7 @@ export class TeamCoordinator extends EventEmitter {
         prompt: finalPrompt,
         resume: resumeSpec,
         exactResume: canResumeHistory,
-        ...(isAgyWorker ? { model: DEFAULT_WORKER_AGY_MODEL, effort: DEFAULT_WORKER_AGY_EFFORT } : { keepDefaultModel: true }),
+        ...reviveModelOpts,
         yolo: true,
         attach: false,
       });
@@ -2407,12 +2509,26 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   isCouncilReviewer(team, sid, session = null) {
+    const sName = String(session?.name || '').trim();
+    const sTmux = String(session?.tmuxSession || '').trim();
     if (sid && this.pendingReviewerNames.has(sid)) return true;
-    if (session?.tmuxSession && this.pendingReviewerNames.has(session.tmuxSession)) return true;
-    if (session?.name && this.pendingReviewerNames.has(session.name)) return true;
-    if (!team || !sid) return false;
-    if (team.members?.[sid]?.isReviewer) return true;
-    return (team.councils || []).some((c) => c.reviewerId === sid && (c.status === 'open' || c.status === 'escalated'));
+    if (sTmux && this.pendingReviewerNames.has(sTmux)) return true;
+    if (sName && this.pendingReviewerNames.has(sName)) return true;
+    if (!team) return false;
+    if (sid && team.members?.[sid]?.isReviewer) return true;
+    if (sid && (team.councils || []).some((c) => c.reviewerId === sid && (c.status === 'open' || c.status === 'escalated'))) return true;
+    if (sName || sTmux) {
+      for (const m of Object.values(team.members || {})) {
+        if (!m?.isReviewer) continue;
+        const mName = String(m.name || '').trim();
+        if (mName && (mName === sName || mName === sTmux)) return true;
+      }
+      if ((team.councils || []).some((c) => {
+        const rn = String(c?.reviewerName || '').trim();
+        return Boolean(rn && (rn === sName || rn === sTmux));
+      })) return true;
+    }
+    return false;
   }
 
   startPropositionInternal(project, team, rawPrompt, { triggerReason = 'button' } = {}) {
@@ -3283,17 +3399,22 @@ export class TeamCoordinator extends EventEmitter {
   onWorkerTurnEnd(session, turn) {
     if (!session) return;
     const found = this.resolveTeamForSession(session);
-    if (!found) return;
+    if (!found) {
+      if (session.kind === 'agy' && isAgyAboveMedium(session)) {
+        Promise.resolve(this.ensureWorkerAgyModelForSession(session)).catch((err) => log('warn', 'team.non_lead_model_turn_end', { message: err.message }));
+      }
+      return;
+    }
     const { projectId, team, sid } = found;
-    if (!team.supervisorId) return;
-    if (sid === team.supervisorId) {
+    if (team.supervisorId && sid === team.supervisorId) {
       this.onSupervisorTurnEnd(projectId, team, session, turn);
       if (session.status === 'idle') this.onSessionIdle(session);
       return;
     }
-    if (session.kind === 'agy' && isAgyXhigh(session)) {
+    if (session.kind === 'agy' && isAgyAboveMedium(session)) {
       Promise.resolve(this.ensureWorkerAgyModel(projectId, session)).catch((err) => log('warn', 'team.worker_model_turn_end', { message: err.message }));
     }
+    if (!team.supervisorId) return;
 
     const member = team.members[sid];
     if (!member) return;

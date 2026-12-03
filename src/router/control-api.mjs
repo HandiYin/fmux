@@ -116,12 +116,17 @@ export function createControlApi(router) {
     form: async () => ({ messageId: await router.post(router.newSessionForm()) }),
     new: async ({ name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true }) => {
       const normAgent = String(agent || '').trim();
-      const autoModel = (!keepDefaultModel && !model && normAgent === 'agy' && router.team?.defaultWorkerAgyModel)
+      const autoModel = (!keepDefaultModel && !model && !effort && normAgent === 'agy' && router.team?.defaultWorkerAgyModel)
         ? router.team.defaultWorkerAgyModel({ cwd })
         : '';
       const finalModel = model || autoModel;
-      const finalEffort = effort || (autoModel ? 'high' : '');
-      const session = await router.createSession({ name, agent, cwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, yolo });
+      const autoEffort = (!keepDefaultModel && !effort && router.team?.defaultNonLeadEffort)
+        ? (normAgent === 'agy'
+          ? (autoModel ? router.team.defaultNonLeadEffort({ agent: normAgent }) : '')
+          : router.team.defaultNonLeadEffort({ agent: normAgent }))
+        : '';
+      const finalEffort = effort || autoEffort;
+      const session = await router.createSession({ name, agent, cwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo });
       if (attach) await router.attach(session);
       const stable = router.registry.listStable ? router.registry.listStable() : router.registry.list();
       const idx = stable.findIndex((s) => s.key === session.key);
