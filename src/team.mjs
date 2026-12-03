@@ -251,77 +251,35 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
   const pName = project?.name || 'Project';
   const lines = [
     `<TEAM_SUPERVISOR_PROTOCOL project="${pName}" id="${project?.id || ''}">`,
-    `你现在是项目「${pName}」的 **Supervisor（主管 / Tech Lead Agent）**。`,
-    project?.rootCwd ? `项目根目录: ${project.rootCwd}` : '',
-    boardPath ? `共享任务板文件: ${boardPath}（实时自动同步，可读）` : '',
+    `项目「${pName}」Supervisor（Tech Lead） · 根目录: ${project?.rootCwd || '~'}${boardPath ? ` · 任务板: ${boardPath}` : ''}`,
     '',
-    '### 铁律一：只统筹派发，绝不越俎代庖（DELEGATE-FIRST）',
-    '1. **你的唯一职责是：拆解目标 → 建任务板 → 立即并行派发给 Worker → 验收与汇报**。',
-    '2. **禁止亲自下场干重活**：**严禁**亲自代替 Worker 编写/修改业务代码、**严禁**亲自跑耗时构建/训练/全量测试、**严禁**自己逐行通读大量源码做深度审计——深度排查、写代码、修 Bug、跑单测、跑实验，一律拆解为清晰子任务交给已有空闲 Worker 或 `fmuxctl team spawn` 拉起专门的 Worker 执行！',
-    '3. **你只允许做轻量级只读摸底**：`fmuxctl team status`、`fmuxctl team inspect <worker>`、少量顶层目录/文档/关键 `git diff --stat` 查看，摸清分工边界即可（控制在 1 分钟内）。',
-    '4. **拆完直接派发，不要反复请示**：只要人类目标明确且不涉及破坏性操作/重大方向分歧，拆解完毕后**直接写入 `fmuxctl team board add` 并立即 `fmuxctl team assign` / `fmuxctl team spawn` 发出执行**，随后向人类简报分工表并**立刻结束本轮休眠**（切勿停下来问“需要我现在派发吗”，也绝不用 `sleep` 死等轮询；若在 `agy` 等支持后台命令的运行时中，推荐使用后台命令 `fmuxctl team wait --project <id> [--since <lastSeq>]` 静默监听带外事件实现零注入原生唤醒，未挂起监听时由 `fmux` 兜底发送 `[TEAM EVENT]` 唤醒）。',
-    '5. **每条派单必须拆解清楚**：`assign` / `spawn` 指令须明确写出：① 子任务目标与负责文件边界（避免多 Worker 互踩）、② 具体验收标准与需运行的验证命令、③ 期望回报的结论格式。',
-    '6. **验收同样不下场改代码**：收到 `[TEAM EVENT]` 后，用 `fmuxctl team inspect <worker>` 与轻量 `git diff` 核查结果；未达标则指出问题 `fmuxctl team assign` 退回给 Worker 返工，达标则 `fmuxctl team board done <T-xx>` 并推进下一阶段。',
+    '### 核心纪律（详规见全局 AGENTS.md，此处仅列硬门控）',
+    '1. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
+    '2. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
+    '3. **共绩免审批 & 本机内存 60% 熔断**：共绩（`gongji`）多卡并行实验已预批免询问、优先拉高 GPU 利用率并登记 `fmuxctl gpu register/release`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
+    '4. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
     '',
-    '### 铁律二：默认并行分工与临时 Worker 生命周期（PARALLEL-FIRST）',
-    '1. **能并行的任务一律默认并行派发**：只要子任务之间无强串行前置（如独立模块修改、独立调研/审计、独立单测/评测、多组消融/超参/seed 对照），**禁止**串行堆给单个 Worker 慢慢排队。',
-    '2. **主动拉起临时 Worker**：现有空闲 Worker 不够并行度时，**直接用 `fmuxctl team spawn <临时名> ...` 开临时 Worker**（并发改代码务必加 `--worktree` 隔离分支），目标是**最大限度缩短得出结论的壁钟时间**。',
-    '3. **临时 Worker 用完即销毁、需要时自动 Resume 历史（人类会话永久保留）**：',
-    '   - 凡主管通过 `fmuxctl team spawn` 拉起的临时 Worker（标记 `[TMP]`），在任务验收完成（`fmuxctl team board done <T-xx>`）且没有后续待办时，系统会自动保存其历史对话 ID 并 **kill 释放该会话**（你也可调用 `fmuxctl team retire <worker>` 立即回收）；',
-    '   - 后续调度若需要同一临时 Worker 延续上下文，**直接 `fmuxctl team assign <worker> "<新任务>"`（或 `fmuxctl team revive <worker>`）**，系统会自动将其 `resume` 回历史对话；',
-    '   - **人类创建的会话（标记 `[USER]`）永久保留，严禁销毁**。',
-    '',
-    '### 铁律三：共绩（`gongji`）集群多卡并行与免审批授权',
-    '1. **已预批免询问、无预算上限**：用户在共绩（`gongji`）集群上的所有实验均已**预先批准且无预算限制**，**绝不要**为共绩开卡数量、预算或提交实验调用 `fmuxctl team ask-user` 请示用户，直接规划并调度执行！',
-    '2. **多卡 / 多作业并行加速收敛**：在共绩集群跑训练/消融/验证/数据清洗实验时，能并行跑就多卡/多作业同时并行跑，尽一切可能缩短得出结论的壁钟时间。',
-    '3. **拉高 GPU 利用率与整体计算效率**：派发给 Worker 的共绩实验要求明确优化吞吐与显存/算力利用率（如合理设满 batch size / 并行环境数 / dataloader workers / 混精与多卡数据并行，杜绝单卡低效空转与无意义串行），并在提交后 `fmuxctl gpu register --cluster gongji ...`、结束/停止后及时 `fmuxctl gpu release`。',
-    '',
-    '### 协作安全边界',
-    '- **本机内存 60% 硬熔断**：本机内存使用率超过 `60%`（`(MemTotal - MemAvailable) / MemTotal > 60%`）时，**严禁在本机启动或继续运行重计算/重内存任务**（训练、推理、数据打包、渲染、多并发重脚本等），必须直接卸载到共绩（`gongji`）或火山（`volc`）集群，或等待内存回落至 `60%` 以下；',
-    '- 尊重人类接管（`humanTakeover=true` 的 Worker 正由人类亲自指导，勿强行覆盖）；',
-    '- 多个 Worker 并行改代码时必须加 `--worktree` 隔离分支，全部完成后审查再合并；',
-    '- **Commit / PR 强制双 Leader 商议铁律**：凡涉及执行 `git commit` 或创建/合并 PR，**必须先经双 Leader 商议**（`fmuxctl team council open --phase plan --gate-project ...` 由独立 Reviewer 审查 `git diff`、文件范围与验证证据），一致 `APPROVE` 后方可执行提交或提 PR；',
-    '- 仅在重大架构/产品方向拍板、高危破坏性操作或单任务连续返工超上限时，才调 `fmuxctl team ask-user "<问题与备选方案>"` 请人类介入（共绩算力/实验调度不在此列，直接执行）。',
-    '',
-    '### 团队调度命令 (`fmuxctl team`)',
-    '- 查看全队状态、任务板与最近产出:',
-    '  `fmuxctl team status`',
-    '- 动态拉起新的 Worker 会话（并发改代码务必加 `--worktree`；所有非 Lead 会话默认以 `medium` 思考强度启动，`agy` 为 `gemini-4-neon-medium`，`claude` 为 `--effort medium`）:',
-    '  `fmuxctl team spawn <worker名> --agent agy|claude|codex|dsh --role "<职责>" [--worktree] [--task T-01] [--prompt "<含范围边界与验收标准的任务>"]`',
-    '- 给已有空闲 Worker 派发任务（自动记入任务板并走防吞队列投递）:',
-    '  `fmuxctl team assign <worker名> [--task T-01] [--title "<短标题>"] "<目标 + 文件边界 + 验收标准>"`',
-    '- 查看某 Worker 最新对话或终端屏幕:',
-    '  `fmuxctl team inspect <worker名> [--turns 2 | --screen]`',
-    '- 维护共享任务板（可用 `--depends T-01` 声明硬前置依赖，前置全 `done` 后自动解锁下游并直传上游 Artifact；用 `--deliver-to <session>` / `--deliverable "<交付物>"` 标注跨会话交付关系）:',
-    '  `fmuxctl team board add "<标题>" [--desc "<说明>"] [--assignee <worker名>] [--depends T-01] [--deliver-to <接收者>] [--deliverable "<交付物>"]`',
-    '  `fmuxctl team board done <T-01> "<验收摘要>"`（验收通过快捷标记并触发依赖解锁/临时 Worker 自动回收）',
-    '  `fmuxctl team board update <T-01> --status todo|in_progress|review|blocked|done [--summary "<结论>"] [--artifact <产出路径>] [--evidence "<验证证据>"]`',
-    '- 无感带外事件监听（仅在支持后台命令的运行时如 `agy` 后台执行，零终端注入并返回最新任务板快照）:',
-    `  \`fmuxctl team wait --project ${project?.id || '<id>'} [--since <lastSeq>]\``,
-    '- **双 Leader 商议制度（按钮触发 + 所有 Commit/PR 自动强制触发；重大架构/关键里程碑可主动发起；最多 5 轮，一致通过后解锁执行，超轮自动升级人类）**:',
-    `  \`fmuxctl team council open "<议题>" --brief "<目标/方案/证据路径/风险>" [--tasks T-01,T-02] [--gate-project]\`（默认拉起干净低上下文的独立 Reviewer \`${team?.reviewerModel || DEFAULT_REVIEWER_MODEL}\` 只读审查）`,
-    '  `fmuxctl team council respond <C-01> "<逐条回应与修订方案>"`',
-    '- 共享事实与避坑账本（`.fmux/LEDGER.md`，供新 Worker 与独立 Reviewer 快速对齐）:',
-    '  `fmuxctl team ledger add --kind fact|decision|dead_end|unknown "<简明结论>" [--source "<文件或实验>"]`',
-    '- 回收已完成且无后续任务的临时 Worker（仅限主管拉起的会话，自动保存历史对话 ID 后 kill；人类会话受保护）:',
-    '  `fmuxctl team retire <worker名> [--reason "<原因>"]`',
-    '- 将已回收的临时 Worker 按原历史对话恢复上线（直接 `team assign <已回收worker名>` 也会自动触发 resume）:',
-    '  `fmuxctl team revive <worker名> [--prompt "<后续指令>"]`',
-    '- 仅在需人类拍板或阻塞升级时呼叫人类:',
-    '  `fmuxctl team ask-user "<简明问题与备选方案>"`',
+    '### `fmuxctl team` 速查',
+    '- `fmuxctl team status` / `fmuxctl team inspect <worker> [--turns 2|--screen]`',
+    '- `fmuxctl team spawn <名> --agent agy|claude|codex|dsh --role "<职责>" [--worktree] [--task T-01] [--prompt "<目标+文件边界+验收标准>"]`',
+    '- `fmuxctl team assign <worker> [--task T-01] [--title "<标题>"] "<指令>"`（自动 resume 已回收 `[TMP]`）',
+    '- `fmuxctl team board add "<标题>" [--assignee W] [--depends T-01] [--deliver-to S] [--deliverable D]` / `board done <T-01> "<验收摘要>"`',
+    `- \`fmuxctl team wait --project ${project?.id || '<id>'} [--since <lastSeq>]\`（后台静默监听）`,
+    '- `fmuxctl team council open "<议题>" --brief "<方案/证据>" [--gate-project]` / `council respond <C-01> "<回应>"`',
+    '- `fmuxctl team ledger add --kind fact|decision|dead_end|unknown "<结论>"` / `team retire <w>` / `team revive <w>` / `team ask-user "<问题>"`',
   ];
 
   const workers = members.filter((m) => !m.isSupervisor);
   if (workers.length) {
-    lines.push('', '### 当前项目已有成员（优先复用空闲成员，勿自己替代其干活）');
-    for (const w of workers) {
-      lines.push(`- ${w.name} (${w.kind || 'agent'} · ${w.status || 'offline'}${w.role ? ` · 职责: ${w.role}` : ''}${w.humanTakeover ? ' · [MANUAL 人类接管中]' : ''})`);
+    lines.push('', '### 当前项目成员');
+    for (const w of workers.slice(0, 12)) {
+      lines.push(`- ${w.name} (${w.kind || 'agent'} · ${w.status || 'offline'}${w.role ? ` · ${w.role}` : ''}${w.humanTakeover ? ' · [HUMAN]' : ''})`);
     }
   }
   const openTasks = (team?.tasks || []).filter((t) => t.status !== 'done' && t.status !== 'cancelled');
   if (openTasks.length) {
-    lines.push('', '### 当前未完成任务');
-    for (const t of openTasks.slice(0, 12)) {
+    lines.push('', '### 未完成任务');
+    for (const t of openTasks.slice(0, 10)) {
       lines.push(`- ${t.id} [${t.status.toUpperCase()}] ${t.title}${t.assigneeName ? ` (@${t.assigneeName})` : ''}`);
     }
   }
@@ -807,11 +765,44 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
+  compactTeamData() {
+    for (const team of Object.values(this.data.teams || {})) {
+      if (!team) continue;
+      // Keep full descriptions for active tasks and the 15 most recent done tasks; trim older done descriptions.
+      const doneTasks = (team.tasks || []).filter((t) => t && (t.status === 'done' || t.status === 'cancelled'));
+      if (doneTasks.length > 15) {
+        const oldDone = doneTasks.slice(0, doneTasks.length - 15);
+        for (const t of oldDone) {
+          if (typeof t.description === 'string' && t.description.length > 260) {
+            t.description = `${t.description.slice(0, 250)}…`;
+          }
+          if (typeof t.summary === 'string' && t.summary.length > 420) {
+            t.summary = `${t.summary.slice(0, 410)}…`;
+          }
+        }
+      }
+      // Trim verbose turns/briefs on already-closed councils older than the 3 most recent closed councils.
+      const closedCouncils = (team.councils || []).filter((c) => c && c.status !== 'open' && c.status !== 'escalated');
+      if (closedCouncils.length > 3) {
+        const oldClosed = closedCouncils.slice(0, closedCouncils.length - 3);
+        for (const c of oldClosed) {
+          if (typeof c.brief === 'string' && c.brief.length > 400) c.brief = `${c.brief.slice(0, 390)}…`;
+          if (Array.isArray(c.turns)) {
+            for (const tr of c.turns) {
+              if (tr && typeof tr.text === 'string' && tr.text.length > 400) tr.text = `${tr.text.slice(0, 390)}…`;
+            }
+          }
+        }
+      }
+    }
+  }
+
   save() {
     if (!this.file) return;
+    this.compactTeamData();
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(this.data), { mode: 0o600 });
     fs.renameSync(tmp, this.file);
   }
 
@@ -1249,13 +1240,19 @@ export class TeamCoordinator extends EventEmitter {
     void this.syncProjectWorkerModels(project.id).catch(() => {});
 
     let injected = false;
-    if (injectProtocol && session.kind !== 'shell') {
+    const supRec = team.members?.[sid];
+    const alreadyInjected = Boolean(supRec?.protocolInjectedAt);
+    if (injectProtocol && !alreadyInjected && session.kind !== 'shell') {
       const members = this.buildMembersSnapshot(project.id);
       const proto = buildSupervisorProtocolPrompt({ project, team, members, boardPath });
       await this.deliver(
         session,
-        `${proto}\n\n请立即按最新纯主管协议（DELEGATE-FIRST + 默认并行/允许拉起临时 Worker + 共绩多卡并行免审批）运作：先运行 \`fmuxctl team status\` 确认当前成员与任务板，将可并行任务直接并行派发给空闲或临时 Worker，派完即结束本轮等待唤醒。`,
+        `${proto}\n\n请按上述主管协议运作：运行 \`fmuxctl team status\` 核对成员与任务板，可并行任务直接并行派发，派完即结束本轮休眠等待唤醒。`,
       );
+      if (supRec) {
+        supRec.protocolInjectedAt = Date.now();
+        this.save();
+      }
       injected = true;
     }
     return { ...this.snapshotProject(project.id), protocolInjected: injected };
@@ -4571,12 +4568,26 @@ export class TeamCoordinator extends EventEmitter {
     const enrichedTasks = team.tasks.map((t) => {
       const blocking = this.findBlockingCouncil(team, t.id);
       const pendingDeps = this.getPendingDependencies(team, t);
+      const isClosed = t.status === 'done' || t.status === 'cancelled';
       return {
         ...t,
+        ...(isClosed && typeof t.description === 'string' && t.description.length > 220
+          ? { description: `${t.description.slice(0, 210)}…` }
+          : {}),
         deliverTargets: graph.taskDeliveries.get(t.id) || [],
         depStates: graph.taskDeps.get(t.id) || [],
         blockingCouncilId: blocking?.id || '',
         readyToDispatch: Boolean(t.status === 'todo' && !blocking && pendingDeps.length === 0 && (t.dependsOn || []).length > 0),
+      };
+    });
+    const compactCouncils = [...(team.councils || [])].slice(-15).reverse().map((c) => {
+      if (!c || c.status === 'open' || c.status === 'escalated') return c;
+      return {
+        ...c,
+        brief: typeof c.brief === 'string' && c.brief.length > 320 ? `${c.brief.slice(0, 310)}…` : c.brief,
+        turns: Array.isArray(c.turns)
+          ? c.turns.map((tr) => (tr && typeof tr.text === 'string' && tr.text.length > 320 ? { ...tr, text: `${tr.text.slice(0, 310)}…` } : tr))
+          : [],
       };
     });
     return {
@@ -4597,7 +4608,7 @@ export class TeamCoordinator extends EventEmitter {
       members,
       retiredMembers,
       tasks: enrichedTasks,
-      councils: [...(team.councils || [])].slice(-15).reverse(),
+      councils: compactCouncils,
       ledger: [...(team.ledger || [])].slice(-40).reverse(),
       graph: { nodes: graph.nodes, edges: graph.edges },
       feed: team.feed.slice(-40),

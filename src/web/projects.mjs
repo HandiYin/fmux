@@ -40,10 +40,14 @@ function isSameOrInside(childPath, rootPath) {
   return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+const gitCommonRootCache = new Map();
+
 // If `dir` is a linked git worktree, resolve its main repository root by reading `.git` ("gitdir: <repo>/.git/worktrees/<name>").
 export function resolveGitCommonRoot(dir) {
   if (!dir) return '';
+  if (gitCommonRootCache.has(dir)) return gitCommonRootCache.get(dir);
   let cur = dir;
+  let found = '';
   for (let i = 0; i < 6; i++) {
     const dotGit = path.join(cur, '.git');
     try {
@@ -54,11 +58,14 @@ export function resolveGitCommonRoot(dir) {
         if (m) {
           const gitDir = path.resolve(cur, m[1]);
           const wtMatch = gitDir.match(/^(.+?)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
-          if (wtMatch) return normAbsPath(wtMatch[1]);
+          if (wtMatch) found = normAbsPath(wtMatch[1]);
         }
-        return '';
+        break;
       }
-      if (st.isDirectory()) return normAbsPath(cur);
+      if (st.isDirectory()) {
+        found = normAbsPath(cur);
+        break;
+      }
     } catch {
       // walk up
     }
@@ -66,7 +73,9 @@ export function resolveGitCommonRoot(dir) {
     if (!parent || parent === cur) break;
     cur = parent;
   }
-  return '';
+  if (gitCommonRootCache.size >= 200) gitCommonRootCache.delete(gitCommonRootCache.keys().next().value);
+  gitCommonRootCache.set(dir, found);
+  return found;
 }
 
 function runGit(args, cwd, timeout = 2500) {

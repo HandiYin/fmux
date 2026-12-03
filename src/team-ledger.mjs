@@ -30,7 +30,8 @@ export function buildUpstreamArtifactsBlock(task, allTasks = []) {
     rows.push(parts.join('\n'));
   }
   if (!rows.length) return '';
-  return ['### 上游前置交付物（自动直传 · 无需重复向主管打听）', ...rows].join('\n');
+  const body = ['### 上游前置交付物（自动直传 · 无需重复向主管打听）', ...rows].join('\n');
+  return body.length > 2400 ? `${body.slice(0, 2360)}\n…（其余上游摘要已截断，完整路径见上方）` : body;
 }
 
 export function renderLedgerSummary(ledger = [], { maxItems = 12 } = {}) {

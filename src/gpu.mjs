@@ -337,7 +337,7 @@ export class GpuRegistry extends EventEmitter {
           };
         });
       this.gongjiError = '';
-      this.emit('changed');
+      this.emitIfChanged();
     } catch (err) {
       this.gongjiError = err.message;
       log('warn', 'gpu.gongji.poll', { message: err.message });
@@ -465,7 +465,7 @@ export class GpuRegistry extends EventEmitter {
       this.volcQueues = queueSnaps;
       this.volcJobs = volcJobs;
       this.volcError = errors.length && !queueSnaps.length ? errors.join('; ') : '';
-      this.emit('changed');
+      this.emitIfChanged();
     } else if (errors.length) {
       this.volcError = errors.join('; ');
       log('warn', 'gpu.volc.poll', { message: this.volcError });
@@ -473,36 +473,57 @@ export class GpuRegistry extends EventEmitter {
     return { queues: this.volcQueues, jobs: this.volcJobs };
   }
 
-  async poll({ forceGongji = false, forceVolc = false } = {}) {
-    try {
-      const gpuCsv = await this.exec('nvidia-smi', [
-        '--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit',
-        '--format=csv,noheader,nounits',
-      ], { timeout: 3000 });
-      const gpus = parseNvidiaGpus(gpuCsv);
-      const appCsv = await this.exec('nvidia-smi', [
-        '--query-compute-apps=gpu_uuid,pid,process_name,used_memory',
-        '--format=csv,noheader,nounits',
-      ], { timeout: 3000 }).catch(() => '');
-      const apps = parseNvidiaApps(appCsv);
-      const snap = apps.length ? await procSnapshot().catch(() => null) : null;
-      const byUuid = new Map(gpus.map((g) => [g.uuid, g]));
-      for (const app of apps) {
-        const gpu = byUuid.get(app.gpuUuid);
-        if (gpu) gpu.processes.push({ ...app, session: this.findOwningSession(app.pid, snap) });
-      }
-      this.localGpus = gpus;
-      this.lastPolledAt = Date.now();
-      this.emit('changed');
-    } catch {
-      this.localGpus = [];
-      this.lastPolledAt = Date.now();
-    }
-    await Promise.all([
-      this.pollGongji({ force: forceGongji }),
-      this.pollVolc({ force: forceVolc || forceGongji }),
+  emitIfChanged() {
+    const sig = JSON.stringify([
+      this.localGpus.map((g) => [g.index, g.utilPct, g.memUsedMb, g.tempC, g.processes?.length || 0]),
+      this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
+      this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
+      this.volcQueues.map((q) => [q.id, q.used, q.total, q.handiGpus]),
+      this.gongjiError,
+      this.volcError,
     ]);
-    return this.localGpus;
+    if (sig === this._lastPollSig) return false;
+    this._lastPollSig = sig;
+    this.emit('changed');
+    return true;
+  }
+
+  async poll({ forceGongji = false, forceVolc = false } = {}) {
+    if (this._polling && !forceGongji && !forceVolc) return this.localGpus;
+    this._polling = true;
+    try {
+      try {
+        const gpuCsv = await this.exec('nvidia-smi', [
+          '--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit',
+          '--format=csv,noheader,nounits',
+        ], { timeout: 3000 });
+        const gpus = parseNvidiaGpus(gpuCsv);
+        const appCsv = await this.exec('nvidia-smi', [
+          '--query-compute-apps=gpu_uuid,pid,process_name,used_memory',
+          '--format=csv,noheader,nounits',
+        ], { timeout: 3000 }).catch(() => '');
+        const apps = parseNvidiaApps(appCsv);
+        const snap = apps.length ? await procSnapshot().catch(() => null) : null;
+        const byUuid = new Map(gpus.map((g) => [g.uuid, g]));
+        for (const app of apps) {
+          const gpu = byUuid.get(app.gpuUuid);
+          if (gpu) gpu.processes.push({ ...app, session: this.findOwningSession(app.pid, snap) });
+        }
+        this.localGpus = gpus;
+        this.lastPolledAt = Date.now();
+        this.emitIfChanged();
+      } catch {
+        this.localGpus = [];
+        this.lastPolledAt = Date.now();
+      }
+      await Promise.all([
+        this.pollGongji({ force: forceGongji }),
+        this.pollVolc({ force: forceVolc || forceGongji }),
+      ]);
+      return this.localGpus;
+    } finally {
+      this._polling = false;
+    }
   }
 
   register({

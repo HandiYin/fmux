@@ -204,13 +204,26 @@ export function startWebServer({
       sseClients.delete(res);
     }
   };
+  let pushInflight = false;
+  let pushPending = false;
   const pushStateNow = async () => {
     if (!sseClients.size) return;
+    if (pushInflight) {
+      pushPending = true;
+      return;
+    }
+    pushInflight = true;
     try {
-      const payload = `event: state\ndata: ${JSON.stringify(await snapshot())}\n\n`;
-      for (const res of [...sseClients]) writeSse(res, payload);
+      do {
+        pushPending = false;
+        if (!sseClients.size) break;
+        const payload = `event: state\ndata: ${JSON.stringify(await snapshot())}\n\n`;
+        for (const res of [...sseClients]) writeSse(res, payload);
+      } while (pushPending && sseClients.size);
     } catch (err) {
       log('warn', 'web.broadcast', { message: err.message });
+    } finally {
+      pushInflight = false;
     }
   };
   const broadcast = ({ immediate = false } = {}) => {
@@ -340,8 +353,22 @@ export function startWebServer({
         queuePaused,
         lastText: latestReplyText,
       });
+      const runningOnlyTasks = Array.isArray(s.tasks)
+        ? s.tasks
+          .filter((t) => t && t.status === 'running')
+          .map((t) => ({
+            id: t.id,
+            shortId: t.shortId,
+            kind: t.kind,
+            status: t.status,
+            description: String(t.description || '').slice(0, 140),
+            startedAt: t.startedAt || 0,
+            hasLog: Boolean(t.logFile || t.hasLog),
+          }))
+        : [];
       return {
         ...s,
+        tasks: runningOnlyTasks,
         hidden: isHidden,
         isBtwBranch,
         projectId: proj.projectId,
@@ -541,7 +568,7 @@ export function startWebServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/state') {
-        sendJson(res, 200, { ...(await snapshot()), user: auth.user, authMode: auth.mode });
+        sendJson(res, 200, { ...(await snapshot()), user: auth.user, authMode: auth.mode }, req);
         return;
       }
 
@@ -674,10 +701,10 @@ export function startWebServer({
             q: q || '',
             cwd,
           });
-          sendJson(res, 200, Array.isArray(result) ? { conversations: result, total: result.length, hasMore: false, offset: 0, limit: result.length, agent: agent || 'all', cwd } : result);
+          sendJson(res, 200, Array.isArray(result) ? { conversations: result, total: result.length, hasMore: false, offset: 0, limit: result.length, agent: agent || 'all', cwd } : result, req);
           return;
         }
-        sendJson(res, 200, { conversations: await router.api.history() });
+        sendJson(res, 200, { conversations: await router.api.history() }, req);
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/models') {
@@ -894,12 +921,12 @@ export function startWebServer({
 
       // ---- Unified GPU Registry APIs ----
       if (req.method === 'GET' && url.pathname === '/api/gpu') {
-        sendJson(res, 200, gpuRegistry.snapshot());
+        sendJson(res, 200, gpuRegistry.snapshot(), req);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/gpu/poll') {
         await gpuRegistry.poll({ forceGongji: true });
-        sendJson(res, 200, gpuRegistry.snapshot());
+        sendJson(res, 200, gpuRegistry.snapshot(), req);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/gpu/register') {

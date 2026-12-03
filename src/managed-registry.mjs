@@ -9,6 +9,8 @@ import { log, quoteArg, sleep } from './util.mjs';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const LOGICAL = /^session:[0-9a-f-]{36}$/i;
 
+const codexConvIdCache = new Map(); // transcriptPath -> { size, mtimeMs, id }
+
 // Never resume "the latest in this directory": retirement needs an exact identity.
 export function conversationId(session) {
   if (session.kind === 'claude') {
@@ -17,14 +19,26 @@ export function conversationId(session) {
     return UUID.test(id) ? id : null;
   }
   if (session.kind !== 'codex' || !session.transcript) return null;
+  let st;
+  try {
+    st = fs.statSync(session.transcript);
+  } catch {
+    return null;
+  }
+  const hit = codexConvIdCache.get(session.transcript);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.id;
   let fd;
   try {
     fd = fs.openSync(session.transcript, 'r');
     const buffer = Buffer.alloc(64 * 1024);
     const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
     const row = JSON.parse(buffer.toString('utf8', 0, n).split('\n')[0]);
-    return row.type === 'session_meta' && UUID.test(row.payload?.id) ? row.payload.id : null;
+    const id = row.type === 'session_meta' && UUID.test(row.payload?.id) ? row.payload.id : null;
+    if (codexConvIdCache.size >= 256) codexConvIdCache.delete(codexConvIdCache.keys().next().value);
+    codexConvIdCache.set(session.transcript, { size: st.size, mtimeMs: st.mtimeMs, id });
+    return id;
   } catch {
+    codexConvIdCache.delete(session.transcript);
     return null;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);

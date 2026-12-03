@@ -58,11 +58,11 @@ export class Router {
 
   async publishSession(event, session, ...args) {
     const update = { updateId: ++this.sessionUpdateId, change: event, session: session.name, status: session.status };
-    log('info', 'session.update', update);
+    const logUpdates = event !== 'output' && this.cfg?.notify?.enabled !== false;
     return Promise.allSettled([...this.sessionSubscribers].map(async ([subscriber, listener]) => {
       try {
         await listener(event, session, ...args);
-        log('info', 'session.updated', { ...update, subscriber });
+        if (logUpdates) log('info', 'session.updated', { ...update, subscriber });
       } catch (err) {
         log('error', 'session.update_failed', { ...update, subscriber, message: err.message });
         throw err;

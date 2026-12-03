@@ -156,6 +156,8 @@ export function createHighlighter({
   const cache = new Map();
   const inflight = new Map(); // key -> Promise or cooldown timestamp
   let active = 0;
+  let cachedApiKey = null;
+  let persistTimer = null;
 
   if (file && fs.existsSync(file)) {
     try {
@@ -166,7 +168,7 @@ export function createHighlighter({
     }
   }
 
-  function persist() {
+  function persistNow() {
     if (!file) return;
     try {
       while (cache.size > 400) cache.delete(cache.keys().next().value);
@@ -177,6 +179,20 @@ export function createHighlighter({
     } catch {
       // non-fatal
     }
+  }
+
+  function persist() {
+    if (!file) return;
+    if (!fs.existsSync(file)) {
+      persistNow();
+      return;
+    }
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistNow();
+    }, 500);
+    persistTimer.unref?.();
   }
 
   function stripFencedCodeForHighlight(text) {
@@ -223,10 +239,13 @@ export function createHighlighter({
     throw lastErr;
   }
 
+  const INTERNAL_ORCH_RE = /^(?:\[(?:TEAM EVENT|TEAM TASK|TEAM PEER|COUNCIL|WATCHDOG|RESUMED TEMPORARY WORKER)\b|<TEAM_SUPERVISOR_PROTOCOL\b|<AUTO_COUNCIL_GATE\b)/i;
+
   return {
     request(text, { marksOnly = false } = {}) {
       const raw = String(text || '');
-      if (raw.trim().length < 40) return { marks: [], tldr: '', source: 'short' };
+      const trimmed = raw.trim();
+      if (trimmed.length < 40) return { marks: [], tldr: '', source: 'short' };
       const key = cacheKeyOf(raw, marksOnly);
       if (cache.has(key)) {
         const hit = cache.get(key);
@@ -235,16 +254,32 @@ export function createHighlighter({
         return hit;
       }
 
-      const resolvedKey = enabled ? resolveDeepSeekKey(apiKey) : '';
+      // Skip DeepSeek LLM calls on internal orchestration plumbing (0-token local heuristic instead).
+      if (INTERNAL_ORCH_RE.test(trimmed)) {
+        const local = heuristicHighlights(raw, { marksOnly });
+        cache.set(key, local);
+        return local;
+      }
+
+      if (cachedApiKey === null) {
+        cachedApiKey = enabled ? resolveDeepSeekKey(apiKey) : '';
+      }
+      const resolvedKey = enabled ? (cachedApiKey || '') : '';
       if (!resolvedKey) {
         const fallback = heuristicHighlights(raw, { marksOnly });
         cache.set(key, fallback);
         return fallback;
       }
 
+      const now = Date.now();
+      if (inflight.size > 64) {
+        for (const [k, v] of inflight) {
+          if (typeof v === 'number' && v <= now) inflight.delete(k);
+        }
+      }
       const busy = inflight.get(key);
       if (busy === 'running') return { pending: true, source: 'deepseek' };
-      if (typeof busy === 'number' && busy > Date.now()) {
+      if (typeof busy === 'number' && busy > now) {
         return heuristicHighlights(raw, { marksOnly });
       }
       if (active >= 4) return { pending: true, source: 'deepseek' };

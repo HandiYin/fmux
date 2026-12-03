@@ -7,17 +7,25 @@ export function createWallpaperStore(stateDir) {
   const binFile = dir ? path.join(dir, 'wallpaper.bin') : '';
   const metaFile = dir ? path.join(dir, 'wallpaper.json') : '';
   let mem = null;
+  let metaLoaded = false;
+  let cachedMeta = null;
 
   function readMeta() {
     if (mem) return { mime: mem.mime, updatedAt: mem.updatedAt };
+    if (metaLoaded) return cachedMeta;
+    metaLoaded = true;
     if (metaFile && binFile && fs.existsSync(metaFile) && fs.existsSync(binFile)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-        if (parsed?.mime && parsed?.updatedAt) return parsed;
+        if (parsed?.mime && parsed?.updatedAt) {
+          cachedMeta = { mime: parsed.mime, updatedAt: parsed.updatedAt };
+          return cachedMeta;
+        }
       } catch {
         // ignore damaged metadata
       }
     }
+    cachedMeta = null;
     return null;
   }
 
@@ -35,6 +43,8 @@ export function createWallpaperStore(stateDir) {
   function save(mime, buf) {
     const updatedAt = Date.now();
     mem = { mime, updatedAt, buf };
+    metaLoaded = true;
+    cachedMeta = { mime, updatedAt };
     if (dir) {
       fs.mkdirSync(dir, { recursive: true });
       const tmpBin = `${binFile}.tmp`;
@@ -49,6 +59,8 @@ export function createWallpaperStore(stateDir) {
 
   function clear() {
     mem = null;
+    metaLoaded = true;
+    cachedMeta = null;
     for (const f of [binFile, metaFile]) {
       if (f && fs.existsSync(f)) {
         try { fs.unlinkSync(f); } catch {}

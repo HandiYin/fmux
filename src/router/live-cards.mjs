@@ -162,6 +162,7 @@ export class LiveCardManager {
 
   async refreshDashboard(reason, { throwOnError = false } = {}) {
     if (!this.reusable.has('dashboard')) return;
+    if (this.router.cfg?.notify?.enabled === false) return;
     try {
       const out = await this.render({ kind: 'dash', key: '' });
       const id = await this.reuseCard('dashboard', out.card);
