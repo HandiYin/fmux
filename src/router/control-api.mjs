@@ -246,15 +246,15 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       return router.team.askPeer({ projectId: project, cwd, fromRef, toRef, taskId, question, force });
     },
-    'team.council.open': async ({ project = '', cwd = '', sessionRef = '', topic = '', brief = '', taskIds = [], gateProject = false, hardGate = true, phase = '', model = '', maxRounds = null, actor = 'Supervisor' } = {}) => {
+    'team.council.open': async ({ project = '', cwd = '', sessionRef = '', topic = '', brief = '', taskIds = [], gateProject = false, hardGate = true, phase = '', propositionId = '', model = '', maxRounds = null, actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef: sessionRef || actor, cwd });
-      return router.team.openCouncil(p.id, { topic, brief, taskIds, gateProject, hardGate, phase, model, maxRounds, actor });
+      return router.team.openCouncil(p.id, { topic, brief, taskIds, gateProject, hardGate, phase, propositionId, model, maxRounds, actor });
     },
-    'team.council.verdict': async ({ project = '', cwd = '', sessionRef = '', councilId = '', verdict = '', summary = '', actor = 'Reviewer' } = {}) => {
+    'team.council.verdict': async ({ project = '', cwd = '', sessionRef = '', fromRef = '', councilId = '', verdict = '', summary = '', actor = 'Reviewer' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
-      const p = router.team.resolveProject({ projectRef: project, sessionRef: sessionRef || actor, cwd });
-      return router.team.submitCouncilVerdict(p.id, councilId, { verdict, summary, actor });
+      const p = router.team.resolveProject({ projectRef: project, sessionRef: sessionRef || fromRef || actor, cwd });
+      return router.team.submitCouncilVerdict(p.id, councilId, { verdict, summary, actor, fromRef: fromRef || sessionRef || '' });
     },
     'team.council.respond': async ({ project = '', cwd = '', sessionRef = '', councilId = '', response = '', escalate = false, actor = 'Supervisor' } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
@@ -285,10 +285,10 @@ export function createControlApi(router) {
       const p = router.team.resolveProject({ projectRef: project, sessionRef, cwd });
       return router.team.waitSupervisorEvents(p.id, { timeoutMs, since, sessionRef, signal: ctx?.signal || null });
     },
-    'team.config': async ({ project = '', cwd = '', sessionRef = '', autoDispatch, autoCouncil, autoCouncilMode, maxAutoRounds, reviewerModel, councilMaxRounds } = {}) => {
+    'team.config': async ({ project = '', cwd = '', sessionRef = '', autoDispatch, autoCouncil, autoCouncilMode, maxAutoRounds, reviewerModel, codexReviewerEnabled, codexReviewerModel, councilMaxRounds } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = router.team.resolveProject({ projectRef: project, sessionRef, cwd });
-      return router.team.setAutoDispatch(p.id, autoDispatch, { maxAutoRounds, reviewerModel, councilMaxRounds, autoCouncil, autoCouncilMode });
+      return router.team.setAutoDispatch(p.id, autoDispatch, { maxAutoRounds, reviewerModel, codexReviewerEnabled, codexReviewerModel, councilMaxRounds, autoCouncil, autoCouncilMode });
     },
     'team.takeover': async ({ project = '', cwd = '', workerRef = '', active = true, notifySupervisor = true } = {}) => {
       if (!router.team) throw new Error('Team coordinator is not initialized');

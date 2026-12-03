@@ -139,6 +139,9 @@ async function createSessionOnce(router, {
   } else if (agent === 'claude') {
     if (finalModel) modelFlags.push('--model', quoteArg(finalModel));
     if (finalEffort) modelFlags.push('--effort', quoteArg(finalEffort));
+  } else if (agent === 'codex') {
+    if (finalModel) modelFlags.push('--model', quoteArg(finalModel));
+    if (finalEffort) modelFlags.push('-c', quoteArg(`model_reasoning_effort="${finalEffort}"`));
   }
   const base = [baseRaw, ...modelFlags].filter(Boolean).join(' ').trim();
   const promptPart = prompt ? (spec.promptFlag ? `${spec.promptFlag} ${quoteArg(prompt)}` : quoteArg(prompt)) : '';
@@ -165,7 +168,7 @@ async function createSessionOnce(router, {
             : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel));
       }
       if (finalEffort && !session.effort) session.effort = finalEffort;
-    } else if (agent === 'claude') {
+    } else if (agent === 'claude' || agent === 'codex') {
       if (finalModel && !session.model) session.model = finalModel;
       if (finalEffort && !session.effort) session.effort = finalEffort;
     }

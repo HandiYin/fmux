@@ -1343,9 +1343,11 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
   assert.equal(snapAccept.councils.length, 2);
   const acceptC = snapAccept.councils.find((c) => c.id === 'C-02');
   assert.equal(acceptC?.phase, 'accept');
-  assert.match(createdCommands.at(-1).command, /phase="accept"/);
-  assert.match(createdCommands.at(-1).command, /ablation_report\.json/);
-  assert.match(createdCommands.at(-1).command, /89\.2%/);
+  // Plan -> Acceptance reuses the live Plan Reviewer (delivered via tmux.sent rather than cold-spawning)
+  const acceptDelivered = h.tmux.sent.find(([k, txt]) => k === acceptC.reviewerKey && /phase="accept"/.test(txt));
+  assert.ok(acceptDelivered, 'Acceptance Council prompt must be delivered to reused Reviewer');
+  assert.match(acceptDelivered[1], /ablation_report\.json/);
+  assert.match(acceptDelivered[1], /89\.2%/);
 
   // While Acceptance Reviewer is auditing (waitingOn='reviewer'), dispatch is gated; once Reviewer returns REVISE (waitingOn='lead'), rework dispatch is ALLOWED!
   await assert.rejects(
@@ -1671,4 +1673,189 @@ test('Token efficiency optimizations: empty-turn guard, taskId report fallback, 
   assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 1);
   web.team.onSupervisorTurnEnd(pid, teamObj, lead, { startedAt: esc2.escalation.ts + 5000, texts: ['已收到确认继续执行'] });
   assert.equal((await h.router.api['team.status']({ project: pid })).escalations.length, 0, 'subsequent Supervisor turn_end must auto-clear stale non-council escalation');
+});
+
+test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept Reviewer reuse, Auto-Handoff & Static ETag/304', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-astra-handoff-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const leadTr = path.join(tmp, 'lead-huge.jsonl');
+  // Create a 12.2 MB sparse/padded transcript so computeSessionHealth() marks pressure === 'high'
+  const fd = fs.openSync(leadTr, 'w');
+  fs.ftruncateSync(fd, 12 * 1024 * 1024 + 200 * 1024);
+  fs.closeSync(fd);
+
+  const lead = session({
+    key: '%1',
+    name: 'astra-lead',
+    tmuxSession: 'astra-lead',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    transcript: leadTr,
+    model: 'Gemini 4 Neon · xhigh',
+    effort: 'xhigh',
+  });
+  const h = harness({ sessions: [lead] });
+  const spawned = [];
+  let seqKey = 40;
+  h.router.tmux.newSession = async (opts) => {
+    spawned.push({ name: opts.name, command: opts.command || '', cwd: opts.cwd });
+    const key = `%${++seqKey}`;
+    const isCodex = /\bcodex\b/.test(opts.command || '');
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind: isCodex ? 'codex' : 'agy',
+      cwd: opts.cwd,
+      status: 'idle',
+      unitId: seqKey,
+    });
+    h.router.registry.sessions.set(next.key, next);
+  };
+  h.router.tmux.killSession = async (name, { key } = {}) => {
+    for (const [k, s] of [...h.router.registry.sessions]) {
+      if ((key && k === key) || s.tmuxSession === name) h.router.registry.sessions.delete(k);
+    }
+  };
+  h.cfg.agents.agy = {
+    flags: '--dangerously-skip-permissions',
+    command: 'agy {flags}',
+    continue: 'agy {flags} -c',
+    resume: 'agy {flags} -r {id}',
+    promptFlag: '-i',
+  };
+  h.cfg.agents.codex = {
+    flags: '--dangerously-bypass-approvals-and-sandbox',
+    command: 'codex {flags}',
+    continue: 'codex {flags} resume --last',
+    resume: 'codex {flags} resume {id}',
+    promptFlag: null,
+  };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = {
+    enabled: true,
+    host: '127.0.0.1',
+    port: 0,
+    token: 'astra-tok',
+    quotaProbe: false,
+    teamWakeupDebounceMs: 20,
+    teamRetireGraceMs: 60000,
+    teamModelSyncDelayMs: -1,
+    teamWatchdogIntervalMs: -1,
+    queueVerifyMs: 5000,
+    codexReviewer: true,
+    autoHandoff: true,
+    autoHandoffDelayMs: 25,
+    autoHandoffDeepSeek: false,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer astra-tok', 'Content-Type': 'application/json' };
+
+  const pid = (await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'AstraProj', rootCwd: repoDir }),
+  })).json()).project.id;
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
+  });
+
+  // 1) Open Plan Council -> spawns BOTH Gemini Carbon (agy) AND Codex Astra (codex --model gpt-6.2-astra) in parallel!
+  const cPlan = await h.router.api['team.council.open']({
+    project: pid,
+    topic: '双模型架构评审',
+    brief: '核查新方案',
+    phase: 'plan',
+    propositionId: 'P-01',
+  });
+  assert.equal(cPlan.reviewers.length, 2, 'dual-reviewer council must launch both agy and codex reviewers');
+  const agyRev = cPlan.reviewers.find((r) => r.agent === 'agy');
+  const codexRev = cPlan.reviewers.find((r) => r.agent === 'codex');
+  assert.ok(agyRev && codexRev, 'both agy and codex reviewers must be present');
+  const codexSpawn = spawned.find((s) => s.name === codexRev.name);
+  assert.match(codexSpawn.command, /--model 'gpt-6\.2-astra'/);
+  assert.match(codexSpawn.command, /model_reasoning_effort="high"/);
+
+  // 2) First reviewer approves -> waits for peer reviewer!
+  const v1 = await h.router.api['team.council.verdict']({
+    project: pid, councilId: 'C-01', verdict: 'approve', summary: 'Gemini Carbon OK', fromRef: agyRev.key,
+  });
+  assert.deepEqual(v1.waitingForPeers, [codexRev.name], 'council must wait for peer reviewer before settling');
+  assert.equal(v1.council.status, 'open');
+
+  // 3) Second reviewer (Codex Astra) requests revise -> settles round as revise and merges BOTH critiques to Lead
+  const v2 = await h.router.api['team.council.verdict']({
+    project: pid, councilId: 'C-01', verdict: 'revise', summary: 'Codex Astra: 需补边界校验', fromRef: codexRev.key,
+  });
+  assert.ok(!v2.waitingForPeers || v2.waitingForPeers.length === 0);
+  assert.equal(v2.council.waitingOn, 'lead');
+  assert.ok(h.tmux.sent.some(([k, txt]) => k === '%1' && txt.includes('Codex Astra: 需补边界校验')));
+
+  // 4) Lead responds -> delivers Round 2 to BOTH reviewers
+  const sentBefore = h.tmux.sent.length;
+  await h.router.api['team.council.respond']({ project: pid, councilId: 'C-01', response: '已补齐边界校验' });
+  const r2Msgs = h.tmux.sent.slice(sentBefore);
+  assert.ok(r2Msgs.some(([k]) => k === agyRev.key), 'Round 2 must be delivered to agy reviewer');
+  assert.ok(r2Msgs.some(([k]) => k === codexRev.key), 'Round 2 must be delivered to codex reviewer');
+
+  // 5) Both reviewers approve -> Council approved!
+  await h.router.api['team.council.verdict']({
+    project: pid, councilId: 'C-01', verdict: 'approve', summary: 'Gemini R2 LGTM', fromRef: agyRev.key,
+  });
+  const vFinal = await h.router.api['team.council.verdict']({
+    project: pid, councilId: 'C-01', verdict: 'approve', summary: 'Codex R2 LGTM', fromRef: codexRev.key,
+  });
+  assert.equal(vFinal.council.status, 'approved');
+
+  // 6) Phase 2 Acceptance Council for same proposition P-01 REUSES the existing Plan Reviewers (no cold spawn!)
+  const spawnCountBeforeAccept = spawned.length;
+  const cAccept = await h.router.api['team.council.open']({
+    project: pid,
+    topic: '双模型架构评审（验收）',
+    brief: '核查最终交付',
+    phase: 'accept',
+    propositionId: 'P-01',
+  });
+  assert.equal(cAccept.reusedReviewer, true, 'Acceptance Council must reuse Plan Reviewers');
+  assert.equal(spawned.length, spawnCountBeforeAccept, 'reusing live Plan Reviewers must NOT cold-spawn new sessions');
+  assert.equal(cAccept.reviewers.length, 2);
+  // Settle Acceptance Council so lead is no longer in an active council (allowing Auto-Handoff)
+  await h.router.api['team.council.decide']({ project: pid, councilId: cAccept.council.id, decision: 'approve', note: '验收通过' });
+
+  // 7) Static asset ETag + 304 Not Modified
+  const rAsset1 = await fetch(`${base}/assets/app.js`);
+  assert.equal(rAsset1.status, 200);
+  const etag = rAsset1.headers.get('etag');
+  assert.ok(etag && etag.startsWith('W/"'), 'static asset must return weak metadata ETag');
+  const rAsset2 = await fetch(`${base}/assets/app.js`, { headers: { 'If-None-Match': etag } });
+  assert.equal(rAsset2.status, 304, 'matching If-None-Match must return 304 Not Modified');
+
+  // 8) Auto-Handoff safety guard: blocked while queue is non-empty, then triggers once idle & queue is clear, preserves Lead xhigh model, archives old, and never loops
+  const spawnCountBeforeHandoff = spawned.length;
+  lead.status = 'idle';
+  h.router.registry.emit('turn_end', lead, { text: '队列未清空前不应交接' });
+  await sleep(80);
+  assert.equal(spawned.length, spawnCountBeforeHandoff, 'auto-handoff must NOT interrupt while pending queue is non-empty');
+  const qClr = await fetch(`${base}/api/session/%251/queue`, { method: 'POST', headers, body: JSON.stringify({ action: 'clear', all: true }) });
+  assert.equal(qClr.status, 200);
+  lead.status = 'idle';
+  h.router.registry.emit('turn_end', lead, { text: '完成当前阶段' });
+  await sleep(160);
+  assert.equal(spawned.length, spawnCountBeforeHandoff + 1, 'idle high-pressure session must auto-handoff once');
+  const successorSpawn = spawned.at(-1);
+  assert.match(successorSpawn.name, /^astra-lead-v2$/);
+  assert.match(successorSpawn.command, /gemini-4-neon-xhigh/, 'Lead auto-handoff successor must preserve xhigh model');
+  const snapAfter = await (await fetch(`${base}/api/state`, { headers })).json();
+  const oldLeadSnap = snapAfter.sessions.find((s) => s.key === '%1');
+  assert.equal(oldLeadSnap.hidden, true, 'old session must be archived/hidden after auto-handoff');
+  // Emitting another turn_end on old session must NOT trigger a second handoff
+  h.router.registry.emit('turn_end', lead, { text: '后续空转' });
+  await sleep(80);
+  assert.equal(spawned.length, spawnCountBeforeHandoff + 1, 'auto-handoff must never run twice for the same session');
 });

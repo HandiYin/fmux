@@ -247,8 +247,12 @@ export class BtwBranchManager {
         || [...sessions.values()].find((s) => s.tmuxSession === rec.branchTmux);
       if (!branch) {
         // Keep brand-new entries for a brief 8s startup window while tmux polls.
-        if (Date.now() - Number(rec.createdAt || 0) > 8000) dirty = true;
-        else kept.set(entryKey, rec);
+        if (Date.now() - Number(rec.createdAt || 0) > 8000) {
+          this.cleanupAgyBranchDb(rec);
+          dirty = true;
+        } else {
+          kept.set(entryKey, rec);
+        }
         continue;
       }
       if (branch.key !== rec.branchKey) {

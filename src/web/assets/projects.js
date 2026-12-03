@@ -2421,6 +2421,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.attention?.kind || '', n.attention?.label || '', n.discussing?.id || '', n.discussing?.phase || '', n.discussing?.round || 0, n.discussing?.maxRounds || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.inCount || 0, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '', n.openTasks?.[0]?.deliverable || '']),
       bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
     });
+    const selSig = `${flowState.selectedNodeId}|${flowState.selectedEdgeId}`;
+    if (nodeLayer.dataset.sig === sig && nodeLayer.dataset.selSig === selSig) {
+      return;
+    }
 
     const layout = computeFlowAutoLayout(visibleNodes, bundles);
     const customPos = loadFlowCustomPos(projId);
@@ -2435,6 +2439,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
     flowState.positions = nextPos;
     flowState.lastModel = { projId, nodes: visibleNodes, bundles, nodeById, stageW: layout.stageW, stageH: layout.stageH, team };
+    nodeLayer.dataset.selSig = selSig;
 
     if (nodeLayer.dataset.sig !== sig) {
       nodeLayer.dataset.sig = sig;

@@ -516,6 +516,15 @@ async function main() {
       }
       if (sub === 'config') {
         const reviewerModel = take(args, '--reviewer-model');
+        const codexReviewerModel = take(args, '--codex-reviewer-model');
+        const codexReviewerRaw = take(args, '--codex-reviewer');
+        let codexReviewerEnabled;
+        if (codexReviewerRaw !== undefined) {
+          const low = String(codexReviewerRaw).trim().toLowerCase();
+          if (['on', 'true', '1', 'yes'].includes(low)) codexReviewerEnabled = true;
+          else if (['off', 'false', '0', 'no'].includes(low)) codexReviewerEnabled = false;
+          else throw new Error(`invalid --codex-reviewer value: ${codexReviewerRaw} (use on|off)`);
+        }
         const councilMaxRounds = parsePositiveInt(take(args, '--council-max-rounds'), '--council-max-rounds');
         const maxAutoRounds = parsePositiveInt(take(args, '--max-auto-rounds'), '--max-auto-rounds');
         const autoCouncilRaw = take(args, '--auto-council');
@@ -530,6 +539,8 @@ async function main() {
         return printAck(await call('team.config', {
           project, cwd, sessionRef: envSession,
           ...(reviewerModel ? { reviewerModel } : {}),
+          ...(codexReviewerModel ? { codexReviewerModel } : {}),
+          ...(codexReviewerEnabled !== undefined ? { codexReviewerEnabled } : {}),
           ...(councilMaxRounds !== undefined ? { councilMaxRounds } : {}),
           ...(maxAutoRounds !== undefined ? { maxAutoRounds } : {}),
           ...(autoCouncilMode !== undefined ? { autoCouncilMode } : {}),

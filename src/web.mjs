@@ -6,14 +6,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { inferEffortFromModel, listAgyModels } from './agy.mjs';
-import { listTasks, readTaskLog } from './agy-tasks.mjs';
+import { listTasks, readTaskLog, runningTasks } from './agy-tasks.mjs';
 import { createFeishuOidc, parseCookies } from './feishu-oidc.mjs';
 import { GpuRegistry } from './gpu.mjs';
 import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
-import { DEFAULT_WORKER_AGY_EFFORT, TeamCoordinator, TeamError } from './team.mjs';
+import { DEFAULT_WORKER_AGY_EFFORT, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
@@ -256,7 +256,13 @@ export function startWebServer({
     voiceDir: cfg.web?.voiceDir || '',
     apiKey: cfg.highlight?.apiKey || '',
     baseUrl: cfg.highlight?.baseUrl || '',
+    deepseekAsr: cfg.web?.deepseekAsr !== false,
     deepseekTts: cfg.web?.deepseekTts !== false,
+    fetchImpl,
+  });
+    cfg,
+    stateDir: cfg.stateDir,
+    router,
   });
   let actualHttpsPort = 0;
   let tlsInfo = null;
@@ -416,14 +422,189 @@ export function startWebServer({
     }
     broadcast();
   };
-  const onRegTurnEnd = (session) => {
+  const autoHandoffEnabled = webCfg.autoHandoff !== false;
+  const autoHandoffDelayMs = typeof webCfg.autoHandoffDelayMs === 'number' ? webCfg.autoHandoffDelayMs : 2500;
+  const autoHandoffDone = new Set();
+  const autoHandoffInflight = new Set();
+  const autoHandoffTimers = new Map();
+  const staticAssetCache = new Map();
+
+  async function executeHandoffLaunch(session, body = {}) {
+    const projRes = projectStore.resolveForSession(session);
+    const project = projRes.projectId ? projectStore.get(projRes.projectId) : null;
+    const brief = String(body?.brief || '').trim();
+    if (!brief) throw new Error('交接简报内容不能为空。');
+    const targetProjectId = body.projectId === undefined ? (project?.id || null) : (body.projectId || null);
+    const targetProject = targetProjectId ? projectStore.get(targetProjectId) : null;
+    const agent = String(body.agent || session.kind || 'agy').trim();
+    let targetCwd = String(body.cwd || session.cwd || targetProject?.rootCwd || '~').trim() || '~';
+    let worktree = null;
+    if (body.useWorktree) {
+      const wtBase = targetProject?.rootCwd || session.cwd;
+      worktree = await createProjectWorktree(wtBase, body.name || session.name);
+      targetCwd = worktree.path;
+    }
+    const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
+    const nextName = String(body.name || '').trim() || suggestSuccessorName(session.tmuxSession || session.name, taken);
+    const launchPrompt = buildHandoffLaunchPrompt({
+      sourceName: session.name,
+      project: targetProject,
+      brief,
+      projectInstructions: targetProject?.instructions || '',
+      userNote: body.userNote || '',
+    });
+    const existingTeam = targetProject ? teamCoordinator.getTeam(targetProject.id) : null;
+    const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
+    const defaultModel = (!body.model && !body.effort && agent === 'agy')
+      ? (isSupervisorHandoff
+        ? teamCoordinator.defaultLeaderAgyModel()
+        : teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' }))
+      : '';
+    const defaultEffort = !body.effort
+      ? (isSupervisorHandoff
+        ? teamCoordinator.defaultLeaderEffort({ agent })
+        : (agent === 'agy'
+          ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+          : teamCoordinator.defaultNonLeadEffort({ agent })))
+      : '';
+    if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, true);
+    let created;
+    let liveNew;
+    try {
+      created = await router.api.new({
+        name: nextName,
+        agent,
+        cwd: targetCwd,
+        prompt: launchPrompt,
+        resume: 'new',
+        model: body.model || defaultModel,
+        effort: body.effort || defaultEffort,
+        keepDefaultModel: isSupervisorHandoff,
+        yolo: true,
+      });
+      liveNew = router.registry.sessions.get(created.key) || created;
+      if (targetProject) {
+        projectStore.assign(liveNew, targetProject.id);
+        if (isSupervisorHandoff) {
+          await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
+        }
+      }
+    } finally {
+      if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, false);
+    }
+    if (targetProject && body.saveToProjectContext !== false) {
+      projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
+        sourceName: session.name,
+        successorName: liveNew.name,
+        brief,
+      }));
+    }
+    let archivedOld = false;
+    if (body.killOld) {
+      await btwMgr.closeBranch(session.key).catch(() => {});
+      await router.tmux.killSession(session.tmuxSession, { key: session.key });
+      queueMgr.delete(session.key);
+      const hid = getHiddenSet();
+      const id = sessionHideId(session);
+      if (id && hid.delete(id)) saveHiddenSet(hid);
+      await router.registry.poll().catch(() => {});
+      archivedOld = true;
+    } else if (body.archiveOld !== false) {
+      const hid = getHiddenSet();
+      const id = sessionHideId(session);
+      if (id) {
+        hid.add(id);
+        saveHiddenSet(hid);
+        archivedOld = true;
+      }
+    }
+    broadcast({ immediate: true });
+    return { created, liveNew, worktree, archivedOld };
+  }
+
+  async function maybeAutoHandoff(session) {
+    if (!autoHandoffEnabled || !session || session.kind === 'shell') return null;
+    const live = router.registry.sessions.get(session.key) || session;
+    const hideId = sessionHideId(live);
+    if (!hideId || autoHandoffDone.has(hideId) || autoHandoffInflight.has(hideId)) return null;
+    if (getHiddenSet().has(hideId)) return null;
+    if (live.status !== 'idle' || live.dialog) return null;
+    if ((live.footerTaskCount || 0) > 0 || runningTasks(live).length > 0) return null;
+    if (queueMgr.serialize(live).length > 0) return null;
+    if (btwMgr.liveState().byBranch.has(live.key)) return null;
+    const badge = teamCoordinator.sessionBadge(live);
+    if (badge?.isReviewer || badge?.discussing || badge?.escalatedCouncil) return null;
+    const cachedTurns = live.transcript ? getCachedTurns(live) : null;
+    const health = computeSessionHealth(live, cachedTurns);
+    if (health.pressure !== 'high') return null;
+    autoHandoffInflight.add(hideId);
+    try {
+      const screen = await router.tmux.capture(live.key, { history: 0 }).catch(() => '');
+      if (findDialog(screen) || hasAgyPromptDraft(screen) || looksWorking(screen)) return null;
+      const latest = router.registry.sessions.get(live.key);
+      if (!latest || latest.status !== 'idle' || latest.dialog || queueMgr.serialize(latest).length > 0) return null;
+      const projRes = projectStore.resolveForSession(latest);
+      const project = projRes.projectId ? projectStore.get(projRes.projectId) : null;
+      const ctx = project ? projectStore.readContext(project.id) : { content: '' };
+      const turns = latest.transcript ? getCachedTurns(latest).turns : [];
+      const gitInfo = latest.cwd ? await readProjectGitInfo(latest.cwd).catch(() => null) : null;
+      const { brief } = await generateHandoffBrief(latest, {
+        project,
+        projectContext: ctx.content || '',
+        turns,
+        gitInfo,
+        cfg: webCfg.autoHandoffDeepSeek === false ? { ...cfg, highlight: { ...(cfg.highlight || {}), enabled: false } } : cfg,
+      });
+      const result = await executeHandoffLaunch(latest, {
+        brief,
+        saveToProjectContext: true,
+        archiveOld: true,
+        killOld: false,
+        userNote: '长对话上下文压力达到 high，系统已自动完成无损交接并归档旧会话。',
+      });
+      autoHandoffDone.add(hideId);
+      log('info', 'web.auto_handoff', {
+        source: latest.name,
+        successor: result.liveNew?.name || result.created?.name || '',
+        turns: health.turnCount,
+        bytes: health.fileBytes,
+      });
+      return result;
+    } catch (err) {
+      log('warn', 'web.auto_handoff_failed', { session: live.name, message: err.message });
+      return null;
+    } finally {
+      autoHandoffInflight.delete(hideId);
+    }
+  }
+
+  function scheduleAutoHandoff(session) {
+    if (!autoHandoffEnabled || !session?.key || session.kind === 'shell') return;
+    const hideId = sessionHideId(session);
+    if (!hideId || autoHandoffDone.has(hideId) || autoHandoffInflight.has(hideId)) return;
+    const cachedTurns = session.transcript ? (turnsCache.get(session.transcript) || null) : null;
+    const health = computeSessionHealth(session, cachedTurns);
+    if (health.pressure !== 'high') return;
+    if (autoHandoffTimers.has(session.key)) clearTimeout(autoHandoffTimers.get(session.key));
+    const t = setTimeout(() => {
+      autoHandoffTimers.delete(session.key);
+      maybeAutoHandoff(session).catch(() => {});
+    }, Math.max(0, autoHandoffDelayMs));
+    t.unref?.();
+    autoHandoffTimers.set(session.key, t);
+  }
+
+  const onRegTurnEnd = (session, turn) => {
     if (session) {
       queueMgr.onTurnEnd(session);
       queueMgr.reconcile(session);
       if (session.status !== 'working' && session.status !== 'blocked') {
         queueMgr.maybeFlush(session);
       }
+      scheduleAutoHandoff(session);
     }
+    broadcast();
+  };
     broadcast();
   };
   const onRegRemoved = (session) => {
@@ -540,14 +721,27 @@ export function startWebServer({
       // Whitelisted static UI assets (no secrets/session data; avoids WebView cookie edge cases)
       if (req.method === 'GET' && STATIC_ASSETS.has(url.pathname)) {
         const asset = STATIC_ASSETS.get(url.pathname);
-        const body = fs.readFileSync(asset.file);
+        const st = fs.statSync(asset.file);
+        let entry = staticAssetCache.get(url.pathname);
+        if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+          const rawBuf = fs.readFileSync(asset.file);
+          const gzBuf = rawBuf.length >= 2048 ? zlib.gzipSync(rawBuf, { level: 1 }) : null;
+          const etag = `W/"${st.size}-${Math.floor(st.mtimeMs)}"`;
+          entry = { mtimeMs: st.mtimeMs, size: st.size, rawBuf, gzBuf, etag };
+          staticAssetCache.set(url.pathname, entry);
+        }
+        if (String(req.headers['if-none-match'] || '').trim() === entry.etag) {
+          res.writeHead(304, { ETag: entry.etag, 'Cache-Control': 'no-cache' });
+          res.end();
+          return;
+        }
         const acceptEnc = String(req.headers['accept-encoding'] || '');
-        if (body.length >= 2048 && /\bgzip\b/i.test(acceptEnc)) {
-          res.writeHead(200, { 'Content-Type': asset.mime, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Cache-Control': 'no-cache' });
-          res.end(zlib.gzipSync(body, { level: 1 }));
+        if (entry.gzBuf && /\bgzip\b/i.test(acceptEnc)) {
+          res.writeHead(200, { 'Content-Type': asset.mime, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', ETag: entry.etag, 'Cache-Control': 'no-cache' });
+          res.end(entry.gzBuf);
         } else {
-          res.writeHead(200, { 'Content-Type': asset.mime, 'Cache-Control': 'no-cache' });
-          res.end(body);
+          res.writeHead(200, { 'Content-Type': asset.mime, ETag: entry.etag, 'Cache-Control': 'no-cache' });
+          res.end(entry.rawBuf);
         }
         return;
       }
@@ -727,6 +921,30 @@ export function startWebServer({
       }
       if (req.method === 'GET' && url.pathname === '/api/voice/status') {
         sendJson(res, 200, { ...voiceEngine.status(), httpsPort: actualHttpsPort });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/push/status') {
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/push/register') {
+        try {
+          const body = await readJsonBody(req);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+        }
+        return;
+      }
+      if (req.method === 'DELETE' && url.pathname === '/api/push/register') {
+        const body = await readJsonBody(req);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/push/test') {
+        try {
+          const body = await readJsonBody(req);
+          sendJson(res, 200, out);
+        } catch (err) {
+          sendJson(res, 400, { error: err.message });
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/asr') {
@@ -1369,95 +1587,8 @@ export function startWebServer({
             return;
           }
           if (op === 'launch') {
-            const brief = String(body?.brief || '').trim();
-            if (!brief) return sendJson(res, 400, { error: '交接简报内容不能为空。' });
-            const targetProjectId = body.projectId === undefined ? (project?.id || null) : (body.projectId || null);
-            const targetProject = targetProjectId ? projectStore.get(targetProjectId) : null;
-            const agent = String(body.agent || session.kind || 'agy').trim();
-            let targetCwd = String(body.cwd || session.cwd || targetProject?.rootCwd || '~').trim() || '~';
-            let worktree = null;
-            if (body.useWorktree) {
-              const wtBase = targetProject?.rootCwd || session.cwd;
-              worktree = await createProjectWorktree(wtBase, body.name || session.name);
-              targetCwd = worktree.path;
-            }
-            const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
-            const nextName = String(body.name || '').trim() || suggestSuccessorName(session.tmuxSession || session.name, taken);
-            const launchPrompt = buildHandoffLaunchPrompt({
-              sourceName: session.name,
-              project: targetProject,
-              brief,
-              projectInstructions: targetProject?.instructions || '',
-              userNote: body.userNote || '',
-            });
-            const existingTeam = targetProject ? teamCoordinator.getTeam(targetProject.id) : null;
-            const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
-            const defaultModel = (!body.model && !body.effort && agent === 'agy')
-              ? (isSupervisorHandoff
-                ? teamCoordinator.defaultLeaderAgyModel()
-                : teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' }))
-              : '';
-            const defaultEffort = !body.effort
-              ? (isSupervisorHandoff
-                ? teamCoordinator.defaultLeaderEffort({ agent })
-                : (agent === 'agy'
-                  ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
-                  : teamCoordinator.defaultNonLeadEffort({ agent })))
-              : '';
-            if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, true);
-            let created;
-            let liveNew;
-            try {
-              created = await router.api.new({
-                name: nextName,
-                agent,
-                cwd: targetCwd,
-                prompt: launchPrompt,
-                resume: 'new',
-                model: body.model || defaultModel,
-                effort: body.effort || defaultEffort,
-                keepDefaultModel: isSupervisorHandoff,
-                yolo: true,
-              });
-              liveNew = router.registry.sessions.get(created.key) || created;
-              if (targetProject) {
-                projectStore.assign(liveNew, targetProject.id);
-                if (isSupervisorHandoff) {
-                  await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
-                }
-              }
-            } finally {
-              if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, false);
-            }
-            if (targetProject) {
-              if (body.saveToProjectContext !== false) {
-                projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
-                  sourceName: session.name,
-                  successorName: liveNew.name,
-                  brief,
-                }));
-              }
-            }
-            let archivedOld = false;
-            if (body.killOld) {
-              await btwMgr.closeBranch(session.key).catch(() => {});
-              await router.tmux.killSession(session.tmuxSession, { key: session.key });
-              queueMgr.delete(session.key);
-              const hid = getHiddenSet();
-              const id = sessionHideId(session);
-              if (id && hid.delete(id)) saveHiddenSet(hid);
-              await router.registry.poll().catch(() => {});
-              archivedOld = true;
-            } else if (body.archiveOld !== false) {
-              const hid = getHiddenSet();
-              const id = sessionHideId(session);
-              if (id) {
-                hid.add(id);
-                saveHiddenSet(hid);
-                archivedOld = true;
-              }
-            }
-            broadcast({ immediate: true });
+            if (!String(body?.brief || '').trim()) return sendJson(res, 400, { error: '交接简报内容不能为空。' });
+            const { created, worktree, archivedOld } = await executeHandoffLaunch(session, body);
             const nextSnap = await snapshot();
             const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
             sendJson(res, 200, { ok: true, session: enriched, worktree, archivedOld });
@@ -1882,6 +2013,8 @@ export function startWebServer({
         close: async () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
+          for (const t of autoHandoffTimers.values()) clearTimeout(t);
+          autoHandoffTimers.clear();
           queueMgr.close();
           quotaMonitor.close();
           voiceEngine.close();

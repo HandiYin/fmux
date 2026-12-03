@@ -52,7 +52,7 @@ const state = {
   lastChatSig: '', lastChatKey: '', boostPollUntil: 0, pendingSend: null, stopNotice: null,
   stoppedKeys: new Map(), lastTurnCount: new Map(), sessionCache: new Map(), lastWsFetchAt: 0,
   killingKeys: new Set(), killTargetKey: null, renameTargetKey: null, knownUnitKeys: new Set(), recentlyCreated: new Map(), rosterSeeded: false,
-  bootDone: false, viewEntryAnim: false,
+  bootDone: false, viewEntryAnim: false, sseConnected: false,
   optimisticQueue: new Map(), queueCollapsed: false, drafts: new Map(), councilArmedKeys: new Set(), expandedSysTurns: new Set(),
   modelCatalog: null, switchingModel: false, modelFlash: '', modelFlashAt: 0,
   cornerCollapsed: true, cornerExpandedTaskId: null,
@@ -262,7 +262,7 @@ function pumpHighlightQueue(epoch) {
       hlQueuedSet.delete(wrap);
       continue;
     }
-    const cached = state.hl.cache.get(raw);
+    const cached = hlCacheGet(raw);
     if (cached) {
       hlQueuedSet.delete(wrap);
       paintHighlightOnto(wrap, cached);
@@ -295,8 +295,7 @@ function pumpHighlightQueue(epoch) {
           return;
         }
         hlQueuedSet.delete(wrap);
-        state.hl.cache.set(raw, res);
-        if (state.hl.cache.size > 200) state.hl.cache.delete(state.hl.cache.keys().next().value);
+        hlCacheSet(raw, res);
         paintHighlightOnto(wrap, res);
       } catch {
         hlQueuedSet.delete(wrap);
@@ -309,6 +308,26 @@ function pumpHighlightQueue(epoch) {
   }
 }
 
+function hlCacheKey(raw) {
+  const s = String(raw || '');
+  return s.length <= 140 ? s : `${s.length}:${s.slice(0, 64)}:${s.slice(-64)}`;
+}
+function hlCacheGet(raw) {
+  const k = hlCacheKey(raw);
+  const v = state.hl.cache.get(k);
+  if (v !== undefined) {
+    state.hl.cache.delete(k);
+    state.hl.cache.set(k, v);
+  }
+  return v;
+}
+function hlCacheSet(raw, val) {
+  const k = hlCacheKey(raw);
+  state.hl.cache.delete(k);
+  state.hl.cache.set(k, val);
+  if (state.hl.cache.size > 150) state.hl.cache.delete(state.hl.cache.keys().next().value);
+}
+
 function applyAllHighlights() {
   if (!state.hl.on && !state.hl.tldr) return;
   const all = [...document.querySelectorAll('.msg-bot-wrap[data-raw]:not([data-hl-done]):not([data-streaming="1"])')];
@@ -318,7 +337,7 @@ function applyAllHighlights() {
     if (w.closest('details.sys-turn-fold:not([open])')) continue;
     const raw = w.dataset.raw || '';
     if (raw.length < 40) { w.dataset.hlDone = '1'; continue; }
-    const cached = state.hl.cache.get(raw);
+    const cached = hlCacheGet(raw);
     if (cached) paintHighlightOnto(w, cached);
     else uncached.push(w);
   }
@@ -603,8 +622,13 @@ document.addEventListener('click', (e) => {
 function renderHeader() {
   renderQuota();
   if (state.user) {
-    $('opBadge').style.display = '';
-    $('opBadge').innerHTML = `${state.user.avatarUrl ? `<img class="op-avatar" src="${esc(state.user.avatarUrl)}" alt="" />` : '<span class="op-dot"></span>'}<span>${esc(state.user.name || 'OPERATOR')}</span>`;
+    const badgeEl = $('opBadge');
+    badgeEl.style.display = '';
+    const opSig = `${state.user.avatarUrl || ''}|${state.user.name || 'OPERATOR'}`;
+    if (badgeEl.dataset.sig !== opSig) {
+      badgeEl.dataset.sig = opSig;
+      badgeEl.innerHTML = `${state.user.avatarUrl ? `<img class="op-avatar" src="${esc(state.user.avatarUrl)}" alt="" />` : '<span class="op-dot"></span>'}<span>${esc(state.user.name || 'OPERATOR')}</span>`;
+    }
   }
   $('logoutBtn').style.display = state.authMode === 'oidc' ? '' : 'none';
   const g = state.gpu || {};
@@ -838,7 +862,14 @@ $('cornerJump').onclick = () => {
 
 function getSessionCache(key) {
   let c = state.sessionCache.get(key);
-  if (!c) { c = { turns: null, dialog: null, tasksData: null, screenData: null }; state.sessionCache.set(key, c); }
+  if (c) {
+    state.sessionCache.delete(key);
+    state.sessionCache.set(key, c);
+    return c;
+  }
+  c = { turns: null, dialog: null, tasksData: null, screenData: null };
+  state.sessionCache.set(key, c);
+  if (state.sessionCache.size > 12) state.sessionCache.delete(state.sessionCache.keys().next().value);
   return c;
 }
 
@@ -1544,7 +1575,7 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
         block.innerHTML = buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTurns);
         // Apply cached DeepSeek highlights & TL;DR synchronously BEFORE paint so zero layout jump!
         block.querySelectorAll('.msg-bot-wrap[data-raw]').forEach((w) => {
-          const cached = (state.hl.on || state.hl.tldr) ? state.hl.cache.get(w.dataset.raw || '') : null;
+          const cached = (state.hl.on || state.hl.tldr) ? hlCacheGet(w.dataset.raw || '') : null;
           if (cached) paintHighlightOnto(w, cached);
         });
         wireTurnButtons(block);
@@ -3328,16 +3359,19 @@ $('gpuForm').onsubmit = async (e) => {
 function connectSSE() {
   const es = new EventSource('/api/events');
   es.onopen = () => {
+    state.sseConnected = true;
     $('sseDot')?.classList.add('ok');
     $('headerLinkDot')?.classList.add('ok');
     if ($('linkText')) $('linkText').textContent = 'ONLINE';
   };
   es.onerror = () => {
+    state.sseConnected = false;
     $('sseDot')?.classList.remove('ok');
     $('headerLinkDot')?.classList.remove('ok');
     if ($('linkText')) $('linkText').textContent = 'RECONNECTING';
   };
   es.addEventListener('state', (e) => {
+    state.sseConnected = true;
     const data = JSON.parse(e.data);
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
     const now = Date.now();
@@ -3376,7 +3410,7 @@ setInterval(() => {
     const s = selectedSession();
     if (!s) return;
     if (state.tab === 'term' || (state.tab === 'tasks' && s.runningTasks > 0)) renderWorkspace();
-    else if (state.tab === 'chat') renderWorkspace();
+    else if (state.tab === 'chat' && (!state.sseConnected || s.status === 'working' || Date.now() < state.boostPollUntil)) renderWorkspace();
   }
 }, 2500);
 
@@ -4108,10 +4142,14 @@ function getBtwBranch(parent = selectedSession()) {
 
 function getBtwCache(branchKey) {
   let c = state.btw.cache.get(branchKey);
-  if (!c) {
-    c = { rev: '', turns: null, dialog: null, screen: '', sig: '' };
+  if (c) {
+    state.btw.cache.delete(branchKey);
     state.btw.cache.set(branchKey, c);
+    return c;
   }
+  c = { rev: '', turns: null, dialog: null, screen: '', sig: '' };
+  state.btw.cache.set(branchKey, c);
+  if (state.btw.cache.size > 6) state.btw.cache.delete(state.btw.cache.keys().next().value);
   return c;
 }
 
