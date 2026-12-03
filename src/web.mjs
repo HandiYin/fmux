@@ -1777,7 +1777,7 @@ export function startWebServer({
           }
         }
         if (req.method === 'POST' && action === 'stop') {
-          queueMgr.pauseIfQueued(session.key);
+          queueMgr.onSessionStopped(session.key);
           const keys = session.kind === 'shell' ? ['c-c'] : ['esc'];
           await router.tmux.sendKeys(session.key, keys);
           router.registry.markStopped?.(session);
@@ -1805,7 +1805,10 @@ export function startWebServer({
           const { keys = [] } = await readJsonBody(req);
           if (!Array.isArray(keys) || !keys.length) return sendJson(res, 400, { error: 'keys must be a non-empty array' });
           await router.tmux.sendKeys(session.key, keys);
-          if (keys.some((k) => /^(esc|c-c)$/i.test(String(k)))) router.registry.markStopped?.(session);
+          if (keys.some((k) => /^(esc|c-c)$/i.test(String(k)))) {
+            queueMgr.onSessionStopped(session.key);
+            router.registry.markStopped?.(session);
+          }
           router.touchAttached(session);
           broadcast();
           sendJson(res, 200, { ok: true, keys });

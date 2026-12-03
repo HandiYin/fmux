@@ -1859,3 +1859,103 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   await sleep(80);
   assert.equal(spawned.length, spawnCountBeforeHandoff + 1, 'auto-handoff must never run twice for the same session');
 });
+
+test('STOP blocks queue_recover_enter, human messages jump ahead of automated queue items, and Lead wakes on worker PENDING', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-prio-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const leadTx = path.join(tmp, 'lead.jsonl');
+  fs.writeFileSync(leadTx, '');
+  const workerTx = path.join(tmp, 'worker.jsonl');
+  fs.writeFileSync(workerTx, '');
+
+  const lead = session({
+    key: '%1',
+    name: 's0-lead',
+    tmuxSession: 's0-lead',
+    kind: 'agy',
+    status: 'working',
+    cwd: repoDir,
+    transcript: leadTx,
+    lastText: '',
+  });
+  const worker = session({
+    key: '%2',
+    name: 'debug_node-v2',
+    tmuxSession: 'debug_node-v2',
+    kind: 'agy',
+    status: 'idle',
+    cwd: repoDir,
+    transcript: workerTx,
+    lastText: '请确认本轮优先推进哪一项：\n1. 修复 v3\n2. 跑 GPU',
+  });
+
+  const h = harness({ sessions: [lead, worker] });
+  const keyLog = [];
+  h.tmux.sendKeys = async (key, keys) => { keyLog.push([key, keys]); };
+  h.tmux.capture = async (key) => {
+    if (key === '%1') return '────────────────────────────────\n> 你下面debug node 的 pendingni 解决了吗\n────────────────────────────────\n';
+    return 'idle\n> \n';
+  };
+  h.cfg.stateDir = path.join(tmp, 'state');
+  h.cfg.web = {
+    enabled: true,
+    host: '127.0.0.1',
+    port: 0,
+    token: 'prio-tok',
+    quotaProbe: false,
+    teamWakeupDebounceMs: 25,
+    teamWatchdogIntervalMs: -1,
+    teamModelSyncDelayMs: -1,
+    queueVerifyMs: 40,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const headers = { Authorization: 'Bearer prio-tok', 'Content-Type': 'application/json' };
+
+  // 1) Inject prompt while working, then click STOP -> verifyOrRecover must NOT send Enter!
+  const rSend = await fetch(`${base}/api/session/%251/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '你下面debug node 的 pendingni 解决了吗', immediate: true }),
+  });
+  assert.equal(rSend.status, 200);
+  const rStop = await fetch(`${base}/api/session/%251/stop`, { method: 'POST', headers });
+  assert.equal(rStop.status, 200);
+  await sleep(120);
+  assert.equal(
+    keyLog.some(([k, ks]) => k === '%1' && ks.includes('enter')),
+    false,
+    'STOP must cancel verifyOrRecover so Enter is never auto-sent after stop',
+  );
+
+  // 2) Human messages must jump ahead of automated queued messages
+  lead.status = 'working';
+  lead.stoppedAt = 0;
+  const pid = (await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'S0', rootCwd: repoDir }),
+  })).json()).project.id;
+  await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
+  });
+  // Queue an automated team event first, then a human message
+  h.router.team.enqueueSupervisorEvent(pid, { kind: 'turn_end', workerName: 'debug_node-v2', summary: 'auto event' });
+  await sleep(50);
+  const rHuman = await fetch(`${base}/api/session/%251/send`, {
+    method: 'POST', headers, body: JSON.stringify({ text: '优先回答我的问题' }),
+  });
+  const humanBody = await rHuman.json();
+  const queuedTexts = (humanBody.pendingQueue || []).filter((x) => x.state === 'queued').map((x) => x.text);
+  assert.equal(queuedTexts[0], '优先回答我的问题', 'human message must be placed ahead of automated queued messages');
+
+  // 3) Worker finishing in PENDING (even without activeTask / member entry) wakes Supervisor with ⏳ PENDING
+  const sentBefore = h.tmux.sent.length;
+  lead.status = 'idle';
+  await fetch(`${base}/api/session/%251/queue`, { method: 'POST', headers, body: JSON.stringify({ action: 'clear', all: true }) });
+  h.router.registry.emit('turn_end', worker, { text: '请确认本轮优先推进哪一项：\n1. 修复 v3\n2. 跑 GPU' });
+  await sleep(80);
+  const pendingWake = h.tmux.sent.slice(sentBefore).find(([k, txt]) => k === '%1' && txt.includes('⏳ PENDING') && txt.includes('@debug_node-v2'));
+  assert.ok(pendingWake, 'Supervisor must be woken with ⏳ PENDING when a worker ends a turn waiting for confirmation');
+});

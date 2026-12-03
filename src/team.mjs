@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseAgyStatusBar } from './agy.mjs';
 import { convIdFromTranscript, runningTasks } from './agy-tasks.mjs';
-import { detectSessionAttention } from './attention.mjs';
+import { classifyReplyAttention, detectSessionAttention } from './attention.mjs';
 import { conversationId as managedConversationId } from './managed-registry.mjs';
 import { findDialog } from './screen.mjs';
 import {
@@ -256,6 +256,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     `项目「${pName}」Supervisor（Tech Lead） · 根目录: ${project?.rootCwd || '~'}${boardPath ? ` · 任务板: ${boardPath}` : ''}`,
     '',
     '### 核心纪律（详规见全局 AGENTS.md，此处仅列硬门控）',
+    '0. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
     '1. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
     '2. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
     '3. **共绩免审批 & 本机内存 60% 熔断**：共绩（`gongji`）多卡并行实验已预批免询问、优先拉高 GPU 利用率并登记 `fmuxctl gpu register/release`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
@@ -2275,6 +2276,19 @@ export class TeamCoordinator extends EventEmitter {
       if (resolvedAny) this.changed(projectId);
     }
 
+    // Human message to Supervisor always takes strict priority: defer any pending automated wakeup flush
+    // so the human prompt enters Supervisor first without colliding with `[TEAM EVENT]`.
+    if (sid === team.supervisorId && cleanReply && !cleanReply.startsWith('/')) {
+      const pendingBuf = this.wakeupBuffers.get(projectId);
+      if (pendingBuf?.timer && pendingBuf.events?.length) {
+        clearTimeout(pendingBuf.timer);
+        pendingBuf.timer = setTimeout(() => {
+          this.flushSupervisorWakeup(projectId).catch((err) => log('warn', 'team.wakeup', { projectId, message: err.message }));
+        }, 6000);
+        pendingBuf.timer.unref?.();
+      }
+    }
+
     // Human sent a message to Project Supervisor: trigger Dual-Leader Council ONLY when
     // (a) user pressed ◎ COUNCIL button (`council: true`) / `[council]` tag,
     // (b) message involves commit / PR (when autoCouncilMode !== 'off'), or
@@ -3704,13 +3718,34 @@ export class TeamCoordinator extends EventEmitter {
     const activeKeys = new Set();
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.supervisorId) continue;
-      const alerts = evaluateTeamStalls({
+        const alerts = evaluateTeamStalls({
         team,
         liveSessions: liveAll,
         resolveIdentity: sessionProjectIdentity,
         now,
         stallIdleMs,
       });
+      if (team.autoDispatch !== false) {
+        for (const s of liveAll) {
+          if (!s || s.status !== 'idle' || runningTasks(s).length > 0 || (s.footerTaskCount || 0) > 0) continue;
+          const sProj = this.projectStore?.resolveForSession?.(s);
+          if (sProj?.projectId !== projectId) continue;
+          const sid = sessionProjectIdentity(s);
+          if (!sid || sid === team.supervisorId) continue;
+          const member = team.members?.[sid];
+          if (member?.humanTakeover || member?.isReviewer) continue;
+          const attn = classifyReplyAttention(s.lastText || '');
+          if (!attn) continue;
+          const summaryShort = oneLine(attn.summary || s.lastText || '', 120);
+          alerts.push({
+            kind: 'worker_pending',
+            sig: `pending:${sid}:${summaryShort.slice(0, 48)}`,
+            workerName: s.name,
+            taskId: member?.lastAssignedTaskId || '',
+            summary: `Worker @${s.name} 当前处于 ${attn.label}（${summaryShort}）。请运行 \`fmuxctl team inspect ${s.name} --turns 2\` 查看并直接拍板回复/派单推进（仅需人类决策时才 \`fmuxctl team ask-user\`）。`,
+          });
+        }
+      }
       let projectChanged = false;
       for (const a of alerts) {
         const key = `${projectId}:${a.sig}`;
@@ -3920,7 +3955,39 @@ export class TeamCoordinator extends EventEmitter {
     if (!team.supervisorId) return;
 
     const member = team.members[sid];
-    if (!member) return;
+    if (!member) {
+      // Even if a freshly handed-off worker hasn't been registered in team.members yet,
+      // wake Supervisor if it finishes a turn in PENDING/ASKING/AUTH so Lead can unblock it.
+      if (team.autoDispatch && session.status !== 'background' && runningTasks(session).length === 0 && (session.footerTaskCount || 0) === 0) {
+        const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
+        const replyAttn = rawSnippet ? classifyReplyAttention(rawSnippet) : null;
+        if (replyAttn) {
+          const attnSummary = oneLine(replyAttn.summary || rawSnippet, 140);
+          const sig = `${session.key}:pending:${attnSummary.slice(0, 60)}`;
+          const prev = this.blockedNotified.get(session.key);
+          if (!prev || prev.sig !== sig || Date.now() - prev.at >= 30000) {
+            this.blockedNotified.set(session.key, { sig, at: Date.now() });
+            this.pushFeed(team, {
+              type: 'pending',
+              from: session.name,
+              to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || team.supervisorId,
+              taskId: '',
+              text: `处于 ${replyAttn.label} 待处理: ${attnSummary}`,
+              sessionKey: session.key,
+            });
+            this.changed(projectId);
+            this.enqueueSupervisorEvent(projectId, {
+              kind: 'worker_pending',
+              workerName: session.name,
+              taskId: '',
+              status: replyAttn.kind,
+              summary: `处于 ${replyAttn.label}（${attnSummary}）。请运行 \`fmuxctl team inspect ${session.name} --turns 2\` 查看并直接拍板回复/派单推进（仅重大决策时才 \`fmuxctl team ask-user\`）。`,
+            });
+          }
+        }
+      }
+      return;
+    }
     // Keep conversationId/cwd/summary up to date so ephemeral workers can always resume cleanly after retirement.
     const liveConvId = extractSessionConversationId(session);
     if (liveConvId) member.conversationId = liveConvId;
@@ -4010,8 +4077,6 @@ export class TeamCoordinator extends EventEmitter {
     if (turnStartedAt > 0 && member.lastReportedTurnStartedAt === turnStartedAt) return;
     if (member.lastReportedAt && Date.now() - member.lastReportedAt < 12000) return;
 
-    // Only auto-wake supervisor if this worker was actually assigned work (or holds an in_progress task)
-    if (!activeTask || (activeTask.status !== 'in_progress' && activeTask.status !== 'blocked')) return;
     // If human has taken over this worker, do NOT trigger automatic supervisor takeover/reassign!
     if (member.humanTakeover) return;
     // If worker yielded to sleep while still running background commands / timers / subagents, it is NOT done yet!
@@ -4020,6 +4085,36 @@ export class TeamCoordinator extends EventEmitter {
     // Guard against empty/intermediate turns with no text and no tool calls (prevents false premature Lead wakeups).
     const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
     const hadTools = Array.isArray(turn?.tools) && turn.tools.length > 0;
+
+    // Even when a worker has no active board task, if its reply leaves it in PENDING/ASKING/AUTH waiting for confirmation,
+    // wake Supervisor proactively so Lead can unblock the worker instead of leaving it hanging.
+    if (!activeTask || (activeTask.status !== 'in_progress' && activeTask.status !== 'blocked')) {
+      const replyAttn = rawSnippet ? classifyReplyAttention(rawSnippet) : null;
+      if (!replyAttn) return;
+      const attnSummary = oneLine(replyAttn.summary || rawSnippet, 140);
+      const sig = `${session.key}:pending:${attnSummary.slice(0, 60)}`;
+      const prev = this.blockedNotified.get(session.key);
+      if (prev && prev.sig === sig && Date.now() - prev.at < 30000) return;
+      this.blockedNotified.set(session.key, { sig, at: Date.now() });
+      this.pushFeed(team, {
+        type: 'pending',
+        from: session.name,
+        to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || team.supervisorId,
+        taskId: activeTask?.id || '',
+        text: `处于 ${replyAttn.label} 待处理: ${attnSummary}`,
+        sessionKey: session.key,
+      });
+      this.changed(projectId);
+      this.enqueueSupervisorEvent(projectId, {
+        kind: 'worker_pending',
+        workerName: session.name,
+        taskId: activeTask?.id || '',
+        status: replyAttn.kind,
+        summary: `处于 ${replyAttn.label}（${attnSummary}）。请运行 \`fmuxctl team inspect ${session.name} --turns 2\` 查看并直接拍板回复/派单推进（仅重大决策时才 \`fmuxctl team ask-user\`）。`,
+      });
+      return;
+    }
+
     if (!rawSnippet && !hadTools) return;
 
     const snippet = rawSnippet || '(该轮已完成工具调用，无附加文本输出)';
@@ -4360,15 +4455,17 @@ export class TeamCoordinator extends EventEmitter {
     for (const ev of events) {
       const tag = ev.kind === 'blocked'
         ? '⚠️ BLOCKED'
-        : ev.kind === 'report'
-          ? `📣 REPORT(${String(ev.status || 'done').toUpperCase()})`
-          : ev.kind === 'handback'
-            ? '🤝 HANDBACK'
-            : ev.kind === 'unblocked'
-              ? '🔓 UNBLOCKED'
-              : String(ev.kind || '').startsWith('stall_')
-                ? '⏱️ WATCHDOG'
-                : '✅ TURN_END';
+        : ev.kind === 'worker_pending'
+          ? '⏳ PENDING'
+          : ev.kind === 'report'
+            ? `📣 REPORT(${String(ev.status || 'done').toUpperCase()})`
+            : ev.kind === 'handback'
+              ? '🤝 HANDBACK'
+              : ev.kind === 'unblocked'
+                ? '🔓 UNBLOCKED'
+                : String(ev.kind || '').startsWith('stall_')
+                  ? '⏱️ WATCHDOG'
+                  : '✅ TURN_END';
       const artPart = Array.isArray(ev.artifacts) && ev.artifacts.length ? ` | Artifacts: ${ev.artifacts.join(', ')}` : '';
       const eviPart = ev.evidence ? ` | Evidence: ${oneLine(ev.evidence, 220)}` : '';
       lines.push(`- ${tag} @${ev.workerName}${ev.taskId ? ` [${ev.taskId}]` : ''}: ${cleanText(`${ev.summary}${artPart}${eviPart}`, 560)}`);

@@ -386,6 +386,25 @@ export class SessionQueueManager {
     }
   }
 
+  onSessionStopped(key) {
+    this.clearVerifyTimers(key);
+    this.clearFlushTimer(key);
+    const q = this.queues.get(key);
+    if (!q) return;
+    let changed = false;
+    for (const item of q.items) {
+      if (item.state === 'injected' && !item.stoppedByUser) {
+        item.stoppedByUser = true;
+        changed = true;
+      }
+    }
+    if (q.items.some((x) => x.state === 'queued') && !q.paused) {
+      q.paused = true;
+      changed = true;
+    }
+    if (changed) this.save();
+  }
+
   isPaused(session) {
     if (!session) return false;
     this.hydrateSession(session);
@@ -566,6 +585,7 @@ export class SessionQueueManager {
     this.reconcile(session);
     const item = q.items.find((x) => x.id === itemId && x.state === 'injected');
     if (!item) return;
+    if (q.paused || item.stoppedByUser || (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500)) return;
     if (session.kind === 'shell' || !session.transcript || !adapters[session.kind] || isSlashCommand(item.text)) return;
 
     if (this.hasMatchingUserSegment(session, item)) {
@@ -725,7 +745,8 @@ export class SessionQueueManager {
     const q = this.queues.get(session.key);
     if (!q || !q.items.length || q.paused) return;
     if (session.status === 'working' || session.status === 'blocked') return;
-    const head = q.items.find((x) => x.state === 'queued');
+    const head = q.items.find((x) => x.state === 'queued' && x.humanOrigin)
+      || q.items.find((x) => x.state === 'queued');
     if (!head) return;
     if (q.flushing) {
       this.scheduleDeferredFlush(session.key, 500);
@@ -774,7 +795,13 @@ export class SessionQueueManager {
     const busyOrBlocked = session.status === 'working' || session.status === 'blocked';
 
     if (!immediate && (busyOrBlocked || hasQueuedAhead)) {
-      q.items.push(item);
+      if (item.humanOrigin) {
+        const firstAutoQueuedIdx = q.items.findIndex((x) => x.state === 'queued' && !x.humanOrigin);
+        if (firstAutoQueuedIdx >= 0) q.items.splice(firstAutoQueuedIdx, 0, item);
+        else q.items.push(item);
+      } else {
+        q.items.push(item);
+      }
       this.save();
       this.broadcast();
       if (!busyOrBlocked) this.scheduleDeferredFlush(session.key, 800);
