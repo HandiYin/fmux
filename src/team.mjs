@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseAgyStatusBar } from './agy.mjs';
 import { convIdFromTranscript, runningTasks } from './agy-tasks.mjs';
+import { detectSessionAttention } from './attention.mjs';
 import { conversationId as managedConversationId } from './managed-registry.mjs';
 import { findDialog } from './screen.mjs';
 import {
@@ -2499,6 +2500,42 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
+  findEscalatedCouncilForSession(team, sid) {
+    if (!team || !sid || !Array.isArray(team.councils)) return null;
+    const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
+    if (!isSup) return null;
+    const esc = [...team.councils].reverse().find((c) => c.status === 'escalated');
+    if (!esc) return null;
+    return {
+      id: esc.id,
+      phase: esc.phase || 'general',
+      topic: esc.topic,
+      round: esc.round || 1,
+      maxRounds: esc.maxRounds || DEFAULT_COUNCIL_MAX_ROUNDS,
+    };
+  }
+
+  findPendingEscalationForSession(team, sid, sessionName = '', activeTaskId = '') {
+    if (!team || !sid || !Array.isArray(team.escalations)) return null;
+    const open = team.escalations.filter((e) => e && !e.resolved);
+    if (!open.length) return null;
+    const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
+    if (isSup) {
+      const latest = open.at(-1);
+      return { id: latest.id, from: latest.from || '', taskId: latest.taskId || '', question: cleanText(latest.question, 160) };
+    }
+    const lowerName = String(sessionName || '').trim().toLowerCase();
+    const upperTask = String(activeTaskId || '').trim().toUpperCase();
+    const mine = [...open].reverse().find((e) => {
+      const fromLow = String(e.from || '').trim().toLowerCase();
+      const tidUp = String(e.taskId || '').trim().toUpperCase();
+      return (lowerName && (fromLow === lowerName || fromLow.endsWith(` ${lowerName}`)))
+        || (upperTask && tidUp && tidUp === upperTask);
+    });
+    if (!mine) return null;
+    return { id: mine.id, from: mine.from || '', taskId: mine.taskId || '', question: cleanText(mine.question, 160) };
+  }
+
   findBlockingCouncil(team, taskId = '') {
     if (!team || !Array.isArray(team.councils)) return null;
     const tid = String(taskId || '').trim().toUpperCase();
@@ -3743,7 +3780,29 @@ export class TeamCoordinator extends EventEmitter {
           || team.tasks.find((t) => t.assigneeId === sid && t.status !== 'done' && t.status !== 'cancelled')
           || null)
         : null;
+      const isSup = Boolean(team && team.supervisorId === sid);
       const discussing = this.findActiveCouncilForSession(team, sid);
+      const escalatedCouncil = this.findEscalatedCouncilForSession(team, sid);
+      const pendingEscalation = this.findPendingEscalationForSession(team, sid, s.name, activeTask?.id || '');
+      const memberBadge = {
+        projectId,
+        isSupervisor: isSup,
+        isReviewer: Boolean(!isSup && meta.isReviewer),
+        spawnedBy,
+        discussing,
+        escalatedCouncil,
+        pendingEscalation,
+        humanTakeover: Boolean(!isSup && meta.humanTakeover),
+        supervisorKey: team?.supervisorId || '',
+        activeTaskId: activeTask?.id || '',
+        activeTaskStatus: activeTask?.status || '',
+      };
+      const attention = detectSessionAttention({
+        session: s,
+        dialog: s.dialog || null,
+        teamBadge: memberBadge,
+        lastText: s.lastText || '',
+      });
       byId.set(sid, {
         id: sid,
         key: s.key,
@@ -3752,12 +3811,13 @@ export class TeamCoordinator extends EventEmitter {
         status: s.status,
         cwd: s.cwd,
         online: true,
-        isSupervisor: Boolean(team && team.supervisorId === sid),
+        isSupervisor: isSup,
         isReviewer: Boolean(meta.isReviewer),
         discussing,
-        role: (team && team.supervisorId === sid) ? 'Supervisor' : (meta.role || ''),
+        attention,
+        role: isSup ? 'Supervisor' : (meta.role || ''),
         spawnedBy,
-        ephemeral: Boolean(spawnedBy === 'supervisor' && !(team && team.supervisorId === sid)),
+        ephemeral: Boolean(spawnedBy === 'supervisor' && !isSup),
         conversationId: liveConvId || meta.conversationId || '',
         humanTakeover: Boolean(meta.humanTakeover),
         humanTakeoverAt: meta.humanTakeoverAt || 0,
@@ -3823,6 +3883,7 @@ export class TeamCoordinator extends EventEmitter {
           isSupervisor: Boolean(node.isSupervisor),
           isReviewer: Boolean(node.isReviewer),
           discussing: node.discussing || null,
+          attention: node.attention || null,
           ephemeral: Boolean(node.ephemeral),
           humanTakeover: Boolean(node.humanTakeover),
           openTasks: [],
@@ -4185,11 +4246,15 @@ export class TeamCoordinator extends EventEmitter {
     if (!team.supervisorId && !member && !activeTask) return null;
     const spawnedBy = member?.spawnedBy === 'supervisor' ? 'supervisor' : 'user';
     const discussing = this.findActiveCouncilForSession(team, sid);
+    const escalatedCouncil = this.findEscalatedCouncilForSession(team, sid);
+    const pendingEscalation = this.findPendingEscalationForSession(team, sid, session.name, activeTask?.id || '');
     return {
       projectId,
       isSupervisor,
       isReviewer: Boolean(!isSupervisor && member?.isReviewer),
       discussing,
+      escalatedCouncil,
+      pendingEscalation,
       role: isSupervisor ? 'Supervisor' : (member?.role || 'Worker'),
       spawnedBy,
       ephemeral: Boolean(!isSupervisor && spawnedBy === 'supervisor'),

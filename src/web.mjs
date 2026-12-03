@@ -12,6 +12,7 @@ import { GpuRegistry } from './gpu.mjs';
 import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
+import { detectSessionAttention } from './attention.mjs';
 import { DEFAULT_WORKER_AGY_EFFORT, DEFAULT_WORKER_AGY_MODEL, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
@@ -329,6 +330,16 @@ export function startWebServer({
       const cachedTurns = live.transcript ? (turnsCache.get(live.transcript) || null) : null;
       const health = computeSessionHealth(live, cachedTurns);
       const teamBadge = teamCoordinator.sessionBadge(live);
+      const queuePaused = queueMgr.isPaused(live);
+      const latestReplyText = live.lastText || cachedTurns?.turns?.at(-1)?.texts?.join('\n\n') || '';
+      const attention = detectSessionAttention({
+        session: live,
+        dialog: live.dialog || null,
+        teamBadge,
+        pendingQueue,
+        queuePaused,
+        lastText: latestReplyText,
+      });
       return {
         ...s,
         hidden: isHidden,
@@ -337,6 +348,7 @@ export function startWebServer({
         projectAuto: proj.auto,
         health,
         team: teamBadge,
+        attention,
         btwParentKey: branchRec?.parentKey || '',
         btwParentName: branchRec?.parentName || '',
         btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
@@ -348,7 +360,7 @@ export function startWebServer({
         dialog: live.dialog || null,
         transcriptRev: readTranscriptRev(live.transcript),
         pendingQueue,
-        queuePaused: queueMgr.isPaused(live),
+        queuePaused,
       };
     });
     return {

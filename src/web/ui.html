@@ -43,7 +43,7 @@
   </div>
 
   <nav class="mode-nav">
-    <button class="mode-btn active" data-mode="sessions"><span><b class="num">01</b>SESSIONS</span></button>
+    <button class="mode-btn active" data-mode="sessions"><span><b class="num">01</b>SESSIONS<b id="navAttnCnt" class="m-cnt attn" style="display:none" title="待你授权 / 回复 / 接入的会话数">0</b></span></button>
     <button class="mode-btn" data-mode="gpu"><span><b class="num">02</b>GPU<b id="navGpuCnt" class="m-cnt" style="display:none">0</b></span></button>
   </nav>
 
@@ -75,6 +75,7 @@
       <div class="stat-cell"><div id="statTotal" class="stat-num">00</div><div class="stat-lbl">UNITS</div></div>
       <div class="stat-cell"><div id="statActive" class="stat-num green">00</div><div class="stat-lbl">RUN</div></div>
       <div class="stat-cell"><div id="statBg" class="stat-num cyan">00</div><div class="stat-lbl">BG</div></div>
+      <button type="button" id="statAttnCell" class="stat-cell stat-btn" title="待你授权 / 回复 / 接入的会话（点击跳转）"><div id="statAttn" class="stat-num attention">00</div><div class="stat-lbl">WAIT</div></button>
     </div>
     <div class="roster-head">
       <span class="rh-label">PROJECTS</span>

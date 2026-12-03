@@ -98,7 +98,9 @@ async function main() {
       if (!list.length) return console.log('no tmux sessions');
       list.forEach((s, i) => {
         const since = new Date(s.since).toTimeString().slice(0, 5);
-        console.log(`${String(i + 1).padStart(2)}. ${s.attached ? '*' : ' '} ${s.name.padEnd(20)} ${s.kind.padEnd(6)} ${STATUS[s.status].padEnd(8)} since ${since}${s.note ? `  (${s.note})` : ''}${s.title ? `  — ${s.title}` : ''}`);
+        const stLabel = s.attention?.label || STATUS[s.status] || s.status;
+        const attnNote = s.attention?.summary ? `  [!] ${s.attention.summary.slice(0, 60)}` : '';
+        console.log(`${String(i + 1).padStart(2)}. ${s.attached ? '*' : ' '} ${s.name.padEnd(20)} ${s.kind.padEnd(6)} ${stLabel.padEnd(9)} since ${since}${s.note ? `  (${s.note})` : ''}${attnNote}${s.title ? `  — ${s.title}` : ''}`);
       });
       return undefined;
     }
@@ -288,9 +290,12 @@ async function main() {
         for (const m of snap.members) {
           const badge = m.isSupervisor ? '👑 LEAD' : (m.isReviewer ? '◎ REV' : (m.humanTakeover ? '📌 HUMAN' : 'AUTO'));
           const origin = m.isSupervisor ? '' : (m.spawnedBy === 'supervisor' ? ' [TMP]' : ' [USER]');
-          const dispSt = (m.status !== 'blocked' && m.discussing) ? 'discussing' : (m.status || '-');
+          const dispSt = m.attention?.label
+            ? m.attention.label.toLowerCase()
+            : ((m.status !== 'blocked' && m.discussing) ? 'discussing' : (m.status || '-'));
           const discTag = m.discussing ? ` council=${m.discussing.id}(R${m.discussing.round}/${m.discussing.maxRounds})` : '';
-          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(dispSt).padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${discTag}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}`);
+          const attnTag = m.attention?.summary ? ` [! ${m.attention.summary.slice(0, 48)}]` : '';
+          console.log(`  - ${m.name.padEnd(18)} ${String(m.kind || '-').padEnd(6)} ${String(dispSt).padEnd(10)} [${badge}]${origin}${m.role && !m.isSupervisor ? ` (${m.role})` : ''}${discTag}${m.activeTaskId ? ` task=${m.activeTaskId}` : ''}${attnTag}`);
         }
         if (snap.retiredMembers?.length) {
           console.log(`Retired Temporary Workers (${snap.retiredMembers.length}, resumable via assign/revive):`);

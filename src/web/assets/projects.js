@@ -4,9 +4,10 @@
 window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const {
     state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL,
-    getDisplayStatus = (s) => ((s && s.status !== 'blocked' && s.team?.discussing) ? 'discussing' : (s?.status || 'idle')),
+    getDisplayStatus = (s) => ((s && (s.attention || s.status === 'blocked')) ? 'attention' : ((s && s.team?.discussing) ? 'discussing' : (s?.status || 'idle'))),
     getDisplayStatusLabel = (s) => STATUS_LABEL[s?.status] || s?.status || 'READY',
     getDiscussingTitle = () => '',
+    getAttentionTitle = () => '',
     getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
     openBtwWithQuestion, forkSessionInProject, openRenameDialog, openModelDialog,
     hideSessionByKey, unhideSessionByKey, registerRecentlyCreated,
@@ -318,6 +319,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (stEl.textContent !== stText) stEl.textContent = stText;
 
     const tipParts = [s.name, stText];
+    if (s.attention?.summary) tipParts.push(`${s.attention.detailLabel || s.attention.label}: ${s.attention.summary}`);
     if (s.team?.discussing) tipParts.push(`${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}`);
     if (isLead) tipParts.push('LEAD');
     if (isReviewer) tipParts.push('REVIEWER');
@@ -466,17 +468,23 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const nameEl = grp.querySelector('.proj-name');
       if (nameEl && nameEl.textContent !== p.name) nameEl.textContent = p.name;
 
-      // Compact aggregate counter (shows active/blocked/council indicator only when needed)
+      // Compact aggregate counter (shows attention/council/active indicator only when needed)
+      const attnSess = pSessions.filter((x) => getDisplayStatus(x) === 'attention');
       const nRun = pSessions.filter((x) => x.status === 'working').length;
-      const nBlk = pSessions.filter((x) => x.status === 'blocked').length;
       const pCouncils = (state.teams?.[p.id]?.councils || []);
       const nEsc = pCouncils.filter((c) => c.status === 'escalated').length;
       const nDisc = pCouncils.filter((c) => c.status === 'open').length;
       const pillParts = [];
-      if (nBlk) pillParts.push(`<span class="proj-pill blk" title="${nBlk} 个等待确认">!${nBlk}</span>`);
-      else if (nEsc) pillParts.push(`<span class="proj-pill esc" title="${nEsc} 个双 Leader 商议待人类拍板">!◎</span>`);
-      else if (nDisc) pillParts.push(`<span class="proj-pill disc" title="${nDisc} 个双 Leader 商议进行中">◎</span>`);
-      else if (nRun) pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
+      if (attnSess.length) {
+        const tip = attnSess.map((x) => `${x.name} (${getDisplayStatusLabel(x, { detailed: true })})`).join('、');
+        pillParts.push(`<span class="proj-pill attn" title="${attnSess.length} 个待你处理：${esc(tip)}">!${attnSess.length}</span>`);
+      } else if (nEsc) {
+        pillParts.push(`<span class="proj-pill attn" title="${nEsc} 个双 Leader 商议待人类拍板">!◎</span>`);
+      } else if (nDisc) {
+        pillParts.push(`<span class="proj-pill disc" title="${nDisc} 个双 Leader 商议进行中">◎</span>`);
+      } else if (nRun) {
+        pillParts.push(`<span class="proj-pill run" title="${nRun} 个运行中">${nRun}</span>`);
+      }
       pillParts.push(`<span class="proj-pill cnt">${pSessions.length}</span>`);
       const pillsHtml = pillParts.join('');
       const pillsEl = grp.querySelector('.proj-pills');
@@ -886,7 +894,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const orderedActive = [...activeSessions].sort((a, b) => Number(Boolean(b.team?.isSupervisor)) - Number(Boolean(a.team?.isSupervisor)));
       const sessSig = JSON.stringify([
         teamInfo?.supervisorId || '',
-        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.lastText, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.team?.isSupervisor, s.team?.isReviewer, s.team?.discussing?.id, s.team?.discussing?.phase, s.team?.discussing?.round, s.team?.discussing?.maxRounds, s.team?.discussing?.waitingOn, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
+        orderedActive.map((s) => [s.key, s.name, s.status, s.model, s.title, s.note, s.lastText, s.health?.turnCount, s.health?.fileBytes, s.runningTasks, s.attention?.kind || '', s.attention?.label || '', s.attention?.source || '', s.attention?.summary || '', s.team?.isSupervisor, s.team?.isReviewer, s.team?.discussing?.id, s.team?.discussing?.phase, s.team?.discussing?.round, s.team?.discussing?.maxRounds, s.team?.discussing?.waitingOn, s.team?.humanTakeover, s.team?.activeTaskId, s.team?.role]),
       ]);
       if (sessWrap.dataset.sig !== sessSig) {
         sessWrap.dataset.sig = sessSig;
@@ -895,8 +903,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         } else {
           sessWrap.innerHTML = orderedActive.map((s) => {
             const dispSt = getDisplayStatus(s);
-            const stLbl = getDisplayStatusLabel(s, { withRound: true });
-            const discTip = s.team?.discussing ? getDiscussingTitle(s.team.discussing) : '';
+            const stLbl = getDisplayStatusLabel(s, { withRound: true, detailed: true });
+            const chipTip = dispSt === 'attention' && s.attention
+              ? getAttentionTitle(s.attention)
+              : (s.team?.discussing ? getDiscussingTitle(s.team.discussing) : '');
+            const isCouncilJump = dispSt === 'discussing' || s.attention?.source === 'council_escalated';
             const isLead = Boolean(s.team?.isSupervisor);
             const isReviewer = Boolean(!isLead && s.team?.isReviewer);
             const isHuman = Boolean(s.team?.humanTakeover);
@@ -918,7 +929,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                   ${s.btwParentName ? `<span class="u-chip st-background">↳ ${esc(s.btwParentName)}</span>` : ''}
                   ${isLong ? '<span class="u-chip st-blocked" title="长会话建议 HANDOFF">LONG</span>' : ''}
                 </div>
-                <span class="u-chip st-${esc(dispSt)}"${dispSt === 'discussing' ? ' data-discjump="1"' : ''}${discTip ? ` title="${esc(discTip)}"` : ''}>${esc(stLbl)}</span>
+                <span class="u-chip st-${esc(dispSt)}"${isCouncilJump ? ' data-discjump="1"' : ''}${chipTip ? ` title="${esc(chipTip)}"` : ''}>${esc(stLbl)}</span>
               </div>
               ${prev ? `<div class="proj-sess-prev">${esc(prev.slice(0, 120))}</div>` : ''}
               <div class="proj-sess-foot">
@@ -2121,20 +2132,26 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const inDesc = inEdges.length
         ? `接收 ← ${inEdges.map((b) => `${b.fromName}(${b.items.map((x) => x.taskId).join(',')})`).join('、')}`
         : '';
-      const isDiscNode = Boolean(!selNode.retired && selNode.status !== 'blocked' && selNode.discussing);
-      const tagCls = isDiscNode || selNode.isReviewer
-        ? 'st-council'
-        : (selNode.isSupervisor ? 'st-lead' : (selNode.status === 'working' ? 'st-active' : 'st-pending'));
-      const tagLbl = isDiscNode
-        ? `◎ DISCUSSING R${selNode.discussing.round}/${selNode.discussing.maxRounds}`
-        : (selNode.isSupervisor ? '◆ LEAD' : (selNode.isReviewer ? '◎ REV' : (selNode.role || 'WORKER')));
+      const isAttnNode = Boolean(!selNode.retired && (selNode.attention || selNode.status === 'blocked'));
+      const isDiscNode = Boolean(!selNode.retired && !isAttnNode && selNode.discussing);
+      const tagCls = isAttnNode
+        ? 'st-attention'
+        : (isDiscNode || selNode.isReviewer
+          ? 'st-council'
+          : (selNode.isSupervisor ? 'st-lead' : (selNode.status === 'working' ? 'st-active' : 'st-pending')));
+      const tagLbl = isAttnNode
+        ? `! ${selNode.attention?.detailLabel || selNode.attention?.label || 'PENDING'}`
+        : (isDiscNode
+          ? `◎ DISCUSSING R${selNode.discussing.round}/${selNode.discussing.maxRounds}`
+          : (selNode.isSupervisor ? '◆ LEAD' : (selNode.isReviewer ? '◎ REV' : (selNode.role || 'WORKER'))));
+      const attnDesc = isAttnNode && selNode.attention?.summary ? selNode.attention.summary : '';
       el.innerHTML = `<div class="pfi-main">
         <span class="pfi-tag ${tagCls}">${esc(tagLbl)}</span>
         <strong class="pfi-route">${esc(selNode.name)}</strong>
-        <span class="pfi-text">${esc([outDesc, inDesc].filter(Boolean).join(' ｜ '))}</span>
+        <span class="pfi-text">${esc([attnDesc, outDesc, inDesc].filter(Boolean).join(' ｜ '))}</span>
       </div>
       <div class="pfi-acts">
-        ${(isDiscNode || selNode.isReviewer) ? '<button type="button" class="btn xs ghost" id="pfiViewCouncil">◎ 查看商议</button>' : ''}
+        ${(isDiscNode || selNode.isReviewer || selNode.attention?.source === 'council_escalated') ? '<button type="button" class="btn xs ghost" id="pfiViewCouncil">◎ 查看商议</button>' : ''}
         ${selNode.key ? `<button type="button" class="btn xs cyan" data-pfjump="${esc(selNode.key)}">打开会话 ↗</button>` : ''}
         ${selNode.retired && selNode.resumable ? `<button type="button" class="btn xs cyan" data-pfrevive="${esc(selNode.name)}">↻ 恢复历史</button>` : ''}
         <button type="button" class="btn xs ghost" id="pfiClearNode">清除筛选 ×</button>
@@ -2401,7 +2418,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const sig = JSON.stringify({
       projId,
       scope: flowState.scope,
-      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.discussing?.id || '', n.discussing?.phase || '', n.discussing?.round || 0, n.discussing?.maxRounds || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.inCount || 0, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '', n.openTasks?.[0]?.deliverable || '']),
+      nodes: visibleNodes.map((n) => [n.id, n.name, n.status, n.isSupervisor, n.isReviewer, n.attention?.kind || '', n.attention?.label || '', n.discussing?.id || '', n.discussing?.phase || '', n.discussing?.round || 0, n.discussing?.maxRounds || 0, n.role, n.key, n.retired, n.humanTakeover, n.openCount, n.doneCount, n.inCount || 0, n.openTasks?.[0]?.id || '', n.openTasks?.[0]?.title || '', n.openTasks?.[0]?.deliverable || '']),
       bundles: bundles.map((b) => [b.id, b.state, b.pillText, b.items.length]),
     });
 
@@ -2423,15 +2440,18 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       nodeLayer.dataset.sig = sig;
       nodeLayer.innerHTML = visibleNodes.map((n) => {
         const p = nextPos.get(n.id) || { x: FLOW_PAD_X, y: FLOW_PAD_Y };
-        const isDiscussing = Boolean(!n.retired && n.status !== 'blocked' && n.discussing);
-        const stCls = n.retired ? 'st-retired' : (isDiscussing ? 'st-discussing' : `st-${n.status || 'idle'}`);
+        const isAttention = Boolean(!n.retired && (n.attention || n.status === 'blocked'));
+        const isDiscussing = Boolean(!n.retired && !isAttention && n.discussing);
+        const stCls = n.retired ? 'st-retired' : (isAttention ? 'st-attention' : (isDiscussing ? 'st-discussing' : `st-${n.status || 'idle'}`));
         const stLabel = n.retired
           ? (n.resumable ? 'RETIRED' : 'OFFLINE')
           : (n.virtual
             ? 'QUEUE'
-            : (isDiscussing
-              ? `DISC ${n.discussing.phase === 'accept' ? '验收 ' : (n.discussing.phase === 'plan' ? '方案 ' : '')}R${n.discussing.round}/${n.discussing.maxRounds}`
-              : (STATUS_LABEL[n.status] || n.status || 'READY')));
+            : (isAttention
+              ? (n.attention?.label || 'PENDING')
+              : (isDiscussing
+                ? `DISC ${n.discussing.phase === 'accept' ? '验收 ' : (n.discussing.phase === 'plan' ? '方案 ' : '')}R${n.discussing.round}/${n.discussing.maxRounds}`
+                : (STATUS_LABEL[n.status] || n.status || 'READY'))));
         const topTask = n.openTasks?.[0] || null;
         const bodyTxt = topTask
           ? `<span class="pfn-tid">${esc(topTask.id)}</span> ${esc(topTask.deliverable || topTask.title)}`

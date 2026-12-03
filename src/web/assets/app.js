@@ -1,13 +1,19 @@
 // PRTS // WebMUX Console Core Application
-const STATUS_LABEL = { working: 'RUNNING', background: 'ASYNC', blocked: 'CONFIRM', discussing: 'DISCUSSING', idle: 'READY', shell: 'SHELL' };
+const STATUS_LABEL = { working: 'RUNNING', background: 'ASYNC', blocked: 'PENDING', attention: 'PENDING', discussing: 'DISCUSSING', idle: 'READY', shell: 'SHELL' };
 const KIND_LABEL = { agy: 'AGY', dsh: 'DSH', claude: 'CLAUDE', codex: 'CODEX', pi: 'PI', shell: 'SHELL' };
 function getDisplayStatus(s) {
   if (!s) return 'idle';
-  if (s.status !== 'blocked' && s.team?.discussing) return 'discussing';
+  if (s.attention || s.status === 'blocked') return 'attention';
+  if (s.team?.discussing) return 'discussing';
   return s.status || 'idle';
 }
-function getDisplayStatusLabel(s, { withRound = false } = {}) {
+function getDisplayStatusLabel(s, { withRound = false, detailed = false } = {}) {
   const st = getDisplayStatus(s);
+  if (st === 'attention') {
+    const a = s?.attention;
+    if (detailed) return a?.detailLabel || 'PENDING · 待确认';
+    return a?.label || 'PENDING';
+  }
   if (st === 'discussing') {
     const d = s?.team?.discussing;
     if (withRound && d?.round && d?.maxRounds) {
@@ -17,6 +23,14 @@ function getDisplayStatusLabel(s, { withRound = false } = {}) {
     return 'DISCUSSING';
   }
   return STATUS_LABEL[st] || st;
+}
+function getAttentionTitle(a) {
+  if (!a) return '';
+  const head = a.detailLabel || a.label || 'PENDING · 待处理';
+  const hint = a.source === 'council_escalated'
+    ? '（点击跳转商议拍板）'
+    : (a.source === 'escalation' ? '（点击查看升级请求）' : '（点击定位处理）');
+  return a.summary ? `${head}：${a.summary}${hint}` : `${head}${hint}`;
 }
 function getDiscussingTitle(d) {
   if (!d) return '';
@@ -603,10 +617,33 @@ function renderHeader() {
     + (g.summary?.gongjiOwn || 0)
     + (g.summary?.volcHandiJobs || 0)
     + unlinkedLeases;
+  const allVisible = orderedSessions().filter((s) => !s.hidden && !state.killingKeys.has(s.key));
+  const attnList = allVisible.filter((s) => getDisplayStatus(s) === 'attention');
+  if ($('navAttnCnt')) {
+    $('navAttnCnt').textContent = `!${attnList.length}`;
+    $('navAttnCnt').style.display = attnList.length ? '' : 'none';
+    $('navAttnCnt').title = attnList.length
+      ? `${attnList.length} 个会话待你处理：${attnList.map((s) => `${s.name} (${getDisplayStatusLabel(s, { detailed: true })})`).join('、')}`
+      : '';
+  }
   if ($('navGpuCnt')) {
     $('navGpuCnt').textContent = String(gpuActive);
     $('navGpuCnt').style.display = gpuActive ? '' : 'none';
   }
+}
+
+if ($('statAttnCell')) {
+  $('statAttnCell').onclick = () => {
+    const visible = orderedSessions().filter((s) => !s.hidden && !state.killingKeys.has(s.key));
+    const attn = visible.filter((s) => getDisplayStatus(s) === 'attention');
+    if (!attn.length) return;
+    const curIdx = attn.findIndex((s) => s.key === state.selectedKey && !state.selectedProjectId);
+    const next = attn[(curIdx + 1) % attn.length];
+    if (next) {
+      setMode('sessions');
+      selectSessionKey(next.key);
+    }
+  };
 }
 
 function renderSessions() {
@@ -617,9 +654,20 @@ function renderSessions() {
   const total = sessions.length;
   const activeCount = sessions.filter((s) => s.status === 'working').length;
   const bgCount = sessions.reduce((sum, s) => sum + (s.runningTasks || 0), 0);
+  const attnSessions = sessions.filter((s) => getDisplayStatus(s) === 'attention');
   $('statTotal').textContent = pad2(total);
   $('statActive').textContent = pad2(activeCount);
   $('statBg').textContent = pad2(bgCount);
+  if ($('statAttn')) {
+    $('statAttn').textContent = pad2(attnSessions.length);
+    const cell = $('statAttnCell');
+    if (cell) {
+      cell.classList.toggle('has-attn', attnSessions.length > 0);
+      cell.title = attnSessions.length
+        ? `${attnSessions.length} 个待你处理（点击轮换跳转）：${attnSessions.map((s) => `${s.name} [${getDisplayStatusLabel(s)}]`).join('、')}`
+        : '当前无待你授权 / 回复 / 接入的会话';
+    }
+  }
 
   const hiddenBar = $('hiddenBar');
   if (hiddenBar) {
@@ -702,7 +750,8 @@ function renderSessions() {
     if (stEl.className !== stCls) stEl.className = stCls;
     if (stEl.textContent !== stText) stEl.textContent = stText;
     const discNote = s.team?.discussing ? `${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}` : '';
-    const tipText = [s.name, stText, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
+    const attnNote = s.attention?.summary ? `${s.attention.detailLabel || s.attention.label}: ${s.attention.summary}` : '';
+    const tipText = [s.name, stText, attnNote, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
     if (card.title !== tipText) card.title = tipText;
   });
   if (total) state.rosterSeeded = true;
@@ -1874,10 +1923,35 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   if ($('wsKind').textContent !== (KIND_LABEL[s.kind] || s.kind)) $('wsKind').textContent = KIND_LABEL[s.kind] || s.kind;
   const wsStEl = $('wsStatus');
   const dispSt = getDisplayStatus(s);
-  const stTxt = getDisplayStatusLabel(s, { withRound: true });
+  const stTxt = getDisplayStatusLabel(s, { withRound: true, detailed: true });
   if (wsStEl.textContent !== stTxt) wsStEl.textContent = stTxt;
   if (wsStEl.className !== `u-chip st-${dispSt}`) wsStEl.className = `u-chip st-${dispSt}`;
-  if (dispSt === 'discussing' && s.team?.discussing) {
+  if (dispSt === 'attention' && s.attention) {
+    wsStEl.title = getAttentionTitle(s.attention);
+    wsStEl.style.cursor = 'pointer';
+    wsStEl.onclick = () => {
+      const a = s.attention;
+      if (a.source === 'council_escalated' && a.projectId) {
+        projectWs?.openProjectCouncil?.(a.projectId);
+      } else if (a.source === 'escalation' && a.projectId) {
+        projectWs?.openProjectHub?.(a.projectId);
+      } else if (a.source === 'queue') {
+        state.queueCollapsed = false;
+        renderQueueTray(s);
+      } else {
+        if (state.tab !== 'chat') {
+          state.tab = 'chat';
+          document.querySelectorAll('#wsSubtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'chat'));
+          syncSubtabGlider($('wsSubtabs'));
+          renderWorkspace({ forceScroll: true });
+        } else {
+          const panel = $('panel');
+          if (panel) panel.scrollTop = panel.scrollHeight;
+        }
+        $('input')?.focus();
+      }
+    };
+  } else if (dispSt === 'discussing' && s.team?.discussing) {
     wsStEl.title = getDiscussingTitle(s.team.discussing);
     wsStEl.style.cursor = 'pointer';
     wsStEl.onclick = () => projectWs?.openProjectCouncil?.(s.team.projectId);
@@ -4622,7 +4696,7 @@ if ($('btwResizer')) {
 
 const { applyWallpaper } = window.initWallpaperControls({ state, $, LS, api });
 const projectWs = typeof window.initProjectWorkspace === 'function' ? window.initProjectWorkspace({
-  state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL, getDisplayStatus, getDisplayStatusLabel, getDiscussingTitle,
+  state, $, LS, api, esc, pad2, STATUS_LABEL, KIND_LABEL, getDisplayStatus, getDisplayStatusLabel, getDiscussingTitle, getAttentionTitle,
   getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
   openBtwWithQuestion: (q) => forkSessionInProject(selectedSession(), { prompt: q }),
   forkSessionInProject,

@@ -1,34 +1,45 @@
 import path from 'node:path';
 import { listTasks, readTaskLog, runningTasks } from '../agy-tasks.mjs';
+import { detectSessionAttention } from '../attention.mjs';
 import { expandHome } from '../util.mjs';
 
 // Local control API exposed over the Unix socket / named pipe for fmuxctl and the concierge.
 export function createControlApi(router) {
-  const summary = (s) => ({
-    name: s.name,
-    tmuxSession: s.tmuxSession || s.name,
-    key: s.key,
-    unitId: s.unitId || 0,
-    kind: s.kind,
-    status: s.status,
-    dormant: Boolean(s.dormant),
-    since: new Date(s.statusSince).toISOString(),
-    stoppedAt: s.stoppedAt || 0,
-    note: s.note,
-    cwd: s.cwd,
-    title: s.title,
-    model: s.model || '',
-    modelFamily: s.modelFamily || '',
-    effort: s.effort || '',
-    attached: router.attachedKey() === s.key,
-    runningTasks: Math.max(runningTasks(s).length, s.footerTaskCount || 0),
-    tasks: listTasks(s).slice(0, 10).map((t) => ({
-      id: t.id, shortId: t.shortId, kind: t.kind, status: t.status, description: t.description,
-      startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, hasLog: Boolean(t.logFile),
-    })),
-    lastPrompt: String(s.lastPrompt || '').slice(0, 300),
-    lastText: String(s.lastText || '').slice(0, 600),
-  });
+  const summary = (s) => {
+    const teamBadge = router.team?.sessionBadge?.(s) || null;
+    const attention = detectSessionAttention({
+      session: s,
+      dialog: s.dialog || null,
+      teamBadge,
+      lastText: s.lastText || '',
+    });
+    return {
+      name: s.name,
+      tmuxSession: s.tmuxSession || s.name,
+      key: s.key,
+      unitId: s.unitId || 0,
+      kind: s.kind,
+      status: s.status,
+      attention,
+      dormant: Boolean(s.dormant),
+      since: new Date(s.statusSince).toISOString(),
+      stoppedAt: s.stoppedAt || 0,
+      note: s.note,
+      cwd: s.cwd,
+      title: s.title,
+      model: s.model || '',
+      modelFamily: s.modelFamily || '',
+      effort: s.effort || '',
+      attached: router.attachedKey() === s.key,
+      runningTasks: Math.max(runningTasks(s).length, s.footerTaskCount || 0),
+      tasks: listTasks(s).slice(0, 10).map((t) => ({
+        id: t.id, shortId: t.shortId, kind: t.kind, status: t.status, description: t.description,
+        startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, hasLog: Boolean(t.logFile),
+      })),
+      lastPrompt: String(s.lastPrompt || '').slice(0, 300),
+      lastText: String(s.lastText || '').slice(0, 600),
+    };
+  };
 
   return {
     ls: async ({ stable = false } = {}) => {
