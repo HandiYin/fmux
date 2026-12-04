@@ -388,6 +388,10 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultRetireGraceMs = Number.isFinite(Number(retireGraceMs)) && retireGraceMs !== null
       ? Math.max(0, Number(retireGraceMs))
       : (typeof cfgGrace === 'number' && Number.isFinite(cfgGrace) ? Math.max(0, cfgGrace) : DEFAULT_RETIRE_GRACE_MS);
+    const cfgIdleTmp = router?.cfg?.web?.teamIdleTmpRetireMs;
+    this.defaultIdleTmpRetireMs = typeof cfgIdleTmp === 'number' && Number.isFinite(cfgIdleTmp)
+      ? Math.max(0, cfgIdleTmp)
+      : 10 * 60 * 1000;
     this.data = { version: 1, teams: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
@@ -1552,7 +1556,7 @@ export class TeamCoordinator extends EventEmitter {
         graceMs: member.isReviewer ? Math.min(this.defaultRetireGraceMs, 6000) : null,
       });
     } else if (member.isReviewer) {
-      const stillActive = (team.councils || []).some((c) => c.status === 'open' && c.reviewerId === sid);
+      const stillActive = this.isReviewerInOpenCouncil(team, sid, member.name);
       if (!stillActive) {
         this.maybeScheduleAutoRetire(projectId, sid, {
           reason: '双 Leader 商议已结束，自动回收独立 Reviewer',
@@ -1562,17 +1566,56 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
-  sweepPendingRetires() {
+  isReviewerInOpenCouncil(team, sid, name = '') {
+    return (team?.councils || []).some((c) => {
+      if (!c || c.status !== 'open') return false;
+      return this.councilReviewerList(c).some((r) => (sid && r.id === sid) || (name && r.name === name));
+    });
+  }
+
+  sweepPendingRetires({ now = Date.now() } = {}) {
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.members) continue;
       for (const [sid, member] of Object.entries(team.members)) {
-        if (!member || member.spawnedBy !== 'supervisor' || member.retired || member.humanTakeover) continue;
-        if (sid === team.supervisorId) continue;
-        const closedReviewer = member.isReviewer && !(team.councils || []).some((c) => c.status === 'open' && c.reviewerId === sid);
+        if (!member || sid === team.supervisorId || member.humanTakeover) continue;
+        // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
+        if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
+          const orphan = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
+            || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+          if (orphan && orphan.status !== 'working' && orphan.status !== 'background' && orphan.status !== 'blocked' && runningTasks(orphan).length === 0) {
+            this.router.tmux.killSession(orphan.tmuxSession, { key: orphan.key }).catch(() => {});
+          }
+          continue;
+        }
+        if (member.spawnedBy !== 'supervisor' || member.retired) continue;
+        const closedReviewer = member.isReviewer && !this.isReviewerInOpenCouncil(team, sid, member.name);
         if (member.retirePending || closedReviewer) {
           this.maybeScheduleAutoRetire(projectId, sid, {
             reason: member.retirePendingReason || (closedReviewer ? '双 Leader 商议已结束，自动回收独立 Reviewer' : '任务完成且无后续待办'),
             graceMs: closedReviewer ? Math.min(this.defaultRetireGraceMs, 6000) : null,
+          });
+          continue;
+        }
+        if (this.hasOpenTasksForMember(team, sid, member.name)) continue;
+        const live = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
+          || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+        if (!live) continue;
+        if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0) continue;
+        if (this.hasPendingQueue?.(live)) continue;
+        // Bare shell (agent exited) -> retire quickly
+        if (live.kind === 'shell') {
+          this.maybeScheduleAutoRetire(projectId, sid, {
+            reason: '临时 Worker 进程已退出为空 shell，自动回收',
+            graceMs: Math.min(this.defaultRetireGraceMs, 3000),
+          });
+          continue;
+        }
+        // Idle temporary worker with no open tasks beyond idle threshold -> auto-retire cleanly (history preserved)
+        const sinceMs = live.statusSince || (live.since ? Date.parse(live.since) : 0) || member.lastReportedAt || member.createdAt || 0;
+        if (sinceMs > 0 && (now - sinceMs) >= this.defaultIdleTmpRetireMs) {
+          this.maybeScheduleAutoRetire(projectId, sid, {
+            reason: '无待办任务且空闲超时，自动回收临时 Worker（历史已保留可随时 resume）',
+            graceMs: Math.min(this.defaultRetireGraceMs, 6000),
           });
         }
       }
@@ -1638,13 +1681,16 @@ export class TeamCoordinator extends EventEmitter {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     // Strict lookup: NEVER fuzzy-match and accidentally kill a sibling session (e.g. s0-w1 -> s0-w10)!
-    const live = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
+    let live = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
     let sid = live ? sessionProjectIdentity(live) : '';
     let member = sid ? team.members[sid] : null;
     if (!member) {
       const wanted = String(workerRef || '').trim().toLowerCase();
       member = Object.values(team.members || {}).find((m) => m.id === workerRef || String(m.name || '').toLowerCase() === wanted) || null;
       if (member) sid = member.id;
+    }
+    if (!live && member?.name) {
+      live = this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false });
     }
     if (!member && !live) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
     if (sid && sid === team.supervisorId) {
@@ -3782,6 +3828,7 @@ export class TeamCoordinator extends EventEmitter {
     for (const k of [...this.watchdogRepeatCounts.keys()]) {
       if (!activeKeys.has(k)) this.watchdogRepeatCounts.delete(k);
     }
+    this.sweepPendingRetires({ now });
     return emitted;
   }
 
@@ -4046,7 +4093,7 @@ export class TeamCoordinator extends EventEmitter {
 
     // If an ephemeral Council Reviewer finished its turn and its council is already closed (approved/escalated/rejected), auto-retire it cleanly even if autoDispatch is paused.
     if (member.isReviewer && member.spawnedBy === 'supervisor' && !member.humanTakeover) {
-      const stillActive = (team.councils || []).some((c) => c.status === 'open' && c.reviewerId === sid);
+      const stillActive = this.isReviewerInOpenCouncil(team, sid, member.name);
       if (!stillActive) {
         this.maybeScheduleAutoRetire(projectId, sid, {
           reason: '双 Leader 商议已结束，自动回收独立 Reviewer',

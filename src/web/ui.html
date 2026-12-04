@@ -971,8 +971,8 @@
     </div>
     <div class="handoff-checks">
       <label id="handoffSaveCtxWrap" class="proj-check"><input id="handoffSaveCtx" type="checkbox" checked /><span>同步追加写入 PROJECT.md 里程碑</span></label>
-      <label class="proj-check"><input id="handoffArchiveOld" type="checkbox" checked /><span>旧长会话自动隐藏归档（保留历史不杀 tmux）</span></label>
-      <label class="proj-check"><input id="handoffKillOld" type="checkbox" /><span>直接销毁旧会话</span></label>
+      <label class="proj-check"><input id="handoffArchiveOld" type="checkbox" checked /><span>旧长会话隐藏归档（未勾选销毁时保留 tmux）</span></label>
+      <label class="proj-check"><input id="handoffKillOld" type="checkbox" checked /><span>关闭旧 tmux 会话释放内存（历史记录保留，可随时恢复）</span></label>
       <label id="handoffWtWrap" class="proj-check" style="display:none"><input id="handoffUseWt" type="checkbox" /><span>在新 Git Worktree 中接力</span></label>
     </div>
     <p id="handoffErr" class="proj-dlg-err" style="display:none"></p>

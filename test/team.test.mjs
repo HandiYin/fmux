@@ -1867,7 +1867,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   assert.match(successorSpawn.command, /gemini-4-neon-xhigh/, 'Lead auto-handoff successor must preserve xhigh model');
   const snapAfter = await (await fetch(`${base}/api/state`, { headers })).json();
   const oldLeadSnap = snapAfter.sessions.find((s) => s.key === '%1');
-  assert.equal(oldLeadSnap.hidden, true, 'old session must be archived/hidden after auto-handoff');
+  assert.equal(oldLeadSnap, undefined, 'old session tmux must be killed after auto-handoff to prevent zombie tmux accumulation');
   // Emitting another turn_end on old session must NOT trigger a second handoff
   h.router.registry.emit('turn_end', lead, { text: '后续空转' });
   await sleep(80);
@@ -1972,4 +1972,25 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await sleep(80);
   const pendingWake = h.tmux.sent.slice(sentBefore).find(([k, txt]) => k === '%1' && txt.includes('⏳ PENDING') && txt.includes('@debug_node-v2'));
   assert.ok(pendingWake, 'Supervisor must be woken with ⏳ PENDING when a worker ends a turn waiting for confirmation');
+
+  // 4) sweepPendingRetires kills already-retired orphan tmux & auto-retires idle taskless [TMP] workers
+  const killedNames = [];
+  const origKill = h.router.tmux.killSession.bind(h.router.tmux);
+  h.router.tmux.killSession = async (name, opts) => {
+    killedNames.push(name);
+    return origKill(name, opts);
+  };
+  const orphanRev = session({ key: '%91', name: 's0-rev-c-09', tmuxSession: 's0-rev-c-09', kind: 'shell', status: 'shell', cwd: repoDir });
+  const idleTmp = session({ key: '%92', name: 'tmp-idle-w', tmuxSession: 'tmp-idle-w', kind: 'agy', status: 'idle', statusSince: Date.now() - 20 * 60 * 1000, cwd: repoDir });
+  h.router.registry.sessions.set(orphanRev.key, orphanRev);
+  h.router.registry.sessions.set(idleTmp.key, idleTmp);
+  const teamRec = h.router.team.data.teams[pid];
+  teamRec.members['stale-sid-rev'] = { id: 'stale-sid-rev', name: 's0-rev-c-09', spawnedBy: 'supervisor', isReviewer: true, retired: true };
+  teamRec.members['name:tmp-idle-w'] = { id: 'name:tmp-idle-w', name: 'tmp-idle-w', spawnedBy: 'supervisor', isReviewer: false, retired: false };
+  h.router.team.defaultRetireGraceMs = 15;
+  h.router.team.defaultIdleTmpRetireMs = 60 * 1000;
+  h.router.team.sweepPendingRetires({ now: Date.now() });
+  await sleep(60);
+  assert.ok(killedNames.includes('s0-rev-c-09'), 'already-retired orphan tmux must be killed by sweepPendingRetires');
+  assert.ok(killedNames.includes('tmp-idle-w'), 'idle taskless [TMP] worker past idle threshold must be auto-retired');
 });

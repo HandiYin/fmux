@@ -559,7 +559,7 @@ export function startWebServer({
         brief,
         saveToProjectContext: true,
         archiveOld: true,
-        killOld: false,
+        killOld: webCfg.autoHandoffKillOld !== false,
         userNote: '长对话上下文压力达到 high，系统已自动完成无损交接并归档旧会话。',
       });
       autoHandoffDone.add(hideId);
