@@ -27,8 +27,16 @@ function parseCheckbox(text) {
 }
 
 function extractHeader(lines, first) {
-  const raw = lines
-    .slice(Math.max(0, first - 8), first)
+  const slice = lines.slice(Math.max(0, first - 8), first);
+  let startIdx = 0;
+  for (let k = slice.length - 1; k >= 0; k--) {
+    if (/^Question$/i.test(slice[k].trim())) {
+      startIdx = k + 1;
+      break;
+    }
+  }
+  const raw = slice
+    .slice(startIdx)
     .map((l) => l.trim())
     .filter((l) => l && !/^[─━═]+$/.test(l));
   let progress = '';
@@ -78,6 +86,19 @@ function enrichOption(opt) {
   };
 }
 
+function hasDialogContinuationAhead(lines, fromIdx, expected) {
+  const limit = Math.min(lines.length, fromIdx + 8);
+  for (let k = fromIdx; k < limit; k++) {
+    const t = lines[k].trim();
+    if (!t || /^[─━═]+$/.test(t)) continue;
+    if (STATUS_FOOTER_RE.test(t)) return false;
+    if (MENU_HINT_RE.test(t)) return true;
+    const nm = lines[k].match(NUMBERED_RE);
+    if (nm && Number(nm[3]) === expected) return true;
+  }
+  return false;
+}
+
 // A numbered choice list with a cursor on one option:
 //   Do you want to proceed?
 //   ❯ 1. Yes
@@ -125,6 +146,16 @@ function findNumbered(lines) {
         // indented description under the previous option
         const prev = options[options.length - 1];
         prev.description = prev.description ? `${prev.description} ${trimmed}` : trimmed;
+      } else if (
+        options.length
+        && !PROGRESS_RE.test(trimmed)
+        && !/^[●○◉❯>$?]\s/.test(trimmed)
+        && hasDialogContinuationAhead(lines, j + 1, expected)
+      ) {
+        // Hard-wrapped option continuation at column 0 (e.g. long CJK AGY ask_question options on 80-col tmux panes)
+        const prev = options[options.length - 1];
+        if (prev.description) prev.description = `${prev.description} ${trimmed}`;
+        else prev.label = `${prev.label} ${trimmed}`;
       } else {
         break;
       }

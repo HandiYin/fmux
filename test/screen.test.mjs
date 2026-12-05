@@ -166,3 +166,36 @@ test('AGY normal prompt line with > does not trigger false-positive dialog', () 
 `;
   assert.equal(findDialog(normalAgy), null);
 });
+
+test('AGY ask_question with column-0 hard-wrapped CJK options and multi-question preview parses cleanly', () => {
+  const wrappedAsk = `
+? 确认“下一步”的执行范围：
+? 如果开训 v4-SeqTemporal，DINOv3 主干策略选哪个？（若不重训可忽略）
+
+Question
+────────────────────────────────────────────────────────────────────────────────
+
+Question 1/2: 确认“下一步”的执行范围：
+
+> 1. (Recommended) 全量推进 v4-SeqTemporal：先 2 分钟测完 v3 Step
+3600，随后上共绩 5090 DDP 训 4帧截断 BPTT + 遮挡进出序列
++ 固定 256 序列验证集，最后盲测 5,935 帧并交付 KB4 曲线对比视频
+  2. 只先跑本地 2 分钟 v3 Step 3600 盲测，对比 Step 2500 后再决定是否开 v4 训练
+  3. 先不重训，直接拉起 GLS01009 眼镜实时看当前 v3-Temporal + KB4
+曲线贴身线框效果
+  4. Write-in...
+
+  ↑/↓ Navigate · → Next · enter Select · esc Skip
+esc to cancel                                              Gemini 4 Neon · xhigh
+`;
+  const dialog = findDialog(wrappedAsk);
+  assert.ok(dialog, 'hard-wrapped AGY ask_question must be parsed as a dialog');
+  assert.equal(dialog.progress, 'Question 1/2');
+  assert.equal(dialog.question, '确认“下一步”的执行范围：');
+  assert.equal(dialog.options.length, 4);
+  assert.equal(dialog.options[0].selected, true);
+  assert.equal(dialog.options[0].recommended, true);
+  assert.match(dialog.options[0].label, /3600，随后上共绩.*KB4 曲线对比视频/);
+  assert.match(dialog.options[2].label, /KB4 曲线贴身线框效果/);
+  assert.equal(dialog.options[3].writeIn, true);
+});
