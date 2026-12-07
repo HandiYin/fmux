@@ -2711,7 +2711,7 @@ async function executeKillSession(s) {
     state.lastTurnCount.delete(s.key);
     state.btw.drafts.delete(s.key);
     state.btw.pendingPrompt.delete(s.key);
-    state.sessions = state.sessions.filter((x) => x.key !== s.key && x.btwParentKey !== s.key);
+    state.sessions = state.sessions.filter((x) => x.key !== s.key);
     if (card?.isConnected) card.remove();
     wsEl?.classList.remove('ws-killing');
     fxEl?.classList.remove('active');

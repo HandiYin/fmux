@@ -501,7 +501,7 @@ export function startWebServer({
     }
     let archivedOld = false;
     if (body.killOld) {
-      await btwMgr.closeBranch(session.key).catch(() => {});
+      btwMgr.unlinkParent(session.key);
       await router.tmux.killSession(session.tmuxSession, { key: session.key });
       queueMgr.delete(session.key);
       const hid = getHiddenSet();
@@ -1676,12 +1676,22 @@ export function startWebServer({
               const branchEffort = session.kind === 'claude'
                 ? teamCoordinator.defaultNonLeadEffort({ agent: 'claude' })
                 : '';
+              let worktree = null;
+              let targetCwd = String(body.cwd || '').trim();
+              if (body.useWorktree) {
+                const parentProjObj = parentProj.projectId ? projectStore.get(parentProj.projectId) : null;
+                const wtBase = parentProjObj?.rootCwd || session.cwd;
+                worktree = await createProjectWorktree(wtBase, body.name || `${session.name}-fork`);
+                targetCwd = worktree.path;
+              }
               const out = await btwMgr.openOrFork(session, {
                 fresh: op === 'fork' || Boolean(body.fresh),
-                keepExisting: Boolean(body.keepExisting),
+                keepExisting: op === 'fork' ? body.keepExisting !== false : Boolean(body.keepExisting),
                 prompt,
                 model: branchModel,
                 effort: branchEffort,
+                cwd: targetCwd,
+                name: body.name || '',
               });
               if (parentProj.projectId && out.branch) {
                 try { projectStore.assign(out.branch, parentProj.projectId); } catch {}
@@ -1690,7 +1700,7 @@ export function startWebServer({
               const branchSnap = (await snapshot()).sessions.find((x) => x.key === out.branch.key) || {
                 key: out.branch.key, name: out.branch.name, kind: out.branch.kind, status: out.branch.status, isBtwBranch: true,
               };
-              sendJson(res, 200, { ok: true, branch: branchSnap, meta: out.meta, reused: out.reused, sentPrompt: Boolean(out.sentPrompt) });
+              sendJson(res, 200, { ok: true, branch: branchSnap, meta: out.meta, reused: out.reused, sentPrompt: Boolean(out.sentPrompt), ...(worktree ? { worktree } : {}) });
               return;
             }
             if (op === 'send') {

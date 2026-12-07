@@ -276,7 +276,7 @@ export class BtwBranchManager {
     return this.liveState().byParent.get(parentKey) || null;
   }
 
-  async openOrFork(parent, { fresh = false, keepExisting = false, prompt = '', model = '', effort = '' } = {}) {
+  async openOrFork(parent, { fresh = false, keepExisting = false, prompt = '', model = '', effort = '', cwd: customCwd = '', name: customName = '' } = {}) {
     if (!parent) throw new Error('session not found');
     const existing = this.getBranchForParent(parent.key);
     if (existing && !fresh) {
@@ -289,9 +289,14 @@ export class BtwBranchManager {
       if (existing && fresh && !keepExisting) {
         await this.closeBranch(parent.key).catch(() => {});
       }
-      const cwd = parent.cwd && fs.existsSync(parent.cwd) ? parent.cwd : (process.env.HOME || '/tmp');
+      const cwd = customCwd && fs.existsSync(customCwd)
+        ? customCwd
+        : (parent.cwd && fs.existsSync(parent.cwd) ? parent.cwd : (process.env.HOME || '/tmp'));
       const taken = new Set(this.router.registry.list().map((s) => s.tmuxSession));
-      const branchTmux = makeBranchTmuxName(parent.tmuxSession || parent.name, taken);
+      const cleanCustom = String(customName || '').trim().replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+      const branchTmux = cleanCustom && !taken.has(cleanCustom)
+        ? cleanCustom
+        : makeBranchTmuxName(cleanCustom || parent.tmuxSession || parent.name, taken);
       const baseTurnCount = this.getTurnCount(parent);
       const launch = await buildBranchLaunch(parent, this.cfg, { prompt, agyHome: this.agyHome, model, effort });
       await this.router.tmux.newSession({ name: branchTmux, cwd, command: launch.command });
@@ -356,11 +361,20 @@ export class BtwBranchManager {
   unlinkParent(parentKey) {
     if (!parentKey) return;
     const map = this.readMap();
+    let changed = false;
     const rec = map.get(parentKey);
-    if (!rec) return;
-    map.delete(parentKey);
-    if (rec.branchKey) map.set(`branch:${rec.branchKey}`, { ...rec, parentKey: '' });
-    this.writeMap(map);
+    if (rec) {
+      map.delete(parentKey);
+      if (rec.branchKey) map.set(`branch:${rec.branchKey}`, { ...rec, parentKey: '' });
+      changed = true;
+    }
+    for (const [k, v] of [...map.entries()]) {
+      if (k.startsWith('branch:') && v?.parentKey === parentKey) {
+        map.set(k, { ...v, parentKey: '' });
+        changed = true;
+      }
+    }
+    if (changed) this.writeMap(map);
   }
 
   async promoteBranch(parentKey) {

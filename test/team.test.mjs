@@ -2013,4 +2013,26 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   const closedStale = h.router.team.sweepStaleCouncils({ now: Date.now() });
   assert.equal(closedStale, 1);
   assert.equal(teamRec.councils.find((c) => c.id === 'C-99')?.status, 'closed');
+
+  // 6) 1-to-N parallel forks keep all sibling branches alive and deleting one never touches parent or siblings
+  let forkSeq = 100;
+  h.router.tmux.newSession = async (opts) => {
+    const k = `%${++forkSeq}`;
+    h.router.registry.sessions.set(k, session({ key: k, name: opts.name, tmuxSession: opts.name, kind: 'agy', cwd: opts.cwd, status: 'idle' }));
+  };
+  const f1 = await (await fetch(`${base}/api/session/%251/btw`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'fork', name: 'branch-a' }),
+  })).json();
+  const f2 = await (await fetch(`${base}/api/session/%251/btw`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'fork', name: 'branch-b' }),
+  })).json();
+  assert.equal(f1.ok, true);
+  assert.equal(f2.ok, true);
+  assert.notEqual(f1.branch.key, f2.branch.key);
+  assert.ok(h.router.registry.sessions.has(f1.branch.key), 'first fork must stay alive when second fork is created');
+  assert.ok(h.router.registry.sessions.has(f2.branch.key), 'second fork must be alive');
+  // Killing first fork must NOT touch parent (%1) or sibling (f2)
+  await fetch(`${base}/api/session/${encodeURIComponent(f1.branch.key)}/kill`, { method: 'POST', headers });
+  assert.ok(h.router.registry.sessions.has('%1'), 'parent lead must stay alive when a fork is deleted');
+  assert.ok(h.router.registry.sessions.has(f2.branch.key), 'sibling fork must stay alive when another fork is deleted');
 });
