@@ -246,6 +246,7 @@ export class SessionQueueManager {
     this.restoredById = new Map(); // durable sessionProjectIdentity -> { items, paused }
     this.verifyTimers = new Map(); // `${sessionKey}:${itemId}` -> timer
     this.flushTimers = new Map(); // sessionKey -> timer
+    this.injectLocks = new Map(); // sessionKey -> Promise tail for per-session serialized inject()
     this.beforeInject = null; // optional (session, item) => { augmentedText?, takeover?, proposition? } | null
     this.load();
   }
@@ -742,6 +743,20 @@ export class SessionQueueManager {
     this.flushTimers.set(sessionKey, timer);
   }
 
+  async withInjectLock(sessionKey, fn) {
+    const prev = this.injectLocks.get(sessionKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => fn());
+    const tail = run.then(() => {}, () => {});
+    this.injectLocks.set(sessionKey, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.injectLocks.get(sessionKey) === tail) {
+        this.injectLocks.delete(sessionKey);
+      }
+    }
+  }
+
   async maybeFlush(session) {
     if (!session) return;
     this.hydrateSession(session);
@@ -752,7 +767,7 @@ export class SessionQueueManager {
     const head = q.items.find((x) => x.state === 'queued' && x.humanOrigin)
       || q.items.find((x) => x.state === 'queued');
     if (!head) return;
-    if (q.flushing) {
+    if (q.flushing || this.injectLocks.has(session.key)) {
       this.scheduleDeferredFlush(session.key, 500);
       return;
     }
@@ -766,15 +781,19 @@ export class SessionQueueManager {
       }
     }
     this.clearFlushTimer(session.key);
-    q.flushing = true;
-    try {
-      const ok = await this.inject(session, head);
-      if (ok) this.broadcast();
-    } catch (err) {
-      log('warn', 'web.queue_flush', { session: session.name, message: err.message });
-    } finally {
-      q.flushing = false;
-    }
+    await this.withInjectLock(session.key, async () => {
+      if (q.paused || !q.items.includes(head) || head.state !== 'queued') return;
+      if (session.status === 'working' || session.status === 'blocked') return;
+      q.flushing = true;
+      try {
+        const ok = await this.inject(session, head);
+        if (ok) this.broadcast();
+      } catch (err) {
+        log('warn', 'web.queue_flush', { session: session.name, message: err.message });
+      } finally {
+        q.flushing = false;
+      }
+    });
   }
 
   async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false } = {}) {
@@ -815,17 +834,21 @@ export class SessionQueueManager {
 
     item.injectedWhileBusy = Boolean(immediate && session.status === 'working');
     q.items.push(item);
-    q.flushing = true;
     let sent = false;
     try {
-      sent = await this.inject(session, item);
+      sent = await this.withInjectLock(session.key, async () => {
+        q.flushing = true;
+        try {
+          return await this.inject(session, item);
+        } finally {
+          q.flushing = false;
+        }
+      });
     } catch (err) {
       const idx = q.items.indexOf(item);
       if (idx >= 0) q.items.splice(idx, 1);
       this.save();
       throw err;
-    } finally {
-      q.flushing = false;
     }
     this.save();
     this.broadcast();

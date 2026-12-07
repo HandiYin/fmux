@@ -499,6 +499,32 @@ export class TeamCoordinator extends EventEmitter {
     return false;
   }
 
+  syncSupervisorIdIfDrifted(projectId, team, session, sid) {
+    if (!team || !team.supervisorId || !session) return false;
+    if (!this.isLeadSession(session, team)) return false;
+    if (sid && sid !== team.supervisorId) {
+      const oldSupId = team.supervisorId;
+      team.supervisorId = sid;
+      if (team.members?.[oldSupId] && !team.members[sid]) {
+        team.members[sid] = { ...team.members[oldSupId], id: sid, name: session.name || team.members[oldSupId].name };
+        delete team.members[oldSupId];
+      }
+      if (projectId) this.changed(projectId);
+    }
+    return true;
+  }
+
+  clearCouncilNudgeTimers(councilId) {
+    if (!councilId) return;
+    const prefix = `${councilId}:`;
+    for (const [k, timer] of this.verdictNudgeTimers) {
+      if (k === councilId || k.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.verdictNudgeTimers.delete(k);
+      }
+    }
+  }
+
   isLeadOrReviewerSession(session, teamHint = null) {
     if (!session) return false;
     if (this.isLeadSession(session, teamHint)) return true;
@@ -1175,8 +1201,16 @@ export class TeamCoordinator extends EventEmitter {
         if (t.deliverTo === oldName) { t.deliverTo = newName; dirty = true; }
       }
       for (const c of team.councils || []) {
+        if (c.leadId === oldName) { c.leadId = newName; dirty = true; }
+        if (c.leadName === oldName) { c.leadName = newName; dirty = true; }
         if (c.reviewerId === oldName) { c.reviewerId = newName; dirty = true; }
         if (c.reviewerName === oldName) { c.reviewerName = newName; dirty = true; }
+        if (Array.isArray(c.reviewers)) {
+          for (const r of c.reviewers) {
+            if (r.id === oldName) { r.id = newName; dirty = true; }
+            if (r.name === oldName) { r.name = newName; dirty = true; }
+          }
+        }
       }
       if (dirty) this.changed(pid);
     }
@@ -1961,7 +1995,13 @@ export class TeamCoordinator extends EventEmitter {
         if (t.assigneeId === oldSid) t.assigneeId = newSid;
       }
       for (const c of team.councils || []) {
+        if (c.leadId === oldSid) c.leadId = newSid;
         if (c.reviewerId === oldSid) c.reviewerId = newSid;
+        if (Array.isArray(c.reviewers)) {
+          for (const r of c.reviewers) {
+            if (r.id === oldSid) r.id = newSid;
+          }
+        }
       }
     }
     this.ensureMemberRecord(team, live, {
@@ -2416,9 +2456,10 @@ export class TeamCoordinator extends EventEmitter {
       );
       let resolvedAny = false;
       const now = Date.now();
+      const isSup = this.syncSupervisorIdIfDrifted(projectId, team, session, sid);
       for (const esc of team.escalations) {
         if (!esc || esc.resolved || councilEscIds.has(esc.id)) continue;
-        if (sid === team.supervisorId || esc.from === session.name || esc.from === session.tmuxSession) {
+        if (isSup || esc.from === session.name || esc.from === session.tmuxSession) {
           esc.resolved = true;
           esc.resolvedAt = now;
           esc.resolvedBy = 'human_reply';
@@ -2428,9 +2469,11 @@ export class TeamCoordinator extends EventEmitter {
       if (resolvedAny) this.changed(projectId);
     }
 
+    const isSup = this.syncSupervisorIdIfDrifted(projectId, team, session, sid);
+
     // Human message to Supervisor always takes strict priority: defer any pending automated wakeup flush
     // so the human prompt enters Supervisor first without colliding with `[TEAM EVENT]`.
-    if (sid === team.supervisorId && cleanReply && !cleanReply.startsWith('/')) {
+    if (isSup && cleanReply && !cleanReply.startsWith('/')) {
       team.lastHumanMessageToSupAt = Date.now();
       const pendingBuf = this.wakeupBuffers.get(projectId);
       if (pendingBuf?.timer && pendingBuf.events?.length) {
@@ -2446,7 +2489,7 @@ export class TeamCoordinator extends EventEmitter {
     // (a) user pressed ◎ COUNCIL button (`council: true`) / `[council]` tag,
     // (b) message involves commit / PR (when autoCouncilMode !== 'off'), or
     // (c) autoCouncilMode === 'all' with a substantive proposition.
-    if (sid === team.supervisorId) {
+    if (isSup) {
       const cleanTextIn = String(text || '').trim();
       if (session.kind === 'shell') return null;
       const mode = VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE;
@@ -3550,8 +3593,7 @@ export class TeamCoordinator extends EventEmitter {
     council.lastVerdictAt = now;
 
     const supLive = this.resolveCouncilLead(team, council);
-    const nudgeTimer = this.verdictNudgeTimers.get(council.id);
-    if (nudgeTimer) { clearTimeout(nudgeTimer); this.verdictNudgeTimers.delete(council.id); }
+    this.clearCouncilNudgeTimers(council.id);
 
     if (finalVerdict === 'approve') {
       council.status = 'approved';
@@ -3824,13 +3866,12 @@ export class TeamCoordinator extends EventEmitter {
       if (esc && !esc.resolved) { esc.resolved = true; esc.resolvedAt = now; }
     }
 
-    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
-    const nudgeTimer = this.verdictNudgeTimers.get(council.id);
-    if (nudgeTimer) { clearTimeout(nudgeTimer); this.verdictNudgeTimers.delete(council.id); }
+    const supLive = this.resolveCouncilLead(team, council);
+    this.clearCouncilNudgeTimers(council.id);
     this.pushFeed(team, {
       type: 'council',
       from: actor || 'user',
-      to: supLive?.name || team.supervisorId || 'Supervisor',
+      to: supLive?.name || council.leadName || team.supervisorId || 'Supervisor',
       taskId: council.taskIds[0] || '',
       text: `[HUMAN ${dec.toUpperCase()}] 商议 ${council.id}「${council.topic}」: ${oneLine(council.decisionNote, 130)}`,
       sessionKey: supLive?.key || '',
@@ -4188,7 +4229,7 @@ export class TeamCoordinator extends EventEmitter {
       return;
     }
     const { projectId, team, sid } = found;
-    if (team.supervisorId && sid === team.supervisorId) {
+    if (this.syncSupervisorIdIfDrifted(projectId, team, session, sid)) {
       this.onSupervisorTurnEnd(projectId, team, session, turn);
       if (session.kind === 'agy' && isAgyBelowXhigh(session)) {
         Promise.resolve(this.ensureSupervisorAgyModel(projectId, session)).catch((err) => log('warn', 'team.leader_model_turn_end', { message: err.message }));
@@ -5379,7 +5420,7 @@ export class TeamCoordinator extends EventEmitter {
     const found = this.resolveTeamForSession(session);
     if (!found) return null;
     const { projectId, team, sid } = found;
-    const isSupervisor = Boolean(team.supervisorId && team.supervisorId === sid);
+    const isSupervisor = this.syncSupervisorIdIfDrifted(projectId, team, session, sid);
     const member = team.members?.[sid] || null;
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
     const activeTask = (!isSupervisor && team.tasks)

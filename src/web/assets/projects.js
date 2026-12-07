@@ -2594,7 +2594,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           if (e.button !== 0 || e.target.closest('button')) return;
           e.preventDefault();
           const startPos = flowState.positions.get(nid) || { x: 0, y: 0 };
-          const drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: startPos.x, oy: startPos.y, moved: false };
+          const drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: startPos.x, oy: startPos.y, moved: false, rafId: 0 };
           el.setPointerCapture?.(e.pointerId);
           const onMove = (me) => {
             if (me.pointerId !== drag.id) return;
@@ -2611,7 +2611,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             flowState.positions.set(nid, { x: nx, y: ny });
             el.style.left = `${nx}px`;
             el.style.top = `${ny}px`;
-            drawFlowWires();
+            if (!drag.rafId) {
+              drag.rafId = requestAnimationFrame(() => {
+                drag.rafId = 0;
+                drawFlowWires();
+              });
+            }
           };
           const onUp = (ue) => {
             if (ue && ue.pointerId !== undefined && ue.pointerId !== drag.id) return;
@@ -2620,6 +2625,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             el.removeEventListener('pointercancel', onUp);
             el.removeEventListener('lostpointercapture', onUp);
             el.classList.remove('is-dragging');
+            if (drag.rafId) {
+              cancelAnimationFrame(drag.rafId);
+              drag.rafId = 0;
+              drawFlowWires();
+            }
             if (drag.moved) {
               flowState.dragging = false;
               const cur = loadFlowCustomPos(projId);
