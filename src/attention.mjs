@@ -161,9 +161,10 @@ export function detectSessionAttention({
     });
   }
 
-  // 4) Candidate queue paused or has an unconfirmed delivery needing user action
-  const failedItem = Array.isArray(pendingQueue) ? pendingQueue.find((x) => x?.failedNote) : null;
-  const queuedCnt = Array.isArray(pendingQueue) ? pendingQueue.filter((x) => x?.state === 'queued').length : 0;
+  // 4) Candidate queue paused or has an unconfirmed delivery needing user action (human-origin items only)
+  const humanQueue = Array.isArray(pendingQueue) ? pendingQueue.filter((x) => x && x.humanOrigin !== false) : [];
+  const failedItem = humanQueue.find((x) => x?.failedNote) || null;
+  const queuedCnt = humanQueue.filter((x) => x?.state === 'queued').length;
   if (!isWorking && (failedItem || (queuePaused && queuedCnt > 0))) {
     return makeAttention('pending', {
       source: 'queue',

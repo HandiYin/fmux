@@ -409,7 +409,7 @@ export class SessionQueueManager {
     if (!session) return false;
     this.hydrateSession(session);
     const q = this.queues.get(session.key);
-    return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
+    return Boolean(q?.paused && q.items.some((x) => x.state === 'queued' && x.humanOrigin));
   }
 
   hasMatchingUserSegment(session, item) {
@@ -547,6 +547,7 @@ export class SessionQueueManager {
       rank: idx + 1,
       text: x.text,
       council: Boolean(x.council),
+      humanOrigin: Boolean(x.humanOrigin),
       state: x.state,
       createdAt: x.createdAt,
       injectedAt: x.injectedAt || 0,

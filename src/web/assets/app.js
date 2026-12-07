@@ -407,9 +407,9 @@ document.querySelectorAll('.mode-btn').forEach((b) => { b.onclick = () => { if (
 
 function getEffectiveQueue(s) {
   if (!s) return [];
-  const serverList = Array.isArray(s.pendingQueue) ? s.pendingQueue : [];
+  const serverList = (Array.isArray(s.pendingQueue) ? s.pendingQueue : []).filter((x) => x && x.humanOrigin !== false);
   const optList = state.optimisticQueue.get(s.key) || [];
-  if (!optList.length) return serverList;
+  if (!optList.length) return serverList.map((x, i) => ({ ...x, rank: i + 1 }));
   const now = Date.now();
   const stillPending = optList.filter((o) => now - o.createdAt < 6000 && !serverList.some((sv) => sv.text === o.text && Math.abs(sv.createdAt - o.createdAt) < 5000));
   if (stillPending.length !== optList.length) {
