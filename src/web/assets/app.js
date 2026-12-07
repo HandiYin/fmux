@@ -1254,16 +1254,22 @@ function looksLikeCommitOrPr(rawText) {
   return true;
 }
 
+function canUseCouncilButton(s) {
+  return Boolean(s && s.kind !== 'shell' && !s.team?.isReviewer && (s.team?.isSupervisor || s.projectId));
+}
+
 function syncCouncilButton(s) {
   const cBtn = $('councilSendBtn');
   if (!cBtn) return;
-  const canCouncil = Boolean(s && s.team?.isSupervisor && s.kind !== 'shell');
+  const canCouncil = canUseCouncilButton(s);
   cBtn.style.display = canCouncil ? '' : 'none';
   if (!canCouncil) {
     cBtn.classList.remove('armed', 'auto-pr');
     return;
   }
-  const team = (state.teams || {})[s.team.projectId] || null;
+  const isLead = Boolean(s.team?.isSupervisor);
+  const projId = s.team?.projectId || s.projectId || '';
+  const team = projId ? ((state.teams || {})[projId] || null) : null;
   const mode = team?.autoCouncilMode || 'commit_pr';
   const hasOpenCouncil = (typeof team?.openCouncilCount === 'number' || typeof team?.escalatedCouncilCount === 'number')
     ? ((team.openCouncilCount || 0) + (team.escalatedCouncilCount || 0)) > 0
@@ -1272,8 +1278,8 @@ function syncCouncilButton(s) {
   const suppressed = /\[no-council\]|#quick\b/i.test(draftTxt) || draftTxt.startsWith('/');
   const armed = !suppressed && state.councilArmedKeys.has(s.key);
   const byTag = !armed && !suppressed && /\[council\]/i.test(draftTxt);
-  const autoPr = !armed && !byTag && !suppressed && !hasOpenCouncil && mode !== 'off' && looksLikeCommitOrPr(draftTxt);
-  const autoAll = !armed && !byTag && !autoPr && !suppressed && !hasOpenCouncil && mode === 'all' && draftTxt.length >= 6;
+  const autoPr = isLead && !armed && !byTag && !suppressed && !hasOpenCouncil && mode !== 'off' && looksLikeCommitOrPr(draftTxt);
+  const autoAll = isLead && !armed && !byTag && !autoPr && !suppressed && !hasOpenCouncil && mode === 'all' && draftTxt.length >= 6;
   const isMob = window.innerWidth <= 920;
   cBtn.classList.toggle('armed', armed || byTag);
   cBtn.classList.toggle('auto-pr', autoPr || autoAll);
@@ -1286,16 +1292,18 @@ function syncCouncilButton(s) {
         ? (isMob ? '◎ PR' : '◎ AUTO·PR')
         : (autoAll ? (isMob ? '◎ AUTO' : '◎ AUTO') : (isMob ? '◎' : '◎ COUNCIL'))));
   cBtn.title = armed
-    ? '已开启本次双 Leader 商议（发送后自动进入实现评审 + 验收评审，再次点击取消）'
-    : (hasOpenCouncil
-      ? '当前项目已有进行中的商议（可先完成或批准现有商议）'
-      : (autoPr
-        ? '检测到涉及 Commit/PR，本次发送将自动触发双 Leader 商议（加 [no-council] 可跳过）'
-        : (mode === 'off'
-          ? '当前项目自动商议已关闭；点击可手动为本次消息开启双 Leader 商议'
-          : (mode === 'all'
-            ? '当前项目已设为全自动双 Leader 商议模式（加 [no-council] 可跳过）'
-            : '点击开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发'))));
+    ? '已开启本次独立评审（发送后拉起 Reviewer 审查，再次点击取消）'
+    : (!isLead
+      ? '点击为本次消息开启独立评审（Gemini Carbon + Codex Astra）；仅手动触发，不自动拦截'
+      : (hasOpenCouncil
+        ? '当前项目已有进行中的商议（可先完成或批准现有商议）'
+        : (autoPr
+          ? '检测到涉及 Commit/PR，本次发送将自动触发双 Leader 商议（加 [no-council] 可跳过）'
+          : (mode === 'off'
+            ? '当前项目自动商议已关闭；点击可手动为本次消息开启双 Leader 商议'
+            : (mode === 'all'
+              ? '当前项目已设为全自动双 Leader 商议模式（加 [no-council] 可跳过）'
+              : '点击开启本次双 Leader 商议（实现评审 + 验收评审）；不按为正常发送，涉及 commit/PR 自动触发')))));
 }
 
 function syncStopButton(s) {
@@ -1319,7 +1327,7 @@ function syncStopButton(s) {
     if (sendBtn.textContent !== nextLbl) sendBtn.textContent = nextLbl;
     sendBtn.classList.toggle('cyan', willQueue);
     sendBtn.classList.toggle('solid', !willQueue);
-    const nextPh = state.councilArmedKeys.has(s.key) && s.team?.isSupervisor
+    const nextPh = state.councilArmedKeys.has(s.key) && canUseCouncilButton(s)
       ? (isMob ? '◎ 双 Leader 商议已开启，输入命题后发送…' : '◎ 双 Leader 商议模式已激活 — 发送后将自动执行「实现方案评审 + 最终验收评审」')
       : (willQueue
         ? (isMob ? '运行中，点 QUEUE 加入候选队列…' : '当前运行中，点击 QUEUE + 自动排入上方候选队列（支持插队 / 调序 / 撤回重编）')
@@ -2792,7 +2800,7 @@ $('composer').onsubmit = async (e) => {
     projectWs?.openHandoffDialog(s);
     return;
   }
-  const useCouncil = Boolean(state.councilArmedKeys.has(s.key) && s.team?.isSupervisor && s.kind !== 'shell');
+  const useCouncil = Boolean(state.councilArmedKeys.has(s.key) && canUseCouncilButton(s));
   state.councilArmedKeys.delete(s.key);
   window.PRTSVoice?.stopTts();
   window.PRTSVoice?.cancelVoiceInput();

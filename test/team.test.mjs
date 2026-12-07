@@ -2076,4 +2076,18 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   const c88 = teamRec.councils.find((c) => c.id === 'C-88');
   assert.equal(c88.status, 'approved');
   assert.match(c88.decisionNote, /OFFLINE·已降级跳过/);
+
+  // 8) Non-Lead session: normal commit message does NOT auto-trigger Council, while explicit ◎ COUNCIL button opens a per-session manual council!
+  h.cfg.agents.agy = { flags: '--dangerously-skip-permissions', command: 'agy {flags}', promptFlag: '-i' };
+  const normalNonLead = h.router.team.onHumanMessage(worker, '帮我 git commit 提交一下', { council: false });
+  assert.equal(normalNonLead?.manualCouncil, undefined, 'non-Lead session must NOT auto-trigger Council on commit/PR');
+  const manualNonLead = h.router.team.onHumanMessage(worker, '请设计一下新的双目解码方案', { council: true });
+  assert.ok(manualNonLead?.manualCouncil, 'explicit ◎ COUNCIL button on non-Lead session must arm pendingManualCouncil');
+  assert.match(manualNonLead.augmentedText, /AUTO_COUNCIL_GATE/);
+  h.router.registry.emit('turn_end', worker, { startedAt: Date.now() + 10, text: '### 实现方案\n1. 先重构解码器模块\n2. 补齐边界测试并验证 FPS >= 30' });
+  await sleep(120);
+  const workerCouncil = teamRec.councils.find((c) => c.status === 'open' && c.leadName === worker.name);
+  assert.ok(workerCouncil, 'non-Lead manual council must open with leadName set to that session');
+  assert.equal(h.router.team.sessionBadge(worker)?.discussing?.id, workerCouncil.id, 'non-Lead session itself must show DISCUSSING');
+  assert.equal(h.router.team.sessionBadge(lead)?.discussing, null, 'Project Lead must NOT be painted DISCUSSING for a non-Lead manual council');
 });

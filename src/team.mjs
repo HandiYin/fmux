@@ -2391,10 +2391,13 @@ export class TeamCoordinator extends EventEmitter {
     const found = this.resolveTeamForSession(session);
     if (!found) return null;
     const { projectId, team, sid } = found;
-    if (!team.supervisorId) return null;
+    const cleanReply = String(text || '').trim();
+    const explicitManual = Boolean(council || /\[council\]/i.test(cleanReply))
+      && !/\[no-council\]|#quick\b/i.test(cleanReply)
+      && !cleanReply.startsWith('/');
+    if (!team.supervisorId && !explicitManual) return null;
 
     // Auto-resolve pending non-council `ask-user` escalations when the human directly replies to Supervisor (or sender).
-    const cleanReply = String(text || '').trim();
     if (cleanReply && !cleanReply.startsWith('/') && Array.isArray(team.escalations) && team.escalations.length) {
       const councilEscIds = new Set(
         (team.councils || [])
@@ -2492,23 +2495,46 @@ export class TeamCoordinator extends EventEmitter {
     }
 
     const member = this.ensureMemberRecord(team, session);
-    if (member.humanTakeover) {
-      member.humanTakeoverAt = Date.now();
-      return { projectId, takeover: true, newlyLocked: false };
+    let takeoverResult = null;
+    if (team.supervisorId) {
+      if (member.humanTakeover) {
+        member.humanTakeoverAt = Date.now();
+        takeoverResult = { projectId, takeover: true, newlyLocked: false };
+      } else {
+        member.humanTakeover = true;
+        member.humanTakeoverAt = Date.now();
+        this.cancelAutoRetire(projectId, sid);
+        this.pushFeed(team, {
+          type: 'takeover',
+          from: 'user',
+          to: session.name,
+          taskId: member.lastAssignedTaskId || '',
+          text: `人类在聊天框直接向 ${session.name} 发消息，自动开启人工接管保护（点击「交回主管」恢复自动派单）`,
+          sessionKey: session.key,
+        });
+        takeoverResult = { projectId, takeover: true, newlyLocked: true };
+      }
     }
-    member.humanTakeover = true;
-    member.humanTakeoverAt = Date.now();
-    this.cancelAutoRetire(projectId, sid);
-    this.pushFeed(team, {
-      type: 'takeover',
-      from: 'user',
-      to: session.name,
-      taskId: member.lastAssignedTaskId || '',
-      text: `人类在聊天框直接向 ${session.name} 发消息，自动开启人工接管保护（点击「交回主管」恢复自动派单）`,
-      sessionKey: session.key,
-    });
-    this.changed(projectId);
-    return { projectId, takeover: true, newlyLocked: true };
+    // Non-Lead sessions: ONLY trigger Council when the human explicitly clicked ◎ COUNCIL (or wrote [council]).
+    if (explicitManual && session.kind !== 'shell') {
+      const bodyWithoutTag = cleanReply.replace(/\[council\]/ig, '').trim();
+      if (bodyWithoutTag) {
+        const project = this.projectStore?.get?.(projectId);
+        const mc = { id: uid('mc'), prompt: bodyWithoutTag.slice(0, 4000), startedAt: Date.now() };
+        member.pendingManualCouncil = mc;
+        this.changed(projectId);
+        return {
+          ...(takeoverResult || { projectId, takeover: false }),
+          manualCouncil: mc,
+          augmentedText: `${bodyWithoutTag}\n\n${buildAutoCouncilPlanDirective({ project: { ...project, councilMaxRounds: team.councilMaxRounds }, proposition: { id: mc.id, prompt: mc.prompt } })}`,
+        };
+      }
+    }
+    if (takeoverResult) {
+      this.changed(projectId);
+      return takeoverResult;
+    }
+    return null;
   }
 
   // ---- Dispatch / Report / Inspect / Ask-User ----
@@ -2981,6 +3007,14 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
+  resolveCouncilLead(team, council) {
+    const targetId = council?.leadId || team?.supervisorId || '';
+    const live = targetId ? this.findLiveSessionByIdOrRef(targetId, { allowFuzzy: false }) : null;
+    if (live) return live;
+    if (council?.leadName) return this.findLiveSessionByIdOrRef(council.leadName, { allowFuzzy: false });
+    return null;
+  }
+
   findActiveCouncilForSession(team, sid) {
     if (!team || !sid || !Array.isArray(team.councils)) return null;
     const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
@@ -2988,7 +3022,7 @@ export class TeamCoordinator extends EventEmitter {
     const active = [...team.councils].reverse().find(
       (c) => c.status === 'open'
         && !this.isCouncilStale(c, now)
-        && (isSup || c.reviewerId === sid || (Array.isArray(c.reviewers) && c.reviewers.some((r) => r.id === sid))),
+        && ((c.leadId ? c.leadId === sid : isSup) || c.reviewerId === sid || (Array.isArray(c.reviewers) && c.reviewers.some((r) => r.id === sid))),
     );
     if (!active) return null;
     const isRev = active.reviewerId === sid || (Array.isArray(active.reviewers) && active.reviewers.some((r) => r.id === sid));
@@ -3006,8 +3040,9 @@ export class TeamCoordinator extends EventEmitter {
   findEscalatedCouncilForSession(team, sid) {
     if (!team || !sid || !Array.isArray(team.councils)) return null;
     const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
-    if (!isSup) return null;
-    const esc = [...team.councils].reverse().find((c) => c.status === 'escalated');
+    const esc = [...team.councils].reverse().find(
+      (c) => c.status === 'escalated' && (c.leadId ? c.leadId === sid : isSup),
+    );
     if (!esc) return null;
     return {
       id: esc.id,
@@ -3188,6 +3223,8 @@ export class TeamCoordinator extends EventEmitter {
     model = '',
     maxRounds = null,
     actor = 'Supervisor',
+    leadId = '',
+    leadName: customLeadName = '',
   } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const cleanTopic = String(topic || '').trim();
@@ -3207,8 +3244,9 @@ export class TeamCoordinator extends EventEmitter {
     const now = Date.now();
     // Reserve council seq BEFORE awaiting router.api.new() to prevent concurrent duplicate IDs/names!
     const id = `C-${String(team.nextCouncilSeq++).padStart(2, '0')}`;
-    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
-    const leadName = supLive?.name || team.members?.[team.supervisorId]?.name || actor || 'Supervisor';
+    const effectiveLeadId = String(leadId || team.supervisorId || '').trim();
+    const supLive = effectiveLeadId ? this.findLiveSessionByIdOrRef(effectiveLeadId, { allowFuzzy: false }) : null;
+    const leadName = String(customLeadName || supLive?.name || team.members?.[effectiveLeadId]?.name || actor || 'Supervisor').trim();
     const rawBrief = String(brief || '').trim();
     const cleanBrief = rawBrief.length > 12000
       ? `${rawBrief.slice(0, 11920)}\n\n[...超过 12,000 字已截断，请按需用只读工具核查完整文件/最新回复]`
@@ -3218,6 +3256,8 @@ export class TeamCoordinator extends EventEmitter {
       id,
       phase: normPhase,
       propositionId: propRefId,
+      leadId: effectiveLeadId,
+      leadName,
       topic: cleanTopic.slice(0, 140),
       brief: cleanBrief,
       taskIds: cleanTasks,
@@ -3488,7 +3528,7 @@ export class TeamCoordinator extends EventEmitter {
     council.lastVerdictRound = council.round;
     council.lastVerdictAt = now;
 
-    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
+    const supLive = this.resolveCouncilLead(team, council);
     const nudgeTimer = this.verdictNudgeTimers.get(council.id);
     if (nudgeTimer) { clearTimeout(nudgeTimer); this.verdictNudgeTimers.delete(council.id); }
 
@@ -3596,8 +3636,8 @@ export class TeamCoordinator extends EventEmitter {
     }
     const cleanResp = String(response || (isOfflineReviewerRecovery ? 'Reviewer 离线，重新拉起继续当前轮次复核' : '')).trim().slice(0, 4000);
     if (!cleanResp) throw new TeamError(400, '请提供主 Leader 的回应或修订方案内容。');
-    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
-    const leadName = supLive?.name || actor || 'Supervisor';
+    const supLive = this.resolveCouncilLead(team, council);
+    const leadName = council.leadName || supLive?.name || actor || 'Supervisor';
     const now = Date.now();
 
     if (escalate) {
@@ -4129,6 +4169,38 @@ export class TeamCoordinator extends EventEmitter {
     if (session.kind === 'agy' && isAgyAboveMedium(session)) {
       Promise.resolve(this.ensureWorkerAgyModel(projectId, session)).catch((err) => log('warn', 'team.worker_model_turn_end', { message: err.message }));
     }
+
+    // Manual on-demand Council initiated by the user on a non-Lead session (via ◎ COUNCIL button or [council] tag)
+    const manualMember = team.members?.[sid];
+    if (
+      manualMember?.pendingManualCouncil
+      && session.status !== 'blocked'
+      && session.status !== 'background'
+      && !session.dialog
+      && runningTasks(session).length === 0
+      && (session.footerTaskCount || 0) === 0
+      && !this.hasPendingQueue?.(session, { queuedOnly: true })
+    ) {
+      const mc = manualMember.pendingManualCouncil;
+      const turnStartedAt = Number(turn?.startedAt || 0);
+      const replyText = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
+      if (replyText && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt) && !isLeadClarifyingQuestion(replyText)) {
+        delete manualMember.pendingManualCouncil;
+        this.changed(projectId);
+        const brief = `### 用户命题 (${mc.id} · 手动评审 @${session.name})\n${cleanText(mc.prompt, 1800)}\n\n### 方案详情\n${cleanText(replyText, 10000)}`;
+        Promise.resolve(this.openCouncil(projectId, {
+          phase: 'general',
+          topic: `[手动评审] ${oneLine(mc.prompt, 64)}`,
+          brief,
+          gateProject: false,
+          leadId: sid,
+          leadName: session.name,
+          actor: session.name,
+        })).catch((err) => log('warn', 'team.manual_council_open', { projectId, session: session.name, message: err.message }));
+        return;
+      }
+    }
+
     if (!team.supervisorId) return;
 
     const member = team.members[sid];
