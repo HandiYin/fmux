@@ -4230,6 +4230,10 @@ function syncBtwControls() {
     toggleBtn.classList.toggle('has-branch', Boolean(br));
     toggleBtn.classList.toggle('is-working', Boolean(br && br.status === 'working'));
   }
+  const promBtn = $('promoteBranchBtn');
+  if (promBtn) {
+    promBtn.style.display = Boolean(s && (s.isBtwBranch || s.btwParentKey)) ? '' : 'none';
+  }
 
   const tag = $('btwSessionTag');
   if (tag) tag.textContent = s ? `// ${s.name}` : '';
@@ -4602,6 +4606,41 @@ async function forkSessionInProject(sourceSession, { prompt = '' } = {}) {
 
 if ($('btwToggleBtn')) {
   $('btwToggleBtn').onclick = () => forkSessionInProject(selectedSession());
+}
+if ($('promoteBranchBtn')) {
+  $('promoteBranchBtn').onclick = async () => {
+    const s = selectedSession();
+    if (!s || (!s.isBtwBranch && !s.btwParentKey)) return;
+    const btn = $('promoteBranchBtn');
+    btn.disabled = true;
+    try {
+      await api(`/api/session/${encodeURIComponent(s.key)}/btw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'promote' }),
+      });
+      s.isBtwBranch = false;
+      s.btwParentKey = '';
+      s.btwParentName = '';
+      if (/^btw-/i.test(s.name || '')) {
+        const suggested = s.name.replace(/^btw-/i, '').replace(/-[0-9a-f]{4}$/i, '');
+        const nextName = prompt('已转为独立正常会话！可顺手重命名（点取消或留空保持原名）：', suggested);
+        if (nextName && nextName.trim() && nextName.trim() !== s.name) {
+          await api(`/api/session/${encodeURIComponent(s.key)}/rename`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: nextName.trim() }),
+          }).catch((e) => alert(e.message));
+        }
+      }
+      renderSessions();
+      renderWorkspace();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
 }
 if ($('btwCloseBtn')) {
   $('btwCloseBtn').onclick = () => setBtwOpen(false);

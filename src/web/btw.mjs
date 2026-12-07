@@ -377,15 +377,23 @@ export class BtwBranchManager {
     if (changed) this.writeMap(map);
   }
 
-  async promoteBranch(parentKey) {
-    const existing = this.getBranchForParent(parentKey);
-    if (!existing) throw new Error('当前会话没有活跃的 BTW 分支');
+  async promoteBranch(key) {
+    const live = this.liveState();
+    const asBranch = live.byBranch.get(key) || null;
+    const asParent = !asBranch ? (live.byParent.get(key) || null) : null;
+    if (!asBranch && !asParent) throw new Error('当前会话没有活跃的 BTW 分支');
+    const rec = asBranch || asParent;
+    const branchKey = rec.branchKey || key;
+    const parentKey = rec.parentKey || (asParent ? key : '');
+    const branch = asParent?.branch || this.router.registry.sessions.get(branchKey) || null;
     const map = this.readMap();
-    map.delete(parentKey);
-    map.delete(`branch:${existing.branchKey}`);
+    if (parentKey && map.get(parentKey)?.branchKey === branchKey) {
+      map.delete(parentKey);
+    }
+    map.delete(`branch:${branchKey}`);
     this.writeMap(map);
-    log('info', 'btw.branch_promoted', { parent: existing.parentName, branch: existing.branchTmux });
-    return { branch: existing.branch, meta: existing };
+    log('info', 'btw.branch_promoted', { parent: rec.parentName || '', branch: rec.branchTmux || branch?.name || '' });
+    return { branch, meta: rec };
   }
 
   async closeBranch(parentKey) {

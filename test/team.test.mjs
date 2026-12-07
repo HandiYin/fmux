@@ -2035,6 +2035,16 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await fetch(`${base}/api/session/${encodeURIComponent(f1.branch.key)}/kill`, { method: 'POST', headers });
   assert.ok(h.router.registry.sessions.has('%1'), 'parent lead must stay alive when a fork is deleted');
   assert.ok(h.router.registry.sessions.has(f2.branch.key), 'sibling fork must stay alive when another fork is deleted');
+  // Promoting directly from the forked branch key turns it into a normal independent session
+  const promRes = await (await fetch(`${base}/api/session/${encodeURIComponent(f2.branch.key)}/btw`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'promote' }),
+  })).json();
+  assert.equal(promRes.ok, true);
+  assert.equal(h.router.team.router.registry.sessions.has(f2.branch.key), true);
+  const stAfterProm = await (await fetch(`${base}/api/state`, { headers })).json();
+  const promSnap = stAfterProm.sessions.find((x) => x.key === f2.branch.key);
+  assert.equal(promSnap?.isBtwBranch, false, 'promoted fork must become a normal non-btw session');
+  assert.equal(promSnap?.btwParentKey, '', 'promoted fork must clear btwParentKey');
 
   // 7) Dual-reviewer offline degradation guard: when peer reviewer (-cx) crashes/exits after primary approves,
   // sweepOfflineCouncilPeers automatically degrades & settles as approved instead of hanging forever!
