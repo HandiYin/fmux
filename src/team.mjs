@@ -392,6 +392,10 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultIdleTmpRetireMs = typeof cfgIdleTmp === 'number' && Number.isFinite(cfgIdleTmp)
       ? Math.max(0, cfgIdleTmp)
       : 10 * 60 * 1000;
+    const cfgStaleCouncil = router?.cfg?.web?.teamStaleCouncilMs;
+    this.defaultStaleCouncilMs = typeof cfgStaleCouncil === 'number' && Number.isFinite(cfgStaleCouncil)
+      ? Math.max(0, cfgStaleCouncil)
+      : 2 * 60 * 60 * 1000;
     this.data = { version: 1, teams: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
@@ -1573,7 +1577,53 @@ export class TeamCoordinator extends EventEmitter {
     });
   }
 
+  isCouncilStale(council, now = Date.now(), staleMs = this.defaultStaleCouncilMs) {
+    if (!council || council.status !== 'open') return false;
+    const lastAt = Number(council.updatedAt || council.roundDispatchedAt || council.createdAt || 0);
+    if (!lastAt) return false;
+    const age = now - lastAt;
+    if (age < staleMs) return false;
+    const reviewers = this.councilReviewerList(council);
+    const anyLive = reviewers.some((r) => Boolean(
+      (r?.id && this.findLiveSessionByIdOrRef(r.id, { allowFuzzy: false }))
+      || (r?.name && this.findLiveSessionByIdOrRef(r.name, { allowFuzzy: false })),
+    ));
+    // Stale if no reviewer is live after staleMs (default 2h), or unconditionally after 3x staleMs (default 6h)
+    return !anyLive || age >= Math.max(staleMs * 3, 6 * 60 * 60 * 1000);
+  }
+
+  sweepStaleCouncils({ now = Date.now(), staleMs = this.defaultStaleCouncilMs } = {}) {
+    let closedCount = 0;
+    for (const [projectId, team] of Object.entries(this.data.teams || {})) {
+      if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
+      let touched = false;
+      for (const c of team.councils) {
+        if (!this.isCouncilStale(c, now, staleMs)) continue;
+        c.status = 'closed';
+        c.decision = 'expired';
+        c.decidedBy = 'system';
+        c.decidedAt = now;
+        c.updatedAt = now;
+        c.resolutionNote = '商议长期无进展且 Reviewer 已离线，系统自动归档结束';
+        if (team.activeProposition && (team.activeProposition.planCouncilId === c.id || team.activeProposition.acceptCouncilId === c.id)) {
+          team.activeProposition = null;
+        }
+        this.pushFeed(team, {
+          type: 'council',
+          from: 'system',
+          to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || 'Supervisor',
+          text: `自动归档过期商议 ${c.id}（${oneLine(c.topic || '', 80)}）`,
+        });
+        touched = true;
+        closedCount += 1;
+      }
+      if (touched) this.changed(projectId);
+    }
+    return closedCount;
+  }
+
   sweepPendingRetires({ now = Date.now() } = {}) {
+    this.sweepStaleCouncils({ now });
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.members) continue;
       for (const [sid, member] of Object.entries(team.members)) {
@@ -2891,8 +2941,11 @@ export class TeamCoordinator extends EventEmitter {
   findActiveCouncilForSession(team, sid) {
     if (!team || !sid || !Array.isArray(team.councils)) return null;
     const isSup = Boolean(team.supervisorId && team.supervisorId === sid);
+    const now = Date.now();
     const active = [...team.councils].reverse().find(
-      (c) => c.status === 'open' && (isSup || c.reviewerId === sid || (Array.isArray(c.reviewers) && c.reviewers.some((r) => r.id === sid))),
+      (c) => c.status === 'open'
+        && !this.isCouncilStale(c, now)
+        && (isSup || c.reviewerId === sid || (Array.isArray(c.reviewers) && c.reviewers.some((r) => r.id === sid))),
     );
     if (!active) return null;
     const isRev = active.reviewerId === sid || (Array.isArray(active.reviewers) && active.reviewers.some((r) => r.id === sid));

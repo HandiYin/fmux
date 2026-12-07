@@ -1993,4 +1993,24 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await sleep(60);
   assert.ok(killedNames.includes('s0-rev-c-09'), 'already-retired orphan tmux must be killed by sweepPendingRetires');
   assert.ok(killedNames.includes('tmp-idle-w'), 'idle taskless [TMP] worker past idle threshold must be auto-retired');
+
+  // 5) Stale open council with offline reviewer is auto-closed and stops painting Lead as DISCUSSING
+  teamRec.councils.push({
+    id: 'C-99',
+    status: 'open',
+    phase: 'accept',
+    topic: 'stale zombie council',
+    round: 1,
+    maxRounds: 5,
+    waitingOn: 'lead',
+    reviewerId: 'session:dead-reviewer',
+    reviewerName: 'dead-rev-c-99',
+    createdAt: Date.now() - 5 * 60 * 60 * 1000,
+    updatedAt: Date.now() - 5 * 60 * 60 * 1000,
+    turns: [],
+  });
+  assert.equal(h.router.team.sessionBadge(lead)?.discussing, null, 'stale council with dead reviewer must not show DISCUSSING');
+  const closedStale = h.router.team.sweepStaleCouncils({ now: Date.now() });
+  assert.equal(closedStale, 1);
+  assert.equal(teamRec.councils.find((c) => c.id === 'C-99')?.status, 'closed');
 });
