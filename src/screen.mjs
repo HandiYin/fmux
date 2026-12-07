@@ -113,6 +113,7 @@ function findNumbered(lines) {
     const options = [];
     let j = i;
     let expected = 1;
+    let hasStrictPromptCursor = false;
     let hasFancyCursor = false;
     let hasAsciiCursor = false;
     let hasCheckboxes = false;
@@ -124,7 +125,8 @@ function findNumbered(lines) {
       if (m && Number(m[3]) === expected) {
         const cur = m[1] || '';
         if (cur) {
-          if (new RegExp(FANCY_CURSOR).test(cur)) hasFancyCursor = true;
+          if (cur === '❯') { hasStrictPromptCursor = true; hasFancyCursor = true; }
+          else if (new RegExp(FANCY_CURSOR).test(cur)) hasFancyCursor = true;
           else hasAsciiCursor = true;
         }
         const preBox = m[2] ? parseCheckbox(`${m[2]} `) : { hasBox: false, checked: false };
@@ -163,7 +165,7 @@ function findNumbered(lines) {
     }
     const hint = findHintLine(lines, j);
     const { progress, question } = extractHeader(lines, i);
-    const hasCursor = hasFancyCursor || (hasAsciiCursor && Boolean(hint || progress || hasCheckboxes));
+    const hasCursor = hasStrictPromptCursor || ((hasFancyCursor || hasAsciiCursor) && Boolean(hint || progress || hasCheckboxes));
     if (options.length >= 2 && hasCursor) {
       const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
       const navEnter = multiSelect || NAV_ENTER_RE.test(hint);

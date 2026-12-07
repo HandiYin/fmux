@@ -415,6 +415,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const shouldAnimateDeploy = state.rosterSeeded;
     const activeProjIds = new Set();
 
+    let grpIdx = 0;
     for (const p of projects) {
       const pSessions = byProject.get(p.id) || [];
       if (q && !pSessions.length && !p.name.toLowerCase().includes(q) && !(p.description || '').toLowerCase().includes(q)) {
@@ -454,10 +455,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           const liveP = (state.projects || []).find((x) => x.id === p.id) || p;
           openProjectDialog(liveP);
         };
-        list.insertBefore(grp, ungroupedWrap);
-      } else if (grp.nextElementSibling !== ungroupedWrap) {
-        list.insertBefore(grp, ungroupedWrap);
       }
+      const expectedAnchor = list.children[grpIdx] || ungroupedWrap;
+      if (expectedAnchor !== grp) {
+        list.insertBefore(grp, expectedAnchor);
+      }
+      grpIdx++;
 
       const isCollapsed = !q && collapsedProjects.has(p.id);
       const isHubActive = state.selectedProjectId === p.id;
@@ -833,6 +836,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (teamFetchInflight.has(projectId)) return teamFetchInflight.get(projectId);
     const seq = ++teamFetchSeq;
     const req = (async () => {
+      let ok = false;
       try {
         const data = await api(`/api/projects/${encodeURIComponent(projectId)}/team`);
         if (!data?.team) return;
@@ -845,12 +849,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           },
         };
         teamFetchMeta.set(projectId, { fetchedAt: Date.now(), sessSig: sessSig || meta?.sessSig || '', rev: data.team.rev || 0 });
+        ok = true;
         if (state.selectedProjectId === projectId && seq === teamFetchSeq) renderProjectHub();
       } catch {}
       finally {
         teamFetchInflight.delete(projectId);
         const latest = state.teams?.[projectId];
-        if (state.selectedProjectId === projectId && latest && !latest.summaryOnly && latest._summaryRev !== undefined && latest._summaryRev !== latest.rev) {
+        if (ok && state.selectedProjectId === projectId && latest && !latest.summaryOnly && typeof latest._summaryRev === 'number' && latest._summaryRev > (latest.rev || 0)) {
           fetchProjectTeam(projectId, { force: true, sessSig });
         }
       }
@@ -3457,20 +3462,6 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     $('handoffBtn').onclick = () => {
       const s = state.sessions.find((x) => x.key === state.selectedKey);
       if (s) openHandoffDialog(s);
-    };
-  }
-  if ($('wsmHandoff')) {
-    $('wsmHandoff').onclick = () => {
-      const m = $('wsMoreMenu'); if (m) m.style.display = 'none';
-      const s = state.sessions.find((x) => x.key === state.selectedKey);
-      if (s) openHandoffDialog(s);
-    };
-  }
-  if ($('wsmMoveProject')) {
-    $('wsmMoveProject').onclick = () => {
-      const m = $('wsMoreMenu'); if (m) m.style.display = 'none';
-      const s = state.sessions.find((x) => x.key === state.selectedKey);
-      if (s) openMoveProjectDialog(s);
     };
   }
 

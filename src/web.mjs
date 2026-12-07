@@ -198,6 +198,11 @@ export function startWebServer({
       sseClients.delete(res);
       return;
     }
+    if (res.writableLength > 2 * 1024 * 1024) {
+      sseClients.delete(res);
+      try { res.destroy(); } catch {}
+      return;
+    }
     try {
       res.write(chunk);
     } catch {
@@ -555,7 +560,14 @@ export function startWebServer({
         gitInfo,
         cfg: webCfg.autoHandoffDeepSeek === false ? { ...cfg, highlight: { ...(cfg.highlight || {}), enabled: false } } : cfg,
       });
-      const result = await executeHandoffLaunch(latest, {
+      // Re-verify session is STILL idle, dialog-free, queue-empty, and draft-free after the async brief generation (up to 18s)!
+      const postBrief = router.registry.sessions.get(live.key);
+      if (!postBrief || postBrief.status !== 'idle' || postBrief.dialog || runningTasks(postBrief).length > 0 || (postBrief.footerTaskCount || 0) > 0 || queueMgr.serialize(postBrief).length > 0) {
+        return null;
+      }
+      const postScreen = await router.tmux.capture(postBrief.key, { history: 0 }).catch(() => '');
+      if (findDialog(postScreen) || hasAgyPromptDraft(postScreen) || looksWorking(postScreen)) return null;
+      const result = await executeHandoffLaunch(postBrief, {
         brief,
         saveToProjectContext: true,
         archiveOld: true,

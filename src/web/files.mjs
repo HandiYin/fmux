@@ -73,8 +73,14 @@ const TEXT_EXTS = new Set([
 
 const BLOCKED_PATH_PATTERNS = [
   /^\/etc\/g?shadow$/,
-  /[/\\]\.ssh[/\\](?:id_[^/\\]+|authorized_keys)$/,
-  /[/\\]\.config[/\\]fmux[/\\]app-secret$/,
+  /^\/proc\/[^/]+\/environ$/,
+  /[/\\]\.ssh[/\\](?:id_[^/\\]+|authorized_keys|config)$/,
+  /[/\\]\.config[/\\]fmux[/\\](?:app-secret|config\.json)$/,
+  /[/\\]fmux[/\\]oidc-sessions\.json$/,
+  /[/\\]gongji[/\\]\.env$/,
+  /[/\\]\.env(?:\.[^/\\]+)?$/,
+  /[/\\]\.aws[/\\]credentials$/,
+  /[/\\]\.netrc$/,
   /[/\\]\.(?:dsh|claude)[/\\]\.?credentials\.(?:ya?ml|json)$/i,
   /\.(?:pem|key|p12|pfx)$/i,
 ];
@@ -356,9 +362,9 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
   if (download) {
     headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(baseName)}`;
   }
-  // Sandbox inline SVG & HTML so untrusted local/uploaded files cannot access WebMUX cookies/origin.
-  if ((ext === '.svg' || ext === '.html' || ext === '.htm') && !download) {
-    headers['Content-Security-Policy'] = ext === '.svg'
+  // Sandbox inline SVG, XML & HTML so untrusted local/uploaded files cannot access WebMUX cookies/origin.
+  if ((ext === '.svg' || ext === '.xml' || ext === '.html' || ext === '.htm') && !download) {
+    headers['Content-Security-Policy'] = (ext === '.svg' || ext === '.xml')
       ? "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; sandbox"
       : 'sandbox allow-scripts allow-forms';
   }
@@ -457,13 +463,29 @@ function probeTcpReachable(host, port, timeoutMs = 180) {
 }
 
 function extractRequestHost(req) {
-  const raw = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const raw = String(req.headers.host || '').split(',')[0].trim();
   if (!raw) return '';
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
     return end > 0 ? raw.slice(0, end + 1) : raw;
   }
   return raw.replace(/:\d+$/, '');
+}
+
+function isLocalInterfaceIp(host) {
+  if (!host) return false;
+  if (LOOPBACK_HOSTS.has(host.toLowerCase())) return true;
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries || []) {
+      if (info && info.address === host) return true;
+    }
+  }
+  return false;
+}
+
+function escapeHtmlBasic(s) {
+  return String(s || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
 function extractRequestProto(req) {
@@ -483,7 +505,8 @@ export async function resolveOpenLocalTarget(req, rawUrl, { selfPort = 0, probeT
     err.statusCode = 400;
     throw err;
   }
-  const suffix = `${target.pathname}${target.search}${target.hash}`;
+  const rawSuffix = `${target.pathname}${target.search}${target.hash}`;
+  const suffix = rawSuffix.replace(/^\/+/, '/');
   if (selfPort && target.port === selfPort) {
     return { mode: 'self', location: suffix };
   }
@@ -495,11 +518,12 @@ export async function resolveOpenLocalTarget(req, rawUrl, { selfPort = 0, probeT
   }
 
   if (proto === 'http' && target.protocol === 'http:') {
-    // Check if the target port is reachable on the non-loopback interface (e.g. Tailscale IP).
+    // Only probe local/Tailscale interface IPs to prevent SSRF TCP port scanning via spoofed Host headers.
     const tsIp = detectTailscaleIpv4();
-    const probeHost = /^\d+\.\d+\.\d+\.\d+$/.test(clientHost) ? clientHost : (tsIp || clientHost);
+    const candidate = /^\d+\.\d+\.\d+\.\d+$/.test(clientHost) ? clientHost : tsIp;
+    const probeHost = candidate && isLocalInterfaceIp(candidate) ? candidate : '';
     if (probeHost && await probeTcp(probeHost, target.port)) {
-      return { mode: 'direct-tailscale', location: `http://${clientHost}:${target.port}${suffix}` };
+      return { mode: 'direct-tailscale', location: `http://${probeHost}:${target.port}${suffix}` };
     }
   }
 
@@ -539,9 +563,26 @@ export function handleLoopbackProxy(req, res, { port, restPath, selfPort = 0 }) 
     }
     const ct = String(outHeaders['content-type'] || '').toLowerCase();
     if (ct.includes('text/html') && !outHeaders['content-encoding']) {
+      const MAX_HTML_REWRITE_BYTES = 4 * 1024 * 1024;
       const chunks = [];
-      proxyRes.on('data', (c) => chunks.push(c));
+      let totalBytes = 0;
+      let overflow = false;
+      proxyRes.on('error', () => { if (!res.writableEnded) res.end(); });
+      proxyRes.on('data', (c) => {
+        if (overflow) { res.write(c); return; }
+        totalBytes += c.length;
+        if (totalBytes > MAX_HTML_REWRITE_BYTES) {
+          overflow = true;
+          res.writeHead(proxyRes.statusCode || 200, outHeaders);
+          for (const prev of chunks) res.write(prev);
+          chunks.length = 0;
+          res.write(c);
+          return;
+        }
+        chunks.push(c);
+      });
       proxyRes.on('end', () => {
+        if (overflow) { if (!res.writableEnded) res.end(); return; }
         let html = Buffer.concat(chunks).toString('utf8');
         if (!/<base\s/i.test(html)) {
           if (/<head[^>]*>/i.test(html)) html = html.replace(/<head([^>]*)>/i, `<head$1><base href="${prefix}/">`);
@@ -557,15 +598,19 @@ export function handleLoopbackProxy(req, res, { port, restPath, selfPort = 0 }) 
       });
       return;
     }
+    proxyRes.on('error', () => { if (!res.writableEnded) res.end(); });
     res.writeHead(proxyRes.statusCode || 200, outHeaders);
     proxyRes.pipe(res);
   });
 
+  res.on('close', () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
   proxyReq.on('error', (err) => {
     log('warn', 'web.proxy', { port, message: err.message });
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html><meta charset="utf-8"><body style="background:#0d0f13;color:#e8edf5;font-family:monospace;padding:32px"><h3>PRTS PROXY // 502 BAD GATEWAY</h3><p>无法连接本机 127.0.0.1:${port}（${err.message}）</p><p>请确认对应服务正在本机运行。</p></body>`);
+      res.end(`<!doctype html><meta charset="utf-8"><body style="background:#0d0f13;color:#e8edf5;font-family:monospace;padding:32px"><h3>PRTS PROXY // 502 BAD GATEWAY</h3><p>无法连接本机 127.0.0.1:${port}（${escapeHtmlBasic(err.message)}）</p><p>请确认对应服务正在本机运行。</p></body>`);
     }
   });
   req.pipe(proxyReq);

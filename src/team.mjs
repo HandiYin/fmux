@@ -812,6 +812,7 @@ export class TeamCoordinator extends EventEmitter {
           if (typeof c.brief === 'string' && c.brief.length > 400) c.brief = `${c.brief.slice(0, 390)}…`;
           if (Array.isArray(c.turns)) {
             for (const tr of c.turns) {
+              if (tr && typeof tr.content === 'string' && tr.content.length > 400) tr.content = `${tr.content.slice(0, 390)}…`;
               if (tr && typeof tr.text === 'string' && tr.text.length > 400) tr.text = `${tr.text.slice(0, 390)}…`;
             }
           }
@@ -1675,8 +1676,17 @@ export class TeamCoordinator extends EventEmitter {
         if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
           const orphan = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
             || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
-          if (orphan && orphan.status !== 'working' && orphan.status !== 'background' && orphan.status !== 'blocked' && runningTasks(orphan).length === 0) {
-            this.router.tmux.killSession(orphan.tmuxSession, { key: orphan.key }).catch(() => {});
+          if (orphan) {
+            const orphanSid = sessionProjectIdentity(orphan);
+            const activeRecord = orphanSid ? team.members?.[orphanSid] : null;
+            const belongsToOtherLive = orphanSid && orphanSid !== sid && (
+              orphanSid === team.supervisorId
+              || (activeRecord && (!activeRecord.retired || activeRecord.spawnedBy === 'user'))
+              || (!activeRecord && !member.isReviewer && orphan.kind !== 'shell')
+            );
+            if (!belongsToOtherLive && orphan.status !== 'working' && orphan.status !== 'background' && orphan.status !== 'blocked' && runningTasks(orphan).length === 0) {
+              this.router.tmux.killSession(orphan.tmuxSession, { key: orphan.key }).catch(() => {});
+            }
           }
           continue;
         }
@@ -2421,6 +2431,7 @@ export class TeamCoordinator extends EventEmitter {
     // Human message to Supervisor always takes strict priority: defer any pending automated wakeup flush
     // so the human prompt enters Supervisor first without colliding with `[TEAM EVENT]`.
     if (sid === team.supervisorId && cleanReply && !cleanReply.startsWith('/')) {
+      team.lastHumanMessageToSupAt = Date.now();
       const pendingBuf = this.wakeupBuffers.get(projectId);
       if (pendingBuf?.timer && pendingBuf.events?.length) {
         clearTimeout(pendingBuf.timer);
@@ -3344,7 +3355,17 @@ export class TeamCoordinator extends EventEmitter {
       })
       : Promise.resolve(null);
 
-    const [primaryOut, codexOut] = await Promise.all([primaryTask, codexTask]);
+    const [primaryRes, codexRes] = await Promise.allSettled([primaryTask, codexTask]);
+    if (primaryRes.status === 'rejected') {
+      // Clean up codex reviewer if it already spawned so we never leak an orphaned token-burning session!
+      const leakedCodex = codexRes.status === 'fulfilled' ? codexRes.value?.session : null;
+      if (leakedCodex) {
+        this.router.tmux.killSession(leakedCodex.tmuxSession, { key: leakedCodex.key }).catch(() => {});
+      }
+      throw primaryRes.reason;
+    }
+    const primaryOut = primaryRes.value;
+    const codexOut = codexRes.status === 'fulfilled' ? codexRes.value : null;
     const liveRev = primaryOut.session;
     const revSid = primaryOut.sid;
 
@@ -3630,7 +3651,9 @@ export class TeamCoordinator extends EventEmitter {
     let revLive = this.findLiveSessionByIdOrRef(council.reviewerId, { allowFuzzy: false })
       || this.findLiveSessionByIdOrRef(council.reviewerName, { allowFuzzy: false });
     if (revLive && revLive.kind === 'shell') revLive = null;
-    const isOfflineReviewerRecovery = !escalate && council.waitingOn === 'reviewer' && !revLive;
+    const allSlots = this.councilReviewerList(council);
+    const hasOfflineUnvotedPeer = allSlots.some((r) => r.lastVerdictRound !== council.round && !this.isReviewerLive(r));
+    const isOfflineReviewerRecovery = !escalate && council.waitingOn === 'reviewer' && (!revLive || hasOfflineUnvotedPeer);
     if (!escalate && council.waitingOn !== 'lead' && !isOfflineReviewerRecovery) {
       throw new TeamError(409, `商议 ${council.id} 当前正在等待 Reviewer 提交第 ${council.round} 轮裁决，请等待评审完成（或使用 escalate 升级人类）。`);
     }
@@ -3742,15 +3765,16 @@ export class TeamCoordinator extends EventEmitter {
         council.turns.push({ round: nextRound, role: 'lead', actor: leadName, verdict: 'respond', content: cleanResp, ts: committedAt });
       }
 
+      const feedRevName = revLive?.name || council.reviewerName || 'Reviewer';
       this.pushFeed(team, {
         type: 'council',
         from: leadName,
-        to: revLive.name,
+        to: feedRevName,
         taskId: council.taskIds[0] || '',
         text: isOfflineReviewerRecovery
-          ? `[R${council.round}/${council.maxRounds}] Reviewer 已离线，已重新拉起 ${revLive.name} 继续复核`
+          ? `[R${council.round}/${council.maxRounds}] Reviewer 已离线，已重新拉起 ${feedRevName} 继续复核`
           : `[R${council.round}/${council.maxRounds}] 回应 Reviewer 意见并重新提交复核: ${oneLine(cleanResp, 130)}`,
-        sessionKey: revLive.key,
+        sessionKey: revLive?.key || council.reviewerKey || '',
       });
       this.changed(project.id);
       return { ok: true, projectId: project.id, council, relaunchedReviewer: isOfflineReviewerRecovery, team: this.snapshotProject(project.id) };
@@ -4082,10 +4106,16 @@ export class TeamCoordinator extends EventEmitter {
 
   onSupervisorTurnEnd(projectId, team, session, turn) {
     if (!team) return;
-    // If Supervisor completed a brand-new turn that started AFTER an open non-council `ask-user` escalation
-    // (e.g. human answered directly in tmux terminal), auto-clear the stale INTERVENE escalation!
+    // Auto-clear stale non-council `ask-user` escalation ONLY when a real human message arrived after `esc.ts`
+    // (never silently dismiss open human escalations on background worker wakeups!).
     const turnStartedAt = Number(turn?.startedAt || 0);
-    if (turnStartedAt > 0 && Array.isArray(team.escalations) && team.escalations.length) {
+    const lastHumanAt = Number(team.lastHumanMessageToSupAt || 0);
+    const turnPrompt = String(turn?.prompt || '').trim();
+    const isRealHumanTurn = Boolean(
+      (lastHumanAt > 0 && turnStartedAt >= lastHumanAt - 2000)
+      || (turnPrompt && !/^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RESUMED)[\s:|]|<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|AUTO_COUNCIL_GATE))/i.test(turnPrompt)),
+    );
+    if (isRealHumanTurn && turnStartedAt > 0 && Array.isArray(team.escalations) && team.escalations.length) {
       const councilEscIds = new Set(
         (team.councils || [])
           .filter((c) => c && (c.status === 'open' || c.status === 'escalated') && c.escalationId)
@@ -4095,7 +4125,7 @@ export class TeamCoordinator extends EventEmitter {
       const now = Date.now();
       for (const esc of team.escalations) {
         if (!esc || esc.resolved || councilEscIds.has(esc.id)) continue;
-        if (esc.ts && turnStartedAt > esc.ts + 2000) {
+        if (esc.ts && (lastHumanAt > esc.ts || turnStartedAt > esc.ts + 2000)) {
           esc.resolved = true;
           esc.resolvedAt = now;
           esc.resolvedBy = 'supervisor_next_turn';
@@ -4269,25 +4299,30 @@ export class TeamCoordinator extends EventEmitter {
           session.status === 'idle'
           && runningTasks(session).length === 0
           && (session.footerTaskCount || 0) === 0
-          && activeCouncil.nudgedRound !== activeCouncil.round
+          && (revSlot ? revSlot.nudgedRound !== activeCouncil.round : activeCouncil.nudgedRound !== activeCouncil.round)
         ) {
-          // Avoid waiting 5 minutes for Watchdog when Reviewer finishes a turn without emitting a verdict!
+          // Avoid waiting 5 minutes for Watchdog when a Reviewer slot finishes a turn without emitting a verdict!
           const cid = activeCouncil.id;
           const expectedRound = activeCouncil.round;
-          const prevT = this.verdictNudgeTimers.get(cid);
+          const nudgeKey = `${cid}:${sid}`;
+          const prevT = this.verdictNudgeTimers.get(nudgeKey);
           if (prevT) clearTimeout(prevT);
           const nt = setTimeout(() => {
-            this.verdictNudgeTimers.delete(cid);
+            this.verdictNudgeTimers.delete(nudgeKey);
             const curTeam = this.data.teams[projectId];
             const curC = curTeam?.councils?.find((x) => x.id === cid);
             if (!curC || curC.status !== 'open' || curC.waitingOn !== 'reviewer' || curC.round !== expectedRound || curC.lastVerdictRound === expectedRound) return;
-            const liveRev = this.findLiveSessionByIdOrRef(curC.reviewerId, { allowFuzzy: false });
+            const curSlot = this.councilReviewerList(curC).find((r) => r.id === sid) || null;
+            if (curSlot && curSlot.lastVerdictRound === expectedRound) return;
+            const liveRev = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
+              || (curSlot?.name ? this.findLiveSessionByIdOrRef(curSlot.name, { allowFuzzy: false }) : null);
             if (!liveRev || liveRev.status !== 'idle') return;
-            curC.nudgedRound = expectedRound;
+            if (curSlot) curSlot.nudgedRound = expectedRound;
+            else curC.nudgedRound = expectedRound;
             this.deliver(liveRev, `[COUNCIL VERDICT REQUIRED ${cid} | R${expectedRound}/${curC.maxRounds}]\n你上一轮尚未提交正式裁决。请立即运行 \`fmuxctl team council verdict ${cid} --project ${projectId} --verdict approve|revise|escalate "<关键核查依据>"\`（或在回复末尾单独一行输出 \`[VERDICT: APPROVE]\` / \`[VERDICT: REVISE]\` / \`[VERDICT: ESCALATE]\`）。`).catch(() => {});
           }, 3000);
           nt.unref?.();
-          this.verdictNudgeTimers.set(cid, nt);
+          this.verdictNudgeTimers.set(nudgeKey, nt);
         }
       }
       return;
@@ -4333,7 +4368,7 @@ export class TeamCoordinator extends EventEmitter {
 
     // Guard against empty/intermediate turns with no text and no tool calls (prevents false premature Lead wakeups).
     const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
-    const hadTools = Array.isArray(turn?.tools) && turn.tools.length > 0;
+    const hadTools = Array.isArray(turn?.tools) ? turn.tools.length > 0 : Number(turn?.tools || 0) > 0;
 
     // Even when a worker has no active board task, if its reply leaves it in PENDING/ASKING/AUTH waiting for confirmation,
     // wake Supervisor proactively so Lead can unblock the worker instead of leaving it hanging.
@@ -4579,9 +4614,11 @@ export class TeamCoordinator extends EventEmitter {
     }
     const existing = this.wakeupBuffers.get(project.id);
     if (existing && existing.events.length) {
-      clearTimeout(existing.timer);
-      this.wakeupBuffers.delete(project.id);
-      const events = existing.events;
+      const events = [...existing.events];
+      if (!isNonSupervisorWorker) {
+        clearTimeout(existing.timer);
+        this.wakeupBuffers.delete(project.id);
+      }
       return Promise.resolve({
         ok: true,
         projectId: project.id,
@@ -5202,7 +5239,13 @@ export class TeamCoordinator extends EventEmitter {
         ...c,
         brief: typeof c.brief === 'string' && c.brief.length > 320 ? `${c.brief.slice(0, 310)}…` : c.brief,
         turns: Array.isArray(c.turns)
-          ? c.turns.map((tr) => (tr && typeof tr.text === 'string' && tr.text.length > 320 ? { ...tr, text: `${tr.text.slice(0, 310)}…` } : tr))
+          ? c.turns.map((tr) => {
+            if (!tr) return tr;
+            const out = { ...tr };
+            if (typeof out.content === 'string' && out.content.length > 320) out.content = `${out.content.slice(0, 310)}…`;
+            if (typeof out.text === 'string' && out.text.length > 320) out.text = `${out.text.slice(0, 310)}…`;
+            return out;
+          })
           : [],
       };
     });

@@ -137,36 +137,49 @@ export function evaluateTeamStalls({
     const waitingOn = c.waitingOn || 'reviewer';
     if (!autoDispatch && waitingOn === 'reviewer') continue;
     if (waitingOn === 'lead' && anyWorkerActivelyWorking) continue;
-    const target = waitingOn === 'reviewer'
-      ? (bySid.get(c.reviewerId) || byName.get(String(c.reviewerName || '').toLowerCase()) || null)
-      : sup;
-    if (!target || (waitingOn === 'reviewer' && target.kind === 'shell')) {
-      if (waitingOn === 'reviewer') {
-        alerts.push({
-          sig: `council-offline:${c.id}:r${c.round}`,
-          target: 'supervisor',
-          kind: 'stall_council',
-          councilId: c.id,
-          summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请运行 \`fmuxctl team council respond ${c.id} "重新拉起复核"\` 重启 Reviewer，或使用 \`--escalate\` 升级人类。`,
-        });
+    if (waitingOn === 'reviewer') {
+      const slots = Array.isArray(c.reviewers) && c.reviewers.length
+        ? c.reviewers.filter((r) => r && r.lastVerdictRound !== c.round)
+        : [{ id: c.reviewerId, name: c.reviewerName }];
+      for (const slot of slots) {
+        const target = (slot.id && bySid.get(slot.id)) || (slot.name && byName.get(String(slot.name).toLowerCase())) || null;
+        if (!target || target.kind === 'shell') {
+          alerts.push({
+            sig: `council-offline:${c.id}:r${c.round}:${slot.name || slot.id || 'rev'}`,
+            target: 'supervisor',
+            kind: 'stall_council',
+            councilId: c.id,
+            summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer (${slot.name || 'Reviewer'}) 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请运行 \`fmuxctl team council respond ${c.id} "重新拉起复核"\` 重启 Reviewer，或使用 \`--escalate\` 升级人类。`,
+          });
+          continue;
+        }
+        const revSid = resolveIdentity(target);
+        if (team.members?.[revSid]?.humanTakeover || team.members?.[slot.id]?.humanTakeover) continue;
+        const waitSince = Math.max(Number(c.updatedAt || 0), Number(target.statusSince || 0));
+        if (!isSessionBusy(target) && waitSince > 0 && now - waitSince >= stallIdleMs) {
+          alerts.push({
+            sig: `council-idle:${c.id}:r${c.round}:reviewer:${slot.name || revSid}`,
+            target: 'reviewer',
+            session: target,
+            kind: 'stall_council',
+            councilId: c.id,
+            summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待你的裁决，请运行 \`fmuxctl team council verdict ${c.id} --verdict approve|revise|escalate "<依据>"\`。`,
+          });
+        }
       }
       continue;
     }
-    if (waitingOn === 'reviewer') {
-      const revSid = resolveIdentity(target);
-      if (team.members?.[revSid]?.humanTakeover || team.members?.[c.reviewerId]?.humanTakeover) continue;
-    }
-    const waitSince = Math.max(Number(c.updatedAt || 0), Number(target.statusSince || 0));
-    if (!isSessionBusy(target) && waitSince > 0 && now - waitSince >= stallIdleMs) {
+    const leadTarget = (c.leadId && bySid.get(c.leadId)) || (c.leadName && byName.get(String(c.leadName).toLowerCase())) || sup;
+    if (!leadTarget) continue;
+    const waitSince = Math.max(Number(c.updatedAt || 0), Number(leadTarget.statusSince || 0));
+    if (!isSessionBusy(leadTarget) && waitSince > 0 && now - waitSince >= stallIdleMs) {
       alerts.push({
-        sig: `council-idle:${c.id}:r${c.round}:${waitingOn}`,
-        target: waitingOn,
-        session: target,
+        sig: `council-idle:${c.id}:r${c.round}:lead`,
+        target: 'lead',
+        session: leadTarget,
         kind: 'stall_council',
         councilId: c.id,
-        summary: waitingOn === 'reviewer'
-          ? `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待你的裁决，请运行 \`fmuxctl team council verdict ${c.id} --verdict approve|revise|escalate "<依据>"\`。`
-          : `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待主 Leader 回应 Reviewer 意见，请运行 \`fmuxctl team council respond ${c.id} "<回应>"\`。`,
+        summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(Round ${c.round}/${c.maxRounds}) 正在等待主 Leader 回应 Reviewer 意见，请运行 \`fmuxctl team council respond ${c.id} "<回应>"\`。`,
       });
     }
   }

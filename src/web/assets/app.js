@@ -782,7 +782,9 @@ function renderSessions() {
 }
 
 // ---- Top-Right Async Mini-HUD directly below Highlight bar (running tasks only, patched in-place) ----
+let cornerBgSeq = 0;
 async function renderCornerBg(s) {
+  const seq = ++cornerBgSeq;
   const box = $('cornerBg');
   const tasks = (s?.tasks || [])
     .filter((t) => t.status === 'running')
@@ -804,6 +806,7 @@ async function renderCornerBg(s) {
       const res = await api(`/api/session/${encodeURIComponent(s.key)}/tasks?lines=12&taskId=${encodeURIComponent(state.cornerExpandedTaskId)}`);
       inlineLog = res.log || '(no log output yet)';
     } catch { inlineLog = ''; }
+    if (seq !== cornerBgSeq || state.tab !== 'chat' || state.selectedKey !== s.key) return;
   }
 
   const body = $('cornerBody');
@@ -1913,7 +1916,11 @@ function scheduleSessionPrefetch() {
         const sinceQ = c.rev ? `?since=${encodeURIComponent(c.rev)}` : '';
         try {
           const res = await api(`/api/session/${encodeURIComponent(s.key)}/turns${sinceQ}`);
-          if (!res.unchanged && Array.isArray(res.turns)) c.turns = res.turns;
+          if (!res.unchanged && Array.isArray(res.turns)) {
+            c.turns = res.turns;
+            c.omittedTurns = Number(res.omittedTurns || 0);
+            c.truncatedByBytes = Boolean(res.truncatedByBytes);
+          }
           if (res.rev) c.rev = res.rev;
         } catch {
           // ignore transient background prefetch failures
@@ -2083,6 +2090,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
         api(`/api/session/${keyEnc}/turns${sinceQ}`, fetchOpts),
         s.status === 'blocked' ? api(`/api/session/${keyEnc}/screen?lines=40`, fetchOpts) : Promise.resolve(null),
       ]);
+      if (seq !== wsRenderSeq || state.tab !== 'chat' || state.selectedKey !== keyAtStart) return;
       const live = state.sessions.find((x) => x.key === keyAtStart) || s;
       if (Array.isArray(turnsRes.pendingQueue)) {
         live.pendingQueue = turnsRes.pendingQueue;
@@ -2099,7 +2107,6 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
       }
       if (turnsRes.rev !== undefined) cache.rev = turnsRes.rev;
       cache.dialog = screenData?.dialog || (live.status === 'blocked' ? (live.dialog || null) : null);
-      if (seq !== wsRenderSeq || state.tab !== 'chat' || state.selectedKey !== keyAtStart) return;
       renderSessions();
       paintChat(live, cache.turns || [], cache.dialog, { forceScroll });
       scheduleSessionPrefetch();
@@ -2107,13 +2114,13 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
       const validSel = state.selectedTaskId && (s.tasks || []).some((t) => t.id === state.selectedTaskId && t.status === 'running');
       const q = validSel ? `&taskId=${encodeURIComponent(state.selectedTaskId)}` : '';
       const data = await api(`/api/session/${keyEnc}/tasks?lines=120${q}`, fetchOpts);
-      cache.tasksData = data;
       if (seq !== wsRenderSeq || state.tab !== 'tasks' || state.selectedKey !== keyAtStart) return;
+      cache.tasksData = data;
       paintTasks(state.sessions.find((x) => x.key === keyAtStart) || s, data);
     } else {
       const data = await api(`/api/session/${keyEnc}/screen?lines=100`, fetchOpts);
-      cache.screenData = data;
       if (seq !== wsRenderSeq || state.tab !== 'term' || state.selectedKey !== keyAtStart) return;
+      cache.screenData = data;
       paintTerm(state.sessions.find((x) => x.key === keyAtStart) || s, data, { forceScroll });
     }
   } catch (err) {
@@ -3646,6 +3653,7 @@ function handleRichMediaClick(e) {
 $('panel')?.addEventListener('click', handleRichMediaClick);
 $('fileModalBody')?.addEventListener('click', handleRichMediaClick);
 $('btwList')?.addEventListener('click', handleRichMediaClick);
+$('projCtxPreview')?.addEventListener('click', handleRichMediaClick);
 
 // ---- Smart Sticky-Scroll + ResizeObserver + Floating Jump-to-Bottom (from chat-demo MessageList.tsx) ----
 const chatScroll = { sticky: true, lastTop: 0, observer: null };
@@ -4637,7 +4645,7 @@ if ($('promoteBranchBtn')) {
           await api(`/api/session/${encodeURIComponent(s.key)}/rename`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: nextName.trim() }),
+            body: JSON.stringify({ tmuxName: nextName.trim() }),
           }).catch((e) => alert(e.message));
         }
       }

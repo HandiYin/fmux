@@ -7,6 +7,7 @@ import { defaultAgyHome } from '../agent-files.mjs';
 import { log, quoteArg } from '../util.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]+$/;
 
 const DEFAULT_AGENT_SPECS = {
@@ -282,7 +283,7 @@ export class BtwBranchManager {
     if (existing && !fresh) {
       return { branch: existing.branch, meta: existing, reused: true };
     }
-    if (this.inflight.has(parent.key)) {
+    if (!keepExisting && this.inflight.has(parent.key)) {
       return this.inflight.get(parent.key);
     }
     const work = (async () => {
@@ -336,7 +337,7 @@ export class BtwBranchManager {
 
   cleanupAgyBranchDb(rec) {
     if (rec?.forked && rec.agent === 'agy' && rec.branchConvId
-      && UUID_RE.test(rec.branchConvId) && rec.branchConvId !== rec.parentConvId) {
+      && STRICT_UUID_RE.test(rec.branchConvId) && rec.branchConvId !== rec.parentConvId) {
       const base = path.join(this.agyHome, 'conversations', `${rec.branchConvId}.db`);
       for (const suffix of ['', '-wal', '-shm']) {
         try { fs.unlinkSync(`${base}${suffix}`); } catch {}

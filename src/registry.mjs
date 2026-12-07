@@ -166,6 +166,7 @@ export class Registry extends EventEmitter {
     if (idsChanged && this.store?.set) {
       this.store.set('unitIds', Object.fromEntries(this.unitIds.entries()));
     }
+    const toRefresh = [];
     for (const pane of visible) {
       seen.add(pane.paneId);
       let session = this.sessions.get(pane.paneId);
@@ -181,12 +182,20 @@ export class Registry extends EventEmitter {
       } else {
         session.unitId = this.unitIds.get(pane.paneId) || session.unitId;
       }
-      try {
-        await this.refresh(session, pane, snap, isNew);
-      } catch (err) {
-        log('warn', 'registry.refresh', { session: session.name, message: err.message });
-      }
-      if (isNew) this.emit('added', session);
+      toRefresh.push({ session, pane, isNew });
+    }
+    // Bounded parallel refresh (concurrency 6) so 20+ panes don't stall pollOnce sequentially.
+    const CONCURRENCY = 6;
+    for (let i = 0; i < toRefresh.length; i += CONCURRENCY) {
+      const batch = toRefresh.slice(i, i + CONCURRENCY);
+      await Promise.all(batch.map(async ({ session, pane, isNew }) => {
+        try {
+          await this.refresh(session, pane, snap, isNew);
+        } catch (err) {
+          log('warn', 'registry.refresh', { session: session.name, message: err.message });
+        }
+        if (isNew) this.emit('added', session);
+      }));
     }
     for (const [key, session] of this.sessions) {
       if (seen.has(key)) continue;

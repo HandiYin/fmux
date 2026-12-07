@@ -20,7 +20,7 @@ export const VALID_AUTO_COUNCIL_MODES = new Set(['commit_pr', 'all', 'off']);
 export const DEFAULT_AUTO_COUNCIL_MODE = 'commit_pr';
 
 const VERDICT_LINE_RE = /^(?:>\s*)?(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
-const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?![A-Za-z0-9_])/gim;
+const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?:\s*$|\s*[（(—\-·。.,，!！:：])/gim;
 
 const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RESUMED)[\s:|]|<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE))/i;
 const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
@@ -154,7 +154,10 @@ export function buildAcceptanceBrief({ proposition, planCouncil = null, tasks = 
 }
 
 export function parseVerdictFromText(rawText) {
-  const text = String(rawText || '').trim();
+  const raw = String(rawText || '').trim();
+  if (!raw) return '';
+  // Strip fenced code blocks so quoted examples or diffs containing [VERDICT: APPROVE] never auto-approve!
+  const text = raw.replace(/```[\s\S]*?```/g, '').trim();
   if (!text) return '';
   let lastBracket = '';
   VERDICT_LINE_RE.lastIndex = 0;

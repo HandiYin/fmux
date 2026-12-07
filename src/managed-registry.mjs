@@ -311,7 +311,7 @@ export class ManagedRegistry extends Registry {
         log('info', 'lifecycle.retired', { session: s.name });
       });
     }
-    const signature = this.list().map((s) => [s.key, s.unitId || 0, s.name, s.kind, s.status, s.dormant, s.model || '', s.effort || '', s.note, s.title || '', s.lastText.slice(0, 80), runningTasks(s).length, s.tasks?.size || 0].join('\u0001')).join('\u0002');
+    const signature = this.list().map((s) => [s.key, s.unitId || 0, s.name, s.kind, s.status, s.dormant, s.model || '', s.effort || '', s.note, s.title || '', s.lastText.slice(0, 80), Math.max(runningTasks(s).length, s.footerTaskCount || 0), s.tasks?.size || 0].join('\u0001')).join('\u0002');
     if (signature !== this.signature) { this.signature = signature; this.emit('changed'); }
   }
 
@@ -337,8 +337,13 @@ export class ManagedRegistry extends Registry {
         const deadline = this.now() + this.cfg.lifecycle.restoreTimeoutMs;
         do {
           await this.liveRegistry.poll();
-          const raw = this.liveRegistry.sessions.get(s.paneId);
-          if (raw) this.convert(raw);
+          if (s.paneId) {
+            const raw = this.liveRegistry.sessions.get(s.paneId);
+            if (raw) this.convert(raw);
+          } else {
+            for (const raw of this.liveRegistry.list()) this.convert(raw);
+            s = this.sessions.get(key) || s;
+          }
           if (s.kind === this.starting.get(key) && ['idle', 'blocked', 'shell'].includes(s.status) && !s.pending) break;
           await this.wait(250);
         } while (this.now() < deadline);

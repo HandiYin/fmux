@@ -307,6 +307,7 @@ export class GpuRegistry extends EventEmitter {
       const res = await this.fetchImpl(url, {
         method: 'GET',
         headers: { token: env.token, timestamp: String(now), version: '1.0.0' },
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) throw new Error(`Gongji HTTP ${res.status}`);
       const payload = await res.json();
@@ -475,10 +476,10 @@ export class GpuRegistry extends EventEmitter {
 
   emitIfChanged() {
     const sig = JSON.stringify([
-      this.localGpus.map((g) => [g.index, g.utilPct, g.memUsedMb, g.tempC, g.processes?.length || 0]),
+      this.localGpus.map((g) => [g.index, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0]),
       this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
       this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
-      this.volcQueues.map((q) => [q.id, q.used, q.total, q.handiGpus]),
+      this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiGpus]),
       this.gongjiError,
       this.volcError,
     ]);

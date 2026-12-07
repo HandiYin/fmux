@@ -199,3 +199,12 @@ esc to cancel                                              Gemini 4 Neon · xhig
   assert.match(dialog.options[2].label, /KB4 曲线贴身线框效果/);
   assert.equal(dialog.options[3].writeIn, true);
 });
+
+test('Plain arrow-prefixed numbered list without menu hint is not misclassified as a blocking dialog', () => {
+  const prose = `
+Here are the next steps:
+→ 1. Run the training script
+  2. Inspect the validation loss
+`;
+  assert.equal(findDialog(prose), null);
+});

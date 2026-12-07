@@ -7,20 +7,26 @@ import { log, oneLine } from './util.mjs';
 const uid = (prefix) => `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 
 // Match a single standard 5-field cron token against an integer value.
-function matchCronField(expr, value) {
+function matchCronField(expr, value, { isDow = false } = {}) {
   for (const part of String(expr).split(',')) {
-    const [range, stepStr] = part.trim().split('/');
-    const step = stepStr ? Math.max(1, Number(stepStr)) : 1;
+    const [rangeRaw, stepStr] = part.trim().split('/');
+    const range = (rangeRaw || '').trim();
+    if (!range) continue;
+    const step = stepStr ? Math.max(1, Number(stepStr) || 1) : 1;
     if (range === '*') {
       if (value % step === 0) return true;
       continue;
     }
     if (range.includes('-')) {
       const [lo, hi] = range.split('-').map(Number);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
       if (value >= lo && value <= hi && (value - lo) % step === 0) return true;
+      if (isDow && value === 0 && 7 >= lo && 7 <= hi && (7 - lo) % step === 0) return true;
       continue;
     }
-    if (Number(range) === value) return true;
+    const num = Number(range);
+    if (!Number.isFinite(num)) continue;
+    if (num === value || (isDow && value === 0 && num === 7)) return true;
   }
   return false;
 }
@@ -32,7 +38,7 @@ export function cronMatches(expr, date = new Date()) {
     && matchCronField(fields[1], date.getHours())
     && matchCronField(fields[2], date.getDate())
     && matchCronField(fields[3], date.getMonth() + 1)
-    && matchCronField(fields[4], date.getDay());
+    && matchCronField(fields[4], date.getDay(), { isDow: true });
 }
 
 // Manages persistent Heartbeat scheduled tasks and Long-Horizon Goals with supervisor check-ins.
@@ -281,60 +287,72 @@ export class OpsEngine extends EventEmitter {
   async superviseGoal(id, { manual = false } = {}) {
     const goal = this.data.goals.find((x) => x.id === id);
     if (!goal) throw new Error(`goal not found: ${id}`);
-    const supervisor = goal.supervisorRef ? this.router.registry.resolve(goal.supervisorRef) : null;
-    if (!supervisor) throw new Error(`supervisor session not found: "${goal.supervisorRef || '(unset)'}"`);
-    const worker = goal.workerRef ? this.router.registry.resolve(goal.workerRef) : null;
-    const workerInfo = worker
-      ? `${worker.name} (${worker.kind}, status=${worker.status}${worker.note ? `, ${worker.note}` : ''})\n最近输出摘要：${oneLine(worker.lastText || '(暂无)', 280)}`
-      : `${goal.workerRef || '未指定'}（当前未在 tmux 中找到）`;
-    const directive = [
-      `【长期目标监督检查 · ${goal.title}】`,
-      `当前状态：${goal.status} · 进度：${goal.progress}%`,
-      goal.objective ? `目标说明：${goal.objective}` : '',
-      goal.criteria ? `验收标准：${goal.criteria}` : '',
-      `执行会话：${workerInfo}`,
-      '请检查执行会话进展（可用 fmuxctl peek / fmuxctl tasks / fmuxctl ls 查看），判断是否有偏差或阻塞，必要时纠偏或推进下一步。',
-    ].filter(Boolean).join('\n');
+    if (this.running.has(goal.id)) return { ok: false, note: 'already running' };
+    this.running.add(goal.id);
+    try {
+      const supervisor = goal.supervisorRef ? this.router.registry.resolve(goal.supervisorRef) : null;
+      if (!supervisor) throw new Error(`supervisor session not found: "${goal.supervisorRef || '(unset)'}"`);
+      const worker = goal.workerRef ? this.router.registry.resolve(goal.workerRef) : null;
+      const workerInfo = worker
+        ? `${worker.name} (${worker.kind}, status=${worker.status}${worker.note ? `, ${worker.note}` : ''})\n最近输出摘要：${oneLine(worker.lastText || '(暂无)', 280)}`
+        : `${goal.workerRef || '未指定'}（当前未在 tmux 中找到）`;
+      const directive = [
+        `【长期目标监督检查 · ${goal.title}】`,
+        `当前状态：${goal.status} · 进度：${goal.progress}%`,
+        goal.objective ? `目标说明：${goal.objective}` : '',
+        goal.criteria ? `验收标准：${goal.criteria}` : '',
+        `执行会话：${workerInfo}`,
+        '请检查执行会话进展（可用 fmuxctl peek / fmuxctl tasks / fmuxctl ls 查看），判断是否有偏差或阻塞，必要时纠偏或推进下一步。',
+      ].filter(Boolean).join('\n');
 
-    const sent = await this.router.deliver(supervisor, directive);
-    if (!sent) throw new Error(`supervisor session ${supervisor.name} is blocked on a dialog`);
-    const now = Date.now();
-    goal.lastCheckAt = now;
-    goal.updatedAt = now;
-    goal.notes.unshift({ at: now, by: manual ? 'manual-check' : 'auto-check', text: `已向监督会话 ${supervisor.name} 发送进度检查` });
-    goal.notes = goal.notes.slice(0, 30);
-    log('info', 'ops.goal.supervise', { id: goal.id, title: goal.title, supervisor: supervisor.name });
-    this.changed();
-    return { ok: true, supervisor: supervisor.name };
+      const sent = await this.router.deliver(supervisor, directive);
+      if (!sent) throw new Error(`supervisor session ${supervisor.name} is blocked on a dialog`);
+      const now = Date.now();
+      goal.lastCheckAt = now;
+      goal.updatedAt = now;
+      goal.notes.unshift({ at: now, by: manual ? 'manual-check' : 'auto-check', text: `已向监督会话 ${supervisor.name} 发送进度检查` });
+      goal.notes = goal.notes.slice(0, 30);
+      log('info', 'ops.goal.supervise', { id: goal.id, title: goal.title, supervisor: supervisor.name });
+      this.changed();
+      return { ok: true, supervisor: supervisor.name };
+    } finally {
+      this.running.delete(goal.id);
+    }
   }
 
   async tick(nowDate = new Date()) {
-    const now = nowDate.getTime();
-    const minuteTag = `${nowDate.getFullYear()}-${nowDate.getMonth()}-${nowDate.getDate()}-${nowDate.getHours()}-${nowDate.getMinutes()}`;
+    if (this._ticking) return;
+    this._ticking = true;
+    try {
+      const now = nowDate.getTime();
+      const minuteTag = `${nowDate.getFullYear()}-${nowDate.getMonth()}-${nowDate.getDate()}-${nowDate.getHours()}-${nowDate.getMinutes()}`;
 
-    for (const hb of this.data.heartbeats) {
-      if (!hb.enabled) continue;
-      if (hb.scheduleKind === 'cron') {
-        if (hb.lastCronMinute !== minuteTag && cronMatches(hb.cron, nowDate)) {
-          hb.lastCronMinute = minuteTag;
+      for (const hb of this.data.heartbeats) {
+        if (!hb.enabled) continue;
+        if (hb.scheduleKind === 'cron') {
+          if (hb.lastCronMinute !== minuteTag && cronMatches(hb.cron, nowDate)) {
+            hb.lastCronMinute = minuteTag;
+            await this.runHeartbeat(hb.id);
+          }
+        } else if (hb.nextRunAt && now >= hb.nextRunAt) {
           await this.runHeartbeat(hb.id);
         }
-      } else if (hb.nextRunAt && now >= hb.nextRunAt) {
-        await this.runHeartbeat(hb.id);
       }
-    }
 
-    for (const goal of this.data.goals) {
-      if (goal.status !== 'active' || !(goal.checkEveryMinutes > 0) || !goal.supervisorRef) continue;
-      const elapsed = now - (goal.lastCheckAt || goal.createdAt);
-      if (elapsed >= goal.checkEveryMinutes * 60000) {
-        await this.superviseGoal(goal.id).catch((err) => {
-          goal.lastCheckAt = now;
-          goal.notes.unshift({ at: now, by: 'auto-check', text: `监督检查失败：${err.message}` });
-          goal.notes = goal.notes.slice(0, 30);
-          this.changed();
-        });
+      for (const goal of this.data.goals) {
+        if (goal.status !== 'active' || !(goal.checkEveryMinutes > 0) || !goal.supervisorRef) continue;
+        const elapsed = now - (goal.lastCheckAt || goal.createdAt);
+        if (elapsed >= goal.checkEveryMinutes * 60000) {
+          await this.superviseGoal(goal.id).catch((err) => {
+            goal.lastCheckAt = now;
+            goal.notes.unshift({ at: now, by: 'auto-check', text: `监督检查失败：${err.message}` });
+            goal.notes = goal.notes.slice(0, 30);
+            this.changed();
+          });
+        }
       }
+    } finally {
+      this._ticking = false;
     }
   }
 }

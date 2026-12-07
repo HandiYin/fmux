@@ -601,6 +601,9 @@ export class SessionQueueManager {
     } catch {
       return;
     }
+    // Re-check queue/stop/removal guards AFTER async capture so STOP/clear racing with capture never fires Enter/retry!
+    if (q.flushing || q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
+    if (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500) return;
     if (findDialog(screen)) return;
 
     const checkTexts = [...new Set([item._deliveredText, item.text].filter(Boolean))];

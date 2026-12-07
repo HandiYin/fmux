@@ -2090,4 +2090,22 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   assert.ok(workerCouncil, 'non-Lead manual council must open with leadName set to that session');
   assert.equal(h.router.team.sessionBadge(worker)?.discussing?.id, workerCouncil.id, 'non-Lead session itself must show DISCUSSING');
   assert.equal(h.router.team.sessionBadge(lead)?.discussing, null, 'Project Lead must NOT be painted DISCUSSING for a non-Lead manual council');
+
+  // 9) parseVerdictFromText must NOT false-approve CJK prose or fenced code blocks, and sweepPendingRetires must NOT kill a new/user session reusing a retired name
+  const { parseVerdictFromText } = await import('../src/team-council.mjs');
+  const { isBlockedSecretPath } = await import('../src/web/files.mjs');
+  assert.equal(parseVerdictFromText('结论：通过检查代码发现存在 P0 漏洞，需修改'), '');
+  assert.equal(parseVerdictFromText('VERDICT: APPROVE is not justified here'), '');
+  assert.equal(parseVerdictFromText('```md\n[VERDICT: APPROVE]\n```'), '');
+  assert.equal(parseVerdictFromText('结论：通过（所有证据已独立核验）'), 'approve');
+  assert.equal(isBlockedSecretPath('/home/ubuntu/.config/fmux/config.json'), true);
+  assert.equal(isBlockedSecretPath('/proc/self/environ'), true);
+  assert.equal(isBlockedSecretPath('/home/ubuntu/gongji/.env'), true);
+
+  const reusedUser = session({ key: '%250', name: 'reused-name', tmuxSession: 'reused-name', kind: 'agy', cwd: repoDir, status: 'idle' });
+  h.router.registry.sessions.set(reusedUser.key, reusedUser);
+  teamRec.members['old-retired-sid'] = { id: 'old-retired-sid', name: 'reused-name', spawnedBy: 'supervisor', retired: true };
+  teamRec.members['name:reused-name'] = { id: 'name:reused-name', name: 'reused-name', spawnedBy: 'user', retired: false };
+  h.router.team.sweepPendingRetires({ now: Date.now() });
+  assert.equal(killedNames.includes('reused-name'), false, 'sweepPendingRetires must NEVER kill a live user-created session reusing a retired worker name');
 });
