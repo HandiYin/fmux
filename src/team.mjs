@@ -396,6 +396,10 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultStaleCouncilMs = typeof cfgStaleCouncil === 'number' && Number.isFinite(cfgStaleCouncil)
       ? Math.max(0, cfgStaleCouncil)
       : 2 * 60 * 60 * 1000;
+    const cfgOfflinePeer = router?.cfg?.web?.teamOfflinePeerGraceMs;
+    this.defaultOfflinePeerGraceMs = typeof cfgOfflinePeer === 'number' && Number.isFinite(cfgOfflinePeer)
+      ? Math.max(0, cfgOfflinePeer)
+      : 90 * 1000;
     this.data = { version: 1, teams: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
@@ -1622,8 +1626,47 @@ export class TeamCoordinator extends EventEmitter {
     return closedCount;
   }
 
+  isReviewerLive(r) {
+    if (!r) return false;
+    const live = (r.id && this.findLiveSessionByIdOrRef(r.id, { allowFuzzy: false }))
+      || (r.name && this.findLiveSessionByIdOrRef(r.name, { allowFuzzy: false }));
+    return Boolean(live && live.kind !== 'shell');
+  }
+
+  async sweepOfflineCouncilPeers({ now = Date.now(), graceMs = this.defaultOfflinePeerGraceMs } = {}) {
+    let settledCount = 0;
+    for (const [projectId, team] of Object.entries(this.data.teams || {})) {
+      if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
+      for (const c of team.councils) {
+        if (!c || c.status !== 'open' || c.waitingOn !== 'reviewer' || c.lastVerdictRound === c.round) continue;
+        const reviewers = this.councilReviewerList(c);
+        if (reviewers.length <= 1) continue;
+        const voted = reviewers.filter((r) => r.lastVerdictRound === c.round);
+        const pending = reviewers.filter((r) => r.lastVerdictRound !== c.round);
+        if (!voted.length || !pending.length) continue;
+        if (!pending.every((r) => !this.isReviewerLive(r))) continue;
+        const lastAt = Number(c.updatedAt || c.roundDispatchedAt || c.createdAt || 0);
+        if (lastAt > 0 && (now - lastAt) < graceMs) continue;
+        const survivingVerdict = voted.some((r) => r.roundVerdict === 'revise') ? 'revise' : 'approve';
+        try {
+          await this.submitCouncilVerdict(projectId, c.id, {
+            verdict: survivingVerdict,
+            summary: '并行二审会话已离线退出，守卫自动降级按存活主审结果结算',
+            actor: pending[0].name,
+            offlinePeerDegrade: true,
+          });
+          settledCount += 1;
+        } catch (err) {
+          log('warn', 'team.offline_peer_degrade', { projectId, councilId: c.id, message: err.message });
+        }
+      }
+    }
+    return settledCount;
+  }
+
   sweepPendingRetires({ now = Date.now() } = {}) {
     this.sweepStaleCouncils({ now });
+    this.sweepOfflineCouncilPeers({ now }).catch(() => {});
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.members) continue;
       for (const [sid, member] of Object.entries(team.members)) {
@@ -3328,7 +3371,7 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
-  async submitCouncilVerdict(projectId, councilId, { verdict = '', summary = '', actor = 'Reviewer' } = {}) {
+  async submitCouncilVerdict(projectId, councilId, { verdict = '', summary = '', actor = 'Reviewer', offlinePeerDegrade = false } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const council = this.findCouncil(team, councilId);
     if (!council) throw new TeamError(404, `找不到商议议题: ${councilId || '(当前无活动议题)'}`);
@@ -3358,54 +3401,88 @@ export class TeamCoordinator extends EventEmitter {
     }
 
     const voterName = revEntry?.name || council.reviewerName || actorName || 'Reviewer';
-    if (revEntry) {
-      revEntry.roundVerdict = v;
-      revEntry.roundSummary = cleanSum;
-      revEntry.lastVerdictRound = council.round;
+    if (offlinePeerDegrade) {
+      // Mark all remaining offline pending peers as degraded-offline and settle using surviving voters only
+      for (const r of reviewers) {
+        if (r.lastVerdictRound !== council.round) {
+          r.roundVerdict = 'abstain_offline';
+          r.roundSummary = cleanSum;
+          r.lastVerdictRound = council.round;
+        }
+      }
+      council.turns.push({
+        round: council.round,
+        role: 'system',
+        actor: 'offline-peer-guard',
+        verdict: v,
+        content: cleanSum,
+        ts: now,
+      });
+    } else {
+      if (revEntry) {
+        revEntry.roundVerdict = v;
+        revEntry.roundSummary = cleanSum;
+        revEntry.lastVerdictRound = council.round;
+      }
+      council.turns.push({
+        round: council.round,
+        role: 'reviewer',
+        actor: voterName,
+        verdict: v,
+        content: cleanSum,
+        ts: now,
+      });
     }
-    council.turns.push({
-      round: council.round,
-      role: 'reviewer',
-      actor: voterName,
-      verdict: v,
-      content: cleanSum,
-      ts: now,
-    });
     council.updatedAt = now;
 
-    // Dual-reviewer consensus: unless escalating immediately, wait until all reviewers have voted for this round.
-    if (reviewers.length > 1 && v !== 'escalate') {
+    // Dual-reviewer consensus: unless escalating immediately, wait until all live reviewers have voted for this round.
+    // Offline-peer degradation guard: if every remaining pending peer is already dead/offline, degrade immediately
+    // and settle using the surviving reviewer(s) instead of hanging forever in `waitingOn: reviewer`.
+    if (reviewers.length > 1 && v !== 'escalate' && !offlinePeerDegrade) {
       const pendingPeers = reviewers.filter((r) => r.lastVerdictRound !== council.round);
       if (pendingPeers.length > 0) {
-        const votedCnt = reviewers.length - pendingPeers.length;
-        this.pushFeed(team, {
-          type: 'council',
-          from: voterName,
-          to: pendingPeers.map((r) => r.name).join(', '),
-          taskId: council.taskIds[0] || '',
-          text: `[${votedCnt}/${reviewers.length} ${v.toUpperCase()} R${council.round}/${council.maxRounds}] ${voterName} 已提交裁决，等待 ${pendingPeers.map((r) => r.name).join(', ')}`,
-        });
-        this.changed(project.id);
-        return {
-          ok: true,
-          projectId: project.id,
-          council,
-          status: council.status,
-          waitingForPeers: pendingPeers.map((r) => r.name),
-          team: this.snapshotProject(project.id),
-        };
+        const allPendingOffline = pendingPeers.every((r) => !this.isReviewerLive(r));
+        if (allPendingOffline) {
+          for (const r of pendingPeers) {
+            r.roundVerdict = 'abstain_offline';
+            r.roundSummary = '并行二审会话已离线退出，自动降级按存活主审裁决结算';
+            r.lastVerdictRound = council.round;
+          }
+        } else {
+          const votedCnt = reviewers.length - pendingPeers.length;
+          this.pushFeed(team, {
+            type: 'council',
+            from: voterName,
+            to: pendingPeers.map((r) => r.name).join(', '),
+            taskId: council.taskIds[0] || '',
+            text: `[${votedCnt}/${reviewers.length} ${v.toUpperCase()} R${council.round}/${council.maxRounds}] ${voterName} 已提交裁决，等待 ${pendingPeers.map((r) => r.name).join(', ')}`,
+          });
+          this.changed(project.id);
+          return {
+            ok: true,
+            projectId: project.id,
+            council,
+            status: council.status,
+            waitingForPeers: pendingPeers.map((r) => r.name),
+            team: this.snapshotProject(project.id),
+          };
+        }
       }
     }
 
-    // All reviewers for this round have voted (or immediate escalate) -> compute final round verdict & merged summary!
+    // All reviewers for this round have voted (or offline peer degraded / immediate escalate) -> compute final round verdict & merged summary!
+    const activeReviewers = reviewers.filter((r) => r.roundVerdict !== 'abstain_offline');
     const finalVerdict = v === 'escalate'
       ? 'escalate'
-      : (reviewers.length > 1 && reviewers.some((r) => r.roundVerdict === 'revise') ? 'revise' : v);
+      : (activeReviewers.some((r) => r.roundVerdict === 'revise') ? 'revise' : v);
     const finalSummary = (reviewers.length > 1 && v !== 'escalate')
-      ? cleanText(reviewers.map((r) => `#### [${r.name} · ${r.model} · ${(r.roundVerdict || 'approve').toUpperCase()}]\n${r.roundSummary || '(无附加说明)'}`).join('\n\n'), 3600)
+      ? cleanText(reviewers.map((r) => {
+        const vLbl = r.roundVerdict === 'abstain_offline' ? 'OFFLINE·已降级跳过' : (r.roundVerdict || 'approve').toUpperCase();
+        return `#### [${r.name} · ${r.model} · ${vLbl}]\n${r.roundSummary || '(无附加说明)'}`;
+      }).join('\n\n'), 3600)
       : cleanSum;
     const revName = reviewers.length > 1 && v !== 'escalate'
-      ? reviewers.map((r) => r.name).join(' + ')
+      ? (activeReviewers.length ? activeReviewers : reviewers).map((r) => r.name).join(' + ')
       : voterName;
 
     council.lastVerdictRound = council.round;

@@ -2035,4 +2035,35 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await fetch(`${base}/api/session/${encodeURIComponent(f1.branch.key)}/kill`, { method: 'POST', headers });
   assert.ok(h.router.registry.sessions.has('%1'), 'parent lead must stay alive when a fork is deleted');
   assert.ok(h.router.registry.sessions.has(f2.branch.key), 'sibling fork must stay alive when another fork is deleted');
+
+  // 7) Dual-reviewer offline degradation guard: when peer reviewer (-cx) crashes/exits after primary approves,
+  // sweepOfflineCouncilPeers automatically degrades & settles as approved instead of hanging forever!
+  const livePrimaryRev = session({ key: '%201', name: 'rev-live-primary', tmuxSession: 'rev-live-primary', kind: 'agy', cwd: repoDir, status: 'idle' });
+  const deadCxRev = session({ key: '%202', name: 'rev-dead-cx', tmuxSession: 'rev-dead-cx', kind: 'shell', cwd: repoDir, status: 'shell' });
+  h.router.registry.sessions.set(livePrimaryRev.key, livePrimaryRev);
+  h.router.registry.sessions.set(deadCxRev.key, deadCxRev);
+  teamRec.councils.push({
+    id: 'C-88',
+    status: 'open',
+    phase: 'general',
+    topic: 'offline peer guard test',
+    round: 1,
+    maxRounds: 5,
+    waitingOn: 'reviewer',
+    reviewerId: livePrimaryRev.key,
+    reviewerName: livePrimaryRev.name,
+    taskIds: [],
+    createdAt: Date.now() - 180_000,
+    updatedAt: Date.now() - 180_000,
+    turns: [],
+    reviewers: [
+      { id: livePrimaryRev.key, key: livePrimaryRev.key, name: livePrimaryRev.name, agent: 'agy', model: 'gemini-4-carbon-high', roundVerdict: 'approve', roundSummary: 'Primary LGTM', lastVerdictRound: 1 },
+      { id: deadCxRev.key, key: deadCxRev.key, name: deadCxRev.name, agent: 'codex', model: 'gpt-6.2-astra', roundVerdict: '', roundSummary: '', lastVerdictRound: 0 },
+    ],
+  });
+  const settled = await h.router.team.sweepOfflineCouncilPeers({ now: Date.now(), graceMs: 60_000 });
+  assert.equal(settled, 1, 'offline peer guard must auto-settle council when pending peer exited to bare shell');
+  const c88 = teamRec.councils.find((c) => c.id === 'C-88');
+  assert.equal(c88.status, 'approved');
+  assert.match(c88.decisionNote, /OFFLINE·已降级跳过/);
 });
