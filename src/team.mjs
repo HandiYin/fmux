@@ -259,7 +259,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '0. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
     '1. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
     '2. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
-    '3. **共绩免审批 & 本机内存 60% 熔断**：共绩（`gongji`）多卡并行实验已预批免询问、优先拉高 GPU 利用率并登记 `fmuxctl gpu register/release`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
+    '3. **优先共绩（`gongji`）多卡并行训练 & 本机内存 60% 熔断**：凡训练、微调、消融/对照、多 seed 或批量评测，**一律默认优先拆成多卡/多作业直接提交到共绩（`gongji`）集群并行跑**（`handi-` 前缀、永久预批免询问无预算上限、**严禁本机单卡串行排队或替用户省卡**），拉高 GPU 利用率并登记 `fmuxctl gpu register/release --cluster gongji`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
     '4. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
     '',
     '### `fmuxctl team` 速查',
@@ -302,6 +302,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   const projFlag = project?.id ? ` --project ${project.id}` : '';
   lines.push(
     '',
+    '> 算力规范：若涉及训练/微调/消融/多 seed/批量评测，**默认优先直接上共绩（`gongji`）集群多卡/多作业并行跑**（`handi-` 前缀、免审批无预算上限、不要在本机串行或省卡），拉高 GPU 利用率并登记 `fmuxctl gpu register/release --cluster gongji`。',
     `> 完成后运行 \`fmuxctl team report${projFlag} --task ${task?.id || 'T-01'} --status done --artifact "<产出路径>" --evidence "<验证结果>" "<简明结论>"\` 回传（需只读协作调 \`fmuxctl team ask${projFlag} <worker> "<问题>"\`；阻塞用 \`--status blocked\`）。`,
   );
   return lines.join('\n');
@@ -1334,7 +1335,7 @@ export class TeamCoordinator extends EventEmitter {
     const goalBlock = userGoal
       ? (initialProp
         ? `### 人类下达的初始命题 (${initialProp.id})\n${userGoal}\n\n${buildAutoCouncilPlanDirective({ project: { ...project, councilMaxRounds: team.councilMaxRounds }, proposition: initialProp })}`
-        : `### 人类下达的初始目标\n${userGoal}\n\n执行要求（务必遵守）：请按 Supervisor 铁律处理——先快速运行 \`fmuxctl team status\` 摸清成员，把目标拆解为边界清晰且**尽可能并行**的子任务记入任务板，并**直接并行派发给已有空闲 Worker 或 \`fmuxctl team spawn\` 拉起临时 Worker 执行**（不要亲自替 Worker 写业务代码或逐文件深挖；涉及共绩集群实验无需请示直接多卡并行调度并拉高 GPU 利用率），派完简报分工后即结束本轮休眠等待唤醒。`)
+        : `### 人类下达的初始目标\n${userGoal}\n\n执行要求（务必遵守）：请按 Supervisor 铁律处理——先快速运行 \`fmuxctl team status\` 摸清成员，把目标拆解为边界清晰且**尽可能并行**的子任务记入任务板，并**直接并行派发给已有空闲 Worker 或 \`fmuxctl team spawn\` 拉起临时 Worker 执行**（不要亲自替 Worker 写业务代码或逐文件深挖；**凡训练/消融/多 seed/批量评测一律默认优先拆成多卡/多作业直接提交到共绩 \`gongji\` 集群并行跑，免审批无预算上限，严禁本机串行排队或替用户省卡，并拉高 GPU 利用率**），派完简报分工后即结束本轮休眠等待唤醒。`)
       : '请先运行 `fmuxctl team status` 了解项目成员与任务板，用简洁 3–5 行确认就绪并等待人类下达目标（普通命题拆解后直接并行派发给空闲或临时 Worker；按下 Council 按钮或涉及 Commit / PR 时自动进入双 Leader 商议与验收）。';
     const bodyPrompt = [proto, goalBlock].filter(Boolean).join('\n\n');
     const combinedPrompt = injectContext
