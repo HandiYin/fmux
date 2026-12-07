@@ -2880,7 +2880,7 @@ $('composer').onsubmit = async (e) => {
 if ($('councilSendBtn')) {
   $('councilSendBtn').onclick = () => {
     const s = selectedSession();
-    if (!s || !s.team?.isSupervisor || s.kind === 'shell') return;
+    if (!canUseCouncilButton(s)) return;
     if (state.councilArmedKeys.has(s.key)) state.councilArmedKeys.delete(s.key);
     else state.councilArmedKeys.add(s.key);
     syncStopButton(s);
