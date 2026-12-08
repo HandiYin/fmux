@@ -1372,6 +1372,10 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
   const reworkAssign = await h.router.api['team.assign']({ project: pid, workerRef: 'auto-w1', title: '补跑种子2方差', instruction: '补齐方差统计' });
   assert.equal(reworkAssign.ok, true, 'Acceptance Council REVISE must allow Lead to dispatch rework Workers');
 
+  // Long-running rework tasks (e.g. 6-9h multi-GPU waves) must protect open Acceptance Council from stale-council expiration!
+  assert.equal(web.team.sweepStaleCouncils({ now: Date.now() + 8 * 60 * 60 * 1000 }), 0, 'Acceptance Council waiting on active rework tasks must NOT be auto-expired');
+  assert.equal((await h.router.api['team.status']({ project: pid })).councils.find((c) => c.id === 'C-02')?.status, 'open');
+
   // Lead responds R2 -> Acceptance Reviewer approves -> Proposition transitions to 'accepted' and DISCUSSING clears!
   await h.router.api['team.council.respond']({ project: pid, councilId: 'C-02', response: '已补齐 3-seed 方差统计 (89.2% ± 1.1%)' });
   await h.router.api['team.council.verdict']({ project: pid, councilId: 'C-02', verdict: 'approve', summary: '全部命题要求与验证证据均已核验达标，验收通过。' });

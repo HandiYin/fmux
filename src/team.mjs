@@ -1635,12 +1635,23 @@ export class TeamCoordinator extends EventEmitter {
     });
   }
 
-  isCouncilStale(council, now = Date.now(), staleMs = this.defaultStaleCouncilMs) {
+  isCouncilStale(council, now = Date.now(), staleMs = this.defaultStaleCouncilMs, team = null) {
     if (!council || council.status !== 'open') return false;
     const lastAt = Number(council.updatedAt || council.roundDispatchedAt || council.createdAt || 0);
     if (!lastAt) return false;
     const age = now - lastAt;
     if (age < staleMs) return false;
+    // Never auto-expire an Acceptance Council waiting on Lead rework while active rework tasks are still in progress / queued!
+    if (council.phase === 'accept' && council.waitingOn === 'lead' && team && Array.isArray(team.tasks)) {
+      const activeRework = team.tasks.filter((t) =>
+        t && (t.status === 'in_progress' || t.status === 'review' || (t.status === 'todo' && Number(t.createdAt || 0) >= Number(council.createdAt || 0) - 60_000)),
+      );
+      if (activeRework.length > 0) {
+        const latestTaskTouch = activeRework.reduce((mx, t) => Math.max(mx, Number(t.updatedAt || t.createdAt || 0)), lastAt);
+        const reworkStaleCapMs = Math.max(staleMs * 12, 24 * 60 * 60 * 1000);
+        if ((now - latestTaskTouch) < reworkStaleCapMs) return false;
+      }
+    }
     const reviewers = this.councilReviewerList(council);
     const anyLive = reviewers.some((r) => Boolean(
       (r?.id && this.findLiveSessionByIdOrRef(r.id, { allowFuzzy: false }))
@@ -1656,7 +1667,7 @@ export class TeamCoordinator extends EventEmitter {
       if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
       let touched = false;
       for (const c of team.councils) {
-        if (!this.isCouncilStale(c, now, staleMs)) continue;
+        if (!this.isCouncilStale(c, now, staleMs, team)) continue;
         c.status = 'closed';
         c.decision = 'expired';
         c.decidedBy = 'system';
@@ -3176,7 +3187,7 @@ export class TeamCoordinator extends EventEmitter {
     const now = Date.now();
     const active = [...team.councils].reverse().find(
       (c) => c.status === 'open'
-        && !this.isCouncilStale(c, now)
+        && !this.isCouncilStale(c, now, this.defaultStaleCouncilMs, team)
         && ((c.leadId ? c.leadId === sid : isSup) || c.reviewerId === sid || (Array.isArray(c.reviewers) && c.reviewers.some((r) => r.id === sid))),
     );
     if (!active) return null;
