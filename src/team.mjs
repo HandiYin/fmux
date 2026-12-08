@@ -21,6 +21,7 @@ import {
   DEFAULT_REVIEWER_MODEL,
   isLeadClarifyingQuestion,
   isSubstantiveProposition,
+  isWaitingForBackgroundStub,
   MAX_COUNCIL_ROUNDS_CAP,
   parseVerdictFromText,
   REVIEWER_MODEL_CHOICES,
@@ -4276,17 +4277,22 @@ export class TeamCoordinator extends EventEmitter {
       if (cleared) this.changed(projectId);
     }
     if (!team.activeProposition) return;
-    if (session.status === 'blocked' || session.status === 'background' || session.dialog) return;
-    if (runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
+    if (session.status === 'blocked' || session.dialog) return;
     if (this.hasPendingQueue?.(session, { queuedOnly: true })) return;
+    const hasBackgroundWork = session.status === 'background'
+      || runningTasks(session).length > 0
+      || (session.footerTaskCount || 0) > 0;
     const prop = team.activeProposition;
     if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt) return;
     const text = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
     if (!text) return;
 
-    // Phase 1: Lead finished drafting implementation plan for a council-engaged proposition -> auto-open Plan Council
+    // Phase 1: Lead finished drafting implementation plan for a council-engaged proposition -> auto-open Plan Council.
+    // Allow launching even while the Lead has unrelated background tasks (e.g. `team wait` or GPU training monitors),
+    // skipping only clarifying questions or short "waiting on background task" stubs.
     if (prop.stage === 'planning' && !prop.planCouncilId && !this.autoCouncilInflight.has(projectId)) {
       if (isLeadClarifyingQuestion(text)) return;
+      if (hasBackgroundWork && isWaitingForBackgroundStub(text)) return;
       this.autoCouncilInflight.add(projectId);
       const isCommitPr = prop.triggerReason === 'commit_pr';
       const topicPrefix = isCommitPr ? '[Commit/PR 评审]' : '[实现评审]';
@@ -4307,7 +4313,8 @@ export class TeamCoordinator extends EventEmitter {
       return;
     }
 
-    // Phase 2 fallback: if Lead completed a 0-subtask proposition directly, auto-open Acceptance Council
+    // Phase 2 fallback: keep strict background guard so Acceptance Council never fires while execution tasks are still running.
+    if (hasBackgroundWork) return;
     if (prop.stage === 'executing' && !prop.acceptCouncilId) {
       Promise.resolve(this.maybeTriggerAcceptanceCouncil(projectId, {
         supervisorSummary: text,
@@ -4346,16 +4353,21 @@ export class TeamCoordinator extends EventEmitter {
     if (
       manualMember?.pendingManualCouncil
       && session.status !== 'blocked'
-      && session.status !== 'background'
       && !session.dialog
-      && runningTasks(session).length === 0
-      && (session.footerTaskCount || 0) === 0
       && !this.hasPendingQueue?.(session, { queuedOnly: true })
     ) {
+      const hasBg = session.status === 'background'
+        || runningTasks(session).length > 0
+        || (session.footerTaskCount || 0) > 0;
       const mc = manualMember.pendingManualCouncil;
       const turnStartedAt = Number(turn?.startedAt || 0);
       const replyText = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
-      if (replyText && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt) && !isLeadClarifyingQuestion(replyText)) {
+      if (
+        replyText
+        && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt)
+        && !isLeadClarifyingQuestion(replyText)
+        && !(hasBg && isWaitingForBackgroundStub(replyText))
+      ) {
         delete manualMember.pendingManualCouncil;
         this.changed(projectId);
         const brief = `### 用户命题 (${mc.id} · 手动评审 @${session.name})\n${cleanText(mc.prompt, 1800)}\n\n### 方案详情\n${cleanText(replyText, 10000)}`;

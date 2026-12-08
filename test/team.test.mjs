@@ -1306,12 +1306,25 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
     /命题 P-01 尚未完成实现方案双 Leader 评审/,
   );
 
-  // 4) Lead finishes drafting implementation plan -> Phase 1 Plan Council opens AUTOMATICALLY!
+  // 4) Lead finishes drafting implementation plan EVEN WHILE an unrelated BG-TASK (e.g. GPU monitor / team wait) is running!
+  //    First verify a short "waiting on background task" stub does NOT prematurely open Council.
+  lead.status = 'background';
+  lead.footerTaskCount = 1;
+  h.router.registry.emit('turn_end', lead, {
+    text: '已启动后台监控脚本，等待后台任务完成后再汇报。',
+    startedAt: Date.now() + 5,
+  });
+  await sleep(40);
+  assert.equal((await h.router.api['team.status']({ project: pid })).councils.length, 0, 'short background-wait stub must not prematurely open Plan Council');
+
+  //    Then a substantive plan reply MUST auto-open Phase 1 Plan Council despite status=background & footerTaskCount=1!
   h.router.registry.emit('turn_end', lead, {
     text: '实现方案：1. 在 reward.py 中新增 contact_force_term 权重 0.35；2. 4 卡并行跑 baseline vs contact_force 两个 seed；3. 验收指标为成功率 >= 85% 且单测全过。',
     startedAt: Date.now() + 10,
   });
   await sleep(80);
+  lead.status = 'idle';
+  lead.footerTaskCount = 0;
   const snapPlan = await h.router.api['team.status']({ project: pid });
   assert.equal(snapPlan.activeProposition.stage, 'plan_council');
   assert.equal(snapPlan.councils.length, 1);

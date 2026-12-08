@@ -105,6 +105,14 @@ export function isLeadClarifyingQuestion(rawText) {
   return false;
 }
 
+export function isWaitingForBackgroundStub(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return true;
+  // Long substantive proposals (even when a background monitor / team-wait is active) should open Council immediately.
+  if (text.length >= 220) return false;
+  return /(?:正在后台|后台(?:正在|运行|执行|跑|监控|等待)|已(?:在)?后台(?:启动|运行|挂起)|稍后(?:继续|汇报|同步|汇总|返回)|等待.*(?:后台|任务|结果|完成|返回)|running in (?:the )?background|waiting for (?:the )?background|will report back)/i.test(text);
+}
+
 export function buildAutoCouncilPlanDirective({ project, proposition }) {
   const projFlag = project?.id ? ` --project ${project.id}` : '';
   const isCommitPr = proposition?.triggerReason === 'commit_pr';
