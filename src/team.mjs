@@ -940,7 +940,9 @@ export class TeamCoordinator extends EventEmitter {
       }
     };
     this.onAddedBound = (session) => {
-      if (!session || (session.status !== 'idle' && session.status !== 'background')) return;
+      if (!session) return;
+      this.adoptHandoffEphemeralWorker(session);
+      if (session.status !== 'idle' && session.status !== 'background') return;
       Promise.resolve(this.ensureWorkerAgyModelForSession(session)).catch((err) => log('warn', 'team.worker_model_added', { message: err.message }));
     };
     this.router.registry.on('turn_end', this.onTurnEndBound);
@@ -1715,11 +1717,73 @@ export class TeamCoordinator extends EventEmitter {
     return settledCount;
   }
 
+  adoptHandoffEphemeralWorker(session) {
+    if (!session || session.kind === 'shell') return false;
+    const m = /^(.+?)-v(\d+)$/i.exec(String(session.name || '').trim());
+    if (!m) return false;
+    const base = m[1];
+    const ver = Number(m[2]);
+    if (!Number.isFinite(ver) || ver < 2) return false;
+    const found = this.resolveTeamForSession(session);
+    if (!found) return false;
+    const { projectId, team, sid } = found;
+    if (!sid || sid === team.supervisorId) return false;
+    const existing = team.members?.[sid];
+    if (existing && existing.spawnedBy === 'supervisor') return false;
+    const prevNames = new Set([base]);
+    if (ver > 2) prevNames.add(`${base}-v${ver - 1}`);
+    let prevSid = '';
+    let prev = null;
+    for (const [k, rec] of Object.entries(team.members || {})) {
+      if (!rec || k === sid || k === team.supervisorId || rec.isReviewer) continue;
+      if (rec.spawnedBy !== 'supervisor') continue;
+      if (prevNames.has(rec.name) || prevNames.has(k)) {
+        prevSid = k;
+        prev = rec;
+        break;
+      }
+    }
+    if (!prev) return false;
+    this.ensureMemberRecord(team, session, {
+      role: prev.role || 'Worker',
+      spawnedBy: 'supervisor',
+      agent: session.kind || prev.agent || 'agy',
+      cwd: session.cwd || prev.cwd || '',
+      worktree: prev.worktree || '',
+      lastAssignedTaskId: prev.lastAssignedTaskId || '',
+      lastSummary: prev.lastSummary || '',
+      retired: false,
+      retiredAt: 0,
+      retireReason: '',
+    });
+    for (const t of team.tasks || []) {
+      if (t.status === 'done' || t.status === 'cancelled') continue;
+      if (t.assigneeId === prevSid || t.assigneeName === prev.name) {
+        t.assigneeId = sid;
+        t.assigneeName = session.name;
+      }
+    }
+    const prevLive = this.findLiveSessionByIdOrRef(prevSid, { allowFuzzy: false })
+      || (prev.name ? this.findLiveSessionByIdOrRef(prev.name, { allowFuzzy: false }) : null);
+    if (!prevLive && !prev.retired) {
+      prev.retired = true;
+      prev.retiredAt = Date.now();
+      prev.retireReason = `已交接给 ${session.name}`;
+    }
+    this.changed(projectId);
+    log('info', 'team.handoff_adopt_ephemeral', { projectId, from: prev.name, to: session.name, sid });
+    return true;
+  }
+
   sweepPendingRetires({ now = Date.now() } = {}) {
     this.sweepStaleCouncils({ now });
     this.sweepOfflineCouncilPeers({ now }).catch(() => {});
+    for (const s of this.liveSessions()) {
+      this.adoptHandoffEphemeralWorker(s);
+    }
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.members) continue;
+      let archivedGhost = false;
       for (const [sid, member] of Object.entries(team.members)) {
         if (!member || sid === team.supervisorId || member.humanTakeover) continue;
         // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
@@ -1743,6 +1807,16 @@ export class TeamCoordinator extends EventEmitter {
         if (member.spawnedBy !== 'supervisor' || member.retired) continue;
         const closedReviewer = member.isReviewer && !this.isReviewerInOpenCouncil(team, sid, member.name);
         if (member.retirePending || closedReviewer) {
+          const liveChk = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
+            || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+          if (!liveChk) {
+            member.retired = true;
+            member.retiredAt = now;
+            member.retirePending = false;
+            member.retireReason = member.retirePendingReason || (closedReviewer ? '双 Leader 商议已结束，离线 Reviewer 自动归档' : '会话已离线，自动归档');
+            archivedGhost = true;
+            continue;
+          }
           this.maybeScheduleAutoRetire(projectId, sid, {
             reason: member.retirePendingReason || (closedReviewer ? '双 Leader 商议已结束，自动回收独立 Reviewer' : '任务完成且无后续待办'),
             graceMs: closedReviewer ? Math.min(this.defaultRetireGraceMs, 6000) : null,
@@ -1752,7 +1826,16 @@ export class TeamCoordinator extends EventEmitter {
         if (this.hasOpenTasksForMember(team, sid, member.name)) continue;
         const live = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
           || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
-        if (!live) continue;
+        if (!live) {
+          const lastTouch = Math.max(member.updatedAt || 0, member.createdAt || 0, member.lastDispatchedAt || 0);
+          if (!lastTouch || (now - lastTouch) > 60_000) {
+            member.retired = true;
+            member.retiredAt = now;
+            member.retireReason = '会话已离线，自动归档历史记录';
+            archivedGhost = true;
+          }
+          continue;
+        }
         if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0) continue;
         if (this.hasPendingQueue?.(live)) continue;
         // Bare shell (agent exited) -> retire quickly
@@ -1772,6 +1855,7 @@ export class TeamCoordinator extends EventEmitter {
           });
         }
       }
+      if (archivedGhost) this.changed(projectId);
     }
   }
 
