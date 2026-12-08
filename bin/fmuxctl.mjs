@@ -167,7 +167,7 @@ async function main() {
       const resume = take(args, '--resume') || (has(args, '--continue') ? 'last' : 'new');
       const params = {
         agent: take(args, '--agent') || 'claude',
-        cwd: take(args, '--cwd') || '~',
+        cwd: take(args, '--cwd') || '',
         prompt: take(args, '--prompt') || '',
         model: take(args, '--model') || '',
         effort: take(args, '--effort') || '',
@@ -480,10 +480,11 @@ async function main() {
         }
         if (op === 'verdict') {
           const verdict = take(args, '--verdict') || '';
-          const actor = take(args, '--from') || envSession || 'Reviewer';
+          const fromFlag = take(args, '--from') || '';
+          const actor = fromFlag || envSession || 'Reviewer';
           const councilId = args.shift() || '';
           const summary = args.join(' ');
-          return printAck(await call('team.council.verdict', { project, cwd, sessionRef: envSession, councilId, verdict, summary, actor }));
+          return printAck(await call('team.council.verdict', { project, cwd, sessionRef: envSession, fromRef: fromFlag || envSession, councilId, verdict, summary, actor }));
         }
         if (op === 'respond' || op === 'escalate') {
           const actor = take(args, '--from') || envSession || 'Supervisor';
@@ -565,19 +566,20 @@ async function main() {
         let reconnectFailures = 0;
         while (true) {
           try {
-            const res = await callControl(socket, 'team.wait', { project, cwd, sessionRef: envSession, timeoutMs, since }, timeoutMs + 5000);
+            const res = await callControl(socket, 'team.wait', { ...callerMeta, project, cwd, sessionRef: envSession, timeoutMs, since }, timeoutMs + 5000);
             reconnectFailures = 0;
             const hasEvents = Array.isArray(res?.events) && res.events.length > 0;
             if (hasEvents || once || (!res?.closed && !res?.timeout)) {
               return console.log(JSON.stringify(res, null, 2));
             }
-            if (Number.isFinite(Number(res?.seq)) && Number(res.seq) > since) {
-              since = Number(res.seq);
-            }
-            // Transparently reconnect on daemon restart (`closed: true`) or quiet timeout (`timeout: true`)
-            // so XHIGH Lead is never woken with an empty turn!
             if (res?.closed) {
+              since = 0;
               await new Promise((r) => setTimeout(r, 2000));
+            } else {
+              const nextSeq = Number(res?.lastSeq ?? res?.seq);
+              if (Number.isFinite(nextSeq) && nextSeq > since) {
+                since = nextSeq;
+              }
             }
           } catch (err) {
             if (once || ++reconnectFailures > 12) throw err;

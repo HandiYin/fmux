@@ -73,7 +73,7 @@ const TEXT_EXTS = new Set([
 
 const BLOCKED_PATH_PATTERNS = [
   /^\/etc\/g?shadow$/,
-  /^\/proc\/[^/]+\/environ$/,
+  /^\/proc\/.*\/environ$/,
   /[/\\]\.ssh[/\\](?:id_[^/\\]+|authorized_keys|config)$/,
   /[/\\]\.config[/\\]fmux[/\\](?:app-secret|config\.json)$/,
   /[/\\]fmux[/\\]oidc-sessions\.json$/,
@@ -82,7 +82,8 @@ const BLOCKED_PATH_PATTERNS = [
   /[/\\]\.aws[/\\]credentials$/,
   /[/\\]\.netrc$/,
   /[/\\]\.(?:dsh|claude)[/\\]\.?credentials\.(?:ya?ml|json)$/i,
-  /\.(?:pem|key|p12|pfx)$/i,
+  /[/\\]userconfig\.json$/i,
+  /\.(?:pem|key|p12|pfx|p8)$/i,
 ];
 
 export function isBlockedSecretPath(filePath) {
@@ -127,6 +128,7 @@ export function resolveLocalPath(rawInput, cwd = '') {
   if (/^file:\/\//i.test(raw)) {
     raw = raw.replace(/^file:\/\/(?:localhost)?/i, '');
     try { raw = decodeURIComponent(raw); } catch {}
+    if (!raw || raw.includes('\0')) throw new Error('invalid path');
   }
 
   // Strip :line or :line:col suffix when path itself doesn't exist verbatim
@@ -283,6 +285,12 @@ export function readFileMetaPayload(rawPath, cwd = '') {
     };
   }
 
+  if (!st.isFile()) {
+    const err = new Error('仅支持读取常规文件，禁止访问管道/设备/特殊文件');
+    err.statusCode = 400;
+    throw err;
+  }
+
   let kind = classifyFileKind(filePath);
   const mime = mimeFor(filePath);
   const ext = path.extname(filePath).toLowerCase();
@@ -310,8 +318,11 @@ export function readFileMetaPayload(rawPath, cwd = '') {
     try {
       const fd = fs.openSync(filePath, 'r');
       const probe = Buffer.alloc(Math.min(st.size, 4096));
-      fs.readSync(fd, probe, 0, probe.length, 0);
-      fs.closeSync(fd);
+      try {
+        if (probe.length > 0) fs.readSync(fd, probe, 0, probe.length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
       if (looksTextBuffer(probe)) kind = 'text';
     } catch {}
   }
@@ -349,6 +360,11 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
     res.end(JSON.stringify({ error: 'path is a directory; use /api/file-meta' }));
     return;
   }
+  if (!st.isFile()) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'only regular files are supported' }));
+    return;
+  }
 
   const mime = mimeFor(filePath);
   const ext = path.extname(filePath).toLowerCase();
@@ -383,13 +399,25 @@ export function serveLocalFile(req, res, rawPath, { cwd = '', download = false }
   if (rangeHeader && st.size > 0) {
     const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
     if (m) {
+      if (!m[1] && !m[2]) {
+        res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+        res.end();
+        return;
+      }
       let start = m[1] ? Number(m[1]) : 0;
       let end = m[2] ? Number(m[2]) : st.size - 1;
       if (!m[1] && m[2]) {
-        start = Math.max(0, st.size - Number(m[2]));
+        const suffixLen = Number(m[2]);
+        if (!suffixLen) {
+          res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+          res.end();
+          return;
+        }
+        start = Math.max(0, st.size - suffixLen);
         end = st.size - 1;
       }
-      if (start >= st.size || end >= st.size || start > end) {
+      end = Math.min(end, st.size - 1);
+      if (start >= st.size || start > end) {
         res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
         res.end();
         return;
@@ -552,6 +580,9 @@ export function handleLoopbackProxy(req, res, { port, restPath, selfPort = 0 }) 
     headers: fwdHeaders,
   }, (proxyRes) => {
     const outHeaders = { ...proxyRes.headers };
+    delete outHeaders['set-cookie'];
+    // Sandbox proxied loopback responses into an opaque origin so proxied apps cannot read WebMUX cookies or call /api/*.
+    outHeaders['content-security-policy'] = 'sandbox allow-forms allow-modals allow-popups allow-scripts';
     if (outHeaders.location) {
       const loc = String(outHeaders.location);
       const localLoc = parseLoopbackUrl(loc);
@@ -568,21 +599,24 @@ export function handleLoopbackProxy(req, res, { port, restPath, selfPort = 0 }) 
       let totalBytes = 0;
       let overflow = false;
       proxyRes.on('error', () => { if (!res.writableEnded) res.end(); });
-      proxyRes.on('data', (c) => {
-        if (overflow) { res.write(c); return; }
+      const onData = (c) => {
         totalBytes += c.length;
         if (totalBytes > MAX_HTML_REWRITE_BYTES) {
           overflow = true;
+          proxyRes.pause();
+          proxyRes.removeListener('data', onData);
+          proxyRes.removeListener('end', onEnd);
           res.writeHead(proxyRes.statusCode || 200, outHeaders);
           for (const prev of chunks) res.write(prev);
           chunks.length = 0;
           res.write(c);
+          proxyRes.pipe(res);
           return;
         }
         chunks.push(c);
-      });
-      proxyRes.on('end', () => {
-        if (overflow) { if (!res.writableEnded) res.end(); return; }
+      };
+      const onEnd = () => {
+        if (overflow) return;
         let html = Buffer.concat(chunks).toString('utf8');
         if (!/<base\s/i.test(html)) {
           if (/<head[^>]*>/i.test(html)) html = html.replace(/<head([^>]*)>/i, `<head$1><base href="${prefix}/">`);
@@ -595,7 +629,9 @@ export function handleLoopbackProxy(req, res, { port, restPath, selfPort = 0 }) 
         outHeaders['content-length'] = buf.length;
         res.writeHead(proxyRes.statusCode || 200, outHeaders);
         res.end(buf);
-      });
+      };
+      proxyRes.on('data', onData);
+      proxyRes.on('end', onEnd);
       return;
     }
     proxyRes.on('error', () => { if (!res.writableEnded) res.end(); });
@@ -623,6 +659,10 @@ export function handleLoopbackUpgrade(req, socket, head, { port, restPath, selfP
   }
   const targetPath = restPath && restPath.startsWith('/') ? restPath : `/${restPath || ''}`;
   const upstream = net.connect(port, '127.0.0.1', () => {
+    if (socket.destroyed) {
+      upstream.destroy();
+      return;
+    }
     const lines = [`${req.method || 'GET'} ${targetPath} HTTP/1.1`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i];
@@ -639,5 +679,7 @@ export function handleLoopbackUpgrade(req, socket, head, { port, restPath, selfP
     socket.pipe(upstream);
   });
   upstream.on('error', () => socket.destroy());
+  upstream.on('close', () => socket.destroy());
   socket.on('error', () => upstream.destroy());
+  socket.on('close', () => upstream.destroy());
 }

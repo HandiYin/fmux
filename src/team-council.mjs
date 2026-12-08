@@ -14,13 +14,14 @@ export const REVIEWER_MODEL_CHOICES = [
 ];
 
 export const VALID_COUNCIL_VERDICTS = new Set(['approve', 'revise', 'escalate']);
-export const VALID_COUNCIL_STATUS = new Set(['open', 'approved', 'escalated', 'rejected']);
+export const VALID_COUNCIL_STATUS = new Set(['open', 'approved', 'escalated', 'rejected', 'closed', 'expired']);
 export const VALID_COUNCIL_PHASES = new Set(['plan', 'accept', 'general']);
 export const VALID_AUTO_COUNCIL_MODES = new Set(['commit_pr', 'all', 'off']);
 export const DEFAULT_AUTO_COUNCIL_MODE = 'commit_pr';
 
 const VERDICT_LINE_RE = /^(?:>\s*)?(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
-const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?:\s*$|\s*[（(—\-·。.,，!！:：])/gim;
+const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?:(\s*$)|(\s*[（(—\-·。.,，!！:：][^\n]*))/gim;
+const QUALIFIED_APPROVE_RE = /(?:前提|但是?|不过|条件|需(?:先|要)?(?:修|改|补|解决)|尚需|待修|暂不|不通过|驳回|修改|整改|revise|escalate|conditional|provided|pending|except|after\s+fix|if\s+fix|\bbut\b|\bhowever\b)/i;
 
 const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RESUMED)[\s:|]|<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE))/i;
 const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
@@ -40,19 +41,23 @@ export function isCommitOrPrRequest(rawText) {
   if (text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) return false;
   // Strip ML precision-recall mentions so "画 PR 曲线" / "PR-AUC" never triggers code PR council
   const scrubbed = text.replace(COMMIT_PR_ML_METRIC_RE, ' ');
-  if (COMMIT_PR_NEGATION_RE.test(scrubbed)) return false;
-  const hasExplicitAction = COMMIT_PR_ACTION_EN_RE.test(scrubbed) || COMMIT_PR_BARE_EN_RE.test(scrubbed) || COMMIT_PR_ZH_RE.test(scrubbed);
-  if (!hasExplicitAction) {
-    // Also catch Chinese/mixed write phrases like "把修改 commit 一下" / "打个 commit" / "commit 一下"
-    if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(scrubbed)) {
-      return !COMMIT_PR_READONLY_RE.test(scrubbed);
+  const clauses = scrubbed.split(/[，,。.;；!！?\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const clause of (clauses.length ? clauses : [scrubbed])) {
+    if (COMMIT_PR_NEGATION_RE.test(clause)) continue;
+    const hasExplicitAction = COMMIT_PR_ACTION_EN_RE.test(clause) || COMMIT_PR_BARE_EN_RE.test(clause) || COMMIT_PR_ZH_RE.test(clause);
+    if (!hasExplicitAction) {
+      // Also catch Chinese/mixed write phrases like "把修改 commit 一下" / "打个 commit" / "commit 一下"
+      if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(clause)) {
+        if (!COMMIT_PR_READONLY_RE.test(clause)) return true;
+      }
+      continue;
     }
-    return false;
+    if (COMMIT_PR_READONLY_RE.test(clause) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(clause)) {
+      continue;
+    }
+    return true;
   }
-  if (COMMIT_PR_READONLY_RE.test(scrubbed) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(scrubbed)) {
-    return false;
-  }
-  return true;
+  return false;
 }
 
 export function shouldTriggerAutoCouncil(rawText, { mode = DEFAULT_AUTO_COUNCIL_MODE, explicitCouncil = false } = {}) {
@@ -109,8 +114,11 @@ export function isWaitingForBackgroundStub(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return true;
   // Long substantive proposals (even when a background monitor / team-wait is active) should open Council immediately.
-  if (text.length >= 220) return false;
-  return /(?:正在后台|后台(?:正在|运行|执行|跑|监控|等待)|已(?:在)?后台(?:启动|运行|挂起)|稍后(?:继续|汇报|同步|汇总|返回)|等待.*(?:后台|任务|结果|完成|返回)|running in (?:the )?background|waiting for (?:the )?background|will report back)/i.test(text);
+  if (text.length >= 600) return false;
+  const hasSubstantiveStructure = /^#{1,3}\s/m.test(text)
+    || (/^\s*1\.\s+/m.test(text) && /^\s*2\.\s+/m.test(text));
+  if (hasSubstantiveStructure) return false;
+  return /(?:正在后台|后台(?:正在|运行|执行|跑|监控|等待)|已(?:在)?后台(?:启动|运行|挂起)|已启动[^\n]{0,30}(?:并行|后台)|已派出[^\n]{0,30}(?:后台|并行)|稍后(?:继续|汇报|同步|汇总|返回)|等待[^\n]{0,36}(?:后台|任务|结果|回传|完成|返回)|running in (?:the )?background|waiting for (?:the )?background|will report back)/i.test(text);
 }
 
 export function buildAutoCouncilPlanDirective({ project, proposition }) {
@@ -177,10 +185,13 @@ export function parseVerdictFromText(rawText) {
   VERDICT_HEADER_RE.lastIndex = 0;
   for (let m = VERDICT_HEADER_RE.exec(text); m; m = VERDICT_HEADER_RE.exec(text)) {
     const v = m[1].toLowerCase();
-    if (v === '通过') lastHeader = 'approve';
-    else if (v === '驳回修改') lastHeader = 'revise';
-    else if (v === '升级人类') lastHeader = 'escalate';
-    else lastHeader = v;
+    const trailing = m[3] || '';
+    let mapped = v;
+    if (v === '通过') mapped = 'approve';
+    else if (v === '驳回修改') mapped = 'revise';
+    else if (v === '升级人类') mapped = 'escalate';
+    if (mapped === 'approve' && trailing && QUALIFIED_APPROVE_RE.test(trailing)) continue;
+    lastHeader = mapped;
   }
   return lastHeader;
 }
@@ -214,7 +225,7 @@ export function buildReviewerCouncilPrompt({
     reviewFocus,
     '4. **必须给出可核验依据与明确通过条件**：每条 `REVISE` 意见必须写清楚「具体隐患（附文件/指标/逻辑依据）」+「满足什么具体修改条件即可通过」。',
     `5. **轮次约束（当前最多 ${council.maxRounds} 轮）**：前 1–2 轮力争把最核心的问题谈透并收敛；若属于需要人类拍板的价值/产品/方向取舍，直接给 \`escalate\`，不要硬磨满 ${council.maxRounds} 轮；第 ${council.maxRounds} 轮若仍无法达成一致，系统会自动汇总双方核心分歧提交给人类拍板。`,
-    '6. **算力与集群审查口径（禁止建议退回本机单卡省卡）**：用户已永久预批在**共绩（`gongji`）集群**使用多卡/多作业并行训练与评测（**无预算上限、免审批**），且宿主机内存 >60% 严禁跑重任务。审查实验/训练/消融/批量评测方案时，**严禁以“先省卡/先小跑”为由要求在本机单卡 4090 串行试跑或强迫本机独占测速**；相反，凡可并行的训练、消融、多 seed 与批量评测应默认鼓励直接上 `gongji` 多卡/多作业并行跑（`handi-` 前缀并拉高 GPU 利用率），仅在确需本机硬件实测时才允许本机轻量执行。',
+    '6. **算力、集群与训练规范审查口径（禁止建议退回本机单卡省卡）**：用户已永久预批在**共绩（`gongji`）集群**使用多卡/多作业并行训练与评测（**无预算上限、免审批**），且宿主机内存 >60% 严禁跑重任务。审查实验/训练/消融/批量评测方案与验收时，**严禁以“先省卡/先小跑”为由要求在本机单卡 4090 串行试跑或强迫本机独占测速**；凡可并行的训练、消融、多 seed 与批量评测应默认鼓励直接上 `gongji` 多卡/多作业并行跑（`handi-` 前缀并拉高 GPU 利用率，仅在确需本机硬件实测时才允许本机轻量执行）；**同时必须同步把关三项训练纪律**：① **收敛早停与过程监督**（是否持续监控 loss/val 曲线并配置 Early Stopping，收敛平台化即停训而非傻等超长固定步数）；② **下游中间 ckpt 先行并行**（下游依赖实验是否及时截取上游中间优质 checkpoint 先行并行推进，而非串行干等上游训完）；③ **动态权重/采样配比**（是否在合适阶段按分项指标动态调整 loss 权重或采样配比）。',
     '',
     '### 如何提交你的裁决（每轮必须执行）',
     `评审完毕后，运行下面命令将结构化结论发回双 Leader 商议流（**必须二选一或三选一**）：`,

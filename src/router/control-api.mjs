@@ -1,7 +1,10 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { listTasks, readTaskLog, runningTasks } from '../agy-tasks.mjs';
 import { detectSessionAttention } from '../attention.mjs';
+import { pick } from '../match.mjs';
 import { expandHome } from '../util.mjs';
+import { resolveGitCommonRoot, sessionProjectIdentity } from '../web/projects.mjs';
 
 // Local control API exposed over the Unix socket / named pipe for fmuxctl and the concierge.
 export function createControlApi(router) {
@@ -41,8 +44,36 @@ export function createControlApi(router) {
     };
   };
 
+  const normDirPath = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const expanded = expandHome(s);
+    if (!path.isAbsolute(expanded)) return path.resolve(expanded);
+    try { return fs.realpathSync(expanded); } catch { return path.resolve(expanded); }
+  };
+
+  const isSameOrInsidePath = (child, root) => {
+    if (!child || !root) return false;
+    if (child === root) return true;
+    const rel = path.relative(root, child);
+    return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+
+  const isCwdAllowedInScope = (scope, rawCwd, { allowWorktree = false } = {}) => {
+    const root = normDirPath(scope?.rootCwd);
+    if (!root) return false;
+    const target = normDirPath(rawCwd);
+    if (!target) return false;
+    if (isSameOrInsidePath(target, root)) return true;
+    if (allowWorktree) {
+      const gitCommon = resolveGitCommonRoot(target);
+      if (gitCommon && isSameOrInsidePath(gitCommon, root)) return true;
+    }
+    return false;
+  };
+
   const resolveCallerScope = (params = {}) => {
-    if (!params || params._crossProject) return null;
+    if (!params) return null;
     const pane = String(params._callerPane || '').trim();
     if (!pane || !router.projectStore?.resolveForSession) return null;
     const all = router.registry?.list ? router.registry.list() : [];
@@ -54,19 +85,57 @@ export function createControlApi(router) {
     return {
       projectId: res.projectId,
       projectName: proj?.name || res.projectId,
+      rootCwd: proj?.rootCwd || '',
       callerSession: caller,
     };
   };
 
+  const isSessionInScope = (scope, session) => {
+    if (!scope || !session) return true;
+    const targetPid = router.projectStore?.resolveForSession?.(session)?.projectId || '';
+    if (targetPid) return targetPid === scope.projectId;
+    const team = router.team?.getTeam?.(scope.projectId);
+    if (!team) return false;
+    const sid = sessionProjectIdentity(session);
+    return Boolean(sid && (team.supervisorId === sid || team.members?.[sid]));
+  };
+
   const assertSessionInScope = (scope, session, action = '操作') => {
     if (!scope || !session || !router.projectStore?.resolveForSession) return;
+    if (isSessionInScope(scope, session)) return;
     const targetPid = router.projectStore.resolveForSession(session)?.projectId || '';
-    if (targetPid && targetPid !== scope.projectId) {
-      const targetName = router.projectStore.get?.(targetPid)?.name || targetPid;
-      const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止跨项目${action}属于项目「${targetName}」的会话「${session.name}」。`);
-      err.statusCode = 403;
-      throw err;
+    const targetName = targetPid ? (router.projectStore.get?.(targetPid)?.name || targetPid) : '未归属/全局';
+    const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止跨项目${action}属于项目「${targetName}」的会话「${session.name}」。`);
+    err.statusCode = 403;
+    throw err;
+  };
+
+  const needInScope = (scope, ref, action = '操作') => {
+    if (!scope) return router.need(ref);
+    const text = String(ref ?? '').trim();
+    const allList = router.registry.list();
+    const scopedList = allList.filter((s) => isSessionInScope(scope, s));
+    if (!text) {
+      throw new Error(`no session fits "${ref}". Sessions: ${scopedList.map((s) => s.name).join(', ') || 'none'}`);
     }
+    if (/^\d+$/.test(text)) {
+      const match = scopedList[Number(text) - 1] || null;
+      if (match) return match;
+      throw new Error(`no session fits "${ref}". Sessions: ${scopedList.map((s) => s.name).join(', ') || 'none'}`);
+    }
+    const exactScoped = scopedList.filter((s) => s.key === text || s.paneId === text || s.name === text || s.tmuxSession === text);
+    if (exactScoped.length === 1) return exactScoped[0];
+    if (exactScoped.length > 1) {
+      throw new Error(`"${ref}" fits several sessions: ${exactScoped.map((s) => s.name).join(', ')}. Ask the owner which one.`);
+    }
+    const pickedScoped = pick(text, scopedList, (s) => [[s.name, 1], [s.title, 0.9], [path.basename(s.cwd || ''), 0.5], [s.kind, 0.4]]);
+    if (pickedScoped.match) return pickedScoped.match;
+    if (pickedScoped.candidates.length) {
+      throw new Error(`"${ref}" fits several sessions: ${pickedScoped.candidates.map((s) => s.name).join(', ')}. Ask the owner which one.`);
+    }
+    const globalMatch = router.registry.lookup ? router.registry.lookup(text).match : null;
+    if (globalMatch) assertSessionInScope(scope, globalMatch, action);
+    throw new Error(`no session fits "${ref}". Sessions: ${scopedList.map((s) => s.name).join(', ') || 'none'}`);
   };
 
   const resolveScopedTeamProject = (params = {}, { project = '', sessionRef = '', cwd = '' } = {}) => {
@@ -88,9 +157,14 @@ export function createControlApi(router) {
     ls: async (params = {}) => {
       const { stable = false, all = false } = params;
       const scope = resolveCallerScope(params);
+      if (scope && all) {
+        const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止使用 ls --all 查看其他项目会话。`);
+        err.statusCode = 403;
+        throw err;
+      }
       let list = stable && router.registry.listStable ? router.registry.listStable() : router.registry.list();
-      if (scope && !all) {
-        list = list.filter((s) => router.projectStore?.resolveForSession?.(s)?.projectId === scope.projectId);
+      if (scope) {
+        list = list.filter((s) => isSessionInScope(scope, s));
       }
       return list.map((s, idx) => (stable ? { ...summary(s), unitId: idx + 1 } : summary(s)));
     },
@@ -107,7 +181,7 @@ export function createControlApi(router) {
     peek: async (params = {}) => {
       const { ref, lines = 40 } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '查看屏幕');
       assertSessionInScope(scope, session, '查看屏幕');
       const screen = await router.tmux.capture(session.key, { history: Math.max(0, lines - 50) });
       return { ...summary(session), screen: screen.split('\n').slice(-lines).join('\n') };
@@ -115,7 +189,7 @@ export function createControlApi(router) {
     send: async (params = {}) => {
       const { ref, text, council = false, internal = false } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '发送消息');
       assertSessionInScope(scope, session, '发送消息');
       if (session.status === 'blocked') throw new Error(`${session.name} is waiting on a dialog; answer it with "fmuxctl keys" first`);
       const hook = !internal ? router.team?.onHumanMessage?.(session, text, { council: Boolean(council) }) : null;
@@ -125,7 +199,7 @@ export function createControlApi(router) {
     keys: async (params = {}) => {
       const { ref, keys } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '发送按键');
       assertSessionInScope(scope, session, '发送按键');
       await router.tmux.sendKeys(session.key, keys);
       return { sent: session.name, keys };
@@ -133,7 +207,7 @@ export function createControlApi(router) {
     attach: async (params = {}) => {
       const { ref } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '切换会话');
       assertSessionInScope(scope, session, '切换会话');
       await router.attach(session);
       return { attached: session.name };
@@ -142,13 +216,26 @@ export function createControlApi(router) {
       await router.detach();
       return { attached: null };
     },
-    history: async (opts) => {
-      if (opts && (opts.agent || opts.limit || opts.offset || opts.q != null || opts.cwd)) {
-        if (router.history.listConversations) return router.history.listConversations(opts);
+    history: async (opts = {}) => {
+      const scope = resolveCallerScope(opts);
+      if (scope) {
+        if (opts.cwd && (!scope.rootCwd || !isCwdAllowedInScope(scope, opts.cwd, { allowWorktree: true }))) {
+          const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止查询其他目录的历史会话 (${opts.cwd})。`);
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+      const hasQuery = Boolean(opts && (opts.agent || opts.limit || opts.offset || opts.q != null || opts.cwd));
+      if (hasQuery) {
+        const effOpts = scope ? { ...opts, cwd: opts.cwd || scope.rootCwd || '' } : opts;
+        if (scope && !effOpts.cwd) {
+          return { agent: String(opts.agent || 'all'), cwd: '', total: 0, offset: 0, limit: Number(opts.limit) || 50, hasMore: false, conversations: [] };
+        }
+        if (router.history.listConversations) return router.history.listConversations(effOpts);
         const all = router.history.recentConversations();
-        const ag = String(opts.agent || '').trim().toLowerCase();
-        const needle = String(opts.q || '').trim().toLowerCase();
-        const rootCwd = opts.cwd ? path.resolve(expandHome(String(opts.cwd).trim())) : '';
+        const ag = String(effOpts.agent || '').trim().toLowerCase();
+        const needle = String(effOpts.q || '').trim().toLowerCase();
+        const rootCwd = effOpts.cwd ? path.resolve(expandHome(String(effOpts.cwd).trim())) : '';
         const filtered = all.filter((c) => {
           if (ag && ag !== 'all' && c.agent !== ag) return false;
           if (rootCwd) {
@@ -159,8 +246,8 @@ export function createControlApi(router) {
           if (!needle) return true;
           return `${c.title || ''} ${c.lastPrompt || ''} ${c.cwd || ''} ${c.id || ''}`.toLowerCase().includes(needle);
         });
-        const offset = Math.max(0, Number(opts.offset) || 0);
-        const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+        const offset = Math.max(0, Number(effOpts.offset) || 0);
+        const limit = Math.max(1, Math.min(200, Number(effOpts.limit) || 50));
         return {
           agent: ag || 'all',
           cwd: rootCwd || '',
@@ -171,13 +258,41 @@ export function createControlApi(router) {
           conversations: filtered.slice(offset, offset + limit),
         };
       }
-      return router.history.recentConversations();
+      const recent = router.history.recentConversations();
+      if (!scope) return recent;
+      if (!scope.rootCwd) return [];
+      return recent.filter((c) => c?.cwd && isCwdAllowedInScope(scope, c.cwd, { allowWorktree: true }));
     },
     form: async () => ({ messageId: await router.post(router.newSessionForm()) }),
-    new: async ({ name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true }) => {
+    new: async (params = {}) => {
+      const { name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true } = params;
+      const scope = resolveCallerScope(params);
+      let effectiveCwd = cwd;
+      if (scope) {
+        if (effectiveCwd) {
+          if (scope.rootCwd) {
+            if (!isCwdAllowedInScope(scope, effectiveCwd, { allowWorktree: true })) {
+              const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止在其他目录 (${effectiveCwd}) 创建会话。`);
+              err.statusCode = 403;
+              throw err;
+            }
+          } else {
+            const otherPid = router.projectStore?.resolveForSession?.({ cwd: effectiveCwd })?.projectId || '';
+            if (otherPid && otherPid !== scope.projectId) {
+              const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止在其他项目目录 (${effectiveCwd}) 创建会话。`);
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+        } else {
+          effectiveCwd = scope.rootCwd || '~';
+        }
+      } else if (!effectiveCwd) {
+        effectiveCwd = '~';
+      }
       const normAgent = String(agent || '').trim();
       const autoModel = (!keepDefaultModel && !model && !effort && normAgent === 'agy' && router.team?.defaultWorkerAgyModel)
-        ? router.team.defaultWorkerAgyModel({ cwd })
+        ? router.team.defaultWorkerAgyModel({ cwd: effectiveCwd })
         : '';
       const finalModel = model || autoModel;
       const autoEffort = (!keepDefaultModel && !effort && router.team?.defaultNonLeadEffort)
@@ -186,7 +301,10 @@ export function createControlApi(router) {
           : router.team.defaultNonLeadEffort({ agent: normAgent }))
         : '';
       const finalEffort = effort || autoEffort;
-      const session = await router.createSession({ name, agent, cwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo });
+      const session = await router.createSession({ name, agent, cwd: effectiveCwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo });
+      if (scope && router.projectStore?.assign) {
+        router.projectStore.assign(session, scope.projectId);
+      }
       if (attach) await router.attach(session);
       const stable = router.registry.listStable ? router.registry.listStable() : router.registry.list();
       const idx = stable.findIndex((s) => s.key === session.key);
@@ -195,7 +313,7 @@ export function createControlApi(router) {
     kill: async (params = {}) => {
       const { ref } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '终止会话');
       assertSessionInScope(scope, session, '终止会话');
       await router.tmux.killSession(session.tmuxSession, { key: session.key });
       return { killed: session.tmuxSession };
@@ -203,7 +321,7 @@ export function createControlApi(router) {
     rename: async (params = {}) => {
       const { ref, tmuxName = '', sessionTitle = '' } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '重命名会话');
       assertSessionInScope(scope, session, '重命名会话');
       return router.renameSession(session, { tmuxName, sessionTitle });
     },
@@ -215,14 +333,26 @@ export function createControlApi(router) {
     dashboard: async () => ({ messageId: await router.sendDashboard() }),
     handoff: async (params = {}) => {
       const scope = resolveCallerScope(params);
-      if (scope && params.from) assertSessionInScope(scope, router.need(params.from), '读取跨项目交接源');
-      if (scope && params.to) assertSessionInScope(scope, router.need(params.to), '推送跨项目交接目标');
+      if (scope) {
+        const nextParams = { ...params };
+        if (params.from) {
+          const fromSess = needInScope(scope, params.from, '读取跨项目交接源');
+          assertSessionInScope(scope, fromSess, '读取跨项目交接源');
+          nextParams.from = fromSess.key;
+        }
+        if (params.to) {
+          const toSess = needInScope(scope, params.to, '推送跨项目交接目标');
+          assertSessionInScope(scope, toSess, '推送跨项目交接目标');
+          nextParams.to = toSess.key;
+        }
+        return router.handoff(nextParams);
+      }
       return router.handoff(params);
     },
     tasks: async (params = {}) => {
       const { ref, taskId, lines = 40 } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '查看后台任务日志');
       assertSessionInScope(scope, session, '查看后台任务日志');
       const tasks = listTasks(session);
       const selected = taskId
@@ -237,7 +367,7 @@ export function createControlApi(router) {
     show: async (params = {}) => {
       const { ref, terminal = false, tasks = false } = params;
       const scope = resolveCallerScope(params);
-      const session = router.need(ref);
+      const session = needInScope(scope, ref, '展示会话卡片');
       assertSessionInScope(scope, session, '展示会话卡片');
       const messageId = await (tasks ? router.sendTasks(session) : terminal ? router.sendTerminal(session) : router.sendPeek(session));
       return { messageId };
@@ -247,19 +377,83 @@ export function createControlApi(router) {
       await router.gpu.poll({ forceGongji: true });
       return router.gpu.snapshot();
     },
-    'gpu.register': async (params) => {
+    'gpu.register': async (params = {}) => {
       if (!router.gpu) throw new Error('GPU registry is not initialized');
-      return router.gpu.register(params);
+      const scope = resolveCallerScope(params);
+      if (scope && params.jobId && Array.isArray(router.gpu.leases)) {
+        const normJobId = String(params.jobId).trim();
+        const existing = router.gpu.leases.find((l) => l.jobId && l.jobId === normJobId);
+        if (existing && existing.projectId && existing.projectId !== scope.projectId) {
+          const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止覆盖属于其他项目的 GPU 租约 ${existing.id}。`);
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+      const lease = router.gpu.register(scope ? { ...params, projectId: scope.projectId } : params);
+      if (scope && lease && lease.projectId !== scope.projectId) {
+        lease.projectId = scope.projectId;
+        router.gpu.save?.();
+      }
+      return lease;
     },
-    'gpu.heartbeat': async ({ id, ...rest }) => {
+    'gpu.heartbeat': async (params = {}) => {
       if (!router.gpu) throw new Error('GPU registry is not initialized');
+      const { id, ...rest } = params;
+      const scope = resolveCallerScope(params);
+      if (scope && Array.isArray(router.gpu.leases)) {
+        const lease = router.gpu.leases.find((l) => l.id === id || (l.jobId && l.jobId === id));
+        if (lease && lease.projectId && lease.projectId !== scope.projectId) {
+          const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止操作属于其他项目的 GPU 租约 ${lease.id}。`);
+          err.statusCode = 403;
+          throw err;
+        }
+      }
       return router.gpu.heartbeat(id, rest);
     },
-    'gpu.release': async (params) => {
+    'gpu.release': async (params = {}) => {
       if (!router.gpu) throw new Error('GPU registry is not initialized');
+      const scope = resolveCallerScope(params);
+      if (scope && Array.isArray(router.gpu.leases)) {
+        const { id, jobId, session, cluster } = params;
+        const normC = cluster ? String(cluster).trim().toLowerCase() : '';
+        const matches = router.gpu.leases.filter((l) => {
+          if (id) return l.id === id;
+          if (jobId) return l.jobId === String(jobId) && (!normC || l.cluster === normC);
+          if (session) return l.session === session && (!normC || l.cluster === normC);
+          return false;
+        });
+        const foreign = matches.find((l) => l.projectId && l.projectId !== scope.projectId);
+        if (foreign) {
+          const err = new Error(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止释放属于其他项目的 GPU 租约 ${foreign.id}。`);
+          err.statusCode = 403;
+          throw err;
+        }
+      }
       return router.gpu.release(params);
     },
-    'ops.ls': async () => (router.ops ? router.ops.snapshot() : { heartbeats: [], goals: [] }),
+    'ops.ls': async (params = {}) => {
+      if (!router.ops) return { heartbeats: [], goals: [] };
+      const snap = router.ops.snapshot();
+      const scope = resolveCallerScope(params);
+      if (!scope) return snap;
+      const refAllowed = (ref) => {
+        if (!ref) return false;
+        const sess = router.registry?.lookup ? router.registry.lookup(ref).match : null;
+        if (sess) return isSessionInScope(scope, sess);
+        const team = router.team?.getTeam?.(scope.projectId);
+        if (!team) return false;
+        const lower = String(ref).trim().toLowerCase();
+        return Boolean(
+          team.supervisorId === ref
+          || team.members?.[ref]
+          || Object.values(team.members || {}).some((m) => String(m?.name || '').toLowerCase() === lower),
+        );
+      };
+      return {
+        heartbeats: (snap.heartbeats || []).filter((hb) => refAllowed(hb.targetRef)),
+        goals: (snap.goals || []).filter((g) => refAllowed(g.workerRef) || refAllowed(g.supervisorRef)),
+      };
+    },
     'team.status': async (params = {}) => {
       const { project = '', cwd = '', all = false } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
@@ -388,9 +582,16 @@ export function createControlApi(router) {
       const p = resolveScopedTeamProject(params, { project, sessionRef, cwd });
       return router.team.removeLedgerEntry(p.id, entryId);
     },
-    'team.watchdog': async ({ stallIdleMs } = {}) => {
+    'team.watchdog': async (params = {}) => {
+      const { stallIdleMs } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
-      return { ok: true, alerts: await router.team.runWatchdog(stallIdleMs ? { stallIdleMs } : {}) };
+      const scope = resolveCallerScope(params);
+      const opts = {
+        ...(stallIdleMs ? { stallIdleMs } : {}),
+        ...(scope ? { projectId: scope.projectId } : {}),
+      };
+      const alerts = await router.team.runWatchdog(opts);
+      return { ok: true, alerts: scope ? alerts.filter((a) => a.projectId === scope.projectId) : alerts };
     },
     'team.wait': async (params = {}, ctx = {}) => {
       const { project = '', cwd = '', sessionRef = '', timeoutMs = 1800000, since = 0 } = params;

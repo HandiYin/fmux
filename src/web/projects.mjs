@@ -83,8 +83,10 @@ export function resolveGitCommonRoot(dir) {
     if (!parent || parent === cur) break;
     cur = parent;
   }
-  if (gitCommonRootCache.size >= 200) gitCommonRootCache.delete(gitCommonRootCache.keys().next().value);
-  gitCommonRootCache.set(dir, found);
+  if (found) {
+    if (gitCommonRootCache.size >= 200) gitCommonRootCache.delete(gitCommonRootCache.keys().next().value);
+    gitCommonRootCache.set(dir, found);
+  }
   return found;
 }
 
@@ -422,13 +424,14 @@ export function createProjectStore(stateDir) {
     let best = null;
     let bestLen = -1;
     for (const p of state.projects) {
-      if (!p.rootCwd || isBroadProjectRoot(p.rootCwd)) continue;
-      if (isSameOrInside(cwd, p.rootCwd) && p.rootCwd.length > bestLen) {
+      const root = normAbsPath(p.rootCwd);
+      if (!root || isBroadProjectRoot(root)) continue;
+      if (isSameOrInside(cwd, root) && root.length > bestLen) {
         best = p;
-        bestLen = p.rootCwd.length;
-      } else if (gitCommon && isSameOrInside(gitCommon, p.rootCwd) && p.rootCwd.length > bestLen) {
+        bestLen = root.length;
+      } else if (gitCommon && isSameOrInside(gitCommon, root) && root.length > bestLen) {
         best = p;
-        bestLen = p.rootCwd.length;
+        bestLen = root.length;
       }
     }
     return best ? { projectId: best.id, auto: true } : { projectId: null, auto: false };

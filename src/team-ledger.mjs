@@ -90,7 +90,10 @@ export function evaluateTeamStalls({
   now = Date.now(),
   stallIdleMs = DEFAULT_STALL_IDLE_MS,
 }) {
-  if (!team || !team.supervisorId) return [];
+  if (!team) return [];
+  const hasOpenCouncils = Array.isArray(team.councils)
+    && team.councils.some((c) => c && (c.status === 'open' || c.status === 'escalated'));
+  if (!team.supervisorId && !hasOpenCouncils) return [];
   const autoDispatch = team.autoDispatch !== false;
   const bySid = new Map();
   const byName = new Map();
@@ -99,8 +102,7 @@ export function evaluateTeamStalls({
     if (sid) bySid.set(sid, s);
     if (s.name) byName.set(String(s.name).toLowerCase(), s);
   }
-  const sup = bySid.get(team.supervisorId) || null;
-  if (!sup) return [];
+  const sup = team.supervisorId ? (bySid.get(team.supervisorId) || null) : null;
 
   const isSessionBusy = (s) => s && (
     s.status === 'working'
@@ -144,9 +146,13 @@ export function evaluateTeamStalls({
       for (const slot of slots) {
         const target = (slot.id && bySid.get(slot.id)) || (slot.name && byName.get(String(slot.name).toLowerCase())) || null;
         if (!target || target.kind === 'shell') {
+          const leadTarget = (c.leadId && bySid.get(c.leadId)) || (c.leadName && byName.get(String(c.leadName).toLowerCase())) || sup;
+          const useLeadDirect = Boolean(leadTarget && (!sup || leadTarget !== sup));
+          if (!sup && !leadTarget) continue;
           alerts.push({
             sig: `council-offline:${c.id}:r${c.round}:${slot.name || slot.id || 'rev'}`,
-            target: 'supervisor',
+            target: useLeadDirect ? 'lead' : 'supervisor',
+            ...(useLeadDirect ? { session: leadTarget } : {}),
             kind: 'stall_council',
             councilId: c.id,
             summary: `商议 ${c.id}「${oneLine(c.topic, 50)}」(R${c.round}/${c.maxRounds}) 的 Reviewer (${slot.name || 'Reviewer'}) 已离线${target?.kind === 'shell' ? '（退回到 shell）' : ''}，请运行 \`fmuxctl team council respond ${c.id} "重新拉起复核"\` 重启 Reviewer，或使用 \`--escalate\` 升级人类。`,
@@ -183,6 +189,9 @@ export function evaluateTeamStalls({
       });
     }
   }
+
+  // Remaining checks require an online Supervisor.
+  if (!sup) return alerts;
 
   // 1b) Stalled planning proposition (Lead idle >= stallIdleMs without opening Plan Council)
   const prop = team.activeProposition;

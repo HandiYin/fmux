@@ -2156,12 +2156,14 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   });
   assert.equal(homeCreateRes.status, 400, 'creating a project rooted at $HOME must be rejected');
 
-  // Caller inside S0 (`%1`) calling `ls` sees ONLY S0 sessions, NOT NoLeadProj's `solo-dev`!
+  // Caller inside S0 (`%1`) calling `ls` sees ONLY S0 sessions, NOT NoLeadProj's `solo-dev`, and `ls --all` is blocked (403) inside a project pane!
   const scopedLs = await h.router.api.ls({ _callerPane: lead.key });
   assert.equal(scopedLs.some((x) => x.name === 'solo-dev'), false, 'project-scoped ls must hide sessions from other projects');
   assert.equal(scopedLs.some((x) => x.key === lead.key), true, 'project-scoped ls must include own project sessions');
-  const adminLs = await h.router.api.ls({ _callerPane: lead.key, all: true });
-  assert.equal(adminLs.some((x) => x.name === 'solo-dev'), true, 'explicit --all ls must still allow admin overview');
+  await assert.rejects(() => h.router.api.ls({ _callerPane: lead.key, all: true }), /严格项目隔离拦截/);
+  // Unscoped host terminal (no _callerPane) can still view all sessions
+  const hostLs = await h.router.api.ls({});
+  assert.equal(hostLs.some((x) => x.name === 'solo-dev'), true, 'unscoped host CLI must still allow admin overview');
 
   // Caller inside S0 (`%1`) attempting cross-project peek / send / team.status / team.inspect / team.assign -> blocked with 403!
   await assert.rejects(() => h.router.api.peek({ ref: 'solo-dev', _callerPane: lead.key }), /严格项目隔离拦截/);
