@@ -192,7 +192,7 @@ export function buildReviewerCouncilPrompt({
   const phaseTitle = phase === 'accept' ? '最终验收审查（Acceptance Audit）' : phase === 'plan' ? '实现方案审查（Implementation Plan Review）' : '双 Leader 联合审查';
   const reviewFocus = phase === 'accept'
     ? '3. **验收审查重点（每轮最多指出 3 条 P0/P1 阻塞级缺陷）**：① 是否逐项满足用户原始命题、有无偷工减料或遗漏边界条件；② 验证证据/测试日志/实验指标是否真实运行且可复核（请按需只读抽查关键改动、Artifact 或测试输出）；③ 是否引入明显回归、死代码、安全/稳定性隐患。纯风格小事直接忽略。'
-    : '3. **每轮最多指出 3 条 P0/P1 阻塞级问题**：重点检查 ① 隐含假设漏洞、② 实验对照/评测指标缺陷、③ 算力或工程范围浪费、④ 架构风险/回滚缺失、⑤ 验收标准过松。纯风格/措辞小事直接忽略。';
+    : '3. **每轮最多指出 3 条 P0/P1 阻塞级问题**：重点检查 ① 隐含假设漏洞、② 实验对照/评测指标缺陷、③ 无效工程范围膨胀或低效串行排队（切勿替用户省 `gongji` 算力）、④ 架构风险/回滚缺失、⑤ 验收标准过松。纯风格/措辞小事直接忽略。';
   const approveDesc = phase === 'accept' ? '验收通过闭环' : '同意放行执行';
   const lines = [
     `<DUAL_LEADER_REVIEWER_PROTOCOL council="${council.id}" phase="${phase}" project="${pName}" max_rounds="${council.maxRounds}">`,
@@ -206,6 +206,7 @@ export function buildReviewerCouncilPrompt({
     reviewFocus,
     '4. **必须给出可核验依据与明确通过条件**：每条 `REVISE` 意见必须写清楚「具体隐患（附文件/指标/逻辑依据）」+「满足什么具体修改条件即可通过」。',
     `5. **轮次约束（当前最多 ${council.maxRounds} 轮）**：前 1–2 轮力争把最核心的问题谈透并收敛；若属于需要人类拍板的价值/产品/方向取舍，直接给 \`escalate\`，不要硬磨满 ${council.maxRounds} 轮；第 ${council.maxRounds} 轮若仍无法达成一致，系统会自动汇总双方核心分歧提交给人类拍板。`,
+    '6. **算力与集群审查口径（禁止建议退回本机单卡省卡）**：用户已永久预批在**共绩（`gongji`）集群**使用多卡/多作业并行训练与评测（**无预算上限、免审批**），且宿主机内存 >60% 严禁跑重任务。审查实验/训练/消融/批量评测方案时，**严禁以“先省卡/先小跑”为由要求在本机单卡 4090 串行试跑或强迫本机独占测速**；相反，凡可并行的训练、消融、多 seed 与批量评测应默认鼓励直接上 `gongji` 多卡/多作业并行跑（`handi-` 前缀并拉高 GPU 利用率），仅在确需本机硬件实测时才允许本机轻量执行。',
     '',
     '### 如何提交你的裁决（每轮必须执行）',
     `评审完毕后，运行下面命令将结构化结论发回双 Leader 商议流（**必须二选一或三选一**）：`,
