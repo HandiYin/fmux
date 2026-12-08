@@ -2145,4 +2145,29 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await sleep(120);
   const noLeadCouncil = h.router.team.data.teams[noLeadProj.id]?.councils?.find((c) => c.leadName === 'solo-dev');
   assert.ok(noLeadCouncil, 'manual Council in a no-lead project must auto-open Reviewer after turn_end');
+
+  // 11) Strict Project Isolation: broad roots ($HOME / /) cannot auto-absorb sessions, and cross-project CLI/Team ops are hard-blocked (403)
+  const { isBroadProjectRoot } = await import('../src/web/projects.mjs');
+  assert.equal(isBroadProjectRoot(os.homedir()), true);
+  assert.equal(isBroadProjectRoot('/'), true);
+  assert.equal(isBroadProjectRoot(noLeadDir), false);
+  const homeCreateRes = await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'BadHomeProj', rootCwd: os.homedir() }),
+  });
+  assert.equal(homeCreateRes.status, 400, 'creating a project rooted at $HOME must be rejected');
+
+  // Caller inside S0 (`%1`) calling `ls` sees ONLY S0 sessions, NOT NoLeadProj's `solo-dev`!
+  const scopedLs = await h.router.api.ls({ _callerPane: lead.key });
+  assert.equal(scopedLs.some((x) => x.name === 'solo-dev'), false, 'project-scoped ls must hide sessions from other projects');
+  assert.equal(scopedLs.some((x) => x.key === lead.key), true, 'project-scoped ls must include own project sessions');
+  const adminLs = await h.router.api.ls({ _callerPane: lead.key, all: true });
+  assert.equal(adminLs.some((x) => x.name === 'solo-dev'), true, 'explicit --all ls must still allow admin overview');
+
+  // Caller inside S0 (`%1`) attempting cross-project peek / send / team.status / team.inspect / team.assign -> blocked with 403!
+  await assert.rejects(() => h.router.api.peek({ ref: 'solo-dev', _callerPane: lead.key }), /严格项目隔离拦截/);
+  await assert.rejects(() => h.router.api.send({ ref: 'solo-dev', text: '偷看', _callerPane: lead.key }), /严格项目隔离拦截/);
+  await assert.rejects(() => h.router.api['team.status']({ project: 'NoLeadProj', _callerPane: lead.key }), /严格项目隔离拦截/);
+  await assert.rejects(() => h.router.api['team.status']({ all: true, _callerPane: lead.key }), /严格项目隔离拦截/);
+  await assert.rejects(() => h.router.api['team.inspect']({ workerRef: 'solo-dev', _callerPane: lead.key }), /严格项目隔离拦截/);
+  await assert.rejects(() => h.router.api['team.assign']({ project: pid, workerRef: 'solo-dev', instruction: '跨项目派单', force: true, _callerPane: lead.key }), /严格项目隔离拦截/);
 });

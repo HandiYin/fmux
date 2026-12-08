@@ -42,7 +42,7 @@ import {
 } from './team-ledger.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { expandHome, log, oneLine, sleep } from './util.mjs';
-import { buildProjectInjectPrompt, createProjectWorktree, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
+import { buildProjectInjectPrompt, createProjectWorktree, isBroadProjectRoot, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
 
 export { DEFAULT_CODEX_REVIEWER_EFFORT, DEFAULT_CODEX_REVIEWER_MODEL, DEFAULT_COUNCIL_MAX_ROUNDS, DEFAULT_REVIEWER_MODEL, REVIEWER_MODEL_CHOICES };
 export const DEFAULT_LEADER_AGY_MODEL = 'gemini-4-neon-high';
@@ -272,11 +272,12 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     `项目「${pName}」Supervisor（Tech Lead） · 根目录: ${project?.rootCwd || '~'}${boardPath ? ` · 任务板: ${boardPath}` : ''}`,
     '',
     '### 核心纪律（详规见全局 AGENTS.md，此处仅列硬门控）',
-    '0. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
-    '1. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
-    '2. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
-    '3. **优先共绩（`gongji`）多卡并行训练 & 本机内存 60% 熔断**：凡训练、微调、消融/对照、多 seed 或批量评测，**一律默认优先拆成多卡/多作业直接提交到共绩（`gongji`）集群并行跑**（`handi-` 前缀、永久预批免询问无预算上限、**严禁本机单卡串行排队或替用户省卡**），拉高 GPU 利用率并登记 `fmuxctl gpu register/release --cluster gongji`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
-    '4. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
+    `0. **严格项目隔离（严禁跨项目串台）**：你仅负责项目「${pName}」（根目录 \`${project?.rootCwd || '~'}\`）；**严禁读取、引用、修改或通过 \`fmuxctl\` 检视/调度任何其他项目的代码、报告、会话、任务板或实验**（\`fmuxctl\` 底层已强制按项目隔离拦截）。`,
+    '1. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
+    '2. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
+    '3. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
+    '4. **优先共绩（`gongji`）多卡并行训练 & 本机内存 60% 熔断**：凡训练、微调、消融/对照、多 seed 或批量评测，**一律默认优先拆成多卡/多作业直接提交到共绩（`gongji`）集群并行跑**（`handi-` 前缀、永久预批免询问无预算上限、**严禁本机单卡串行排队或替用户省卡**），拉高 GPU 利用率并登记 `fmuxctl gpu register/release --cluster gongji`；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
+    '5. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
     '',
     '### `fmuxctl team` 速查',
     '- `fmuxctl team status` / `fmuxctl team inspect <worker> [--turns 2|--screen]`',
@@ -318,6 +319,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   const projFlag = project?.id ? ` --project ${project.id}` : '';
   lines.push(
     '',
+    `> 项目隔离：严格限定在项目「${project?.name || ''}」（\`${project?.rootCwd || '~'}\`）内工作，严禁读取、修改或引用其他项目的代码、报告、会话或任务。`,
     '> 算力规范：若涉及训练/微调/消融/多 seed/批量评测，**默认优先直接上共绩（`gongji`）集群多卡/多作业并行跑**（`handi-` 前缀、免审批无预算上限、不要在本机串行或省卡），拉高 GPU 利用率并登记 `fmuxctl gpu register/release --cluster gongji`。',
     `> 完成后运行 \`fmuxctl team report${projFlag} --task ${task?.id || 'T-01'} --status done --artifact "<产出路径>" --evidence "<验证结果>" "<简明结论>"\` 回传（需只读协作调 \`fmuxctl team ask${projFlag} <worker> "<问题>"\`；阻塞用 \`--status blocked\`）。`,
   );
@@ -1038,19 +1040,57 @@ export class TeamCoordinator extends EventEmitter {
     return this.router?.registry?.list ? this.router.registry.list() : [];
   }
 
-  findLiveSessionByIdOrRef(ref, { allowFuzzy = true } = {}) {
+  assertSessionInProject(projectId, session, action = '操作') {
+    if (!projectId || !session) return;
+    const sid = sessionProjectIdentity(session);
+    const resolved = this.projectStore?.resolveForSession?.(session);
+    const targetProjId = resolved?.projectId || '';
+    if (targetProjId && targetProjId !== projectId) {
+      const srcName = this.projectStore?.get?.(projectId)?.name || projectId;
+      const dstName = this.projectStore?.get?.(targetProjId)?.name || targetProjId;
+      throw new TeamError(
+        403,
+        `严格项目隔离拦截：会话「${session.name || sid}」属于项目「${dstName}」，禁止从项目「${srcName}」跨项目${action}。`,
+      );
+    }
+  }
+
+  findLiveSessionByIdOrRef(ref, { allowFuzzy = true, projectId = '' } = {}) {
     const wanted = String(ref || '').trim();
     if (!wanted) return null;
     const all = this.liveSessions();
-    const byExact = all.find((s) =>
+    const matchesRef = (s) => (
       s.key === wanted
       || s.paneId === wanted
       || sessionProjectIdentity(s) === wanted
       || s.tmuxSession === wanted
-      || s.name === wanted);
+      || s.name === wanted
+    );
+    if (projectId) {
+      const team = this.data.teams[projectId];
+      const inProj = all.filter((s) => {
+        const res = this.projectStore?.resolveForSession?.(s);
+        if (res?.projectId) return res.projectId === projectId;
+        const sid = sessionProjectIdentity(s);
+        return Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
+      });
+      const exactInProj = inProj.find(matchesRef);
+      if (exactInProj) return exactInProj;
+      if (allowFuzzy) {
+        const lower = wanted.toLowerCase();
+        const fuzzyInProj = inProj.filter((s) => String(s.name || '').toLowerCase().includes(lower) || String(s.tmuxSession || '').toLowerCase().includes(lower));
+        if (fuzzyInProj.length === 1) return fuzzyInProj[0];
+      }
+    }
+    const byExact = all.find(matchesRef);
     if (byExact || !allowFuzzy) return byExact || null;
     try {
-      return this.router.registry.resolve(wanted);
+      const resolved = this.router.registry.resolve(wanted);
+      if (projectId && resolved) {
+        const rProj = this.projectStore?.resolveForSession?.(resolved)?.projectId || '';
+        if (rProj && rProj !== projectId) return null;
+      }
+      return resolved;
     } catch {
       return null;
     }
@@ -1068,9 +1108,7 @@ export class TeamCoordinator extends EventEmitter {
     if (pref) {
       const exact = projects.find((p) => p.id === pref || p.name.toLowerCase() === pref.toLowerCase());
       if (exact) return exact;
-      const partial = projects.filter((p) => p.name.toLowerCase().includes(pref.toLowerCase()));
-      if (partial.length === 1) return partial[0];
-      throw new TeamError(404, `找不到匹配的 Project: ${pref}`);
+      throw new TeamError(404, `找不到匹配的 Project: ${pref}（严格项目隔离要求使用完整项目名或 ID）`);
     }
     if (sessionRef) {
       const s = this.findLiveSessionByIdOrRef(sessionRef, { allowFuzzy: false }) || this.findLiveSessionByIdOrRef(sessionRef);
@@ -1103,7 +1141,7 @@ export class TeamCoordinator extends EventEmitter {
         let best = null;
         let bestLen = -1;
         for (const p of projects) {
-          if (p.rootCwd && isSameOrInside(probe, p.rootCwd) && p.rootCwd.length > bestLen) {
+          if (p.rootCwd && !isBroadProjectRoot(p.rootCwd) && isSameOrInside(probe, p.rootCwd) && p.rootCwd.length > bestLen) {
             best = p;
             bestLen = p.rootCwd.length;
           }
@@ -1930,7 +1968,8 @@ export class TeamCoordinator extends EventEmitter {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     // Strict lookup: NEVER fuzzy-match and accidentally kill a sibling session (e.g. s0-w1 -> s0-w10)!
-    let live = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
+    let live = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false, projectId: project.id });
+    if (live) this.assertSessionInProject(project.id, live, '回收 Worker');
     let sid = live ? sessionProjectIdentity(live) : '';
     let member = sid ? team.members[sid] : null;
     if (!member) {
@@ -2021,8 +2060,9 @@ export class TeamCoordinator extends EventEmitter {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     // Check exact live match BEFORE retired match, and never let fuzzy match hijack a retired worker's name!
-    const alreadyLive = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
+    const alreadyLive = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false, projectId: project.id });
     if (alreadyLive) {
+      this.assertSessionInProject(project.id, alreadyLive, '恢复/唤醒 Worker');
       const liveSid = sessionProjectIdentity(alreadyLive);
       this.cancelAutoRetire(project.id, liveSid);
       const cleanPrompt = String(prompt || '').trim();
@@ -2721,11 +2761,12 @@ export class TeamCoordinator extends EventEmitter {
     const cleanInstr = String(instruction || '').trim();
     if (!cleanInstr && !taskId) throw new TeamError(400, '请提供派发给 Worker 的任务内容。');
 
-    // Match exact live worker first, then retired worker by name/id, BEFORE fuzzy fallback (so s0-w1 doesn't hijack s0-w10!)
-    let worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
+    // Match exact live worker first (scoped to project), then retired worker by name/id, BEFORE fuzzy fallback
+    let worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false, projectId: project.id });
     const retiredTarget = !worker ? this.findRetiredMember(team, workerRef) : null;
-    if (!worker && !retiredTarget) worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: true });
+    if (!worker && !retiredTarget) worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: true, projectId: project.id });
     if (!worker && !retiredTarget) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
+    if (worker) this.assertSessionInProject(project.id, worker, '派发任务');
 
     const targetSid = worker ? sessionProjectIdentity(worker) : retiredTarget.id;
     const targetName = worker ? worker.name : retiredTarget.name;
@@ -2970,13 +3011,16 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   async inspectWorker({ projectId = '', workerRef, turns = 2, screen = false, lines = 40 } = {}) {
-    const worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false }) || this.findLiveSessionByIdOrRef(workerRef);
-    if (!worker) throw new TeamError(404, `找不到 Worker 会话: ${workerRef}`);
-    const found = this.resolveTeamForSession(worker);
-    let pid = found?.projectId || '';
+    let scopedPid = '';
     if (projectId) {
-      try { pid = this.resolveProject({ projectRef: projectId }).id; } catch { pid = projectId; }
+      scopedPid = this.resolveProject({ projectRef: projectId }).id;
     }
+    const worker = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false, projectId: scopedPid })
+      || this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: true, projectId: scopedPid });
+    if (!worker) throw new TeamError(404, `找不到 Worker 会话: ${workerRef}`);
+    if (scopedPid) this.assertSessionInProject(scopedPid, worker, '查看/Inspect 会话');
+    const found = this.resolveTeamForSession(worker);
+    const pid = scopedPid || found?.projectId || '';
     const team = pid ? this.data.teams[pid] : null;
     const sid = sessionProjectIdentity(worker);
     const member = team?.members?.[sid] || null;

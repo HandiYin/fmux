@@ -87,13 +87,20 @@ const STATUS = { working: 'working', background: 'BG-TASK', idle: 'idle', blocke
 
 async function main() {
   const args = process.argv.slice(2);
+  const crossProject = has(args, '--cross-project') || process.env.FMUX_ADMIN === '1';
   const cmd = args.shift();
   const { socket } = loadConfig();
-  const call = (method, params) => callControl(socket, method, params);
+  const callerMeta = {
+    _callerPane: process.env.FMUX_SESSION || process.env.TMUX_PANE || '',
+    _callerCwd: process.cwd(),
+    ...(crossProject ? { _crossProject: true } : {}),
+  };
+  const call = (method, params) => callControl(socket, method, { ...callerMeta, ...(params || {}) });
   switch (cmd) {
     case 'ls': {
       const json = has(args, '--json');
-      const list = await call('ls');
+      const all = has(args, '--all');
+      const list = await call('ls', all ? { all: true } : {});
       if (json) return console.log(JSON.stringify(list, null, 2));
       if (!list.length) return console.log('no tmux sessions');
       list.forEach((s, i) => {

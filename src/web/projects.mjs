@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expandHome, log } from '../util.mjs';
 
@@ -38,6 +39,15 @@ function isSameOrInside(childPath, rootPath) {
   if (childPath === rootPath) return true;
   const rel = path.relative(rootPath, childPath);
   return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+// Broad directories like $HOME (/home/ubuntu) or filesystem root (/) must NEVER auto-absorb child sessions by prefix!
+export function isBroadProjectRoot(rawPath) {
+  const norm = normAbsPath(rawPath);
+  if (!norm) return false;
+  const home = normAbsPath(os.homedir());
+  const fsRoot = path.parse(norm).root;
+  return norm === fsRoot || (home && norm === home);
 }
 
 const gitCommonRootCache = new Map();
@@ -240,6 +250,7 @@ export function buildProjectInjectPrompt({ project, contextText = '', userPrompt
     const header = [`# Project: ${project.name}`];
     if (project.rootCwd) header.push(`- Root: \`${project.rootCwd}\``);
     if (project.description) header.push(`- Goal: ${project.description}`);
+    header.push(`- **严格项目隔离**：本会话仅限当前项目「${project.name}」（\`${project.rootCwd || '-'}\`），严禁读取、引用、修改或通过 \`fmuxctl\` 操作其他项目的代码、报告、会话、任务板或实验数据。`);
     if (project.instructions?.trim()) header.push(`\n## Project Instructions\n${project.instructions.trim()}`);
     sections.push(header.join('\n'));
   }
@@ -317,7 +328,11 @@ export function createProjectStore(stateDir) {
     try {
       const st = fs.statSync(expanded);
       if (!st.isDirectory()) throw new ProjectError(400, `项目路径不是文件夹：${trimmed}`);
-      return fs.realpathSync(expanded);
+      const resolved = fs.realpathSync(expanded);
+      if (isBroadProjectRoot(resolved)) {
+        throw new ProjectError(400, `项目根目录不能设为 HOME 主目录或系统根目录（${resolved}），请指定具体项目目录以避免跨项目上下文污染。`);
+      }
+      return resolved;
     } catch (err) {
       if (err instanceof ProjectError) throw err;
       throw new ProjectError(400, `项目目录不存在：${trimmed}`);
@@ -407,7 +422,7 @@ export function createProjectStore(stateDir) {
     let best = null;
     let bestLen = -1;
     for (const p of state.projects) {
-      if (!p.rootCwd) continue;
+      if (!p.rootCwd || isBroadProjectRoot(p.rootCwd)) continue;
       if (isSameOrInside(cwd, p.rootCwd) && p.rootCwd.length > bestLen) {
         best = p;
         bestLen = p.rootCwd.length;
