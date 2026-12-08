@@ -67,10 +67,14 @@ export class OpsEngine extends EventEmitter {
 
   save() {
     if (!this.file) return;
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, this.file);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
+    } catch (err) {
+      log('warn', 'ops.save', { file: this.file, message: err.message });
+    }
   }
 
   changed() {
@@ -327,29 +331,37 @@ export class OpsEngine extends EventEmitter {
       const now = nowDate.getTime();
       const minuteTag = `${nowDate.getFullYear()}-${nowDate.getMonth()}-${nowDate.getDate()}-${nowDate.getHours()}-${nowDate.getMinutes()}`;
 
-      for (const hb of this.data.heartbeats) {
-        if (!hb.enabled) continue;
+      const tasks = [];
+      for (const hb of [...this.data.heartbeats]) {
+        if (!hb.enabled || this.running.has(hb.id)) continue;
         if (hb.scheduleKind === 'cron') {
           if (hb.lastCronMinute !== minuteTag && cronMatches(hb.cron, nowDate)) {
             hb.lastCronMinute = minuteTag;
-            await this.runHeartbeat(hb.id);
+            tasks.push(this.runHeartbeat(hb.id));
           }
         } else if (hb.nextRunAt && now >= hb.nextRunAt) {
-          await this.runHeartbeat(hb.id);
+          tasks.push(this.runHeartbeat(hb.id));
         }
       }
 
-      for (const goal of this.data.goals) {
+      for (const goal of [...this.data.goals]) {
         if (goal.status !== 'active' || !(goal.checkEveryMinutes > 0) || !goal.supervisorRef) continue;
+        if (this.running.has(goal.id)) continue;
         const elapsed = now - (goal.lastCheckAt || goal.createdAt);
         if (elapsed >= goal.checkEveryMinutes * 60000) {
-          await this.superviseGoal(goal.id).catch((err) => {
-            goal.lastCheckAt = now;
-            goal.notes.unshift({ at: now, by: 'auto-check', text: `监督检查失败：${err.message}` });
-            goal.notes = goal.notes.slice(0, 30);
-            this.changed();
-          });
+          tasks.push(
+            this.superviseGoal(goal.id).catch((err) => {
+              goal.lastCheckAt = now;
+              goal.notes.unshift({ at: now, by: 'auto-check', text: `监督检查失败：${err.message}` });
+              goal.notes = goal.notes.slice(0, 30);
+              this.changed();
+            }),
+          );
         }
+      }
+
+      if (tasks.length) {
+        await Promise.allSettled(tasks);
       }
     } finally {
       this._ticking = false;

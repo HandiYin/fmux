@@ -410,7 +410,7 @@ export class SessionQueueManager {
     if (!session) return false;
     this.hydrateSession(session);
     const q = this.queues.get(session.key);
-    return Boolean(q?.paused && q.items.some((x) => x.state === 'queued' && x.humanOrigin));
+    return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
   }
 
   hasMatchingUserSegment(session, item) {
@@ -475,8 +475,8 @@ export class SessionQueueManager {
       const minBase = Math.min(...injected.map((x) => x.baseSize || 0));
       const segs = readUserSegmentsSince(session.transcript, session.kind, minBase);
       const matchedItems = [];
+      const segCursor = new Map();
       if (segs.length) {
-        const segCursor = new Map();
         for (const item of injected) {
           const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
           if (!candidates.length) { removeIds.add(item.id); continue; }
@@ -521,7 +521,7 @@ export class SessionQueueManager {
         if (removeIds.has(item.id)) continue;
         const age = now - (item.injectedAt || item.createdAt || now);
         const slash = isSlashCommand(item.text);
-        const hasNewUserSeg = segs.some((seg) => seg.endOffset > (item.baseSize || 0));
+        const hasNewUserSeg = segs.some((seg, si) => !segCursor.has(si) && seg.endOffset > (item.baseSize || 0));
         if (isIdle && age >= 8000 && slash) {
           removeIds.add(item.id);
         } else if (hasNewUserSeg && age >= 4000 && !injected.some((o) => o.id !== item.id && normPrompt(o.text) === normPrompt(item.text))) {
@@ -642,17 +642,35 @@ export class SessionQueueManager {
 
     // Case 3: Pane is genuinely idle, input box is empty, and ZERO USER_INPUT entered -> auto-retry ONCE cleanly.
     if ((item.retries || 0) < 1) {
-      item.retries = (item.retries || 0) + 1;
-      item.enterRetries = 0;
-      log('warn', 'web.queue_auto_retry', { session: session.name, chars: item.text.length, retry: item.retries });
-      q.flushing = true;
-      try {
-        await this.inject(session, item);
-      } finally {
-        q.flushing = false;
+      let outcome = 'skip';
+      await this.withInjectLock(session.key, async () => {
+        if (q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
+        if (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500) return;
+        if (this.hasMatchingUserSegment(session, item)) {
+          this.reconcile(session);
+          outcome = 'matched';
+          return;
+        }
+        item.retries = (item.retries || 0) + 1;
+        item.enterRetries = 0;
+        log('warn', 'web.queue_auto_retry', { session: session.name, chars: item.text.length, retry: item.retries });
+        q.flushing = true;
+        try {
+          const ok = await this.inject(session, item);
+          outcome = ok ? 'sent' : 'failed';
+        } catch (err) {
+          log('warn', 'web.queue_auto_retry_failed', { session: session.name, message: err.message });
+          outcome = 'failed';
+        } finally {
+          q.flushing = false;
+        }
+      });
+      if (outcome === 'sent' || outcome === 'matched') {
+        this.broadcast();
+        return;
       }
-      this.broadcast();
-      return;
+      if (outcome === 'skip') return;
+      if (!q.items.includes(item) || item.stoppedByUser) return;
     }
 
     // Case 4: Still unconfirmed after recovery -> preserve in Candidate Queue (NEVER silently drop!).
@@ -875,7 +893,10 @@ export class SessionQueueManager {
     if (action === 'remove') {
       const idx = q.items.findIndex((x) => x.id === id);
       const removed = idx >= 0 ? q.items.splice(idx, 1)[0] : null;
-      if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+      if (!q.items.some((x) => x.state === 'queued')
+        || (removed?.humanOrigin && !q.items.some((x) => x.state === 'queued' && x.humanOrigin))) {
+        q.paused = false;
+      }
       this.save();
       this.broadcast();
       return { status: 200, body: { ok: true, removed, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
@@ -901,19 +922,27 @@ export class SessionQueueManager {
         return { status: 409, body: { error: '当前会话正在等待终端确认，请先响应确认框后再注入' } };
       }
       q.paused = false;
-      if (!q.flushing) {
+      let blockedErr = false;
+      await this.withInjectLock(session.key, async () => {
+        if (session.status === 'blocked') {
+          blockedErr = true;
+          return;
+        }
+        if (q.paused) return;
         const target = id
           ? q.items.find((x) => x.id === id && x.state === 'queued')
           : q.items.find((x) => x.state === 'queued');
-        if (target) {
-          target.retries = 0;
-          target.enterRetries = 0;
-          target.failedNote = '';
-          target.injectedWhileBusy = session.status === 'working';
-          q.flushing = true;
-          try { await this.inject(session, target); }
-          finally { q.flushing = false; }
-        }
+        if (!target) return;
+        target.retries = 0;
+        target.enterRetries = 0;
+        target.failedNote = '';
+        target.injectedWhileBusy = session.status === 'working';
+        q.flushing = true;
+        try { await this.inject(session, target); }
+        finally { q.flushing = false; }
+      });
+      if (blockedErr) {
+        return { status: 409, body: { error: '当前会话正在等待终端确认，请先响应确认框后再注入' } };
       }
       this.save();
       this.broadcast();

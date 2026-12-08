@@ -59,7 +59,11 @@ export class ManagedRegistry extends Registry {
     this.starting = new Map(Object.entries(store.get('startingSessions') || {}));
     this.restoring = new Set([...this.records].filter(([, r]) => r.restoring).map(([key]) => key));
     for (const [key, record] of this.records) if (this.allows(record.tmuxSession)) this.sessions.set(key, this.dormant(record));
-    for (const event of ['added', 'output', 'status', 'blocked', 'turn_end', 'task_update']) {
+    this.liveRegistry.on('added', (raw, ...args) => {
+      const { session, existed } = this._convert(raw);
+      if (!existed) this.emit('added', session, ...args);
+    });
+    for (const event of ['output', 'status', 'blocked', 'turn_end', 'task_update']) {
       this.liveRegistry.on(event, (raw, ...args) => this.emit(event, this.convert(raw), ...args));
     }
     this.liveRegistry.on('removed', (raw) => {
@@ -116,6 +120,10 @@ export class ManagedRegistry extends Registry {
             await tmux.killSession(name);
           }
           for (const s of targets) {
+            if (s.paneId) this.rawKeys.delete(s.paneId);
+            for (const [rk, vk] of this.rawKeys) {
+              if (vk === s.key) this.rawKeys.delete(rk);
+            }
             this.records.delete(s.key);
             this.sessions.delete(s.key);
             this.policies.delete(s.key);
@@ -149,19 +157,19 @@ export class ManagedRegistry extends Registry {
       || a.name.localeCompare(b.name));
   }
 
-  commit(s, status) {
+  commit(s, status, opts) {
     if (!s) return;
     const raw = s.paneId ? this.liveRegistry.sessions.get(s.paneId) : null;
     if (raw) {
       if (s.sentAt) raw.sentAt = s.sentAt;
       if (s.stoppedAt === 0) raw.stoppedAt = 0;
-      this.liveRegistry.commit(raw, status);
+      this.liveRegistry.commit(raw, status, opts);
       s.status = raw.status;
       s.statusSince = raw.statusSince;
       s.pending = raw.pending;
       s.pendingAt = raw.pendingAt;
     } else {
-      super.commit(s, status);
+      super.commit(s, status, opts);
     }
   }
 
@@ -181,7 +189,7 @@ export class ManagedRegistry extends Registry {
     this.emit('changed');
   }
 
-  convert(raw) {
+  _convert(raw) {
     let key = this.rawKeys.get(raw.key);
     if (!key) {
       key = LOGICAL.test(raw.logicalId || '') ? raw.logicalId : `session:${randomUUID()}`;
@@ -189,12 +197,17 @@ export class ManagedRegistry extends Registry {
       if ([...this.rawKeys.values()].includes(key) && !this.sessions.get(key)?.dormant) key = `session:${randomUUID()}`;
       this.rawKeys.set(raw.key, key);
     }
+    const existed = this.sessions.has(key);
     const s = this.sessions.get(key) || { lastUseAt: this.now() };
     const changed = s.status !== raw.status || s.lastText !== raw.lastText || s.lastPrompt !== raw.lastPrompt;
     Object.assign(s, raw, { key, paneId: raw.key, dormant: false });
     if (changed) s.lastUseAt = this.now();
     this.sessions.set(key, s);
-    return s;
+    return { session: s, existed };
+  }
+
+  convert(raw) {
+    return this._convert(raw).session;
   }
 
   setLaunchPolicy(session, { agent, yolo }) {
@@ -261,7 +274,19 @@ export class ManagedRegistry extends Registry {
       await this.rawTmux.setSessionIdentity(s.paneId, s.key);
       s.logicalId = s.key;
     }
-    if (this.restoring.has(s.key)) return;
+    if (this.restoring.has(s.key)) {
+      const rec = this.records.get(s.key);
+      if (!rec) {
+        this.restoring.delete(s.key);
+      } else if (!s.dormant && s.kind === rec.kind && conversationId(s) === rec.conversationId) {
+        this.restoring.delete(s.key);
+        delete rec.restoring;
+        delete rec.restoringAt;
+        log('info', 'lifecycle.restored', { session: s.name });
+      } else {
+        return;
+      }
+    }
     const id = conversationId(s);
     if (!id || !s.single || !this.rawTmux.SESSION_NAME_RE?.test(s.tmuxSession) || !this.cfg.agents[s.kind]?.resume?.includes('{id}')) return;
     const prior = this.records.get(s.key);
@@ -293,6 +318,20 @@ export class ManagedRegistry extends Registry {
       const s = this.convert(raw);
       try { await this.checkpoint(s); }
       catch (err) { log('warn', 'lifecycle.checkpoint', { session: s.name, message: err.message }); }
+    }
+    if (this.restoring.size) {
+      const staleMs = Math.max(60000, (this.cfg.lifecycle?.restoreTimeoutMs || 0) * 3);
+      for (const key of [...this.restoring]) {
+        const rec = this.records.get(key);
+        const sess = this.sessions.get(key);
+        if (!rec || (sess?.dormant && rec.restoringAt && this.now() - rec.restoringAt >= staleMs)) {
+          this.restoring.delete(key);
+          if (rec) {
+            delete rec.restoring;
+            delete rec.restoringAt;
+          }
+        }
+      }
     }
     this.save();
     for (const s of this.list()) {
@@ -373,8 +412,17 @@ export class ManagedRegistry extends Registry {
       if (panes.some((p) => p.sessionName === record.tmuxSession)) throw new Error('同名终端已存在；为避免发送到错误会话，消息没有发出。');
       this.restoring.add(s.key);
       record.restoring = true;
+      record.restoringAt = this.now();
       this.save(true);
-      await this.rawTmux.newSession({ name: record.tmuxSession, cwd: record.cwd, command, logicalId: s.key });
+      try {
+        await this.rawTmux.newSession({ name: record.tmuxSession, cwd: record.cwd, command, logicalId: s.key });
+      } catch (err) {
+        this.restoring.delete(s.key);
+        delete record.restoring;
+        delete record.restoringAt;
+        this.save(true);
+        throw err;
+      }
     }
     const deadline = this.now() + this.cfg.lifecycle.restoreTimeoutMs;
     do {
@@ -386,6 +434,7 @@ export class ManagedRegistry extends Registry {
         s.lastUseAt = this.now();
         this.restoring.delete(s.key);
         delete record.restoring;
+        delete record.restoringAt;
         this.save(true);
         log('info', 'lifecycle.restored', { session: s.name });
         return s;

@@ -233,6 +233,9 @@ export class GpuRegistry extends EventEmitter {
     this.volcError = '';
     this.hostName = os.hostname();
     this.timer = null;
+    this._pollPromise = null;
+    this._queuedPollPromise = null;
+    this._pendingForce = { gongji: false, volc: false };
     this.load();
   }
 
@@ -245,6 +248,7 @@ export class GpuRegistry extends EventEmitter {
           ...l,
           cluster: normalizeCluster(l.cluster, l.host),
           jobId: String(l.jobId || ''),
+          projectId: String(l.projectId || ''),
         }));
       }
     } catch {
@@ -362,8 +366,11 @@ export class GpuRegistry extends EventEmitter {
     this.volcPolledAt = now;
     const prefix = this.taskPrefix || DEFAULT_GPU_TASK_PREFIX;
     const queueById = new Map(this.volcQueuesConfig.map((q) => [q.id, q]));
+    const cachedById = new Map((this.volcQueues || []).map((q) => [q.id, q]));
     const jobsById = new Map();
     const queueSnaps = [];
+    const succeededQueueIds = new Set();
+    const failedQueueIds = new Set();
     const errors = [];
 
     if (mlpctl) {
@@ -398,6 +405,7 @@ export class GpuRegistry extends EventEmitter {
               elapsedSec: 0,
             });
           }
+          succeededQueueIds.add(q.id);
           return {
             id: q.id,
             name: String(qObj.Name || q.name),
@@ -413,20 +421,29 @@ export class GpuRegistry extends EventEmitter {
           };
         } catch (err) {
           errors.push(`${q.name}: ${err.message}`);
+          failedQueueIds.add(q.id);
           return null;
         }
       }));
-      for (const r of results) {
-        if (r) queueSnaps.push(r);
+      for (let i = 0; i < this.volcQueuesConfig.length; i++) {
+        const r = results[i];
+        if (r) {
+          queueSnaps.push(r);
+        } else {
+          const cached = cachedById.get(this.volcQueuesConfig[i].id);
+          if (cached) queueSnaps.push({ ...cached });
+        }
       }
     }
 
+    let volcBinOk = false;
     if (volcBin) {
       try {
         const raw = await this.exec(volcBin, ['ml_task', 'list', '--status', 'Queue,Staging,Running,Killing', '--output', 'json'], { timeout: 15000 });
         const trimmed = String(raw || '').trim();
         const list = trimmed.startsWith('[') ? JSON.parse(trimmed) : [];
         if (Array.isArray(list)) {
+          volcBinOk = true;
           for (const j of list) {
             const jid = String(j.JobId || j.Id || '');
             const jname = String(j.JobName || j.Name || '');
@@ -451,7 +468,15 @@ export class GpuRegistry extends EventEmitter {
           }
         }
       } catch (err) {
-        if (!queueSnaps.length) errors.push(`volc cli: ${err.message}`);
+        if (!succeededQueueIds.size) errors.push(`volc cli: ${err.message}`);
+      }
+    }
+
+    if (failedQueueIds.size > 0 && !volcBinOk) {
+      for (const j of this.volcJobs || []) {
+        if (failedQueueIds.has(j.queueId) && !jobsById.has(j.jobId)) {
+          jobsById.set(j.jobId, j);
+        }
       }
     }
 
@@ -462,14 +487,16 @@ export class GpuRegistry extends EventEmitter {
       q.handiGpus = qJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
     }
 
-    if (queueSnaps.length || !errors.length) {
+    if (succeededQueueIds.size || volcBinOk || !errors.length) {
       this.volcQueues = queueSnaps;
       this.volcJobs = volcJobs;
-      this.volcError = errors.length && !queueSnaps.length ? errors.join('; ') : '';
+      this.volcError = errors.length ? errors.join('; ') : '';
+      if (errors.length) log('warn', 'gpu.volc.poll', { message: this.volcError });
       this.emitIfChanged();
     } else if (errors.length) {
       this.volcError = errors.join('; ');
       log('warn', 'gpu.volc.poll', { message: this.volcError });
+      this.emitIfChanged();
     }
     return { queues: this.volcQueues, jobs: this.volcJobs };
   }
@@ -489,10 +516,8 @@ export class GpuRegistry extends EventEmitter {
     return true;
   }
 
-  async poll({ forceGongji = false, forceVolc = false } = {}) {
-    if (this._polling && !forceGongji && !forceVolc) return this.localGpus;
-    this._polling = true;
-    try {
+  _runPoll({ forceGongji = false, forceVolc = false } = {}) {
+    const p = (async () => {
       try {
         const gpuCsv = await this.exec('nvidia-smi', [
           '--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit',
@@ -522,9 +547,34 @@ export class GpuRegistry extends EventEmitter {
         this.pollVolc({ force: forceVolc || forceGongji }),
       ]);
       return this.localGpus;
-    } finally {
-      this._polling = false;
+    })();
+    this._pollPromise = p;
+    p.finally(() => {
+      if (this._pollPromise === p) this._pollPromise = null;
+    });
+    return p;
+  }
+
+  poll({ forceGongji = false, forceVolc = false } = {}) {
+    if (this._pollPromise) {
+      if (!forceGongji && !forceVolc) return this._pollPromise;
+      if (forceGongji) this._pendingForce.gongji = true;
+      if (forceVolc || forceGongji) this._pendingForce.volc = true;
+      if (!this._queuedPollPromise) {
+        this._queuedPollPromise = this._pollPromise
+          .catch(() => {})
+          .then(() => {
+            const nextForceGongji = this._pendingForce.gongji;
+            const nextForceVolc = this._pendingForce.volc;
+            this._pendingForce.gongji = false;
+            this._pendingForce.volc = false;
+            this._queuedPollPromise = null;
+            return this._runPoll({ forceGongji: nextForceGongji, forceVolc: nextForceVolc });
+          });
+      }
+      return this._queuedPollPromise;
     }
+    return this._runPoll({ forceGongji, forceVolc });
   }
 
   register({
@@ -536,6 +586,7 @@ export class GpuRegistry extends EventEmitter {
     model = '',
     jobId = '',
     note = '',
+    projectId = '',
     memoryGb = null,
     utilization = null,
     status = 'running',
@@ -550,6 +601,7 @@ export class GpuRegistry extends EventEmitter {
     const now = Date.now();
     const ttl = Math.max(0, Number(ttlMinutes) || 0);
     const normJobId = String(jobId || '').trim();
+    const normProjectId = String(projectId || '').trim();
 
     // Idempotent upsert when re-registering the same (cluster, jobId).
     const existing = normJobId
@@ -563,6 +615,7 @@ export class GpuRegistry extends EventEmitter {
       if (task) existing.task = String(task).trim();
       if (model) existing.model = String(model).trim();
       if (note) existing.note = String(note).trim();
+      if (normProjectId) existing.projectId = normProjectId;
       if (memoryGb !== null && memoryGb !== '') existing.memoryGb = Number(memoryGb);
       if (utilization !== null && utilization !== '') existing.utilization = Number(utilization);
       existing.status = String(status || 'running');
@@ -579,6 +632,7 @@ export class GpuRegistry extends EventEmitter {
       host: String(host || defaultHost).trim(),
       gpus: gpuList,
       jobId: normJobId,
+      projectId: normProjectId,
       session: String(session || '').trim(),
       task: String(task || '').trim() || 'GPU job',
       model: String(model || '').trim(),

@@ -5,6 +5,8 @@ import { log } from './util.mjs';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 2000;
+const OIDC_FETCH_TIMEOUT_MS = 12000;
 
 function randomToken(bytes = 32) {
   return crypto.randomBytes(bytes).toString('base64url');
@@ -48,10 +50,13 @@ function hostsForTenant(tenant) {
     : { accounts: 'https://accounts.feishu.cn', api: 'https://open.feishu.cn' };
 }
 
-function isSecureRequest(req, publicUrl = '') {
+function isSecureRequest(req, publicUrl = '', trustProxy = false) {
   if (String(publicUrl).startsWith('https://')) return true;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  return proto === 'https' || Boolean(req.socket?.encrypted);
+  if (trustProxy) {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    if (proto === 'https') return true;
+  }
+  return Boolean(req.socket?.encrypted);
 }
 
 function cookieAttrs({ maxAge, secure }) {
@@ -71,11 +76,22 @@ export function createFeishuOidc({
   sessionTtlMs = DEFAULT_SESSION_TTL_MS,
   sessionsFile = '',
   fetchImpl = globalThis.fetch,
+  trustProxy = false,
+  allowCookielessCallback = null,
 }) {
   const hosts = hostsForTenant(tenant);
   const allowed = new Set([ownerOpenId, ...(allowedOpenIds || [])].filter(Boolean));
   const pendingStates = new Map(); // state -> { expiresAt, returnTo }
   const sessions = new Map(); // sessionId -> { openId, unionId, name, enName, avatarUrl, expiresAt }
+  let publicHost = '';
+  if (publicUrl) {
+    try { publicHost = new URL(publicUrl).host; } catch {}
+  }
+  const isAllowedForwardedHost = (h) => {
+    if (!h || /[\s/\\@?#]/.test(h)) return false;
+    if (trustProxy) return true;
+    return Boolean(publicHost && h === publicHost);
+  };
 
   // Restore unexpired OIDC sessions across fmux restarts (mode 0600) so updates never log operators out.
   if (sessionsFile) {
@@ -87,6 +103,7 @@ export function createFeishuOidc({
           sessions.set(sid, s);
         }
       }
+      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
     } catch {
       // no persisted sessions yet
     }
@@ -126,9 +143,9 @@ export function createFeishuOidc({
     if (publicUrl && (String(publicUrl).startsWith('https://') || !req.headers.host)) {
       return `${publicUrl.replace(/\/+$/, '')}/auth/callback`;
     }
-    const proto = isSecureRequest(req, publicUrl) ? 'https' : 'http';
+    const proto = isSecureRequest(req, publicUrl, trustProxy) ? 'https' : 'http';
     const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    const host = fwdHost || req.headers.host || '127.0.0.1';
+    const host = (fwdHost && isAllowedForwardedHost(fwdHost)) ? fwdHost : (req.headers.host || '127.0.0.1');
     return `${proto}://${host}/auth/callback`;
   }
 
@@ -137,6 +154,7 @@ export function createFeishuOidc({
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || (data.code !== undefined && data.code !== 0)) {
@@ -167,6 +185,7 @@ export function createFeishuOidc({
     const infoRes = await fetchImpl(`${hosts.api}/open-apis/authen/v1/user_info`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${userAccessToken}` },
+      signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
     });
     const infoData = await infoRes.json().catch(() => ({}));
     if (!infoRes.ok || (infoData.code !== undefined && infoData.code !== 0)) {
@@ -211,7 +230,7 @@ export function createFeishuOidc({
       authUrl.searchParams.set('redirect_uri', cb);
       authUrl.searchParams.set('response_type', 'code');
       authUrl.searchParams.set('state', state);
-      const secure = isSecureRequest(req, publicUrl);
+      const secure = isSecureRequest(req, publicUrl, trustProxy);
       res.writeHead(302, {
         Location: authUrl.toString(),
         'Set-Cookie': `fmux_oidc_state=${encodeURIComponent(state)}; ${cookieAttrs({ maxAge: STATE_TTL_MS / 1000, secure })}`,
@@ -227,7 +246,7 @@ export function createFeishuOidc({
       const cookieStates = parseCookieValues(req.headers.cookie, 'fmux_oidc_state').filter(Boolean);
       const entry = pendingStates.get(state);
       pendingStates.delete(state);
-      const secure = isSecureRequest(req, publicUrl);
+      const secure = isSecureRequest(req, publicUrl, trustProxy);
 
       // If the browser already holds a valid session (e.g., refreshed/prefetched callback URL), go straight home.
       if ((!entry || !code) && this.getSession(req)) {
@@ -236,17 +255,20 @@ export function createFeishuOidc({
         return;
       }
 
-      // Accept callbacks where the 192-bit one-time server state nonce matches even if mobile browsers
-      // or HTTPS->HTTP Schemeful SameSite (Tailscale / WireGuard / Feishu app handoff) stripped the
-      // temporary state cookie; still strictly reject any mismatched state cookie or unknown/expired state.
+      // Require fmux_oidc_state cookie match on HTTPS (and whenever allowCookielessCallback === false)
+      // to prevent Login CSRF; allow missing state cookie only when explicitly opted in or on
+      // plain-HTTP Tailscale/WireGuard handoffs where Schemeful SameSite strips HTTPS->HTTP cookies.
+      const allowMissingCookie = allowCookielessCallback === null ? !secure : Boolean(allowCookielessCallback);
+      const cookieMissing = cookieStates.length === 0 && !allowMissingCookie;
       const cookieMismatch = cookieStates.length > 0 && !cookieStates.some((c) => safeEqual(state, c));
-      if (!code || !state || !entry || cookieMismatch) {
+      if (!code || !state || !entry || cookieMissing || cookieMismatch) {
         log('warn', 'oidc.state_invalid', {
           host: req.headers.host || '',
           hasCode: Boolean(code),
           hasState: Boolean(state),
           hasEntry: Boolean(entry),
           hasCookie: cookieStates.length > 0,
+          cookieMissing,
           cookieMismatch,
         });
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -272,6 +294,7 @@ export function createFeishuOidc({
 
       const sid = randomToken(32);
       sessions.set(sid, { ...user, expiresAt: Date.now() + sessionTtlMs });
+      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
       persistSessions();
       log('info', 'oidc.login', { openId: user.openId, name: user.name, host: req.headers.host || '', noStateCookie: cookieStates.length === 0 });
       res.writeHead(302, {
@@ -291,7 +314,7 @@ export function createFeishuOidc({
         for (const sid of sids) sessions.delete(sid);
         persistSessions();
       }
-      const secure = isSecureRequest(req, publicUrl);
+      const secure = isSecureRequest(req, publicUrl, trustProxy);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Set-Cookie': `fmux_session=; ${cookieAttrs({ maxAge: 0, secure })}`,

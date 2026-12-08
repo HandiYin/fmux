@@ -107,7 +107,7 @@ export class Registry extends EventEmitter {
     s.pendingAt = 0;
     if (s.status === 'working') {
       const next = Math.max(runningTasks(s).length, s.footerTaskCount || 0) > 0 ? 'background' : 'idle';
-      this.commit(s, next);
+      this.commit(s, next, { emitTurnEnd: false });
       this.emit('changed');
     }
   }
@@ -230,6 +230,7 @@ export class Registry extends EventEmitter {
       // A new session object may be the same pane after a hub restart: keep the saved
       // transcript long enough for codexBindings.restore() below to use it.
       if (!isNew) this.codexBindings.forget(s);
+      const exitedMidTurnToShell = !isNew && kind === 'shell' && (s.status === 'working' || s.status === 'blocked');
       s.kind = kind;
       s.agentPid = agent?.pid ?? null;
       s.agentSeenAt = isNew ? 0 : Date.now();
@@ -241,6 +242,10 @@ export class Registry extends EventEmitter {
       s.modelFamily = '';
       s.effort = '';
       s.tasks = new Map();
+      if (!exitedMidTurnToShell) s.turn = null;
+      s.lastActivityAt = 0;
+      s.sentAt = 0;
+      s.stoppedAt = 0;
       if (!isNew) s.lastText = '';
     }
     const meta = kind === 'claude' ? this.probe.readClaudeMeta(s.agentPid) : null;
@@ -501,7 +506,7 @@ export class Registry extends EventEmitter {
     if (kind === 'codex') this.codexBindings.remember(s);
   }
 
-  commit(s, status, { silent = false, since = 0 } = {}) {
+  commit(s, status, { silent = false, since = 0, emitTurnEnd = true } = {}) {
     const previous = s.status;
     s.status = status;
     s.statusSince = since || Date.now();
@@ -516,7 +521,7 @@ export class Registry extends EventEmitter {
     if (status === 'blocked') this.emit('blocked', s);
     // Also when the agent exits to the shell in the middle of a turn.
     const active = (st) => st === 'working' || st === 'blocked';
-    if (active(previous) && !active(status)) this.endTurn(s);
+    if (emitTurnEnd && active(previous) && !active(status)) this.endTurn(s);
   }
 
   endTurn(s) {

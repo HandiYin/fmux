@@ -165,7 +165,9 @@ function findNumbered(lines) {
     }
     const hint = findHintLine(lines, j);
     const { progress, question } = extractHeader(lines, i);
-    const hasCursor = hasStrictPromptCursor || ((hasFancyCursor || hasAsciiCursor) && Boolean(hint || progress || hasCheckboxes));
+    const hasCursor = hasStrictPromptCursor
+      || (hasFancyCursor && Boolean(hint || progress || hasCheckboxes))
+      || (hasAsciiCursor && Boolean(hint || progress));
     if (options.length >= 2 && hasCursor) {
       const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
       const navEnter = multiSelect || NAV_ENTER_RE.test(hint);
@@ -194,28 +196,69 @@ function findMenu(lines) {
     if (!m) continue;
     const col = lines[i].indexOf(m[3], m[1].length + m[2].length);
     const isOption = (line) => line.length > col && line.slice(0, col).trim() === '' && /\S/.test(line[col]) && !MENU_HINT_RE.test(line.trim()) && !STATUS_FOOTER_RE.test(line.trim());
+    const isIndentedDesc = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || MENU_HINT_RE.test(trimmed) || STATUS_FOOTER_RE.test(trimmed) || /^[─━═]+$/.test(trimmed)) return false;
+      return line.length > col && line.slice(0, col + 1).trim() === '';
+    };
+    const isBlank = (line) => line.trim() === '';
     let start = i;
-    while (start > 0 && isOption(lines[start - 1])) start--;
+    while (start > 0) {
+      if (isOption(lines[start - 1])) {
+        start--;
+        continue;
+      }
+      let probe = start - 1;
+      while (probe >= 0 && (isBlank(lines[probe]) || isIndentedDesc(lines[probe])) && start - probe <= 3) probe--;
+      if (probe >= 0 && isOption(lines[probe])) {
+        start = probe;
+      } else {
+        break;
+      }
+    }
     let end = i;
-    while (end < lines.length - 1 && isOption(lines[end + 1])) end++;
-    if (end === start) continue;
+    while (end < lines.length - 1) {
+      const next = lines[end + 1];
+      if (isOption(next) || isIndentedDesc(next)) {
+        end++;
+        continue;
+      }
+      if (isBlank(next)) {
+        let probe = end + 1;
+        while (probe < lines.length && isBlank(lines[probe]) && probe - end <= 2) probe++;
+        if (probe < lines.length && isOption(lines[probe])) {
+          end = probe;
+          continue;
+        }
+      }
+      break;
+    }
     const hint = findHintLine(lines, end + 1);
     if (!hint) continue;
     let hasCheckboxes = false;
-    const options = lines.slice(start, end + 1).map((line, idx) => {
-      const raw = line.slice(col).trim();
-      const box = parseCheckbox(raw);
-      if (box.hasBox) hasCheckboxes = true;
-      return enrichOption({
-        label: box.label,
-        description: '',
-        selected: start + idx === i,
-        checked: box.checked,
-      });
-    });
+    const options = [];
+    for (let k = start; k <= end; k++) {
+      const line = lines[k];
+      if (k === i || isOption(line)) {
+        const raw = line.slice(col).trim();
+        const box = parseCheckbox(raw);
+        if (box.hasBox) hasCheckboxes = true;
+        options.push({
+          label: box.label,
+          description: '',
+          selected: k === i,
+          checked: box.checked,
+        });
+      } else if (isIndentedDesc(line) && options.length) {
+        const prev = options[options.length - 1];
+        const desc = line.trim();
+        prev.description = prev.description ? `${prev.description} ${desc}` : desc;
+      }
+    }
+    if (options.length < 2) continue;
     const { progress, question } = extractHeader(lines, start);
     const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
-    return { numbered: false, navEnter: true, multiSelect, progress, hint, question, options };
+    return { numbered: false, navEnter: true, multiSelect, progress, hint, question, options: options.map(enrichOption) };
   }
   return null;
 }
@@ -266,7 +309,8 @@ export function looksWorking(screen) {
   const tail6 = lines.slice(-6).join('\n');
   const hasFooterHint = /\b(?:esc to (?:interrupt|cancel)|ctrl\+c to (?:interrupt|cancel)|esc\s*(?:中断|取消))/im.test(tail6);
   const hasZhStatusBar = /(?:[\u2801-\u28ff]|⏳|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏)\s*(?:思考中|执行中)|^\s*(?:思考中|执行中)[.…·\s]*$/m.test(tail6);
-  const hasSpinner = /[\u2801-\u28ff]\s*(?:Working|Thinking|Compacting|Retrying|Running)|^\s*[\u2801-\u28ff]\s+\S/im.test(tail16);
+  const hasSpinner = /[\u2801-\u28ff]\s*(?:Working|Thinking|Compacting|Retrying|Running)/i.test(tail16)
+    || /^\s*[\u2801-\u28ff]\s+\S/m.test(tail6);
   return hasFooterHint || hasZhStatusBar || hasSpinner;
 }
 

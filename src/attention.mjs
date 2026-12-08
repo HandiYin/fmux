@@ -17,7 +17,7 @@ const REPLY_AUTH_RE = /(?<![不无免勿别])(?<!无需|不用|不必|不再)(?:
 
 const REPLY_INTERVENE_RE = /(?<![不无免勿别])(?<!无需|不用|不必|不再)(?:需要|请)(?:你|您)?(?:手动|亲自)?(?:介入|接入|接管|拍板|手动(?:处理|操作|完成|输入|登录|确认|执行)|协助处理|裁决)|(?<![不无免勿别])(?:等待|待)(?:你|您)?(?:介入|接入|拍板|裁决)|(?:已阻塞|被拦截|无法继续|卡住|权限不足|无权访问)[^。！!\n]{0,40}(?<![不无免勿别])(?:需要|请)(?:你|您)|\b(?:requires?|needs?)\s+(?:your\s+)?(?:manual\s+)?(?:intervention|decision|action)\b|\b(?:blocked|cannot\s+proceed)\b[^.!\n]{0,48}\b(?:please|need\s+your|waiting\s+for\s+your)\b/i;
 
-const REPLY_PENDING_RE = /(?:请|需要(?:你|您)?)(?:先)?(?:确认|回复确认|拍板确认|核对确认)|(?:等待|待)(?:你|您)?(?:确认|回复|反馈|指示|输入|决定)|(?:是否|要不要|可否)(?:现在|直接|立即)?(?:继续|执行|开始|运行|提交|推送|合并|部署|删除|覆盖|修改|应用|启动)[^。！!\n]{0,30}[？?]|(?:确认后|待(?:你|您)确认后|等(?:你|您)确认后|收到(?:你|您)的确认后)(?:我)?(?:再|将|就)|\b(?:please\s+confirm|waiting\s+for\s+your\s+(?:confirmation|reply|response|input|feedback|decision)|awaiting\s+your\s+(?:confirmation|reply|response|input|decision)|should\s+i\s+(?:proceed|continue|go\s+ahead|apply|run|commit|push|merge|deploy|delete)|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue|run|apply|commit|push|merge|deploy|delete))\b/i;
+const REPLY_PENDING_RE = /(?<![不无免勿别])(?<!无需|不用|不必|不再)(?:请|需要(?:你|您)?)(?:先)?(?:确认|回复确认|拍板确认|核对确认)|(?<![不无免勿别])(?<!无需|不用|不必|不再)(?:等待|待)(?:你|您)?(?:确认|回复|反馈|指示|输入|决定)|(?:是否|要不要|可否)(?:现在|直接|立即)?(?:继续|执行|开始|运行|提交|推送|合并|部署|删除|覆盖|修改|应用|启动)[^。！!\n]{0,30}[？?]|(?<![不无免勿别])(?<!无需|不用|不必|不再)(?:确认后|待(?:你|您)确认后|等(?:你|您)确认后|收到(?:你|您)的确认后)(?:我)?(?:再|将|就)|\b(?:please\s+confirm|waiting\s+for\s+your\s+(?:confirmation|reply|response|input|feedback|decision)|awaiting\s+your\s+(?:confirmation|reply|response|input|decision)|should\s+i\s+(?:proceed|continue|go\s+ahead|apply|run|commit|push|merge|deploy|delete)|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue|run|apply|commit|push|merge|deploy|delete))\b/i;
 
 const REPLY_ASK_IMPERATIVE_RE = /(?:请问|请告诉我|请告知|请选择|请选一个|请回复|please\s+let\s+me\s+know\s+(?:which|what|how|whether)|which\s+(?:option|approach|one|way)\s+(?:do\s+you\s+prefer|would\s+you\s+like))/i;
 const REPLY_ASK_QUESTION_RE = /(?:请问|(?:你|您)(?:更)?(?:倾向于|希望|想要|打算|看)|选方案\s*[A-Z1-9]|方案\s*[A-Z1-9]\s*还是|还是(?:选|用|按|改|保留)|哪一种|哪种|哪一个|哪个方案|怎么处理|如何处理|要不要|是否需要|\bwhich\s+(?:option|approach|one|way|branch|model)\b|\bwhat\s+would\s+you\s+(?:prefer|like)\b|\bhow\s+would\s+you\s+like\b|\bdo\s+you\s+(?:want|prefer)\b)/i;
@@ -135,7 +135,7 @@ export function detectSessionAttention({
   }
 
   const isWorking = session.status === 'working';
-  const hasBg = session.status === 'background' || (session.runningTasks || 0) > 0;
+  const hasBg = session.status === 'background' || (session.runningTasks || 0) > 0 || (session.footerTaskCount || 0) > 0;
 
   // 2) Dual-Leader Council escalated to human owner (waiting on human approve/reject)
   if (!isWorking && teamBadge?.escalatedCouncil) {
