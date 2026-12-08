@@ -60,6 +60,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     folderTotal: 0,
     hasMore: false,
     loading: false,
+    error: '',
     selected: null,
     reqSeq: 0,
     searchTimer: null,
@@ -650,6 +651,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       listEl.innerHTML = `<div class="proj-hist-empty">${inFolder ? '正在检索项目文件夹内的历史对话…' : '正在检索全部目录的历史对话…'}</div>`;
       return;
     }
+    if (projHist.error && !projHist.items.length) {
+      listEl.innerHTML = `<div class="proj-hist-empty" style="color:var(--red)">检索历史失败：${esc(projHist.error)}</div>`;
+      return;
+    }
     if (!projHist.items.length) {
       const msg = projHist.q
         ? `未在${inFolder ? '本项目目录' : '全部目录'}找到包含「${esc(projHist.q)}」的历史对话`
@@ -692,10 +697,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       </div>`;
     }).join('');
     const rem = Math.max(0, projHist.total - projHist.items.length);
+    const errHtml = projHist.error
+      ? `<div class="proj-hist-empty" style="color:var(--red)">检索历史失败：${esc(projHist.error)}</div>`
+      : '';
     const moreHtml = projHist.hasMore
       ? `<button type="button" class="deploy-load-more" id="projHistMore" ${projHist.loading ? 'disabled' : ''}>${projHist.loading ? 'LOADING…' : `LOAD MORE (+${Math.min(30, rem)} · 剩余 ${rem} 条)`}</button>`
       : '';
-    listEl.innerHTML = rowsHtml + moreHtml;
+    listEl.innerHTML = rowsHtml + errHtml + moreHtml;
     listEl.querySelectorAll('.proj-hist-row').forEach((row) => {
       row.onclick = (e) => {
         if (e.target.closest('.proj-hist-resume')) return;
@@ -725,6 +733,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     projHist.projectId = projId;
     if (!silentCountOnly) {
       projHist.loading = true;
+      projHist.error = '';
       if (!append) projHist.items = [];
       renderProjectHistoryUI();
     }
@@ -751,8 +760,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
     } catch (err) {
       if (seq !== projHist.reqSeq) return;
-      if (!silentCountOnly && $('projHistList')) {
-        $('projHistList').innerHTML = `<div class="proj-hist-empty" style="color:var(--red)">检索历史失败：${esc(err.message)}</div>`;
+      if (!silentCountOnly) {
+        projHist.error = err?.message || '未知错误';
       }
     } finally {
       if (seq === projHist.reqSeq) {
@@ -778,6 +787,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       projHist.items = [];
       projHist.total = 0;
       projHist.folderTotal = 0;
+      projHist.error = '';
       if ($('projHistSearch')) $('projHistSearch').value = '';
       flowState.projectId = projectId;
       flowState.selectedNodeId = '';
@@ -1083,6 +1093,20 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   }
 
   // Wire Project Hub buttons
+  if ($('projCtxPreview')) {
+    $('projCtxPreview').addEventListener('click', (e) => {
+      const btn = e.target.closest('.code-copy');
+      if (!btn) return;
+      e.preventDefault();
+      const pre = btn.closest('.code-frame')?.querySelector('pre');
+      if (!pre) return;
+      const txt = pre.textContent || '';
+      if (typeof copyPlainText === 'function') copyPlainText(txt);
+      else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+      btn.textContent = 'COPIED';
+      setTimeout(() => { btn.textContent = 'COPY'; }, 1200);
+    });
+  }
   if ($('projHubEditBtn')) {
     $('projHubEditBtn').onclick = () => {
       const p = (state.projects || []).find((x) => x.id === state.selectedProjectId);
@@ -1447,8 +1471,17 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         });
         dlg.close();
         if (res.project?.id) {
+          const list = Array.isArray(state.projects) ? [...state.projects] : [];
+          const idx = list.findIndex((p) => p.id === res.project.id);
+          if (idx >= 0) list[idx] = { ...list[idx], ...res.project };
+          else list.push(res.project);
+          state.projects = list;
           hubCache.delete(res.project.id);
           if (!id) openProjectHub(res.project.id);
+          else {
+            renderSessions();
+            if (state.selectedProjectId === res.project.id) renderProjectHub();
+          }
         }
       } catch (err) {
         errEl.textContent = err.message;
@@ -2784,7 +2817,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const escWrap = $('projTeamEscalations');
     if (escWrap) {
       escWrap.style.display = escs.length ? 'flex' : 'none';
-      const escSig = JSON.stringify(escs.map((e) => [e.id, e.question, e.from, e.taskId]));
+      const escSig = JSON.stringify([projId, team.supervisorKey || '', escs.map((e) => [e.id, e.question, e.from, e.taskId])]);
       if (escWrap.dataset.sig !== escSig) {
         escWrap.dataset.sig = escSig;
         escWrap.innerHTML = escs.map((e) => `<div class="team-esc-item">

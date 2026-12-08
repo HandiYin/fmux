@@ -116,7 +116,7 @@ function classifyUrl(rawUrl, { cwd = '', isImage = false } = {}) {
       };
     }
   }
-  if (s.startsWith('/')) {
+  if (s.startsWith('/') && !s.startsWith('//')) {
     return { kind: 'external', href: s };
   }
   return null;
@@ -188,11 +188,23 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
     codeSpans.push(m);
     return `\u0001CS_${id}\u0001`;
   });
-  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) =>
-    stashBlock(`<div class="math-block" data-tex="${esc(tex)}" data-display="1">${renderMathTex(tex, true)}</div>`));
-  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, tex) =>
-    stashBlock(`<div class="math-block" data-tex="${esc(tex)}" data-display="1">${renderMathTex(tex, true)}</div>`));
-  text = text.replace(/\u0001CS_(\d+)\u0001/g, (_, i) => codeSpans[Number(i)] ?? '');
+  const restoreCodeSpans = (s) => String(s ?? '').replace(/\u0001CS_(\d+)\u0001/g, (_, i) => codeSpans[Number(i)] ?? '');
+  const isQuotedMath = (fullStr, offset, m) => {
+    const lineStart = offset > 0 ? fullStr.lastIndexOf('\n', offset - 1) + 1 : 0;
+    if (/^\s*>/.test(fullStr.slice(lineStart, offset))) return true;
+    return /\n\s*>/.test(m);
+  };
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (m, tex, offset, fullStr) => {
+    if (isQuotedMath(fullStr, offset, m)) return m;
+    const rawTex = restoreCodeSpans(tex);
+    return stashBlock(`<div class="math-block" data-tex="${esc(rawTex)}" data-display="1">${renderMathTex(rawTex, true)}</div>`);
+  });
+  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (m, tex, offset, fullStr) => {
+    if (isQuotedMath(fullStr, offset, m)) return m;
+    const rawTex = restoreCodeSpans(tex);
+    return stashBlock(`<div class="math-block" data-tex="${esc(rawTex)}" data-display="1">${renderMathTex(rawTex, true)}</div>`);
+  });
+  text = restoreCodeSpans(text);
 
   const renderInlineCode = (codeText) => {
     const trimmed = codeText.trim();
@@ -213,33 +225,51 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
 
   const inline = (line) => {
     const inlines = [];
-    const stashIn = (html) => { const i = inlines.length; inlines.push(html); return `\u0001IN_${i}\u0001`; };
+    const stashIn = (html, raw = '') => {
+      const i = inlines.length;
+      inlines.push({ html, raw });
+      return `\u0001IN_${i}\u0001`;
+    };
+    const restoreRaw = (str) => {
+      let out = String(str ?? '');
+      for (let pass = 0; pass < 3 && /\u0001IN_\d+\u0001/.test(out); pass++) {
+        out = out.replace(/\u0001IN_(\d+)\u0001/g, (_, i) => inlines[Number(i)]?.raw ?? '');
+      }
+      return out;
+    };
     let s = String(line || '')
-      .replace(/``([^`\n]+?)``/g, (_, c) => stashIn(renderInlineCode(c.trim())))
-      .replace(/`([^`\n]+)`/g, (_, c) => stashIn(renderInlineCode(c)))
-      .replace(/\\\((.+?)\\\)/g, (_, tex) => stashIn(`<span class="math-inline" data-tex="${esc(tex)}" data-display="0">${renderMathTex(tex, false)}</span>`))
+      .replace(/``([^`\n]+?)``/g, (m, c) => stashIn(renderInlineCode(c.trim()), m))
+      .replace(/`([^`\n]+)`/g, (m, c) => stashIn(renderInlineCode(c), m))
+      .replace(/\\\((.+?)\\\)/g, (m, tex) => {
+        const rawTex = restoreRaw(tex);
+        return stashIn(`<span class="math-inline" data-tex="${esc(rawTex)}" data-display="0">${renderMathTex(rawTex, false)}</span>`, restoreRaw(m));
+      })
       .replace(/(?<!\\)\$([^$\n]+?)(?<!\\)\$/g, (m, tex) => {
         if (/^\s|\s$|^\d+$/.test(tex)) return m;
-        return stashIn(`<span class="math-inline" data-tex="${esc(tex)}" data-display="0">${renderMathTex(tex, false)}</span>`);
+        const rawTex = restoreRaw(tex);
+        return stashIn(`<span class="math-inline" data-tex="${esc(rawTex)}" data-display="0">${renderMathTex(rawTex, false)}</span>`, restoreRaw(m));
       })
       .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
-        const info = classifyUrl(url, { cwd, isImage: true });
-        return info ? stashIn(buildImageHtml(alt, info)) : m;
+        const rawAlt = restoreRaw(alt);
+        const rawUrl = restoreRaw(url);
+        const info = classifyUrl(rawUrl, { cwd, isImage: true });
+        return info ? stashIn(buildImageHtml(rawAlt, info), restoreRaw(m)) : m;
       })
       .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
-        const info = classifyUrl(url, { cwd });
+        const rawUrl = restoreRaw(url);
+        const info = classifyUrl(rawUrl, { cwd });
         if (!info) return m;
         const inner = esc(label).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-        return stashIn(buildLinkHtml(inner, info));
+        return stashIn(buildLinkHtml(inner, info), restoreRaw(m));
       })
       // Auto-link bare https://, http://, and file:/// URLs in prose (including right after Chinese punctuation like ：，、)
-      .replace(/(^|[\s(>（【：，、；「『《—])((?:https?:\/\/|file:\/\/\/)[^\s<>()'"`\]）】]+)/gi, (m, lead, rawUrl) => {
-        let url = rawUrl;
+      .replace(/(^|[\s(>（【：，、；「『《—])((?:https?:\/\/|file:\/\/\/)[^\s<>()'"`\]）】\u0000\u0001]+)/gi, (m, lead, rawUrl) => {
+        let url = restoreRaw(rawUrl);
         let trail = '';
         while (/[.,;:!?。，；！？]$/.test(url)) { trail = url.slice(-1) + trail; url = url.slice(0, -1); }
         const info = classifyUrl(url, { cwd });
         if (!info) return m;
-        return `${lead}${stashIn(buildLinkHtml(esc(url), info))}${trail}`;
+        return `${lead}${stashIn(buildLinkHtml(esc(url), info), url)}${trail}`;
       });
     s = esc(s)
       .replace(/\*\*\*([^*\n]+?)\*\*\*/g, '<strong><em>$1</em></strong>')
@@ -249,7 +279,7 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
       .replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, '<em>$1</em>')
       .replace(/(?<![\w])_([^_\n]+?)_(?![\w])/g, '<em>$1</em>');
     for (let pass = 0; pass < 3 && /\u0001IN_\d+\u0001/.test(s); pass++) {
-      s = s.replace(/\u0001IN_(\d+)\u0001/g, (_, i) => inlines[Number(i)]);
+      s = s.replace(/\u0001IN_(\d+)\u0001/g, (_, i) => inlines[Number(i)]?.html ?? '');
     }
     return s;
   };

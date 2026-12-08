@@ -704,20 +704,22 @@ function renderSessions() {
   }
 
   const list = $('sessionList');
-  if (!total && !state.killingKeys.size && !(state.projects || []).length) {
+  if (!total && !state.killingKeys.size) {
     if (state.selectedKey) {
       state.selectedKey = null;
       loadSessionDraft(null);
       loadBtwDraft?.(null);
     }
-    list.innerHTML = hiddenSessions.length
-      ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
-      : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>';
-    return;
+    if (!(state.projects || []).length) {
+      list.innerHTML = hiddenSessions.length
+        ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
+        : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>';
+      return;
+    }
   }
   if (total && (!state.selectedKey || !sessions.some((s) => s.key === state.selectedKey))) {
     const prevKey = state.selectedKey;
-    if (prevKey && sessions.some((s) => s.key === prevKey)) saveSessionDraft(prevKey);
+    if (prevKey && state.sessions.some((s) => s.key === prevKey)) saveSessionDraft(prevKey);
     state.selectedKey = sessions[0].key;
     loadSessionDraft(state.selectedKey);
     loadBtwDraft?.(state.selectedKey);
@@ -1470,7 +1472,7 @@ function renderQueueTray(s) {
     const isOptimistic = String(item.id).startsWith('opt-');
     const canMoveUp = !isOptimistic && item.id !== firstQueuedId && queuedItems.length > 1;
     const canMoveDown = !isOptimistic && item.id !== lastQueuedId && queuedItems.length > 1;
-    const actSig = `${isOptimistic}|${canMoveUp}|${canMoveDown}|${s.status === 'blocked'}`;
+    const actSig = `${s.key}|${isOptimistic}|${canMoveUp}|${canMoveDown}|${s.status === 'blocked'}`;
     if (actEl.dataset.sig !== actSig) {
       actEl.dataset.sig = actSig;
       if (isOptimistic) {
@@ -1863,7 +1865,8 @@ async function openModelDialog(forceRefresh = false) {
       const isCur = g.family === curFam || String(s.model || '').toLowerCase() === g.rawId.toLowerCase();
       let btns = '';
       if (g.variants.size) {
-        btns = ['low', 'medium', 'high', 'xhigh'].filter((e) => g.variants.has(e)).map((e) => {
+        const effOrder = Array.isArray(cat.efforts) && cat.efforts.length ? cat.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+        btns = effOrder.filter((e) => g.variants.has(e)).map((e) => {
           const vid = g.variants.get(e);
           const act = isCur && curEffort === e;
           return `<button type="button" class="btn xs ${act ? 'cyan' : 'ghost'}" data-mid="${esc(vid)}" data-mlbl="${esc(`${g.family} · ${e}`)}">${EFF_LABEL[e] || e.toUpperCase()}</button>`;
@@ -1947,6 +1950,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     syncHeaderRestoreNeed?.();
     return;
   }
+  if (state.selectedProjectId) state.selectedProjectId = null;
   if ($('projectHub')) $('projectHub').style.display = 'none';
   if ($('wsSplit')) $('wsSplit').style.display = '';
   const s = selectedSession();
@@ -2033,10 +2037,13 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   const keyAtStart = s.key;
   const panelView = $('panel').dataset.view || '';
   const targetPrefix = tabAtStart === 'term' ? `term:${s.key}` : `${tabAtStart}:${s.key}`;
+  const isLoadingSame = panelView === `loading:${tabAtStart}:${s.key}`;
   const isSwitchingView = tabAtStart === 'term' ? panelView !== targetPrefix : !panelView.startsWith(targetPrefix);
 
   if (s.status !== 'blocked') cache.dialog = null;
   else if (s.dialog) cache.dialog = s.dialog;
+
+  if (isLoadingSame && wsFetchCtrl && !forceFetch) return;
 
   if (isSwitchingView) {
     resetHighlightQueue();
@@ -3308,13 +3315,18 @@ $('newForm').onsubmit = async (e) => {
     }
     saveSessionDraft(state.selectedKey);
     saveBtwDraft?.(state.selectedKey);
+    projectWs?.closeProjectHub();
     state.selectedKey = created.key;
     state.lastChatSig = '';
     loadSessionDraft(created.key);
     loadBtwDraft?.(created.key);
-    setMode('sessions');
     $('newDialog').close();
-    renderWorkspace({ forceScroll: true });
+    if (state.mode !== 'sessions') {
+      setMode('sessions');
+    } else {
+      renderSessions();
+      renderWorkspace({ forceScroll: true });
+    }
     renderBtwPane?.({ forceScroll: true });
     const newCard = $('sessionList')?.querySelector(`.unit-card[data-key="${CSS.escape(created.key)}"]`);
     if (newCard) newCard.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
@@ -3373,21 +3385,56 @@ $('gpuForm').onsubmit = async (e) => {
   } catch (err) { alert(err.message); }
 };
 
+let sseSource = null;
+let sseReconnectTimer = null;
+let sseBackoffMs = 1500;
+
+function scheduleSseReconnect() {
+  if (sseReconnectTimer) return;
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(15000, Math.round(sseBackoffMs * 1.8));
+  sseReconnectTimer = setTimeout(async () => {
+    sseReconnectTimer = null;
+    try {
+      const r = await fetch('/auth/me', { cache: 'no-store' });
+      if (r.status === 401) { location.reload(); return; }
+      if (!r.ok) { scheduleSseReconnect(); return; }
+    } catch {
+      scheduleSseReconnect();
+      return;
+    }
+    connectSSE();
+  }, delay);
+}
+
 function connectSSE() {
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+  if (sseSource) { try { sseSource.close(); } catch {} sseSource = null; }
   const es = new EventSource('/api/events');
+  sseSource = es;
   es.onopen = () => {
+    if (sseSource !== es) return;
+    sseBackoffMs = 1500;
     state.sseConnected = true;
     $('sseDot')?.classList.add('ok');
     $('headerLinkDot')?.classList.add('ok');
     if ($('linkText')) $('linkText').textContent = 'ONLINE';
   };
   es.onerror = () => {
+    if (sseSource !== es) return;
     state.sseConnected = false;
     $('sseDot')?.classList.remove('ok');
     $('headerLinkDot')?.classList.remove('ok');
     if ($('linkText')) $('linkText').textContent = 'RECONNECTING';
+    if (es.readyState === EventSource.CLOSED) {
+      try { es.close(); } catch {}
+      sseSource = null;
+      scheduleSseReconnect();
+    }
   };
   es.addEventListener('state', (e) => {
+    if (sseSource !== es) return;
+    sseBackoffMs = 1500;
     state.sseConnected = true;
     const data = JSON.parse(e.data);
     const incoming = Array.isArray(data.sessions) ? data.sessions : [];
@@ -3898,6 +3945,7 @@ async function hideCurrentSession() {
 async function unhideSession(s) {
   if (!s) return;
   closeHiddenPopover();
+  projectWs?.closeProjectHub();
   saveSessionDraft(state.selectedKey);
   saveBtwDraft?.(state.selectedKey);
   s.hidden = false;
@@ -3951,6 +3999,7 @@ document.addEventListener('click', (e) => {
 });
 
 // ---- Clipboard Image Paste, Drag-and-Drop, & File Attachment Upload (from chat-demo ChatInput + DragMask) ----
+let uploadBarTimer = null;
 async function uploadAndInsertFile(file) {
   if (!file) return;
   const s = selectedSession();
@@ -3960,6 +4009,7 @@ async function uploadAndInsertFile(file) {
   const bar = $('voiceRecBar');
   const msgEl = $('voiceRecMsg');
   if (bar && msgEl && !window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) {
+    if (uploadBarTimer) { clearTimeout(uploadBarTimer); uploadBarTimer = null; }
     if ($('voiceMeters')) $('voiceMeters').style.display = 'none';
     if ($('voiceRecActions')) $('voiceRecActions').style.display = 'none';
     if ($('voiceHttpsLink')) $('voiceHttpsLink').style.display = 'none';
@@ -3995,15 +4045,23 @@ async function uploadAndInsertFile(file) {
     }
     renderSessions();
     if (bar && msgEl && !window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) {
+      if (uploadBarTimer) { clearTimeout(uploadBarTimer); uploadBarTimer = null; }
       bar.dataset.mode = 'info';
       msgEl.textContent = `✓ 已上传 ${data.name}，路径已插入草稿`;
-      setTimeout(() => { if (!window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) bar.style.display = 'none'; }, 2400);
+      uploadBarTimer = setTimeout(() => {
+        uploadBarTimer = null;
+        if (!window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) bar.style.display = 'none';
+      }, 2400);
     }
   } catch (err) {
     if (bar && msgEl && !window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) {
+      if (uploadBarTimer) { clearTimeout(uploadBarTimer); uploadBarTimer = null; }
       bar.dataset.mode = 'error';
       msgEl.textContent = `上传失败：${err.message}`;
-      setTimeout(() => { if (!window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) bar.style.display = 'none'; }, 3500);
+      uploadBarTimer = setTimeout(() => {
+        uploadBarTimer = null;
+        if (!window.PRTSVoice?.state?.recording && !window.PRTSVoice?.state?.transcribing) bar.style.display = 'none';
+      }, 3500);
     }
   }
 }
@@ -4102,7 +4160,7 @@ $('input')?.addEventListener('paste', (e) => {
   // Prevent outer single-finger rubber-band page scroll on mobile while preserving inner scrollers & pinch-zoom
   document.addEventListener('touchmove', (event) => {
     if (window.innerWidth > 920 || event.touches.length !== 1) return;
-    if (event.target instanceof Element && event.target.closest('input[type="range"], textarea, select')) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, select')) return;
     for (let el = event.target instanceof Element ? event.target : null; el && el !== document.body; el = el.parentElement) {
       const st = getComputedStyle(el);
       const scrollsY = /auto|scroll/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;

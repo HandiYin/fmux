@@ -94,6 +94,7 @@ window.initWallpaperControls = function initWallpaperControls({ state, $, LS, ap
   };
 
   $('wpCropBox').addEventListener('pointerdown', (e) => {
+    if (wpCrop.drag && wpCrop.drag.pointerId !== e.pointerId) return;
     const handle = e.target.closest('[data-handle]')?.dataset.handle || 'move';
     const frameRect = $('wpCropFrame').getBoundingClientRect();
     if (!frameRect.width || !frameRect.height) return;
@@ -112,7 +113,7 @@ window.initWallpaperControls = function initWallpaperControls({ state, $, LS, ap
 
   $('wpCropBox').addEventListener('pointermove', (e) => {
     const d = wpCrop.drag;
-    if (!d) return;
+    if (!d || e.pointerId !== d.pointerId) return;
     const dx = (e.clientX - d.startX) / d.frameW;
     const dy = (e.clientY - d.startY) / d.frameH;
     const o = d.orig;
@@ -196,12 +197,14 @@ window.initWallpaperControls = function initWallpaperControls({ state, $, LS, ap
   });
 
   const endCropDrag = (e) => {
-    if (!wpCrop.drag) return;
-    try { $('wpCropBox').releasePointerCapture(wpCrop.drag.pointerId); } catch {}
+    const d = wpCrop.drag;
+    if (!d || e.pointerId !== d.pointerId) return;
     wpCrop.drag = null;
+    try { $('wpCropBox').releasePointerCapture(d.pointerId); } catch {}
   };
   $('wpCropBox').addEventListener('pointerup', endCropDrag);
   $('wpCropBox').addEventListener('pointercancel', endCropDrag);
+  $('wpCropBox').addEventListener('lostpointercapture', endCropDrag);
 
   function applyWallpaper(version = state.wp.version) {
     state.wp.version = Number(version) || 0;
