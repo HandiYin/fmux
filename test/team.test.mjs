@@ -2126,4 +2126,23 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   teamRec.members['name:reused-name'] = { id: 'name:reused-name', name: 'reused-name', spawnedBy: 'user', retired: false };
   h.router.team.sweepPendingRetires({ now: Date.now() });
   assert.equal(killedNames.includes('reused-name'), false, 'sweepPendingRetires must NEVER kill a live user-created session reusing a retired worker name');
+
+  // 10) Non-Lead session in a project with NO Supervisor / no prior teams.json entry can still trigger manual ◎ COUNCIL!
+  const noLeadDir = path.join(tmp, 'no-lead-proj');
+  fs.mkdirSync(noLeadDir, { recursive: true });
+  const noLeadProj = (await (await fetch(`${base}/api/projects`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'NoLeadProj', rootCwd: noLeadDir }),
+  })).json()).project;
+  assert.equal(h.router.team.data.teams[noLeadProj.id], undefined, 'brand-new project has no team record yet');
+  const soloDev = session({ key: '%251', name: 'solo-dev', tmuxSession: 'solo-dev', kind: 'agy', cwd: noLeadDir, status: 'idle' });
+  h.router.registry.sessions.set(soloDev.key, soloDev);
+  const noLeadNormal = h.router.team.onHumanMessage(soloDev, '普通对话消息', { council: false });
+  assert.equal(noLeadNormal, null, 'normal chat in a no-lead project must not create a team or trigger Council');
+  const noLeadManual = h.router.team.onHumanMessage(soloDev, '审查整个项目并整理代码', { council: true });
+  assert.ok(noLeadManual?.manualCouncil, 'explicit ◎ COUNCIL in a no-lead project must initialize team lazily and arm manual Council');
+  assert.match(noLeadManual.augmentedText, /AUTO_COUNCIL_GATE/);
+  h.router.registry.emit('turn_end', soloDev, { startedAt: Date.now() + 10, text: '### 审查方案\n1. 全面审计后端状态机与前端渲染竞态\n2. 拆分冗余代码并补全回归测试' });
+  await sleep(120);
+  const noLeadCouncil = h.router.team.data.teams[noLeadProj.id]?.councils?.find((c) => c.leadName === 'solo-dev');
+  assert.ok(noLeadCouncil, 'manual Council in a no-lead project must auto-open Reviewer after turn_end');
 });

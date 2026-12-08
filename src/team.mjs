@@ -2550,13 +2550,20 @@ export class TeamCoordinator extends EventEmitter {
   // Called when a human directly sends a message to a session from WebMUX / Feishu.
   onHumanMessage(session, text = '', { council = false } = {}) {
     if (!session) return null;
-    const found = this.resolveTeamForSession(session);
-    if (!found) return null;
-    const { projectId, team, sid } = found;
     const cleanReply = String(text || '').trim();
     const explicitManual = Boolean(council || /\[council\]/i.test(cleanReply))
       && !/\[no-council\]|#quick\b/i.test(cleanReply)
       && !cleanReply.startsWith('/');
+    let found = this.resolveTeamForSession(session);
+    if (!found && explicitManual) {
+      const proj = this.projectStore?.resolveForSession?.(session);
+      if (proj?.projectId) {
+        const ensured = this.ensureTeam(proj.projectId);
+        found = { projectId: proj.projectId, team: ensured.team, sid: sessionProjectIdentity(session) };
+      }
+    }
+    if (!found) return null;
+    const { projectId, team, sid } = found;
     if (!team.supervisorId && !explicitManual) return null;
 
     // Auto-resolve pending non-council `ask-user` escalations when the human directly replies to Supervisor (or sender).
@@ -4696,25 +4703,29 @@ export class TeamCoordinator extends EventEmitter {
 
   async deliverSupervisorNotice(projectId, supLive, { kind, workerName = '', taskId = '', status = '', summary = '', councilId = '', phase = '', fallbackText = '' } = {}) {
     const project = this.projectStore?.get?.(projectId);
+    const team = this.data.teams[projectId] || null;
+    const isTargetSupervisor = !supLive || (Boolean(team?.supervisorId) && this.isLeadSession(supLive, team));
     const ev = this.recordSupervisorEvent(projectId, { kind, workerName, taskId, status, summary, councilId, phase });
-    const waiters = this.eventWaiters.get(projectId);
-    const active = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
-    if (active.length > 0 && project) {
-      const snapshot = this.buildWaitSnapshot(project.id);
-      for (const w of active) {
-        w.cleanup();
-        w.resolve({
-          ok: true,
-          projectId: project.id,
-          projectName: project.name,
-          timeout: false,
-          outOfBand: true,
-          lastSeq: ev.seq,
-          events: [ev],
-          snapshot,
-        });
+    if (isTargetSupervisor) {
+      const waiters = this.eventWaiters.get(projectId);
+      const active = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
+      if (active.length > 0 && project) {
+        const snapshot = this.buildWaitSnapshot(project.id);
+        for (const w of active) {
+          w.cleanup();
+          w.resolve({
+            ok: true,
+            projectId: project.id,
+            projectName: project.name,
+            timeout: false,
+            outOfBand: true,
+            lastSeq: ev.seq,
+            events: [ev],
+            snapshot,
+          });
+        }
+        return { ok: true, outOfBand: true };
       }
-      return { ok: true, outOfBand: true };
     }
     if (supLive && fallbackText) {
       return this.deliver(supLive, fallbackText);
