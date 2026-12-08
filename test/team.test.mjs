@@ -447,22 +447,22 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   const repoDir = path.join(tmp, 'med-proj');
   fs.mkdirSync(repoDir, { recursive: true });
 
-  assert.equal(DEFAULT_LEADER_AGY_MODEL, 'gemini-4-neon-xhigh');
-  assert.equal(DEFAULT_LEADER_EFFORT, 'xhigh');
+  assert.equal(DEFAULT_LEADER_AGY_MODEL, 'gemini-4-neon-high');
+  assert.equal(DEFAULT_LEADER_EFFORT, 'high');
   assert.equal(DEFAULT_WORKER_AGY_MODEL, 'gemini-4-neon-medium');
   assert.equal(DEFAULT_NON_LEAD_EFFORT, 'medium');
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · medium', effort: 'medium' }), false);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · low', effort: 'low' }), false);
-  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
+  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), false);
   assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · medium', effort: 'medium' }), true);
-  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), false);
+  assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Carbon · high' }).command, '/model gemini-4-carbon-medium');
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-medium');
-  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Neon · high' }).command, '/model gemini-4-neon-xhigh');
-  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Hydrogen · high' }).command, '/model gemini-4-hydrogen-xhigh');
-  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Carbon · high' }), null);
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-high');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Hydrogen · xhigh' }).command, '/model gemini-4-hydrogen-high');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Carbon · medium' }).command, '/model gemini-4-carbon-high');
 
   // Verify draft detection helper
   const emptyPromptScreen = [
@@ -547,6 +547,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
     fs.mkdirSync(path.dirname(trFile), { recursive: true });
     fs.writeFileSync(trFile, '');
     const isMed = opts.command.includes(DEFAULT_WORKER_AGY_MODEL) || /--effort\s+'?medium'?/.test(opts.command);
+    const isXhigh = /gemini-4-neon-xhigh|--effort\s+'?xhigh'?/.test(opts.command);
     const next = session({
       key,
       name: opts.name,
@@ -556,8 +557,8 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
       status: 'idle',
       conversationId: convId,
       transcript: trFile,
-      model: isClaude ? '' : (isMed ? 'Gemini 4 Neon · medium' : 'Gemini 4 Neon · xhigh'),
-      effort: isMed ? 'medium' : (isClaude ? '' : 'xhigh'),
+      model: isClaude ? '' : (isMed ? 'Gemini 4 Neon · medium' : (isXhigh ? 'Gemini 4 Neon · xhigh' : 'Gemini 4 Neon · high')),
+      effort: isMed ? 'medium' : (isClaude ? '' : (isXhigh ? 'xhigh' : 'high')),
       unitId: createdCommands.length + 10,
     });
     h.router.registry.sessions.set(next.key, next);
@@ -597,15 +598,15 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   const pid = pRes.project.id;
 
   const hasNeonMedFlag = /--model\s+'?gemini-4-neon-medium'?/;
-  const hasNeonXhighFlag = /--model\s+'?gemini-4-neon-xhigh'?/;
+  const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
   const hasEffortMedFlag = /--effort\s+'?medium'?/;
 
-  // 1) Spawn Supervisor (agy) -> explicitly launches with `--model gemini-4-neon-xhigh` (never depends on ambient settings.json!)
+  // 1) Spawn Supervisor (agy) -> explicitly launches with `--model gemini-4-neon-high` (never depends on ambient settings.json!)
   const leadRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
     method: 'POST', headers, body: JSON.stringify({ spawn: true, name: 'neon-lead', agent: 'agy', prompt: '规划并行任务' }),
   })).json();
   assert.equal(leadRes.ok, true);
-  assert.match(createdCommands[0].command, hasNeonXhighFlag, 'Supervisor MUST explicitly launch with gemini-4-neon-xhigh');
+  assert.match(createdCommands[0].command, hasNeonHighFlag, 'Supervisor MUST explicitly launch with gemini-4-neon-high');
   assert.doesNotMatch(createdCommands[0].command, hasNeonMedFlag, 'Supervisor itself should NOT be forced to medium');
 
   // Allow non-blocking syncProjectWorkerModels to complete
@@ -703,7 +704,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'lead handoff', name: 'neon-lead-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(sHandoff.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonXhighFlag, 'Handed-off Supervisor MUST explicitly launch with gemini-4-neon-xhigh');
+  assert.match(createdCommands.at(-1).command, hasNeonHighFlag, 'Handed-off Supervisor MUST explicitly launch with gemini-4-neon-high');
   assert.doesNotMatch(createdCommands.at(-1).command, hasNeonMedFlag);
   await sleep(40);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === sHandoff.session.key && txt.startsWith('/model ')), false, 'Handed-off Supervisor must not be downgraded during added race');
@@ -733,25 +734,25 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   await sleep(40);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === explicitHighRes.key && txt.startsWith('/model ')), false, 'explicit xhigh at creation time must not be immediately downgraded');
 
-  // 10) Promoting an existing medium/high session to Lead (`setSupervisor`) auto-upgrades it to gemini-4-neon-xhigh;
+  // 10) Promoting an existing medium/xhigh session to Lead (`setSupervisor`) auto-aligns it to gemini-4-neon-high;
   //     manually lowering a Lead via /model is respected and persisted.
-  const neonHighScreen = [
+  const neonXhighScreen = [
     '────────────────────────────────────────',
     '>',
     '────────────────────────────────────────',
-    '? for shortcuts         Gemini 4 Neon · high',
+    '? for shortcuts         Gemini 4 Neon · xhigh',
   ].join('\n');
-  idleWorker.model = 'Gemini 4 Neon · high';
-  idleWorker.effort = 'high';
+  idleWorker.model = 'Gemini 4 Neon · xhigh';
+  idleWorker.effort = 'xhigh';
   idleWorker.status = 'idle';
-  h.router.tmux.capture = async () => neonHighScreen;
+  h.router.tmux.capture = async () => neonXhighScreen;
   web.team.modelDowngradeAt.delete(idleWorker.key);
   const promoRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
     method: 'POST', headers, body: JSON.stringify({ sessionRef: idleWorker.key, injectProtocol: false }),
   })).json();
   assert.equal(promoRes.ok, true);
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_LEADER_AGY_MODEL}`), true, 'Promoting a high/medium session to Lead must auto-upgrade to gemini-4-neon-xhigh');
-  assert.equal(idleWorker.effort, 'xhigh');
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_LEADER_AGY_MODEL}`), true, 'Promoting a non-high session to Lead must auto-align to gemini-4-neon-high');
+  assert.equal(idleWorker.effort, 'high');
 
   // Manually lowering Lead to medium is respected across subsequent idle/turn_end checks
   const lowerLeadRes = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/model`, {
@@ -1850,7 +1851,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   const rAsset2 = await fetch(`${base}/assets/app.js`, { headers: { 'If-None-Match': etag } });
   assert.equal(rAsset2.status, 304, 'matching If-None-Match must return 304 Not Modified');
 
-  // 8) Auto-Handoff safety guard: blocked while queue is non-empty, then triggers once idle & queue is clear, preserves Lead xhigh model, archives old, and never loops
+  // 8) Auto-Handoff safety guard: blocked while queue is non-empty, then triggers once idle & queue is clear, preserves Lead high model, archives old, and never loops
   const spawnCountBeforeHandoff = spawned.length;
   lead.status = 'idle';
   h.router.registry.emit('turn_end', lead, { text: '队列未清空前不应交接' });
@@ -1864,7 +1865,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   assert.equal(spawned.length, spawnCountBeforeHandoff + 1, 'idle high-pressure session must auto-handoff once');
   const successorSpawn = spawned.at(-1);
   assert.match(successorSpawn.name, /^astra-lead-v2$/);
-  assert.match(successorSpawn.command, /gemini-4-neon-xhigh/, 'Lead auto-handoff successor must preserve xhigh model');
+  assert.match(successorSpawn.command, /gemini-4-neon-high/, 'Lead auto-handoff successor must launch with Lead default high model');
   const snapAfter = await (await fetch(`${base}/api/state`, { headers })).json();
   const oldLeadSnap = snapAfter.sessions.find((s) => s.key === '%1');
   assert.equal(oldLeadSnap, undefined, 'old session tmux must be killed after auto-handoff to prevent zombie tmux accumulation');
