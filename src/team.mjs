@@ -1752,8 +1752,13 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
+  setHandoffGuard(fn) {
+    this.handoffGuard = typeof fn === 'function' ? fn : null;
+  }
+
   onSessionIdle(session) {
     if (!session) return;
+    if (this.handoffGuard?.(session)) return;
     const found = this.resolveTeamForSession(session);
     if (!found) return;
     const { projectId, team, sid } = found;
@@ -4710,6 +4715,7 @@ export class TeamCoordinator extends EventEmitter {
 
   onWorkerTurnEnd(session, turn) {
     if (!session) return;
+    if (this.handoffGuard?.(session)) return;
     const found = this.resolveTeamForSession(session);
     if (!found) {
       if (session.kind === 'agy' && isAgyAboveMedium(session)) {

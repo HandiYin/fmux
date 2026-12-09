@@ -1714,10 +1714,13 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   fs.mkdirSync(repoDir, { recursive: true });
 
   const leadTr = path.join(tmp, 'lead-huge.jsonl');
-  // Create a 12.2 MB sparse/padded transcript so computeSessionHealth() marks pressure === 'high'
-  const fd = fs.openSync(leadTr, 'w');
-  fs.ftruncateSync(fd, 12 * 1024 * 1024 + 200 * 1024);
-  fs.closeSync(fd);
+  // Create a 66-turn agy transcript so computeSessionHealth() marks pressure === 'high' via real turn count
+  const turnLines = [];
+  for (let i = 0; i < 66; i++) {
+    turnLines.push(JSON.stringify({ type: 'USER_INPUT', status: 'DONE', content: `<USER_REQUEST>\nstep ${i}\n</USER_REQUEST>` }));
+    turnLines.push(JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: `done ${i}` }));
+  }
+  fs.writeFileSync(leadTr, turnLines.join('\n') + '\n');
 
   const lead = session({
     key: '%1',
@@ -1783,6 +1786,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
     autoHandoff: true,
     autoHandoffDelayMs: 25,
     autoHandoffDeepSeek: false,
+    autoHandoffInteractive: false,
   };
   h.cfg.highlight = { enabled: false };
 

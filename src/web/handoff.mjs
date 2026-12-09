@@ -3,10 +3,11 @@ import { runningTasks } from '../agy-tasks.mjs';
 import { resolveDeepSeekKey } from '../highlight.mjs';
 import { log, oneLine } from '../util.mjs';
 
-const WARM_TURNS = 25;
-const HIGH_TURNS = 45;
-const WARM_BYTES = 6 * 1024 * 1024;
-const HIGH_BYTES = 12 * 1024 * 1024;
+const WARM_TURNS = 35;
+const HIGH_TURNS = 65;
+const WARM_BYTES = 12 * 1024 * 1024;
+const HIGH_BYTES = 32 * 1024 * 1024;
+const HIGH_BYTES_MIN_TURNS = 25;
 
 export function computeSessionHealth(session, turnsEntry = null) {
   let fileBytes = 0;
@@ -17,8 +18,13 @@ export function computeSessionHealth(session, turnsEntry = null) {
   const visibleTurns = Array.isArray(turnsEntry?.turns) ? turnsEntry.turns.length : 0;
   const turnCount = visibleTurns + omittedTurns;
   let pressure = 'ok';
-  if (turnCount >= HIGH_TURNS || fileBytes >= HIGH_BYTES || omittedTurns > 0) pressure = 'high';
-  else if (turnCount >= WARM_TURNS || fileBytes >= WARM_BYTES) pressure = 'warm';
+  // Require real high turn count OR extreme transcript size combined with meaningful turns.
+  // Never let a few large tool outputs (omittedTurns > 0 or 12MB log) single-handedly force handoff.
+  if (turnCount >= HIGH_TURNS || (fileBytes >= HIGH_BYTES && turnCount >= HIGH_BYTES_MIN_TURNS)) {
+    pressure = 'high';
+  } else if (turnCount >= WARM_TURNS || fileBytes >= WARM_BYTES || omittedTurns > 0) {
+    pressure = 'warm';
+  }
   return { turnCount, fileBytes, omittedTurns, pressure };
 }
 
@@ -195,4 +201,98 @@ export function buildHandoffMilestoneEntry({ sourceName, successorName, brief })
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
   const summaryLines = String(brief || '').trim().split('\n').slice(0, 18).join('\n');
   return `### [${stamp}] Handoff: \`${sourceName}\` → \`${successorName}\`\n\n${summaryLines}`;
+}
+
+// ---- Interactive Leader-to-Leader Handoff Protocol (Draft -> up to 2 Q&A rounds -> ACK -> Release) ----
+
+export function buildOldLeaderDraftPrompt({ sourceName = '', project = null, gitInfo = null } = {}) {
+  const ctxLine = [
+    project ? `项目：**${project.name}**` : '',
+    gitInfo?.isGit && gitInfo.branch ? `当前分支：\`${gitInfo.branch}\`${gitInfo.dirty ? `（${gitInfo.dirty} 处未提交变更）` : ''}` : '',
+  ].filter(Boolean).join(' · ');
+  return [
+    `[HANDOFF_DRAFT_REQUEST] 系统即将为长会话 \`${sourceName}\` 启动新旧 Leader 交互式交接。`,
+    ctxLine,
+    '你当前已进入**只读交接态**（严禁修改任何文件、执行写命令、提交 git 或向 Worker 派工）。',
+    '请基于你脑中完整的上下文与早期约定，在 `[HANDOFF_BRIEF_START]` 与 `[HANDOFF_BRIEF_END]` 之间输出一份高密度、准确的结构化交接简报（Markdown，600–1500 字）：',
+    '1. `## 当前目标与已完成进展`（保留精确 commit、路径、实测数字）',
+    '2. `## 关键约束、红线与已否决路线`（重点写清容易踩的坑、禁止触碰的文件）',
+    '3. `## 未完成待办、阻塞点与活跃 Worker/后台任务`',
+    '4. `## 下一步建议`',
+    '输出完毕后等待新 Leader 核对（新 Leader 可能会向你发起最多 2 轮只读答疑，确认签收后系统才会释放本会话）。',
+  ].filter(Boolean).join('\n\n');
+}
+
+export function extractOldLeaderBrief(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const m = raw.match(/\[HANDOFF_BRIEF_START\]([\s\S]*?)\[HANDOFF_BRIEF_END\]/i);
+  if (m && m[1].trim().length >= 30) return m[1].trim();
+  const stripped = raw
+    .replace(/\[HANDOFF_BRIEF_START\]/gi, '')
+    .replace(/\[HANDOFF_BRIEF_END\]/gi, '')
+    .trim();
+  return stripped.length >= 80 ? stripped : '';
+}
+
+export function buildInteractiveHandoffLaunchPrompt({
+  sourceName,
+  project,
+  brief,
+  projectInstructions = '',
+  userNote = '',
+  maxQaRounds = 2,
+} = {}) {
+  const parts = [];
+  parts.push(`这是一次来自长会话 \`${sourceName}\`${project ? `（项目 **${project.name}**）` : ''} 的**交互式上下文交接（Interactive Handoff）**。`);
+  if (projectInstructions?.trim()) {
+    parts.push(`## Project Instructions\n${projectInstructions.trim()}`);
+  }
+  parts.push(String(brief || '').trim());
+  parts.push([
+    '## 交接签收协议（最多与旧 Leader 交谈 ' + maxQaRounds + ' 轮）',
+    `旧 Leader \`${sourceName}\` 当前仍处于**只读待命态**，直到你签收后系统才会正式切权并释放旧会话。`,
+    '请先快速核对当前工作区关键状态（只读检查，暂不执行破坏性操作）：',
+    `- 如果交接简报已清晰完整、没有盲区：直接在回复中包含 \`[HANDOFF_ACK]\` 完成签收接管；`,
+    `- 如果存在关键疑点需要向旧 Leader 求证（例如早期约定、未落盘踩坑、禁止触碰的文件或实验状态）：在回复中使用 \`[HANDOFF_ASK]\` 后紧跟你的精准问题（最多 ${maxQaRounds} 轮），系统会自动转发给旧 Leader 只读答疑并将答复带回给你。`,
+  ].join('\n'));
+  if (String(userNote || '').trim()) {
+    parts.push(`## 交接备注\n${String(userNote).trim()}`);
+  }
+  return parts.join('\n\n');
+}
+
+export function buildOldLeaderQaPrompt({ newName = '', round = 1, maxRounds = 2, question = '' } = {}) {
+  return [
+    `[HANDOFF_QA R${round}/${maxRounds}] 新 Leader \`${newName}\` 在核对现场后向你提出只读交接问题：`,
+    String(question || '').trim(),
+    '请仅基于你的上下文与只读信息准确、简洁地作答（严禁修改文件、提交 git 或向 Worker 派工）。答复完毕后系统将自动回传给新 Leader。',
+  ].join('\n\n');
+}
+
+export function buildNewLeaderQaReplyPrompt({ sourceName = '', round = 1, maxRounds = 2, answer = '' } = {}) {
+  const isLast = round >= maxRounds;
+  const tail = isLast
+    ? `已达到最多 ${maxRounds} 轮交接答疑上限。请消化上述答复并在本轮回复中包含 \`[HANDOFF_ACK]\` 以正式完成接管并释放旧 Leader。`
+    : `若已完全清楚请回复 \`[HANDOFF_ACK]\` 完成接管；如仍有关键盲区可继续使用 \`[HANDOFF_ASK]\` 发起最后一轮追问（剩余 ${maxRounds - round} 轮）。`;
+  return [
+    `[HANDOFF_QA_REPLY R${round}/${maxRounds}] 旧 Leader \`${sourceName}\` 的答复：`,
+    String(answer || '').trim(),
+    tail,
+  ].join('\n\n');
+}
+
+export function parseHandoffDirective(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return { type: 'implicit_ack', question: '' };
+  const ackRe = /\[HANDOFF_ACK\]/i;
+  const askRe = /\[HANDOFF_ASK\](?:\s*[:：-]?\s*)([\s\S]*)/i;
+  const hasAck = ackRe.test(raw);
+  const askMatch = raw.match(askRe);
+  if (askMatch && !hasAck) {
+    const q = askMatch[1].trim().slice(0, 2400);
+    if (q) return { type: 'ask', question: q };
+  }
+  if (hasAck) return { type: 'ack', question: '' };
+  return { type: 'implicit_ack', question: '' };
 }

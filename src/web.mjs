@@ -18,7 +18,8 @@ import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
-import { buildHandoffLaunchPrompt, buildHandoffMilestoneEntry, computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
+import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
+import { HandoffCoordinator } from './web/handoff-coordinator.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
 import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
@@ -423,183 +424,29 @@ export function startWebServer({
     }
     broadcast();
   };
-  const autoHandoffEnabled = webCfg.autoHandoff !== false;
-  const autoHandoffDelayMs = typeof webCfg.autoHandoffDelayMs === 'number' ? webCfg.autoHandoffDelayMs : 2500;
-  const autoHandoffDone = new Set();
-  const autoHandoffInflight = new Set();
-  const autoHandoffTimers = new Map();
   const staticAssetCache = new Map();
+  const handoffMgr = new HandoffCoordinator({
+    router,
+    projectStore,
+    teamCoordinator,
+    queueMgr,
+    btwMgr,
+    cfg,
+    webCfg,
+    getCachedTurns,
+    getHiddenSet,
+    saveHiddenSet,
+    sessionHideId,
+    broadcast,
+  });
+  teamCoordinator.setHandoffGuard((session) => handoffMgr.isHandingOff(session));
 
-  async function executeHandoffLaunch(session, body = {}) {
-    const projRes = projectStore.resolveForSession(session);
-    const project = projRes.projectId ? projectStore.get(projRes.projectId) : null;
-    const brief = String(body?.brief || '').trim();
-    if (!brief) throw new Error('交接简报内容不能为空。');
-    const targetProjectId = body.projectId === undefined ? (project?.id || null) : (body.projectId || null);
-    const targetProject = targetProjectId ? projectStore.get(targetProjectId) : null;
-    const agent = String(body.agent || session.kind || 'agy').trim();
-    let targetCwd = String(body.cwd || session.cwd || targetProject?.rootCwd || '~').trim() || '~';
-    let worktree = null;
-    if (body.useWorktree) {
-      const wtBase = targetProject?.rootCwd || session.cwd;
-      worktree = await createProjectWorktree(wtBase, body.name || session.name);
-      targetCwd = worktree.path;
-    }
-    const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
-    const nextName = String(body.name || '').trim() || suggestSuccessorName(session.tmuxSession || session.name, taken);
-    const launchPrompt = buildHandoffLaunchPrompt({
-      sourceName: session.name,
-      project: targetProject,
-      brief,
-      projectInstructions: targetProject?.instructions || '',
-      userNote: body.userNote || '',
-    });
-    const existingTeam = targetProject ? teamCoordinator.getTeam(targetProject.id) : null;
-    const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
-    const defaultModel = (!body.model && !body.effort && agent === 'agy')
-      ? (isSupervisorHandoff
-        ? teamCoordinator.defaultLeaderAgyModel()
-        : teamCoordinator.defaultWorkerAgyModel({ projectId: targetProject?.id || '' }))
-      : '';
-    const defaultEffort = !body.effort
-      ? (isSupervisorHandoff
-        ? teamCoordinator.defaultLeaderEffort({ agent })
-        : (agent === 'agy'
-          ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
-          : teamCoordinator.defaultNonLeadEffort({ agent })))
-      : '';
-    if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, true);
-    let created;
-    let liveNew;
-    try {
-      created = await router.api.new({
-        name: nextName,
-        agent,
-        cwd: targetCwd,
-        prompt: launchPrompt,
-        resume: 'new',
-        model: body.model || defaultModel,
-        effort: body.effort || defaultEffort,
-        keepDefaultModel: isSupervisorHandoff,
-        yolo: true,
-      });
-      liveNew = router.registry.sessions.get(created.key) || created;
-      if (targetProject) {
-        projectStore.assign(liveNew, targetProject.id);
-        if (isSupervisorHandoff) {
-          await teamCoordinator.setSupervisor(targetProject.id, liveNew.key, { injectProtocol: false }).catch(() => {});
-        }
-      }
-    } finally {
-      if (isSupervisorHandoff) teamCoordinator.trackPendingSupervisorName(nextName, false);
-    }
-    if (targetProject && body.saveToProjectContext !== false) {
-      projectStore.appendMilestone(targetProject.id, buildHandoffMilestoneEntry({
-        sourceName: session.name,
-        successorName: liveNew.name,
-        brief,
-      }));
-    }
-    let archivedOld = false;
-    if (body.killOld) {
-      btwMgr.unlinkParent(session.key);
-      await router.tmux.killSession(session.tmuxSession, { key: session.key });
-      queueMgr.delete(session.key);
-      const hid = getHiddenSet();
-      const id = sessionHideId(session);
-      if (id && hid.delete(id)) saveHiddenSet(hid);
-      await router.registry.poll().catch(() => {});
-      archivedOld = true;
-    } else if (body.archiveOld !== false) {
-      const hid = getHiddenSet();
-      const id = sessionHideId(session);
-      if (id) {
-        hid.add(id);
-        saveHiddenSet(hid);
-        archivedOld = true;
-      }
-    }
-    broadcast({ immediate: true });
-    return { created, liveNew, worktree, archivedOld };
-  }
-
-  async function maybeAutoHandoff(session) {
-    if (!autoHandoffEnabled || !session || session.kind === 'shell') return null;
-    const live = router.registry.sessions.get(session.key) || session;
-    const hideId = sessionHideId(live);
-    if (!hideId || autoHandoffDone.has(hideId) || autoHandoffInflight.has(hideId)) return null;
-    if (getHiddenSet().has(hideId)) return null;
-    if (live.status !== 'idle' || live.dialog) return null;
-    if ((live.footerTaskCount || 0) > 0 || runningTasks(live).length > 0) return null;
-    if (queueMgr.serialize(live).length > 0) return null;
-    if (btwMgr.liveState().byBranch.has(live.key)) return null;
-    const badge = teamCoordinator.sessionBadge(live);
-    if (badge?.isReviewer || badge?.discussing || badge?.escalatedCouncil) return null;
-    const cachedTurns = live.transcript ? getCachedTurns(live) : null;
-    const health = computeSessionHealth(live, cachedTurns);
-    if (health.pressure !== 'high') return null;
-    autoHandoffInflight.add(hideId);
-    try {
-      const screen = await router.tmux.capture(live.key, { history: 0 }).catch(() => '');
-      if (findDialog(screen) || hasAgyPromptDraft(screen) || looksWorking(screen)) return null;
-      const latest = router.registry.sessions.get(live.key);
-      if (!latest || latest.status !== 'idle' || latest.dialog || queueMgr.serialize(latest).length > 0) return null;
-      const projRes = projectStore.resolveForSession(latest);
-      const project = projRes.projectId ? projectStore.get(projRes.projectId) : null;
-      const ctx = project ? projectStore.readContext(project.id) : { content: '' };
-      const turns = latest.transcript ? getCachedTurns(latest).turns : [];
-      const gitInfo = latest.cwd ? await readProjectGitInfo(latest.cwd).catch(() => null) : null;
-      const { brief } = await generateHandoffBrief(latest, {
-        project,
-        projectContext: ctx.content || '',
-        turns,
-        gitInfo,
-        cfg: webCfg.autoHandoffDeepSeek === false ? { ...cfg, highlight: { ...(cfg.highlight || {}), enabled: false } } : cfg,
-      });
-      // Re-verify session is STILL idle, dialog-free, queue-empty, and draft-free after the async brief generation (up to 18s)!
-      const postBrief = router.registry.sessions.get(live.key);
-      if (!postBrief || postBrief.status !== 'idle' || postBrief.dialog || runningTasks(postBrief).length > 0 || (postBrief.footerTaskCount || 0) > 0 || queueMgr.serialize(postBrief).length > 0) {
-        return null;
-      }
-      const postScreen = await router.tmux.capture(postBrief.key, { history: 0 }).catch(() => '');
-      if (findDialog(postScreen) || hasAgyPromptDraft(postScreen) || looksWorking(postScreen)) return null;
-      const result = await executeHandoffLaunch(postBrief, {
-        brief,
-        saveToProjectContext: true,
-        archiveOld: true,
-        killOld: webCfg.autoHandoffKillOld !== false,
-        userNote: '长对话上下文压力达到 high，系统已自动完成无损交接并归档旧会话。',
-      });
-      autoHandoffDone.add(hideId);
-      log('info', 'web.auto_handoff', {
-        source: latest.name,
-        successor: result.liveNew?.name || result.created?.name || '',
-        turns: health.turnCount,
-        bytes: health.fileBytes,
-      });
-      return result;
-    } catch (err) {
-      log('warn', 'web.auto_handoff_failed', { session: live.name, message: err.message });
-      return null;
-    } finally {
-      autoHandoffInflight.delete(hideId);
-    }
+  function executeHandoffLaunch(session, body = {}) {
+    return handoffMgr.executeHandoffLaunch(session, body);
   }
 
   function scheduleAutoHandoff(session) {
-    if (!autoHandoffEnabled || !session?.key || session.kind === 'shell') return;
-    const hideId = sessionHideId(session);
-    if (!hideId || autoHandoffDone.has(hideId) || autoHandoffInflight.has(hideId)) return;
-    const cachedTurns = session.transcript ? (turnsCache.get(session.transcript) || null) : null;
-    const health = computeSessionHealth(session, cachedTurns);
-    if (health.pressure !== 'high') return;
-    if (autoHandoffTimers.has(session.key)) clearTimeout(autoHandoffTimers.get(session.key));
-    const t = setTimeout(() => {
-      autoHandoffTimers.delete(session.key);
-      maybeAutoHandoff(session).catch(() => {});
-    }, Math.max(0, autoHandoffDelayMs));
-    t.unref?.();
-    autoHandoffTimers.set(session.key, t);
+    return handoffMgr.scheduleAutoHandoff(session);
   }
 
   const onRegTurnEnd = (session, turn) => {
@@ -1571,10 +1418,10 @@ export function startWebServer({
           }
           if (op === 'launch') {
             if (!String(body?.brief || '').trim()) return sendJson(res, 400, { error: '交接简报内容不能为空。' });
-            const { created, worktree, archivedOld } = await executeHandoffLaunch(session, body);
+            const { created, worktree, archivedOld, interactive, handoverId } = await executeHandoffLaunch(session, body);
             const nextSnap = await snapshot();
             const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
-            sendJson(res, 200, { ok: true, session: enriched, worktree, archivedOld });
+            sendJson(res, 200, { ok: true, session: enriched, worktree, archivedOld, interactive: Boolean(interactive), handoverId: handoverId || '' });
             return;
           }
           sendJson(res, 400, { error: `unknown handoff action: ${op}` });
@@ -2009,8 +1856,7 @@ export function startWebServer({
         close: async () => {
           clearInterval(keepalive);
           clearTimeout(pushTimer);
-          for (const t of autoHandoffTimers.values()) clearTimeout(t);
-          autoHandoffTimers.clear();
+          handoffMgr.close();
           queueMgr.close();
           quotaMonitor.close();
           voiceEngine.close();
