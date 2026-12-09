@@ -343,3 +343,43 @@ test('Team persists refreshed Supervisor conversationId to teams.json on turn_en
   const after = JSON.parse(fs.readFileSync(teamsFile, 'utf8'));
   assert.equal(after.teams[proj.id].members[supId].conversationId, newId, 'Supervisor conversationId must be persisted to teams.json on turn_end');
 });
+
+test('Manual Council tolerates agy second-level timestamp truncation (turnStartedAt up to 2s before mc.startedAt)', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-mc-ts-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'proj');
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({ key: '%31', name: 'proj-lead', tmuxSession: 'proj-lead', kind: 'agy', cwd: repoDir, status: 'idle' });
+  const worker = session({ key: '%32', name: 'single-obj', tmuxSession: 'single-obj', kind: 'agy', cwd: repoDir, status: 'idle' });
+  const h = harness({ sessions: [lead, worker] });
+  const projects = createProjectStore(stateDir);
+  const proj = projects.add({ name: 'Proj', rootCwd: repoDir });
+  projects.assign(lead, proj.id);
+  projects.assign(worker, proj.id);
+  const team = new TeamCoordinator({ router: h.router, projectStore: projects, stateDir, modelSyncDelayMs: -1, watchdogIntervalMs: -1 });
+  t.after(() => team.close());
+
+  await team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+  const tObj = team.getTeam(proj.id);
+  const wSid = team.resolveTeamForSession(worker)?.sid;
+  assert.ok(wSid);
+  tObj.members[wSid] = tObj.members[wSid] || { id: wSid, name: 'single-obj', role: 'single-obj', agent: 'agy', cwd: repoDir };
+  const startedAt = 1796823895142; // millisecond Date.now()
+  tObj.members[wSid].pendingManualCouncil = { id: 'mc_trunc', prompt: '重新思考一下', startedAt };
+
+  let openedArgs = null;
+  team.openCouncil = async (projectId, opts) => { openedArgs = { projectId, opts }; return { ok: true }; };
+
+  // agy transcript created_at truncates to whole seconds -> 142ms earlier than mc.startedAt
+  await team.onWorkerTurnEnd(worker, {
+    startedAt: 1796823895000,
+    prompt: '重新思考一下',
+    text: '## 根因分析与重设计方案\n1. 修复软袋负样本过滤缺陷。\n2. 接入 NAS 真实 3D 包裹资产。\n请 Reviewer 评审以上方案。',
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(openedArgs, 'Manual Council must still open when agy second-level created_at is <2s earlier than mc.startedAt');
+  assert.equal(openedArgs.projectId, proj.id);
+  assert.equal(openedArgs.opts.leadName, 'single-obj');
+});

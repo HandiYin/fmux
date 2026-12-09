@@ -4670,7 +4670,7 @@ export class TeamCoordinator extends EventEmitter {
       || runningTasks(session).length > 0
       || (session.footerTaskCount || 0) > 0;
     const prop = team.activeProposition;
-    if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt) return;
+    if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt - 2000) return;
     const text = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
     if (!text) return;
 
@@ -4773,7 +4773,7 @@ export class TeamCoordinator extends EventEmitter {
       const replyText = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
       if (
         replyText
-        && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt)
+        && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt - 2000)
         && !isLeadClarifyingQuestion(replyText)
         && !(hasBg && isWaitingForBackgroundStub(replyText))
       ) {
@@ -4806,7 +4806,7 @@ export class TeamCoordinator extends EventEmitter {
     if (activeCouncil) {
       const revSlot = this.councilReviewerList(activeCouncil).find((r) => r.id === sid);
       const turnStartedAt = Number(turn?.startedAt || 0);
-      const staleTurn = (turnStartedAt > 0 && activeCouncil.roundDispatchedAt && turnStartedAt < activeCouncil.roundDispatchedAt)
+      const staleTurn = (turnStartedAt > 0 && activeCouncil.roundDispatchedAt && turnStartedAt < activeCouncil.roundDispatchedAt - 2000)
         || (turnStartedAt > 0 && activeCouncil.lastVerdictAt && turnStartedAt <= activeCouncil.lastVerdictAt);
       const rawReply = extractTurnText(turn, '');
       const slotAlreadyVoted = revSlot ? revSlot.lastVerdictRound === activeCouncil.round : activeCouncil.lastVerdictRound === activeCouncil.round;
