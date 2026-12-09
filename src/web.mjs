@@ -265,10 +265,6 @@ export function startWebServer({
     deepseekTts: cfg.web?.deepseekTts !== false,
     fetchImpl,
   });
-    cfg,
-    stateDir: cfg.stateDir,
-    router,
-  });
   let actualHttpsPort = 0;
   let tlsInfo = null;
 
@@ -617,8 +613,6 @@ export function startWebServer({
     }
     broadcast();
   };
-    broadcast();
-  };
   const onRegRemoved = (session) => {
     if (session?.key) queueMgr.delete(session.key);
     broadcast();
@@ -934,30 +928,6 @@ export function startWebServer({
       }
       if (req.method === 'GET' && url.pathname === '/api/voice/status') {
         sendJson(res, 200, { ...voiceEngine.status(), httpsPort: actualHttpsPort });
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/api/push/status') {
-        return;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/push/register') {
-        try {
-          const body = await readJsonBody(req);
-        } catch (err) {
-          sendJson(res, 400, { error: err.message });
-        }
-        return;
-      }
-      if (req.method === 'DELETE' && url.pathname === '/api/push/register') {
-        const body = await readJsonBody(req);
-        return;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/push/test') {
-        try {
-          const body = await readJsonBody(req);
-          sendJson(res, 200, out);
-        } catch (err) {
-          sendJson(res, 400, { error: err.message });
-        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/voice/asr') {
