@@ -155,7 +155,7 @@ export async function generateHandoffBrief(session, {
       body: JSON.stringify({
         model,
         temperature: 0.2,
-        max_tokens: 1400,
+        max_tokens: 2400,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userContent },

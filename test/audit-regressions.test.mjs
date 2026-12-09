@@ -260,3 +260,86 @@ test('Batch C Frontend markdown.js: zero HTML attribute breakout, protocol-relat
   const btMath = renderMarkdown('$$`a` + b$$');
   assert.doesNotMatch(btMath, /CS_\d+/);
 });
+
+test('Team model sync never injects /model into a booting or unrendered agy pane', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-model-boot-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'proj');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const lead = session({
+    key: '%11',
+    name: 'proj-lead-v3',
+    tmuxSession: 'proj-lead-v3',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    model: 'gemini-4-neon-medium',
+    effort: 'medium',
+  });
+  const worker = session({
+    key: '%12',
+    name: 'proj-w1',
+    tmuxSession: 'proj-w1',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    model: 'gemini-4-neon-xhigh',
+    effort: 'xhigh',
+  });
+  const h = harness({ sessions: [lead, worker] });
+  const projects = createProjectStore(path.join(tmp, 'state'));
+  const proj = projects.add({ name: 'Proj', rootCwd: repoDir });
+  projects.assign(lead, proj.id);
+  projects.assign(worker, proj.id);
+  const team = new TeamCoordinator({ router: h.router, projectStore: projects, stateDir: path.join(tmp, 'state'), modelSyncDelayMs: -1, watchdogIntervalMs: -1 });
+  t.after(() => team.close());
+
+  // Booting screen: shell echo of `agy -i '...'` with NO rendered `? for shortcuts` footer yet.
+  h.router.tmux.capture = async () => "ubuntu@host:~/proj$ agy --dangerously-skip-permissions --model gemini-4-neon-high -i 'Handoff Brief'";
+  await team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%11' && txt.startsWith('/model ')), false, 'Lead booting screen must NOT receive premature /model');
+  assert.equal(await team.ensureWorkerAgyModel(proj.id, worker), false, 'Worker booting screen must NOT receive premature /model');
+
+  // Blank screen must also be skipped
+  h.router.tmux.capture = async () => '';
+  assert.equal(await team.ensureSupervisorAgyModel(proj.id, lead), false, 'Blank screen must NOT receive premature /model');
+});
+
+test('Team persists refreshed Supervisor conversationId to teams.json on turn_end and snapshot', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-convid-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, 'proj');
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const oldId = '48257b9e-27ee-456a-95e2-7c6057a7053c';
+  const newId = 'db523f60-2963-44aa-81ac-5eeb2e780c3a';
+  const lead = session({
+    key: '%21',
+    name: 'proj-lead-v3',
+    tmuxSession: 'proj-lead-v3',
+    kind: 'agy',
+    cwd: repoDir,
+    status: 'idle',
+    transcript: `/tmp/.gemini/antigravity-cli/brain/${oldId}/.system_generated/logs/transcript_full.jsonl`,
+  });
+  const h = harness({ sessions: [lead] });
+  const projects = createProjectStore(stateDir);
+  const proj = projects.add({ name: 'Proj', rootCwd: repoDir });
+  projects.assign(lead, proj.id);
+  const team = new TeamCoordinator({ router: h.router, projectStore: projects, stateDir, modelSyncDelayMs: -1, watchdogIntervalMs: -1 });
+  t.after(() => team.close());
+
+  await team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+  const teamsFile = path.join(stateDir, 'teams.json');
+  const before = JSON.parse(fs.readFileSync(teamsFile, 'utf8'));
+  const supId = before.teams[proj.id].supervisorId;
+  assert.equal(before.teams[proj.id].members[supId].conversationId, oldId);
+
+  // Switch Supervisor transcript to the new conversation UUID and emit turn_end
+  lead.transcript = `/tmp/.gemini/antigravity-cli/brain/${newId}/.system_generated/logs/transcript_full.jsonl`;
+  team.onWorkerTurnEnd(lead, { startedAt: Date.now(), prompt: 'handoff', text: 'ready' });
+  const after = JSON.parse(fs.readFileSync(teamsFile, 'utf8'));
+  assert.equal(after.teams[proj.id].members[supId].conversationId, newId, 'Supervisor conversationId must be persisted to teams.json on turn_end');
+});

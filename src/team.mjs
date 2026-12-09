@@ -670,16 +670,16 @@ export class TeamCoordinator extends EventEmitter {
     const work = (async () => {
       if (typeof this.router?.tmux?.capture === 'function') {
         const screen = await this.router.tmux.capture(session.key).catch(() => '');
-        if (screen && screen.trim()) {
-          const bar = parseAgyStatusBar(screen);
-          if (bar?.state === 'working') return false;
-          if (bar?.effort) {
-            session.effort = bar.effort;
-            if (bar.display) session.model = bar.display;
-            if (bar.effort === 'high') return false;
-          }
-          if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
+        const bar = parseAgyStatusBar(screen);
+        // Require the agy TUI status bar to be rendered and idle (`? for shortcuts`), never blindly
+        // inject `/model` into a booting pane (which would preempt a queued `-i` launch prompt).
+        if (!bar || bar.state !== 'ready') return false;
+        if (bar.effort) {
+          session.effort = bar.effort;
+          if (bar.display) session.model = bar.display;
+          if (bar.effort === 'high') return false;
         }
+        if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
       }
       if (session.dormant) return false;
       if (!this.isLeadSession(session, team)) return false;
@@ -723,16 +723,16 @@ export class TeamCoordinator extends EventEmitter {
     const work = (async () => {
       if (typeof this.router?.tmux?.capture === 'function') {
         const screen = await this.router.tmux.capture(session.key).catch(() => '');
-        if (screen && screen.trim()) {
-          const bar = parseAgyStatusBar(screen);
-          if (bar?.state === 'working') return false;
-          if (bar?.effort) {
-            session.effort = bar.effort;
-            if (bar.display) session.model = bar.display;
-            if (!isEffortAboveMedium(bar.effort)) return false;
-          }
-          if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
+        const bar = parseAgyStatusBar(screen);
+        // Require the agy TUI status bar to be rendered and idle (`? for shortcuts`), never blindly
+        // inject `/model` into a booting pane (which would preempt a queued `-i` launch prompt).
+        if (!bar || bar.state !== 'ready') return false;
+        if (bar.effort) {
+          session.effort = bar.effort;
+          if (bar.display) session.model = bar.display;
+          if (!isEffortAboveMedium(bar.effort)) return false;
         }
+        if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
       }
       if (session.dormant) return false;
       // Re-check role, override, status & queue right before sending in case state changed while capturing
@@ -4718,6 +4718,26 @@ export class TeamCoordinator extends EventEmitter {
       return;
     }
     const { projectId, team, sid } = found;
+    // Keep conversationId/agent/cwd up to date for BOTH Supervisor and Workers (before Supervisor early-return)
+    // and persist when changed so teams.json never stays pinned to a stale startup conversation UUID.
+    const memberForSync = team.members?.[sid];
+    if (memberForSync) {
+      const liveConvId = extractSessionConversationId(session);
+      let metaChanged = false;
+      if (liveConvId && memberForSync.conversationId !== liveConvId) {
+        memberForSync.conversationId = liveConvId;
+        metaChanged = true;
+      }
+      if (session.kind && memberForSync.agent !== session.kind) {
+        memberForSync.agent = session.kind;
+        metaChanged = true;
+      }
+      if (session.cwd && memberForSync.cwd !== session.cwd) {
+        memberForSync.cwd = session.cwd;
+        metaChanged = true;
+      }
+      if (metaChanged) this.save();
+    }
     if (this.syncSupervisorIdIfDrifted(projectId, team, session, sid)) {
       this.onSupervisorTurnEnd(projectId, team, session, turn);
       if (session.kind === 'agy' && isAgyNotHigh(session)) {
@@ -4773,13 +4793,6 @@ export class TeamCoordinator extends EventEmitter {
     }
 
     const member = team.members[sid];
-    if (member) {
-      // Keep conversationId/cwd/summary up to date so ephemeral workers & Reviewers can always resume cleanly after retirement.
-      const liveConvId = extractSessionConversationId(session);
-      if (liveConvId) member.conversationId = liveConvId;
-      if (session.kind) member.agent = session.kind;
-      if (session.cwd) member.cwd = session.cwd;
-    }
 
     // Fallback verdict capture for active Council Reviewer (primary agy OR parallel codex Astra) if it replied in text with [VERDICT: ...] without running CLI.
     // Must run even in projects without a Supervisor (no-Lead manual Council)!
@@ -5333,10 +5346,24 @@ export class TeamCoordinator extends EventEmitter {
       meta = meta || {};
       const liveConvId = extractSessionConversationId(s);
       if (team?.members?.[sid]) {
-        if (liveConvId) team.members[sid].conversationId = liveConvId;
-        if (s.kind) team.members[sid].agent = s.kind;
-        if (s.cwd) team.members[sid].cwd = s.cwd;
-        if (team.members[sid].retired) team.members[sid].retired = false;
+        let metaChanged = false;
+        if (liveConvId && team.members[sid].conversationId !== liveConvId) {
+          team.members[sid].conversationId = liveConvId;
+          metaChanged = true;
+        }
+        if (s.kind && team.members[sid].agent !== s.kind) {
+          team.members[sid].agent = s.kind;
+          metaChanged = true;
+        }
+        if (s.cwd && team.members[sid].cwd !== s.cwd) {
+          team.members[sid].cwd = s.cwd;
+          metaChanged = true;
+        }
+        if (team.members[sid].retired) {
+          team.members[sid].retired = false;
+          metaChanged = true;
+        }
+        if (metaChanged) this.save();
       }
       const spawnedBy = meta.spawnedBy === 'supervisor' ? 'supervisor' : 'user';
       const activeTask = team

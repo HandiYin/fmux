@@ -230,10 +230,12 @@ export function isSubagentTranscript(file) {
 }
 
 // Locate an active or idle `agy` process's exact conversation transcript via:
-//   1. open presence/<uuid>.lock (only top-level interactive sessions hold a presence lock)
-//   2. open conversations/<uuid>.db FD, strictly excluding subagent conversations
-//   3. open log/cli-*.log FD (held open for the entire lifetime of agy), skipping subagents
-//   4. cmdline `-r <uuid>` / `--resume <uuid>` fallback
+//   1. open presence/<uuid>.lock (only top-level interactive sessions hold a presence lock; authoritative!)
+//   2. open log/cli-*.log FD (held open for the entire lifetime of agy), skipping subagents
+//   3. cmdline `-r <uuid>` / `--resume <uuid>` fallback
+//   4. open conversations/<uuid>.db FD (ONLY when not contradicted by a fresh cli.log that has
+//      never created/resumed/streamed any conversation yet — prevents startup `ListConversations`
+//      cache-miss DB opens from hijacking a brand-new session!)
 export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, argsOf = procArgs } = {}) {
   return async (pid) => {
     const opened = await files(pid);
@@ -258,28 +260,23 @@ export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, a
       return resumeId;
     };
 
-    const dbCandidates = [];
-    for (const file of opened) {
-      const m = CONV_DB_RE.exec(file);
-      if (!m) continue;
-      const root = path.dirname(path.dirname(file));
-      const found = agyTranscriptPath(m[1], root);
-      if (found && !isSubagentTranscript(found)) {
-        dbCandidates.push({ id: m[1], path: found });
-      }
-    }
-    if (dbCandidates.length === 1) return dbCandidates[0].path;
-    if (dbCandidates.length > 1) {
-      const rid = await getResumeId();
-      const preferred = rid ? dbCandidates.find((c) => c.id.toLowerCase() === rid.toLowerCase()) : null;
-      return (preferred || dbCandidates[0]).path;
-    }
-
+    const LOG_TAIL_BYTES = 256 * 1024;
+    let sawCliLog = false;
+    let cliLogComplete = false;
+    const loggedConvIds = new Set();
     for (const file of opened) {
       if (!CLI_LOG_RE.test(file)) continue;
-      const tail = readTailSlice(file, 256 * 1024);
+      sawCliLog = true;
+      try {
+        const st = fs.statSync(file);
+        if (st.size <= LOG_TAIL_BYTES) cliLogComplete = true;
+      } catch {
+        // ignore stat errors
+      }
+      const tail = readTailSlice(file, LOG_TAIL_BYTES);
       if (!tail) continue;
       const ids = [...tail.matchAll(LOG_CONV_RE)].map((m) => m[1]);
+      for (const id of ids) loggedConvIds.add(id.toLowerCase());
       const root = path.dirname(path.dirname(file));
       for (let i = ids.length - 1; i >= 0; i--) {
         const found = agyTranscriptPath(ids[i], root);
@@ -292,8 +289,47 @@ export function createAgyLocator({ home = defaultAgyHome(), files = openFiles, a
       const found = agyTranscriptPath(rid, home);
       if (found && !isSubagentTranscript(found)) return found;
     }
+
+    // If we read the entire cli-*.log from byte 0 and agy has NEVER created, resumed, or streamed
+    // any conversation yet, any open `conversations/*.db` FD is a startup `ListConversations` /
+    // summary-reconciliation cache read, NOT this session's active conversation.
+    if (sawCliLog && cliLogComplete && loggedConvIds.size === 0) {
+      return null;
+    }
+
+    const dbCandidates = [];
+    for (const file of opened) {
+      const m = CONV_DB_RE.exec(file);
+      if (!m) continue;
+      const root = path.dirname(path.dirname(file));
+      const found = agyTranscriptPath(m[1], root);
+      if (found && !isSubagentTranscript(found)) {
+        dbCandidates.push({ id: m[1], path: found });
+      }
+    }
+    if (dbCandidates.length === 1) return dbCandidates[0].path;
+    if (dbCandidates.length > 1) {
+      const preferred = rid ? dbCandidates.find((c) => c.id.toLowerCase() === rid.toLowerCase()) : null;
+      return (preferred || dbCandidates[0]).path;
+    }
+
     return null;
   };
+}
+
+// Return the authoritative conversation UUID held by an interactive `agy` process's presence lock, if any.
+export async function agyPresenceConversationId(pid, { files = openFiles } = {}) {
+  if (!pid) return null;
+  try {
+    const opened = await files(pid);
+    for (const file of opened) {
+      const m = PRESENCE_RE.exec(file);
+      if (m) return m[1];
+    }
+  } catch {
+    // process exited or unreadable
+  }
+  return null;
 }
 
 // While an `agy` turn is actively executing (including long thinking pauses and tool calls),

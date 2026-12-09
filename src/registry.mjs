@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
+import { agyPresenceConversationId, hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
 import { applyTaskEvent, convIdFromTranscript, runningTasks, seedTasksFromTranscript, taskNote } from './agy-tasks.mjs';
 import { CodexBindingStore } from './codex-bindings.mjs';
 import { pick } from './match.mjs';
@@ -47,7 +47,7 @@ export class Registry extends EventEmitter {
   constructor({ tmux = realTmux, intervalMs = 2000, hide = [], include = [], exclude = [], probe = {}, store = null } = {}) {
     super();
     this.tmux = tmux;
-    this.probe = { snapshot, findAgent, readClaudeMeta, locateTranscript, hasAgyActiveDb, ...probe };
+    this.probe = { snapshot, findAgent, readClaudeMeta, locateTranscript, hasAgyActiveDb, agyPresenceConversationId, ...probe };
     this.intervalMs = intervalMs;
     this.hide = new Set([...hide, HUB_SESSION]);
     this.allows = sessionFilter({ include, exclude, hide: [...this.hide] });
@@ -445,6 +445,21 @@ export class Registry extends EventEmitter {
       return;
     }
     if (!file) {
+      // If an interactive `agy` holds a presence lock for a brand-new conversation whose transcript
+      // has not flushed to disk yet, immediately drop any stale transcript belonging to another UUID.
+      if (kind === 'agy' && s.transcript && typeof this.probe.agyPresenceConversationId === 'function') {
+        const activeConvId = await this.probe.agyPresenceConversationId(s.agentPid).catch(() => null);
+        const boundConvId = convIdFromTranscript(s.transcript);
+        if (activeConvId && boundConvId && activeConvId.toLowerCase() !== boundConvId.toLowerCase()) {
+          log('info', 'transcript.unbound', { session: s.name, kind, prevConvId: boundConvId, activeConvId });
+          s.transcript = null;
+          s.tail = null;
+          s.lastText = '';
+          s.lastPrompt = '';
+          s.turn = null;
+          s.tasks = new Map();
+        }
+      }
       // Codex replaces its title with only a spinner/cwd while working or "Action Required" while
       // blocked. Keep reading the last confirmed rollout so replies are not skipped.
       if (kind === 'codex' && s.transcript && !s.bindingLostAt) {

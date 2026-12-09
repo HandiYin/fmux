@@ -273,3 +273,53 @@ test('Router keeps attachment during agy background tasks, shows tasks card, and
   assert.equal(cards.light(s).dot, '🔵');
   assert.equal(cards.light(s).color, 'blue');
 });
+
+test('agy locator ignores transient ListConversations startup DB opens and Registry unbinds stale transcript on presence lock switch', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-agy-boot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const STALE_ID = '48257b9e-27ee-456a-95e2-7c6057a7053c';
+  const FRESH_ID = 'db523f60-2963-44aa-81ac-5eeb2e780c3a';
+  const staleLogsDir = path.join(root, 'brain', STALE_ID, '.system_generated', 'logs');
+  fs.mkdirSync(staleLogsDir, { recursive: true });
+  const staleFull = path.join(staleLogsDir, 'transcript_full.jsonl');
+  fs.writeFileSync(staleFull, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>old</USER_REQUEST>' })}\n`);
+
+  const cliLogDir = path.join(root, 'log');
+  fs.mkdirSync(cliLogDir, { recursive: true });
+  const cliLog = path.join(cliLogDir, 'cli-20261209_004233.log');
+  fs.writeFileSync(cliLog, 'I1209 00:42:33 server.go:3357] ListConversations: cache miss for 2 conversations, loading 2 in parallel\n');
+
+  // 1) During startup before any Created/Resuming/Streaming line is logged, a transient old .db FD MUST be ignored!
+  const locateBooting = createAgyLocator({
+    home: root,
+    files: async () => [cliLog, path.join(root, 'conversations', `${STALE_ID}.db`)],
+    argsOf: async () => 'agy --dangerously-skip-permissions --model gemini-4-neon-high -i hello',
+  });
+  assert.equal(await locateBooting(200), null, 'must NOT bind stale conversation opened transiently by ListConversations');
+
+  // 2) Once agy holds presence/<FRESH_ID>.lock (even before transcript_full.jsonl exists on disk),
+  //    Registry MUST drop any stale transcript bound to a different UUID.
+  const tmux = fakeTmux([pane({ command: 'agy', title: 'agy' })]);
+  let located = staleFull;
+  let presenceId = null;
+  const registry = new Registry({
+    tmux,
+    probe: {
+      snapshot: () => ({ procs: new Map(), children: new Map() }),
+      findAgent: () => ({ kind: 'agy', pid: 400 }),
+      readClaudeMeta: () => null,
+      locateTranscript: async () => located,
+      agyPresenceConversationId: async () => presenceId,
+    },
+  });
+  await registry.poll();
+  const s = registry.resolve('work');
+  assert.equal(s.transcript, staleFull);
+
+  // Switch to FRESH_ID whose transcript is not yet written on disk -> locate returns null, presence returns FRESH_ID
+  located = null;
+  presenceId = FRESH_ID;
+  await registry.poll();
+  assert.equal(s.transcript, null, 'stale transcript from another UUID must be unbound once presence lock targets a new conversation');
+});
