@@ -8,6 +8,25 @@ import { classifyReplyAttention, detectSessionAttention } from './attention.mjs'
 import { conversationId as managedConversationId } from './managed-registry.mjs';
 import { findDialog } from './screen.mjs';
 import {
+  AUTORUN_STATES,
+  buildAutorunCouncilPolicy,
+  buildAutorunProtocol,
+  classifyCouncilEscalation,
+  computeMetricImprovement,
+  computeObjectiveProgressSig,
+  DEFAULT_AUTORUN_HOURS,
+  DEFAULT_AUTORUN_MAX_WAVES,
+  defaultAutorunState,
+  detectProjectTrainingStatus,
+  extractEvalRecordAndMetric,
+  isMetricTargetMet,
+  normalizeAutorunState,
+  readGitHeadSummary,
+  validateProjectEvidencePath,
+  writeMorningDigest,
+} from './team-autorun.mjs';
+import { isSupervisorPassivelyIdle } from './web/handoff-coordinator.mjs';
+import {
   buildAcceptanceBrief,
   buildAutoCouncilPlanDirective,
   buildCouncilEscalationSummary,
@@ -428,6 +447,8 @@ export class TeamCoordinator extends EventEmitter {
     this.retireTimers = new Map(); // `${projectId}:${sid}` -> { timer, reason, dueAt }
     this.blockedNotified = new Map(); // sessionKey -> { sig, at }
     this.hasPendingQueue = null;
+    this.gpuRegistry = null;
+    this.autorunHandoffTrigger = null;
     this.modelDowngradeAt = new Map(); // sessionKey -> ts
     this.modelSwitchInflight = new Map(); // sessionKey -> Promise<boolean>
     this.manualModelOverrides = new Set(); // sid explicitly switched away from role default by user
@@ -840,6 +861,10 @@ export class TeamCoordinator extends EventEmitter {
           if (!Array.isArray(t.escalations)) t.escalations = [];
           if (!Array.isArray(t.councils)) t.councils = [];
           if (!Array.isArray(t.ledger)) t.ledger = [];
+          if (!Array.isArray(t.pendingDispatches)) t.pendingDispatches = [];
+          if (!Array.isArray(t.deliveredDispatchIds)) t.deliveredDispatchIds = [];
+          if (!Array.isArray(t.deferredHandoffEvents)) t.deferredHandoffEvents = [];
+          t.autorun = normalizeAutorunState(t.autorun);
           if (typeof t.reviewerModel !== 'string' || !t.reviewerModel.trim()) t.reviewerModel = DEFAULT_REVIEWER_MODEL;
           if (!Number.isFinite(Number(t.councilMaxRounds)) || Number(t.councilMaxRounds) < 1) t.councilMaxRounds = DEFAULT_COUNCIL_MAX_ROUNDS;
           if (!Number.isFinite(Number(t.nextCouncilSeq)) || t.nextCouncilSeq < 1) t.nextCouncilSeq = t.councils.length + 1;
@@ -1083,6 +1108,10 @@ export class TeamCoordinator extends EventEmitter {
         ledger: [],
         feed: [],
         escalations: [],
+        pendingDispatches: [],
+        deliveredDispatchIds: [],
+        deferredHandoffEvents: [],
+        autorun: defaultAutorunState(),
       };
       this.data.teams[project.id] = team;
     }
@@ -1752,8 +1781,75 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
-  setHandoffGuard(fn) {
+  setHandoffGuard(fn, projectGuardFn = null) {
     this.handoffGuard = typeof fn === 'function' ? fn : null;
+    this.projectHandoffGuard = typeof projectGuardFn === 'function' ? projectGuardFn : null;
+  }
+
+  isProjectHandingOff(projectId) {
+    if (!projectId) return false;
+    return Boolean(this.projectHandoffGuard?.(projectId));
+  }
+
+  clearEventWaiters(projectId) {
+    const waiters = this.eventWaiters.get(projectId);
+    if (!waiters || !waiters.size) return 0;
+    let cleared = 0;
+    for (const w of [...waiters]) {
+      w.cleanup();
+      w.resolve({ ok: true, projectId, timeout: true, cancelledByHandoff: true, events: [] });
+      cleared += 1;
+    }
+    this.eventWaiters.delete(projectId);
+    return cleared;
+  }
+
+  hasDeliveredDispatch(projectId, dispatchId) {
+    if (!projectId || !dispatchId) return false;
+    const team = this.data.teams[projectId];
+    return Boolean(Array.isArray(team?.deliveredDispatchIds) && team.deliveredDispatchIds.includes(String(dispatchId)));
+  }
+
+  markDeliveredDispatch(projectId, dispatchId) {
+    if (!projectId || !dispatchId) return;
+    const team = this.data.teams[projectId];
+    if (!team) return;
+    if (!Array.isArray(team.deliveredDispatchIds)) team.deliveredDispatchIds = [];
+    const id = String(dispatchId);
+    if (!team.deliveredDispatchIds.includes(id)) {
+      team.deliveredDispatchIds.push(id);
+      if (team.deliveredDispatchIds.length > 200) team.deliveredDispatchIds.splice(0, team.deliveredDispatchIds.length - 200);
+      this.save();
+    }
+  }
+
+  deferHandoffEvent(projectId, event) {
+    const team = this.data.teams[projectId];
+    if (!team || !event) return;
+    if (!Array.isArray(team.deferredHandoffEvents)) team.deferredHandoffEvents = [];
+    if (event.seq && team.deferredHandoffEvents.some((e) => e.seq === event.seq)) return;
+    team.deferredHandoffEvents.push(event);
+    if (team.deferredHandoffEvents.length > 50) {
+      team.deferredHandoffEvents.splice(0, team.deferredHandoffEvents.length - 50);
+    }
+    this.save();
+  }
+
+  async flushDeferredHandoffEvents(projectId, targetSession) {
+    const team = this.data.teams[projectId];
+    if (!team || !Array.isArray(team.deferredHandoffEvents) || !team.deferredHandoffEvents.length || !targetSession) {
+      return { replayed: 0 };
+    }
+    const items = [...team.deferredHandoffEvents];
+    const lines = [`[HANDOFF REPLAYED EVENTS (${items.length})]`];
+    for (const ev of items) {
+      const idTag = ev.dispatchId ? ` [DISPATCH_ID: ${ev.dispatchId}]` : '';
+      lines.push(`- (#${ev.seq || '?'}) [${ev.kind || 'event'}] ${ev.workerName || ''} ${ev.taskId || ''}${idTag}: ${oneLine(ev.summary || ev.fallbackText || '', 260)}`);
+    }
+    await this.deliver(targetSession, lines.join('\n'));
+    team.deferredHandoffEvents = [];
+    this.save();
+    return { replayed: items.length };
   }
 
   onSessionIdle(session) {
@@ -2370,6 +2466,7 @@ export class TeamCoordinator extends EventEmitter {
     deliverTo = '',
     artifacts = [],
     evidence = '',
+    dispatchId = '',
   }) {
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) throw new TeamError(400, '任务标题不能为空。');
@@ -2389,6 +2486,7 @@ export class TeamCoordinator extends EventEmitter {
       deliverTo: String(deliverTo || '').trim().slice(0, 80),
       artifacts: Array.isArray(artifacts) ? [...new Set(artifacts.map((x) => String(x).trim().slice(0, 260)).filter(Boolean))].slice(-12) : [],
       evidence: String(evidence || '').trim().slice(0, 600),
+      dispatchId: String(dispatchId || '').trim(),
       unblockedAt: 0,
       rounds: 0,
       summary: '',
@@ -2492,8 +2590,37 @@ export class TeamCoordinator extends EventEmitter {
     return { id: '', name: raw };
   }
 
-  addTask(projectId, { title, description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', actor = 'user' } = {}) {
+  markDispatchConsumedInMemory(team, dispatchId) {
+    const did = String(dispatchId || '').trim();
+    if (!did || !team) return;
+    if (!Array.isArray(team.deliveredDispatchIds)) team.deliveredDispatchIds = [];
+    if (!team.deliveredDispatchIds.includes(did)) {
+      team.deliveredDispatchIds.push(did);
+      if (team.deliveredDispatchIds.length > 200) team.deliveredDispatchIds.splice(0, team.deliveredDispatchIds.length - 200);
+    }
+    if (Array.isArray(team.pendingDispatches)) {
+      for (const pd of team.pendingDispatches) {
+        if (pd && pd.id === did) {
+          pd.status = 'sent';
+          pd.sentAt = pd.sentAt || Date.now();
+        }
+      }
+    }
+  }
+
+  addTask(projectId, { title, description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', dispatchId = '', actor = 'user' } = {}) {
     const { project, team } = this.ensureTeam(projectId);
+    const cleanDid = String(dispatchId || '').trim();
+    // Atomic consumer-side deduplication: if a task was already created for this dispatchId,
+    // return it idempotently and mark the Outbox entry sent in the same persistence step.
+    if (cleanDid) {
+      const dup = (team.tasks || []).find((t) => t && t.dispatchId === cleanDid);
+      if (dup) {
+        this.markDispatchConsumedInMemory(team, cleanDid);
+        this.changed(project.id);
+        return { task: dup, idempotent: true, team: this.snapshotProject(project.id) };
+      }
+    }
     const nextId = `T-${String(team.nextTaskSeq).padStart(2, '0')}`;
     const cleanDeps = this.validateTaskDependencies(team, nextId, dependsOn);
     const ass = this.resolveMemberEndpoint(project, team, assignee);
@@ -2508,7 +2635,9 @@ export class TeamCoordinator extends EventEmitter {
       deliverable,
       deliverToId: dst.id,
       deliverTo: dst.name,
+      dispatchId: cleanDid,
     });
+    if (cleanDid) this.markDispatchConsumedInMemory(team, cleanDid);
     this.trackPropositionTask(team, task.id);
     this.pushFeed(team, {
       type: 'board',
@@ -2811,6 +2940,20 @@ export class TeamCoordinator extends EventEmitter {
     // so the human prompt enters Supervisor first without colliding with `[TEAM EVENT]`.
     if (isSup && cleanReply && !cleanReply.startsWith('/')) {
       team.lastHumanMessageToSupAt = Date.now();
+      // Human takeover of Supervisor automatically pauses AUTORUN so Watchdog/Nudge never collides with live user chat.
+      if (team.autorun?.state === 'running') {
+        team.autorun.state = 'paused';
+        team.autorun.enabled = false;
+        team.autorun.updatedAt = Date.now();
+        this.pushFeed(team, {
+          type: 'system',
+          from: 'autorun',
+          to: session.name,
+          text: '检测到人类直接向主管发送消息，AUTORUN 模式已自动暂停（可随时手动恢复）。',
+          sessionKey: session.key,
+        });
+        this.changed(projectId);
+      }
       const pendingBuf = this.wakeupBuffers.get(projectId);
       if (pendingBuf?.timer && pendingBuf.events?.length) {
         clearTimeout(pendingBuf.timer);
@@ -2932,9 +3075,18 @@ export class TeamCoordinator extends EventEmitter {
 
   // ---- Dispatch / Report / Inspect / Ask-User ----
 
-  async assignTask({ projectId = '', workerRef, taskId = '', title = '', instruction = '', force = false, actor = '' } = {}) {
+  async assignTask({ projectId = '', workerRef, taskId = '', title = '', instruction = '', dispatchId = '', force = false, actor = '' } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
+    const cleanDid = String(dispatchId || '').trim();
+    if (cleanDid) {
+      const existingByDid = (team.tasks || []).find((t) => t && t.dispatchId === cleanDid);
+      if (existingByDid) {
+        this.markDispatchConsumedInMemory(team, cleanDid);
+        this.changed(project.id);
+        return { ok: true, idempotent: true, task: existingByDid, worker: existingByDid.assigneeName || workerRef, team: this.snapshotProject(project.id) };
+      }
+    }
     if (!team.autoDispatch && !force) {
       throw new TeamError(409, '该项目当前处于「暂停自动调度」状态，请先恢复或使用 --force 派发。');
     }
@@ -2992,6 +3144,14 @@ export class TeamCoordinator extends EventEmitter {
         );
       }
       if ((task.rounds || 0) >= team.maxAutoRounds && !force) {
+        if (team.autorun?.state === 'running') {
+          task.status = 'blocked';
+          task.summary = `自动返工达上限 (${team.maxAutoRounds} 轮)，AUTORUN 自动标记阻塞并记入 LEDGER，请换思路或拆解替代方案`;
+          task.updatedAt = Date.now();
+          this.addLedger(project.id, { kind: 'dead_end', text: `任务 ${task.id} (${task.title}) 连续返工 ${team.maxAutoRounds} 轮未收敛，已停止同路线重试`, actor: 'autorun' });
+          this.changed(project.id);
+          throw new TeamError(429, `任务 ${task.id} 已达自动返工上限 (${team.maxAutoRounds} 轮)，在 AUTORUN 下已标记 blocked 并写入 LEDGER(dead_end)，请切换新思路创建替代任务。`);
+        }
         const esc = {
           id: uid('esc'),
           ts: Date.now(),
@@ -3039,7 +3199,9 @@ export class TeamCoordinator extends EventEmitter {
         status: 'in_progress',
         assigneeId: targetSid,
         assigneeName: targetName,
+        dispatchId: cleanDid,
       });
+      if (cleanDid) this.markDispatchConsumedInMemory(team, cleanDid);
       createdNewTask = true;
     }
 
@@ -3250,11 +3412,18 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
-  async askUser({ projectId = '', from = '', taskId = '', question = '', cwd = '' } = {}) {
+  async askUser({ projectId = '', from = '', taskId = '', question = '', cwd = '', hardBlock = false, internal = false } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: from, cwd });
     const { team } = this.ensureTeam(project.id);
     const q = String(question || '').trim();
     if (!q) throw new TeamError(400, '请提供需要人类确认的问题内容。');
+    const isExplicitHard = Boolean(hardBlock || /\[HARD_BLOCK\]|--hard-block\b/i.test(q));
+    if (!internal && team.autorun?.state === 'running' && !isExplicitHard) {
+      throw new TeamError(
+        409,
+        '当前项目处于 ⚡ AUTORUN 无人值守模式，禁止向睡眠中的人类发起开放式提问。请按保守可回滚方案或同波次并行短验证自主拍板并用 `fmuxctl team ledger add --kind decision` 留痕；仅遇到不可恢复硬阻塞（删数据风险/集群全挂/缺凭证）时加 `--hard-block` 停机告警。',
+      );
+    }
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
     const fromSess = from ? this.findLiveSessionByIdOrRef(from, { allowFuzzy: false }) : null;
     const sender = String(fromSess?.name || (from && !/^%\d+$/.test(String(from).trim()) ? from : '') || supLive?.name || 'Supervisor').trim();
@@ -3277,6 +3446,11 @@ export class TeamCoordinator extends EventEmitter {
       sessionKey: supLive?.key || '',
     });
     this.changed(project.id);
+
+    // If an explicit hardBlock askUser fired during AUTORUN, atomically transition autorun to hard_block & write Morning Digest.
+    if (!internal && team.autorun?.state === 'running' && isExplicitHard) {
+      await this.finalizeAutorun(project.id, 'hard_block', q).catch(() => {});
+    }
 
     // Best-effort Feishu push notification if connected
     try {
@@ -3408,7 +3582,7 @@ export class TeamCoordinator extends EventEmitter {
     const isPlan = council.phase === 'plan' || (prop.planCouncilId && prop.planCouncilId === council.id);
     const isAccept = council.phase === 'accept' || (prop.acceptCouncilId && prop.acceptCouncilId === council.id);
     if (isPlan) {
-      if (council.status === 'approved') {
+      if (council.status === 'approved' || council.status === 'resolved_autorun') {
         prop.stage = 'executing';
         prop.planApprovedAt = Date.now();
       } else if (council.status === 'rejected') {
@@ -3418,7 +3592,7 @@ export class TeamCoordinator extends EventEmitter {
       if (council.status === 'approved') {
         prop.stage = 'accepted';
         prop.acceptedAt = Date.now();
-      } else if (council.status === 'rejected') {
+      } else if (council.status === 'rejected' || council.status === 'rejected_autorun_rework') {
         prop.stage = 'executing';
         prop.acceptCouncilId = '';
         prop.acceptanceRejectedAt = Date.now();
@@ -3723,6 +3897,7 @@ export class TeamCoordinator extends EventEmitter {
       leadName,
       ledgerSummary,
       gatedTasks,
+      autorunPolicy: buildAutorunCouncilPolicy(team.autorun),
     });
 
     const priorPlan = (normPhase === 'accept' && propRefId)
@@ -3934,10 +4109,11 @@ export class TeamCoordinator extends EventEmitter {
     }
     council.updatedAt = now;
 
-    // Dual-reviewer consensus: unless escalating immediately, wait until all live reviewers have voted for this round.
-    // Offline-peer degradation guard: respect defaultOfflinePeerGraceMs so a newly-booting second reviewer isn't prematurely dropped,
-    // and schedule a per-council expiry timer so a permanently dead peer can never deadlock the council!
-    if (reviewers.length > 1 && v !== 'escalate' && !offlinePeerDegrade) {
+    // Dual-reviewer consensus: unless escalating immediately (or explicit [HARD_BLOCK] during AUTORUN),
+    // wait until all live reviewers have voted for this round.
+    const isAutorunActive = team.autorun?.state === 'running';
+    const isImmediateHardEscalate = v === 'escalate' && (!isAutorunActive || /\[HARD_BLOCK\]|--hard-block\b/i.test(cleanSum));
+    if (reviewers.length > 1 && !isImmediateHardEscalate && !offlinePeerDegrade) {
       const pendingPeers = reviewers.filter((r) => r.lastVerdictRound !== council.round);
       if (pendingPeers.length > 0) {
         const allPendingOffline = pendingPeers.every((r) => !this.isReviewerLive(r));
@@ -3984,18 +4160,21 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
 
-    // All reviewers for this round have voted (or offline peer degraded / immediate escalate) -> compute final round verdict & merged summary!
+    // All reviewers for this round have voted (or offline peer degraded / immediate hard escalate) -> compute final round verdict & merged summary!
     const activeReviewers = reviewers.filter((r) => r.roundVerdict !== 'abstain_offline');
-    const finalVerdict = v === 'escalate'
+    const anyReviewerEscalated = v === 'escalate' || activeReviewers.some((r) => r.roundVerdict === 'escalate');
+    const anyReviewerHardBlock = activeReviewers.some((r) => r.roundVerdict === 'escalate' && /\[HARD_BLOCK\]|--hard-block\b/i.test(String(r.roundSummary || '')))
+      || (v === 'escalate' && /\[HARD_BLOCK\]|--hard-block\b/i.test(cleanSum));
+    const finalVerdict = anyReviewerEscalated
       ? 'escalate'
       : (activeReviewers.some((r) => r.roundVerdict === 'revise') ? 'revise' : v);
-    const finalSummary = (reviewers.length > 1 && v !== 'escalate')
+    const finalSummary = (reviewers.length > 1 && !isImmediateHardEscalate)
       ? cleanText(reviewers.map((r) => {
         const vLbl = r.roundVerdict === 'abstain_offline' ? 'OFFLINE·已降级跳过' : (r.roundVerdict || 'approve').toUpperCase();
         return `#### [${r.name} · ${r.model} · ${vLbl}]\n${r.roundSummary || '(无附加说明)'}`;
       }).join('\n\n'), 3600)
       : cleanSum;
-    const revName = reviewers.length > 1 && v !== 'escalate'
+    const revName = (reviewers.length > 1 && !isImmediateHardEscalate)
       ? (activeReviewers.length ? activeReviewers : reviewers).map((r) => r.name).join(' + ')
       : voterName;
 
@@ -4045,22 +4224,17 @@ export class TeamCoordinator extends EventEmitter {
 
     const hitRoundCap = finalVerdict === 'revise' && council.round >= council.maxRounds;
     if (finalVerdict === 'escalate' || hitRoundCap) {
-      council.status = 'escalated';
-      council.waitingOn = '';
-      council.decisionNote = finalSummary;
-      const escText = hitRoundCap
-        ? buildCouncilEscalationSummary(council)
-        : `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 提前升级请人类拍板：\n${finalSummary}`;
-      const escRes = await this.askUser({
-        projectId: project.id,
-        from: `${council.id} 双Leader商议`,
-        taskId: council.taskIds[0] || '',
-        question: escText,
+      return this.resolveCouncilEscalation(project, team, council, {
+        source: hitRoundCap ? 'hit_round_cap' : 'reviewer_escalate',
+        summary: finalSummary,
+        escFrom: `${council.id} 双Leader商议`,
+        escQuestion: hitRoundCap
+          ? buildCouncilEscalationSummary(council)
+          : `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 提前升级请人类拍板：\n${finalSummary}`,
+        reviewerHardBlock: anyReviewerHardBlock,
+        hitRoundCap,
+        revName,
       });
-      council.escalationId = escRes.escalation?.id || '';
-      this.changed(project.id);
-      this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已升级人类拍板，自动回收 Reviewer`);
-      return { ok: true, projectId: project.id, council, status: council.status, escalated: true, escalation: escRes.escalation, team: this.snapshotProject(project.id) };
     }
 
     // REVISE with remaining rounds -> route critique directly to Supervisor
@@ -4121,39 +4295,30 @@ export class TeamCoordinator extends EventEmitter {
 
       if (escalate) {
         council.turns.push({ round: council.round, role: 'lead', actor: leadName, verdict: 'escalate', content: cleanResp, ts: now });
-        council.status = 'escalated';
-        council.waitingOn = '';
-        council.decisionNote = cleanResp;
-        council.updatedAt = now;
         this.clearCouncilNudgeTimers(council.id, project.id);
-        const escRes = await this.askUser({
-          projectId: project.id,
-          from: `${council.id} ${leadName}`,
-          taskId: council.taskIds[0] || '',
-          question: `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 由主 Leader 升级请人类拍板：\n${cleanResp}`,
+        return this.resolveCouncilEscalation(project, curTeam, council, {
+          source: 'lead_escalate',
+          summary: cleanResp,
+          escFrom: `${council.id} ${leadName}`,
+          escQuestion: `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 由主 Leader 升级请人类拍板：\n${cleanResp}`,
+          reviewerHardBlock: /\[HARD_BLOCK\]|--hard-block\b/i.test(cleanResp),
+          hitRoundCap: false,
+          revName: leadName,
         });
-        council.escalationId = escRes.escalation?.id || '';
-        this.changed(project.id);
-        this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已升级人类拍板`);
-        return { ok: true, projectId: project.id, council, escalated: true, team: this.snapshotProject(project.id) };
       }
 
       if (!isOfflineReviewerRecovery && council.round >= council.maxRounds) {
         council.turns.push({ round: council.round, role: 'lead', actor: leadName, verdict: 'respond', content: cleanResp, ts: now });
-        council.status = 'escalated';
-        council.waitingOn = '';
-        council.updatedAt = now;
         this.clearCouncilNudgeTimers(council.id, project.id);
-        const escRes = await this.askUser({
-          projectId: project.id,
-          from: `${council.id} 双Leader商议`,
-          taskId: council.taskIds[0] || '',
-          question: buildCouncilEscalationSummary(council),
+        return this.resolveCouncilEscalation(project, curTeam, council, {
+          source: 'respond_round_cap',
+          summary: cleanResp,
+          escFrom: `${council.id} 双Leader商议`,
+          escQuestion: buildCouncilEscalationSummary(council),
+          reviewerHardBlock: /\[HARD_BLOCK\]|--hard-block\b/i.test(cleanResp),
+          hitRoundCap: true,
+          revName: leadName,
         });
-        council.escalationId = escRes.escalation?.id || '';
-        this.changed(project.id);
-        this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已达上限轮次，升级人类`);
-        return { ok: true, projectId: project.id, council, escalated: true, team: this.snapshotProject(project.id) };
       }
 
       this.councilInflight.add(council.id);
@@ -4540,6 +4705,23 @@ export class TeamCoordinator extends EventEmitter {
         }
       }
       if (projectChanged) this.changed(projectId);
+      if (team.autorun?.state === 'running') {
+        const arRes = await this.runAutorunWatchdogForProject(projectId, { now, liveAll }).catch((err) => {
+          log('warn', 'team.autorun.watchdog', { projectId, message: err.message });
+          return null;
+        });
+        if (arRes && ['nudged', 'training_heartbeat', 'stuck', 'deadline', 'max_waves', 'handoff_triggered'].includes(arRes.action)) {
+          const kindMap = {
+            nudged: 'autorun_nudge',
+            training_heartbeat: 'autorun_training_heartbeat',
+            stuck: 'autorun_stuck',
+            deadline: 'autorun_deadline',
+            max_waves: 'autorun_max_waves',
+            handoff_triggered: 'autorun_handoff_triggered',
+          };
+          emitted.push({ projectId, kind: kindMap[arRes.action], ...arRes });
+        }
+      }
     }
     for (const k of [...this.watchdogRepeatCounts.keys()]) {
       if (filterProjectId && !k.startsWith(`${filterProjectId}:`)) continue;
@@ -5095,11 +5277,16 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
-  async deliverSupervisorNotice(projectId, supLive, { kind, workerName = '', taskId = '', status = '', summary = '', councilId = '', phase = '', fallbackText = '' } = {}) {
+  async deliverSupervisorNotice(projectId, supLive, { kind, workerName = '', taskId = '', status = '', summary = '', councilId = '', phase = '', dispatchId = '', fallbackText = '' } = {}) {
     const project = this.projectStore?.get?.(projectId);
     const team = this.data.teams[projectId] || null;
     const isTargetSupervisor = !supLive || (Boolean(team?.supervisorId) && this.isLeadSession(supLive, team));
-    const ev = this.recordSupervisorEvent(projectId, { kind, workerName, taskId, status, summary, councilId, phase });
+    const ev = this.recordSupervisorEvent(projectId, { kind, workerName, taskId, status, summary, councilId, phase, dispatchId });
+    // During interactive handoff, buffer Supervisor notices instead of polluting old Leader draft/Q&A or dropping events.
+    if (isTargetSupervisor && (this.isProjectHandingOff(projectId) || (supLive && this.handoffGuard?.(supLive)))) {
+      this.deferHandoffEvent(projectId, { ...ev, fallbackText: fallbackText ? String(fallbackText).slice(0, 600) : '' });
+      return { ok: true, deferredForHandoff: true };
+    }
     if (isTargetSupervisor) {
       const waiters = this.eventWaiters.get(projectId);
       const active = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
@@ -5122,7 +5309,10 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
     if (supLive && fallbackText) {
-      return this.deliver(supLive, fallbackText);
+      const taggedText = (dispatchId && !String(fallbackText).includes(`[DISPATCH_ID: ${dispatchId}]`))
+        ? `[DISPATCH_ID: ${dispatchId}]\n${fallbackText}`
+        : fallbackText;
+      return this.deliver(supLive, taggedText);
     }
     return { ok: false };
   }
@@ -5131,6 +5321,10 @@ export class TeamCoordinator extends EventEmitter {
     const team = this.data.teams[projectId];
     if (!team || !team.autoDispatch || !team.supervisorId) return;
     const enriched = this.recordSupervisorEvent(projectId, event);
+    if (this.isProjectHandingOff(projectId)) {
+      this.deferHandoffEvent(projectId, enriched);
+      return;
+    }
     let buf = this.wakeupBuffers.get(projectId);
     if (!buf) {
       buf = { events: [], timer: null };
@@ -5323,7 +5517,8 @@ export class TeamCoordinator extends EventEmitter {
                   : '✅ TURN_END';
       const artPart = Array.isArray(ev.artifacts) && ev.artifacts.length ? ` | Artifacts: ${ev.artifacts.join(', ')}` : '';
       const eviPart = ev.evidence ? ` | Evidence: ${oneLine(ev.evidence, 220)}` : '';
-      lines.push(`- ${tag} @${ev.workerName}${ev.taskId ? ` [${ev.taskId}]` : ''}: ${cleanText(`${ev.summary}${artPart}${eviPart}`, 560)}`);
+      const dispPart = ev.dispatchId ? ` [DISPATCH_ID: ${ev.dispatchId}]` : '';
+      lines.push(`- ${tag}${dispPart} @${ev.workerName}${ev.taskId ? ` [${ev.taskId}]` : ''}: ${cleanText(`${ev.summary}${artPart}${eviPart}`, 560)}`);
     }
     await this.deliver(sup, lines.join('\n'));
   }
@@ -5865,6 +6060,7 @@ export class TeamCoordinator extends EventEmitter {
       autoCouncil: (team.autoCouncilMode || DEFAULT_AUTO_COUNCIL_MODE) !== 'off',
       autoCouncilMode: VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE,
       activeProposition: team.activeProposition || null,
+      autorun: normalizeAutorunState(team.autorun),
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       reviewerModel: team.reviewerModel || DEFAULT_REVIEWER_MODEL,
       codexReviewerEnabled: typeof team.codexReviewerEnabled === 'boolean' ? team.codexReviewerEnabled : this.defaultCodexReviewerEnabled,
@@ -5956,7 +6152,704 @@ export class TeamCoordinator extends EventEmitter {
       escalatedCouncilCount,
       pendingEscalationCount,
       taskCounts,
+      autorun: normalizeAutorunState(team.autorun),
     };
+  }
+
+  // ---- Project-Level ⚡ AUTORUN & Persistent Outbox Engine ----
+
+  setGpuRegistry(gpuRegistry) {
+    this.gpuRegistry = gpuRegistry || null;
+  }
+
+  setAutorunHandoffTrigger(fn) {
+    this.autorunHandoffTrigger = typeof fn === 'function' ? fn : null;
+  }
+
+  recordAutorunHandoff(projectId, handoverId = '') {
+    const team = this.data.teams[projectId];
+    if (!team) return;
+    team.autorun = normalizeAutorunState(team.autorun);
+    if (team.autorun.state === 'running') {
+      team.autorun.handoffCount = (team.autorun.handoffCount || 0) + 1;
+      team.autorun.updatedAt = Date.now();
+      this.pushFeed(team, { type: 'system', from: 'autorun', text: `AUTORUN 波次间隙自动交接完成 (${handoverId || 'handoff'} · ${team.autorun.handoffCount}/${team.autorun.maxAutoHandoffs})` });
+      this.changed(projectId);
+    }
+  }
+
+  // Unified fail-closed Council escalation resolver shared by all 3 entry points (L4220, L4295, L4315).
+  async resolveCouncilEscalation(project, team, council, {
+    source = 'reviewer_escalate',
+    summary = '',
+    escFrom = '',
+    escQuestion = '',
+    reviewerHardBlock = false,
+    hitRoundCap = false,
+    revName = 'Reviewer',
+  } = {}) {
+    const now = Date.now();
+    const autorun = normalizeAutorunState(team.autorun);
+    team.autorun = autorun;
+
+    // Non-AUTORUN mode preserves existing human escalation flow verbatim.
+    if (autorun.state !== 'running') {
+      council.status = 'escalated';
+      council.waitingOn = '';
+      council.decisionNote = summary;
+      council.updatedAt = now;
+      const escRes = await this.askUser({
+        projectId: project.id,
+        from: escFrom || `${council.id} 双Leader商议`,
+        taskId: council.taskIds[0] || '',
+        question: escQuestion || summary,
+        internal: true,
+      });
+      council.escalationId = escRes.escalation?.id || '';
+      this.changed(project.id);
+      this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已升级人类拍板，自动回收 Reviewer`);
+      return { ok: true, projectId: project.id, council, status: council.status, escalated: true, escalation: escRes.escalation, team: this.snapshotProject(project.id) };
+    }
+
+    // Idempotency guard: if this council already has an autorun resolution recorded, flush any pending outbox and return.
+    if (council.autorunResolvedAt > 0) {
+      await this.flushPendingDispatches(project.id);
+      return { ok: true, projectId: project.id, council, status: council.status, idempotent: true, team: this.snapshotProject(project.id) };
+    }
+
+    const cls = classifyCouncilEscalation({ council, summary, reviewerHardBlock });
+    const isAccept = council.phase === 'accept' || (team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
+
+    // 1) Hard block (or empty/unexplained reason — Fail-Closed!) -> escalate to human AND atomically halt AUTORUN.
+    if (cls.kind === 'hard_block') {
+      council.status = 'escalated';
+      council.escalationClass = 'hard_block';
+      council.waitingOn = '';
+      council.decisionNote = summary;
+      council.updatedAt = now;
+      const escRes = await this.askUser({
+        projectId: project.id,
+        from: escFrom || `${council.id} 双Leader商议`,
+        taskId: council.taskIds[0] || '',
+        question: escQuestion || summary,
+        hardBlock: true,
+        internal: true,
+      });
+      council.escalationId = escRes.escalation?.id || '';
+      this.changed(project.id);
+      this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 触发硬红线停机 (${cls.reason})`);
+      await this.finalizeAutorun(project.id, 'hard_block', `Council ${council.id} (${cls.reason}): ${oneLine(summary, 200)}`);
+      return { ok: true, projectId: project.id, council, status: council.status, escalated: true, hardBlock: true, escalation: escRes.escalation, team: this.snapshotProject(project.id) };
+    }
+
+    // 2) Independent Acceptance Council (`phase === 'accept'`) MUST NEVER be soft-approved!
+    if (isAccept) {
+      const hasBudget = (autorun.waveCount < autorun.maxWaves) && (!autorun.deadlineAt || now < autorun.deadlineAt);
+      if (!hasBudget) {
+        council.status = 'escalated';
+        council.escalationClass = 'hard_block';
+        council.waitingOn = '';
+        council.decisionNote = summary;
+        council.updatedAt = now;
+        this.changed(project.id);
+        this.scheduleReviewerRetire(project.id, council, `验收商议 ${council.id} 未达标且已达 AUTORUN 预算上限`);
+        const stopState = (autorun.deadlineAt && now >= autorun.deadlineAt) ? 'deadline' : 'max_waves';
+        await this.finalizeAutorun(project.id, stopState, `验收商议 ${council.id} 未通过且预算耗尽（严禁伪造验收通过）`);
+        return { ok: true, projectId: project.id, council, status: council.status, escalated: true, team: this.snapshotProject(project.id) };
+      }
+
+      const dispatchId = `c_res:${council.id}:r${council.round}:rework`;
+      council.status = 'rejected_autorun_rework';
+      council.escalationClass = 'soft_dispute';
+      council.waitingOn = '';
+      council.decisionNote = summary;
+      council.autorunResolvedAt = now;
+      council.updatedAt = now;
+      this.syncPropositionFromCouncil(team, council);
+      autorun.autonomousDecisions.push({
+        at: now,
+        kind: 'accept_rework',
+        councilId: council.id,
+        source,
+        summary: `验收未达标退回 executing 返工: ${oneLine(summary, 240)}`,
+      });
+      const supLive = this.resolveCouncilLead(team, council);
+      const reworkText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL ACCEPT REWORK ${council.id} | R${council.round}/${council.maxRounds}]\n独立验收未通过（AUTORUN 严禁伪造验收通过）。已退回 executing 阶段，请按以下缺陷清单创建返工任务（携带 \`--dispatch-id ${dispatchId}\` 保证幂等）并推进下一波：\n${summary}`;
+      this.enqueuePendingDispatchInMemory(team, {
+        id: dispatchId,
+        kind: 'council_accept_rework',
+        councilId: council.id,
+        targetSid: supLive ? sessionProjectIdentity(supLive) : (council.leadId || team.supervisorId || ''),
+        summary: oneLine(summary, 260),
+        text: reworkText,
+      });
+      this.pushFeed(team, {
+        type: 'council',
+        from: 'autorun',
+        to: supLive?.name || team.supervisorId || 'Supervisor',
+        text: `[AUTORUN ACCEPT REWORK] 验收商议 ${council.id} 未通过，已退回 executing 驱动下一波返工（已写 Outbox ${dispatchId}）`,
+      });
+      this.changed(project.id);
+      this.scheduleReviewerRetire(project.id, council, `验收商议 ${council.id} 退回返工`);
+      await this.flushPendingDispatches(project.id);
+      return { ok: true, projectId: project.id, council, status: council.status, autorunRework: true, dispatchId, team: this.snapshotProject(project.id) };
+    }
+
+    // 3) Pre-execution soft dispute (`plan` / `general`) -> non-blocking `resolved_autorun` + atomic Outbox!
+    const dispatchId = `c_res:${council.id}:r${council.round}`;
+    council.status = 'resolved_autorun';
+    council.escalationClass = 'soft_dispute';
+    council.waitingOn = '';
+    council.decidedBy = `autorun:${autorun.softCouncilPolicy}`;
+    council.decisionNote = summary;
+    council.autorunResolvedAt = now;
+    council.updatedAt = now;
+    this.syncPropositionFromCouncil(team, council);
+    autorun.autonomousDecisions.push({
+      at: now,
+      kind: 'council_soft_dispute',
+      councilId: council.id,
+      source,
+      policy: autorun.softCouncilPolicy,
+      summary: oneLine(summary, 260),
+    });
+    if (autorun.autonomousDecisions.length > 50) autorun.autonomousDecisions.splice(0, autorun.autonomousDecisions.length - 50);
+    // Record decision in LEDGER atomically in the same save
+    if (!Array.isArray(team.ledger)) team.ledger = [];
+    team.ledger.push({
+      id: uid('ldg'),
+      kind: 'decision',
+      text: `[AUTORUN ${council.id} 软分歧放行 · ${autorun.softCouncilPolicy}] ${oneLine(summary, 240)}`,
+      actor: 'autorun',
+      ts: now,
+    });
+    const supLive = this.resolveCouncilLead(team, council);
+    const dispatchText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL AUTORUN RESOLVED ${council.id} | 软分歧按 ${autorun.softCouncilPolicy} 放行 | R${council.round}/${council.maxRounds}]\n议题: ${council.topic}\n分歧摘要:\n${summary}\n\n已记录至 LEDGER 与晨报待复核清单。请仅在已授权可逆范围内（实验分支/并行短验证）推进执行；创建/派发下游任务时请携带 \`--dispatch-id ${dispatchId}\` 保证崩溃幂等。`;
+    this.enqueuePendingDispatchInMemory(team, {
+      id: dispatchId,
+      kind: 'council_autorun_resolved',
+      councilId: council.id,
+      targetSid: supLive ? sessionProjectIdentity(supLive) : (council.leadId || team.supervisorId || ''),
+      summary: oneLine(summary, 260),
+      text: dispatchText,
+    });
+    this.pushFeed(team, {
+      type: 'council',
+      from: 'autorun',
+      to: supLive?.name || team.supervisorId || 'Supervisor',
+      text: `[AUTORUN RESOLVED] 商议 ${council.id} 软分歧已按 ${autorun.softCouncilPolicy} 放行（状态 resolved_autorun · Outbox ${dispatchId}）`,
+    });
+    this.changed(project.id);
+    this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已按 AUTORUN 软分歧策略放行`);
+    await this.flushPendingDispatches(project.id);
+    return { ok: true, projectId: project.id, council, status: council.status, autorunResolved: true, dispatchId, team: this.snapshotProject(project.id) };
+  }
+
+  enqueuePendingDispatchInMemory(team, { id, kind = 'dispatch', councilId = '', targetSid = '', summary = '', text = '' }) {
+    if (!team || !id) return;
+    if (!Array.isArray(team.pendingDispatches)) team.pendingDispatches = [];
+    if (team.pendingDispatches.some((d) => d && d.id === id)) return;
+    team.pendingDispatches.push({
+      id: String(id),
+      kind,
+      councilId,
+      targetSid: String(targetSid || ''),
+      summary: String(summary || ''),
+      text: String(text || ''),
+      status: 'pending',
+      createdAt: Date.now(),
+      sentAt: 0,
+    });
+    if (team.pendingDispatches.length > 60) {
+      team.pendingDispatches.splice(0, team.pendingDispatches.length - 60);
+    }
+  }
+
+  async flushPendingDispatches(projectId, { skipMarkSentForTest = false } = {}) {
+    const team = this.data.teams[projectId];
+    if (!team || !Array.isArray(team.pendingDispatches) || !team.pendingDispatches.length) return { flushed: 0 };
+    let flushed = 0;
+    let mutated = false;
+    for (const pd of team.pendingDispatches) {
+      if (!pd || pd.status === 'sent') continue;
+      // Consumer-side dedup check: if already delivered OR an actual task with this dispatchId already exists, mark sent without re-delivering!
+      const alreadyDelivered = this.hasDeliveredDispatch(projectId, pd.id);
+      const taskAlreadyCreated = (team.tasks || []).some((t) => t && t.dispatchId === pd.id);
+      if (alreadyDelivered || taskAlreadyCreated) {
+        pd.status = 'sent';
+        pd.sentAt = pd.sentAt || Date.now();
+        this.markDispatchConsumedInMemory(team, pd.id);
+        mutated = true;
+        continue;
+      }
+      const target = (pd.targetSid ? this.findLiveSessionByIdOrRef(pd.targetSid, { allowFuzzy: false, projectId }) : null)
+        || (team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId }) : null);
+      if (!target) continue;
+      const res = await this.deliverSupervisorNotice(projectId, target, {
+        kind: pd.kind || 'autorun_dispatch',
+        workerName: 'autorun',
+        taskId: pd.councilId || pd.id,
+        councilId: pd.councilId || '',
+        dispatchId: pd.id,
+        summary: pd.summary || oneLine(pd.text, 200),
+        fallbackText: pd.text,
+      }).catch(() => ({ ok: false }));
+      if (res && res.ok) {
+        flushed += 1;
+        if (!skipMarkSentForTest && !res.deferredForHandoff) {
+          pd.status = 'sent';
+          pd.sentAt = Date.now();
+          this.markDispatchConsumedInMemory(team, pd.id);
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) this.save();
+    return { flushed };
+  }
+
+  async recoverPendingDispatches(projectId = '') {
+    const pids = projectId ? [projectId] : Object.keys(this.data.teams || {});
+    let total = 0;
+    for (const pid of pids) {
+      const r = await this.flushPendingDispatches(pid);
+      total += r.flushed;
+    }
+    return { ok: true, flushed: total };
+  }
+
+  async startAutorun(projectId, {
+    goal = '',
+    hours = DEFAULT_AUTORUN_HOURS,
+    maxWaves = DEFAULT_AUTORUN_MAX_WAVES,
+    metricName = '',
+    direction = 'min',
+    targetValue = null,
+    minDelta = 0.001,
+    plateauPatience = 2,
+    idleNudgeMs = null,
+    maxConsecutiveNudges = null,
+    trainingHeartbeatMs = null,
+    maxAutoHandoffs = 3,
+    allowCommit = true,
+    allowPush = false,
+    softCouncilPolicy = 'conservative_or_parallel',
+  } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    const cleanGoal = String(goal || '').trim();
+    if (!cleanGoal) throw new TeamError(400, '启动 AUTORUN 必须提供收敛目标 (--goal)。');
+    const cleanMetric = String(metricName || '').trim();
+    const numHours = Math.max(0.1, Math.min(24, Number(hours) || DEFAULT_AUTORUN_HOURS));
+    const numWaves = Math.max(1, Math.min(30, Math.floor(Number(maxWaves) || DEFAULT_AUTORUN_MAX_WAVES)));
+    const numTarget = (targetValue !== null && targetValue !== undefined && targetValue !== '') ? Number(targetValue) : null;
+    if (cleanMetric && (numTarget === null || !Number.isFinite(numTarget))) {
+      throw new TeamError(400, '指标模式（指定了 --metric-name）必须同时提供数值型 --target。');
+    }
+    const now = Date.now();
+    const autorun = defaultAutorunState();
+    autorun.enabled = true;
+    autorun.state = 'running';
+    autorun.mode = cleanMetric ? 'metric' : 'engineering';
+    autorun.goal = cleanGoal.slice(0, 1200);
+    autorun.metricName = cleanMetric;
+    autorun.metricDirection = (String(direction || '').toLowerCase() === 'max' || String(direction || '').toLowerCase() === 'higher') ? 'max' : 'min';
+    autorun.targetValue = numTarget;
+    autorun.minDelta = Math.max(0, Number(minDelta) || 0.001);
+    autorun.plateauPatience = Math.max(1, Math.min(10, Math.floor(Number(plateauPatience) || 2)));
+    autorun.startedAt = now;
+    autorun.updatedAt = now;
+    autorun.deadlineAt = now + Math.round(numHours * 3600 * 1000);
+    autorun.maxWaves = numWaves;
+    if (Number.isFinite(Number(idleNudgeMs)) && idleNudgeMs !== null) autorun.idleNudgeMs = Math.max(100, Number(idleNudgeMs));
+    if (Number.isFinite(Number(maxConsecutiveNudges)) && maxConsecutiveNudges !== null) autorun.maxConsecutiveNudges = Math.max(1, Math.min(20, Math.floor(Number(maxConsecutiveNudges))));
+    if (Number.isFinite(Number(trainingHeartbeatMs)) && trainingHeartbeatMs !== null) autorun.trainingHeartbeatMs = Math.max(100, Number(trainingHeartbeatMs));
+    autorun.maxAutoHandoffs = Math.max(0, Math.min(10, Math.floor(Number(maxAutoHandoffs) ?? 3)));
+    autorun.allowCommit = allowCommit !== false;
+    autorun.allowPush = Boolean(allowPush);
+    autorun.softCouncilPolicy = String(softCouncilPolicy || 'conservative_or_parallel').trim();
+    team.autorun = autorun;
+
+    this.pushFeed(team, {
+      type: 'system',
+      from: 'user',
+      text: `⚡ 已开启 AUTORUN 模式（${autorun.mode} · 时限 ${numHours}h · 最多 ${numWaves} 波）：${oneLine(cleanGoal, 140)}`,
+    });
+    this.changed(project.id);
+
+    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId: project.id }) : null;
+    if (supLive) {
+      const proto = buildAutorunProtocol(autorun, project);
+      await this.deliverSupervisorNotice(project.id, supLive, {
+        kind: 'autorun_started',
+        workerName: 'user',
+        summary: `AUTORUN 已开启: ${oneLine(cleanGoal, 160)}`,
+        fallbackText: `${proto}\n\n请立即按上述 AUTORUN 协议评估当前项目状态并推进第 1 波执行。`,
+      }).catch(() => {});
+    }
+    return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
+  }
+
+  pauseAutorun(projectId, reason = '手动暂停') {
+    const { project, team } = this.ensureTeam(projectId);
+    team.autorun = normalizeAutorunState(team.autorun);
+    if (team.autorun.state !== 'running') {
+      return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
+    }
+    team.autorun.state = 'paused';
+    team.autorun.enabled = false;
+    team.autorun.updatedAt = Date.now();
+    this.pushFeed(team, { type: 'system', from: 'user', text: `⏸ AUTORUN 已暂停（${reason}）` });
+    this.changed(project.id);
+    return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
+  }
+
+  async resumeAutorun(projectId) {
+    const { project, team } = this.ensureTeam(projectId);
+    team.autorun = normalizeAutorunState(team.autorun);
+    if (team.autorun.state !== 'paused') {
+      throw new TeamError(409, `当前 AUTORUN 状态为 ${team.autorun.state}，仅 paused 状态可恢复。`);
+    }
+    team.autorun.state = 'running';
+    team.autorun.enabled = true;
+    team.autorun.nudgeCount = 0;
+    team.autorun.updatedAt = Date.now();
+    this.pushFeed(team, { type: 'system', from: 'user', text: '▶ AUTORUN 已恢复运行' });
+    this.changed(project.id);
+    const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId: project.id }) : null;
+    if (supLive) {
+      await this.deliverSupervisorNotice(project.id, supLive, {
+        kind: 'autorun_resumed',
+        workerName: 'user',
+        summary: 'AUTORUN 已恢复运行，请继续推进',
+        fallbackText: `${buildAutorunProtocol(team.autorun, project)}\n\nAUTORUN 已恢复运行，请继续推进当前目标。`,
+      }).catch(() => {});
+    }
+    return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
+  }
+
+  async stopAutorun(projectId, reason = '用户手动关闭') {
+    return this.finalizeAutorun(projectId, 'stopped', reason);
+  }
+
+  autorunStatus(projectId) {
+    const { project, team } = this.ensureTeam(projectId);
+    team.autorun = normalizeAutorunState(team.autorun);
+    return { ok: true, projectId: project.id, projectName: project.name, autorun: team.autorun };
+  }
+
+  async recordAutorunWave(projectId, {
+    waveId = '',
+    evidence = '',
+    metricValue = null,
+    summary = '',
+  } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    const autorun = normalizeAutorunState(team.autorun);
+    team.autorun = autorun;
+    if (autorun.state !== 'running') {
+      throw new TeamError(409, `项目当前未处于 AUTORUN running 状态 (state=${autorun.state})。`);
+    }
+    const cleanWaveId = String(waveId || '').trim();
+    if (!cleanWaveId) throw new TeamError(400, '上报波次必须提供唯一 --wave-id。');
+    const evCheck = validateProjectEvidencePath(project.rootCwd, evidence);
+
+    let evalRecordId = '';
+    let verifiedValue = null;
+    if (autorun.mode === 'metric') {
+      const parsed = extractEvalRecordAndMetric(evCheck.realPath, autorun.metricName);
+      evalRecordId = parsed.evalRecordId;
+      verifiedValue = parsed.verifiedValue;
+      if (metricValue !== null && metricValue !== undefined && metricValue !== '') {
+        const claimed = Number(metricValue);
+        if (!Number.isFinite(claimed) || Math.abs(claimed - verifiedValue) > 1e-6) {
+          throw new TeamError(400, `自报指标值 (${metricValue}) 与评测产物真实值 (${verifiedValue}) 不一致，已拒绝。`);
+        }
+      }
+    }
+
+    // 1) Same waveId idempotency / conflict check
+    const existingByWave = autorun.waves.find((w) => w.waveId === cleanWaveId);
+    if (existingByWave) {
+      const sameRecord = autorun.mode === 'metric'
+        ? (existingByWave.evalRecordId === evalRecordId && existingByWave.verifiedValue === verifiedValue)
+        : (existingByWave.evidenceRealPath === evCheck.realPath);
+      if (sameRecord) {
+        return { ok: true, idempotent: true, wave: existingByWave, autorun, team: this.snapshotProject(project.id) };
+      }
+      throw new TeamError(409, `waveId "${cleanWaveId}" 已存在但记录身份/数值冲突，禁止篡改历史波次。`);
+    }
+
+    // 2) Same persisted evalRecordId under a DIFFERENT waveId -> reject 409 (immune to mtime/path copy!)
+    if (autorun.mode === 'metric' && evalRecordId) {
+      const dupRecord = autorun.waves.find((w) => w.evalRecordId === evalRecordId);
+      if (dupRecord) {
+        throw new TeamError(
+          409,
+          `评测记录 "${evalRecordId}" 已在波次 "${dupRecord.waveId}" 计入（刷新 mtime 或复制路径换 waveId 无效），请产出新的独立评测记录。`,
+        );
+      }
+    }
+
+    const now = Date.now();
+    let improvement = null;
+    if (autorun.mode === 'metric') {
+      improvement = computeMetricImprovement(autorun.bestVerifiedValue, verifiedValue, autorun.metricDirection);
+      const isBaseline = autorun.bestVerifiedValue === null;
+      const hasGain = isBaseline || improvement >= autorun.minDelta;
+      if (hasGain) {
+        autorun.bestVerifiedValue = verifiedValue;
+        autorun.noGainStreak = 0;
+      } else {
+        autorun.noGainStreak = (autorun.noGainStreak || 0) + 1;
+      }
+    }
+
+    const waveEntry = {
+      waveId: cleanWaveId,
+      at: now,
+      evidenceRealPath: evCheck.realPath,
+      evidenceRel: evCheck.relativePath,
+      evalRecordId,
+      verifiedValue,
+      improvement: Number.isFinite(improvement) ? improvement : null,
+      summary: String(summary || '').trim().slice(0, 600),
+    };
+    autorun.waves.push(waveEntry);
+    autorun.waveCount = autorun.waves.length;
+    autorun.updatedAt = now;
+    this.pushFeed(team, {
+      type: 'system',
+      from: 'autorun',
+      text: `⚡ 波次 ${cleanWaveId} (${autorun.waveCount}/${autorun.maxWaves}) 已核验${verifiedValue !== null ? ` · ${autorun.metricName}=${verifiedValue}` : ''} · 产物 ${evCheck.relativePath}`,
+    });
+    this.changed(project.id);
+
+    // Programmatic Out-of-Band PLATEAU & MAX_WAVES enforcement
+    if (autorun.mode === 'metric' && autorun.noGainStreak >= autorun.plateauPatience) {
+      return this.finalizeAutorun(
+        project.id,
+        'plateau',
+        `连续 ${autorun.noGainStreak} 个独立评测波次核心指标 "${autorun.metricName}" 改善小于 minDelta (${autorun.minDelta})，最佳已核验值=${autorun.bestVerifiedValue}`,
+      );
+    }
+    if (autorun.waveCount >= autorun.maxWaves) {
+      return this.finalizeAutorun(
+        project.id,
+        'max_waves',
+        `已达到设定最大波次上限 (${autorun.waveCount}/${autorun.maxWaves})`,
+      );
+    }
+    return { ok: true, wave: waveEntry, autorun, team: this.snapshotProject(project.id) };
+  }
+
+  async finishAutorun(projectId, { outcome = 'converged', evidence = '', waveId = '', summary = '' } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    const autorun = normalizeAutorunState(team.autorun);
+    team.autorun = autorun;
+    const out = String(outcome || 'converged').trim().toLowerCase();
+    if (!['converged', 'plateau', 'hard_block', 'stopped'].includes(out)) {
+      throw new TeamError(400, `无效的 finish outcome: ${outcome}（可选 converged | plateau | hard_block | stopped）`);
+    }
+
+    if (out === 'converged') {
+      if (autorun.mode === 'metric') {
+        let verifiedVal = null;
+        if (evidence) {
+          const evCheck = validateProjectEvidencePath(project.rootCwd, evidence);
+          const parsed = extractEvalRecordAndMetric(evCheck.realPath, autorun.metricName);
+          verifiedVal = parsed.verifiedValue;
+        } else if (waveId) {
+          const w = autorun.waves.find((x) => x.waveId === String(waveId).trim());
+          if (!w || w.verifiedValue === null) throw new TeamError(400, `找不到已核验波次 ${waveId}`);
+          verifiedVal = w.verifiedValue;
+        } else {
+          throw new TeamError(400, '指标模式下宣称 converged 必须提供项目内评测产物 (--evidence) 或引用已核验 --wave-id。');
+        }
+        if (!isMetricTargetMet(verifiedVal, autorun.targetValue, autorun.metricDirection)) {
+          throw new TeamError(
+            400,
+            `指标 "${autorun.metricName}" 核验值 (${verifiedVal}) 尚未满足目标 (${autorun.metricDirection === 'max' ? '>=' : '<='} ${autorun.targetValue})，拒绝宣称 converged。`,
+          );
+        }
+        autorun.bestVerifiedValue = verifiedVal;
+      } else {
+        if (!evidence && !autorun.waves.length) {
+          throw new TeamError(400, '工程模式下宣称 converged 必须提供项目内验收产物 (--evidence) 或至少完成 1 个已核验波次。');
+        }
+        if (evidence) validateProjectEvidencePath(project.rootCwd, evidence);
+      }
+    }
+
+    if (out === 'plateau') {
+      // Reuse the EXACT same hard plateau gate: verified independent waves >= plateauPatience AND noGainStreak >= plateauPatience!
+      if (autorun.waves.length < autorun.plateauPatience || (autorun.noGainStreak || 0) < autorun.plateauPatience) {
+        throw new TeamError(
+          400,
+          `拒绝提前宣称 plateau：需至少 ${autorun.plateauPatience} 个独立已核验波次且连续无改善 >= ${autorun.plateauPatience}（当前 waves=${autorun.waves.length}, noGainStreak=${autorun.noGainStreak || 0}）。`,
+        );
+      }
+    }
+
+    return this.finalizeAutorun(project.id, out, String(summary || '').trim() || `Lead 报告 ${out}`);
+  }
+
+  async finalizeAutorun(projectId, nextState, stopReason = '') {
+    const { project, team } = this.ensureTeam(projectId);
+    const autorun = normalizeAutorunState(team.autorun);
+    team.autorun = autorun;
+    const now = Date.now();
+    autorun.state = AUTORUN_STATES.has(nextState) ? nextState : 'stopped';
+    autorun.enabled = false;
+    autorun.stopReason = String(stopReason || '').trim().slice(0, 600);
+    autorun.stoppedAt = now;
+    autorun.updatedAt = now;
+
+    const gpuSnap = this.gpuRegistry?.snapshot?.() || null;
+    const trainInfo = detectProjectTrainingStatus({
+      projectId: project.id,
+      team,
+      liveSessions: this.liveSessions(),
+      gpuSnapshot: gpuSnap,
+      now,
+    });
+    const digest = writeMorningDigest({
+      project,
+      team,
+      autorun,
+      gpuLeases: [...trainInfo.activeLeases, ...trainInfo.staleLeases],
+    });
+    autorun.digestPath = digest.digestPath || '';
+    this.pushFeed(team, {
+      type: 'system',
+      from: 'autorun',
+      text: `🏁 AUTORUN 已结束 [${autorun.state}]：${oneLine(autorun.stopReason || autorun.state, 140)}${autorun.digestPath ? `（晨报：${autorun.digestPath}）` : ''}`,
+    });
+    this.changed(project.id);
+
+    if ((nextState === 'hard_block' || nextState === 'converged') && this.router?.api?.notify && this.router?.chatId) {
+      await this.router.api.notify({
+        title: nextState === 'converged' ? `✅ [${project.name}] AUTORUN 已收敛` : `🚨 [${project.name}] AUTORUN 硬阻塞停机`,
+        text: `${autorun.stopReason || nextState}${autorun.digestPath ? `\n晨报：${autorun.digestPath}` : ''}`,
+      }).catch(() => {});
+    }
+    return { ok: true, projectId: project.id, autorun, digestPath: autorun.digestPath, team: this.snapshotProject(project.id) };
+  }
+
+  async runAutorunWatchdogForProject(projectId, { now = Date.now(), liveAll = null } = {}) {
+    const project = this.projectStore?.get?.(projectId);
+    const team = this.data.teams[projectId];
+    if (!project || !team) return null;
+    const autorun = normalizeAutorunState(team.autorun);
+    team.autorun = autorun;
+    if (autorun.state !== 'running') return null;
+
+    // 1) Hard deadline / wave cap check (out-of-band, independent of LLM)
+    if (autorun.deadlineAt > 0 && now >= autorun.deadlineAt) {
+      await this.finalizeAutorun(projectId, 'deadline', `已到达设定截止时间 (${new Date(autorun.deadlineAt).toISOString()})`);
+      return { action: 'deadline' };
+    }
+    if (autorun.waveCount >= autorun.maxWaves) {
+      await this.finalizeAutorun(projectId, 'max_waves', `已达到最大波次上限 (${autorun.waveCount}/${autorun.maxWaves})`);
+      return { action: 'max_waves' };
+    }
+
+    const sessions = liveAll || this.liveSessions();
+    const sup = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId }) : null;
+    if (!sup) return null;
+    if (this.isProjectHandingOff(projectId)) return { action: 'handing_off' };
+
+    // 2) Detect BUSY_TRAINING (real active GPU leases/liveJobs or substantive non-wait background tasks; excludes stale >30m remote leases)
+    const gpuSnap = this.gpuRegistry?.snapshot?.() || null;
+    const trainInfo = detectProjectTrainingStatus({
+      projectId,
+      team,
+      liveSessions: sessions,
+      gpuSnapshot: gpuSnap,
+      now,
+    });
+
+    const gitInfo = await readGitHeadSummary(project.rootCwd);
+    const progressSig = computeObjectiveProgressSig({
+      gitHeadSha: gitInfo.headSha,
+      dirtyCount: gitInfo.dirtyCount,
+      team,
+      activeGpuJobIds: trainInfo.activeGpuJobIds,
+    });
+    const progressed = Boolean(autorun.lastProgressSig && progressSig !== autorun.lastProgressSig);
+    if (!autorun.lastProgressSig || progressed) {
+      autorun.lastProgressSig = progressSig;
+      if (progressed) {
+        autorun.nudgeCount = 0;
+        autorun.lastProgressAt = now;
+        autorun.lastTrainingHeartbeatAt = now;
+        autorun.updatedAt = now;
+        this.save();
+      }
+    }
+
+    if (trainInfo.busyTraining) {
+      // Never penalize nudgeCount / STUCK while real GPU training is active!
+      // Send periodic non-punitive training supervision heartbeat every ~25min to guard zombie jobs & enforce GPU util >=85%.
+      const hbInterval = Math.max(100, Number(autorun.trainingHeartbeatMs) || 25 * 60 * 1000);
+      const lastHb = Number(autorun.lastTrainingHeartbeatAt || autorun.startedAt || 0);
+      if (now - lastHb >= hbInterval) {
+        autorun.lastTrainingHeartbeatAt = now;
+        autorun.updatedAt = now;
+        this.save();
+        const staleWarn = trainInfo.staleLeases.length
+          ? `\n⚠️ 检测到 ${trainInfo.staleLeases.length} 条疑似僵死远端租约（${trainInfo.staleLeases.map((l) => l.jobId || l.id).join(', ')}），请立即核查并 \`fmuxctl gpu release\`。`
+          : '';
+        await this.deliverSupervisorNotice(projectId, sup, {
+          kind: 'autorun_training_heartbeat',
+          workerName: 'autorun',
+          summary: `训练监督心跳：当前 ${trainInfo.activeLeases.length} 条活跃 GPU 租约，请核查存活、GPU Util >=85%、收敛早停/中间 ckpt 先行并并行推进下游评测代码。`,
+          fallbackText: `[TRAINING SUPERVISION HEARTBEAT] 项目处于 BUSY_TRAINING（活跃 GPU：${trainInfo.activeGpuJobIds.join(', ') || '后台计算'}）。本提醒不计入 STUCK 惩罚。请核查：① 远端作业真实存活（异常即 release）；② 实测 nvidia-smi 利用率 >=85% & VRAM 70–85%；③ 趁训练期间并行写好下游评测与下一波代码（训练-工程零空档流水线）；④ 遵循收敛早停、中间优质 ckpt 先行与动态调权。${staleWarn}`,
+        }).catch(() => {});
+        return { action: 'training_heartbeat' };
+      }
+      return { action: 'busy_training' };
+    }
+
+    // 3) Check PASSIVE_IDLE (includes agy Supervisor holding passive `fmuxctl team wait` with footerTaskCount=1!)
+    if (!isSupervisorPassivelyIdle(sup, { team, liveSessions: sessions })) {
+      return { action: 'active' };
+    }
+
+    // 4) Clean wave-gap critical token handoff hook (if configured & under maxAutoHandoffs)
+    if (typeof this.autorunHandoffTrigger === 'function' && (autorun.handoffCount || 0) < (autorun.maxAutoHandoffs ?? 3)) {
+      const hoRes = await this.autorunHandoffTrigger(sup).catch(() => null);
+      if (hoRes) return { action: 'handoff_triggered' };
+    }
+
+    // 5) Idle Nudge & Out-of-Band StuckDetector
+    const idleAnchor = Math.max(
+      Number(sup.statusSince || 0),
+      Number(autorun.lastNudgeAt || 0),
+      Number(autorun.lastProgressAt || 0),
+      Number(autorun.startedAt || 0),
+    );
+    const idleThreshold = Math.max(100, Number(autorun.idleNudgeMs) || 3 * 60 * 1000);
+    if (now - idleAnchor < idleThreshold) return { action: progressed ? 'progressed' : 'waiting_idle' };
+
+    autorun.nudgeCount = (autorun.nudgeCount || 0) + 1;
+    autorun.lastNudgeAt = now;
+    autorun.updatedAt = now;
+    if (autorun.nudgeCount >= (autorun.maxConsecutiveNudges || 3)) {
+      await this.finalizeAutorun(
+        projectId,
+        'stuck',
+        `连续 ${autorun.nudgeCount} 次 AUTORUN NUDGE 后外部客观进展指纹无变化，触发防空转 StuckDetector 熔断停机`,
+      );
+      return { action: 'stuck' };
+    }
+    this.save();
+    await this.deliverSupervisorNotice(projectId, sup, {
+      kind: 'autorun_nudge',
+      workerName: 'autorun',
+      summary: `AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}: 项目处于空闲且未收敛，请立即推进下一波或调用 autorun finish 收口`,
+      fallbackText: `[AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}] 检测到项目处于空闲（无在跑 GPU/任务）且尚未收敛（波次 ${autorun.waveCount}/${autorun.maxWaves}）。请立即检查最新进展并启动下一波实验/任务；若已满足收敛条件或达到平台期，请调用 \`fmuxctl team autorun finish --project ${projectId} --outcome converged|plateau --evidence <path> "<晨报摘要>"\` 优雅收口。`,
+    }).catch(() => {});
+    return { action: 'nudged', nudgeCount: autorun.nudgeCount };
   }
 
   snapshotAllSummary() {

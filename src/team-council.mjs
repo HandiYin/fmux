@@ -204,6 +204,7 @@ export function buildReviewerCouncilPrompt({
   gatedTasks = [],
   includeInitialRound = true,
   priorTurns = [],
+  autorunPolicy = '',
 } = {}) {
   const pName = project?.name || 'Project';
   const projFlag = project?.id ? ` --project ${project.id}` : '';
@@ -236,6 +237,9 @@ export function buildReviewerCouncilPrompt({
     '</DUAL_LEADER_REVIEWER_PROTOCOL>',
   ];
 
+  if (autorunPolicy) {
+    lines.push('', autorunPolicy);
+  }
   if (ledgerSummary) {
     lines.push('', '### 项目已验证事实与已否决路线（Project Ledger 摘要）', ledgerSummary);
   }

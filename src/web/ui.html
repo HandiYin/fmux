@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>PRTS // FMUX TERMINAL</title>
-<link rel="stylesheet" href="/assets/app.css?v=20261210" />
+<link rel="stylesheet" href="/assets/app.css" />
 </head>
 <body class="boot-reveal">
 <div id="prtsBoot" role="status" aria-label="PRTS Terminal Initializing" onclick="this.classList.add('boot-hidden');document.body.classList.remove('boot-reveal')">
@@ -139,6 +139,7 @@
               <svg class="ico-lead" viewBox="0 0 12 12" fill="none" aria-hidden="true"><polygon points="6,1 11,6 6,11 1,6" stroke="currentColor" stroke-width="1.3"/><rect x="4.8" y="4.8" width="2.4" height="2.4" fill="currentColor"/></svg>
               <span>+ SUPERVISOR</span>
             </button>
+            <button id="projTeamAutorunBtn" type="button" class="btn xs ghost" style="display:none" title="开启或管理过夜自治模式 (AUTORUN)">⚡ AUTORUN</button>
             <button id="projTeamOpenCouncil" type="button" class="btn xs ghost" style="display:none" title="发起双 Leader 商议（独立低上下文 Reviewer 最多 5 轮审查）">◎ 商议</button>
             <button id="projTeamSpawnWorker" type="button" class="btn xs ghost" style="display:none" title="拉起新的 Worker 会话（可选 Git Worktree）">+ WORKER</button>
             <button id="projTeamToggleAuto" type="button" class="btn xs ghost" style="display:none" title="暂停或恢复主管自动调度">PAUSE</button>
@@ -146,6 +147,7 @@
         </div>
         <div id="projTeamEscalations" class="team-esc-list" style="display:none"></div>
         <div id="projTeamCouncilBanner" class="team-council-banner" style="display:none"></div>
+        <div id="projTeamAutorunBanner" class="team-autorun-banner" style="display:none"></div>
         <div id="projTeamBody" class="team-body" style="display:none">
           <div id="projTeamTasksPane" class="team-pane">
             <!-- Dynamic Delivery Topology Node Graph -->
@@ -978,6 +980,7 @@
       <input id="handoffUserNote" placeholder="留空则先消化简报并待命" autocomplete="off" />
     </div>
     <div class="handoff-checks">
+      <label id="handoffInteractiveWrap" class="proj-check" style="display:none"><input id="handoffInteractive" type="checkbox" checked /><span>新旧主管结构化交接（2 轮问答 + 显式 ACK 切权）</span></label>
       <label id="handoffSaveCtxWrap" class="proj-check"><input id="handoffSaveCtx" type="checkbox" checked /><span>同步追加写入 PROJECT.md 里程碑</span></label>
       <label class="proj-check"><input id="handoffArchiveOld" type="checkbox" checked /><span>旧长会话隐藏归档（未勾选销毁时保留 tmux）</span></label>
       <label class="proj-check"><input id="handoffKillOld" type="checkbox" checked /><span>关闭旧 tmux 会话释放内存（历史记录保留，可随时恢复）</span></label>
@@ -987,6 +990,64 @@
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="this.closest('dialog').close()">CANCEL</button>
       <button id="handoffLaunchBtn" type="submit" class="btn solid">LAUNCH HANDOFF ↪</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modal: Project AUTORUN (Overnight Autonomous Mode) -->
+<dialog id="autorunDialog" class="handoff-dialog">
+  <div class="modal-stripe"></div>
+  <form id="autorunForm" class="modal-body">
+    <h3 id="autorunDlgTitle" style="margin:0 0 6px;font-size:16px">⚡ AUTORUN // 过夜无人值守自治模式</h3>
+    <div class="handoff-status">开启后：非红线问题不再询问人类，持续并行迭代直至指标收敛、平台期或时间/波次预算耗尽，自动生成 MORNING_DIGEST.md 晨报；你随时发消息给主管将立即自动暂停接管。</div>
+    <div class="field">
+      <label>收敛目标 / 过夜任务指令（必填）</label>
+      <textarea id="autorunGoal" rows="3" required placeholder="例如：持续推进单物体 6DoF 训练与消融，将验证集 MPJPE 压到 10mm 以下，或完成全部重构与回归测试。"></textarea>
+    </div>
+    <div class="handoff-row">
+      <div class="field" style="flex:1">
+        <label>最大时长（小时）</label>
+        <input id="autorunHours" type="number" min="0.5" max="24" step="0.5" value="8" />
+      </div>
+      <div class="field" style="flex:1">
+        <label>最大波次（Waves）</label>
+        <input id="autorunMaxWaves" type="number" min="1" max="30" step="1" value="6" />
+      </div>
+      <div class="field" style="flex:1">
+        <label>平台期耐心值</label>
+        <input id="autorunPatience" type="number" min="1" max="10" step="1" value="2" />
+      </div>
+    </div>
+    <details class="autorun-metric-details">
+      <summary>可选：数值指标硬门控（填写后进入 Metric Mode，未填则为 Engineering Mode）</summary>
+      <div class="handoff-row" style="margin-top:8px">
+        <div class="field" style="flex:1.2">
+          <label>指标字段名（如 mpjpe / val_loss / ap）</label>
+          <input id="autorunMetricName" placeholder="留空 = 工程模式" autocomplete="off" />
+        </div>
+        <div class="field" style="flex:0.9">
+          <label>优化方向</label>
+          <select id="autorunDirection">
+            <option value="min">越低越好 (min)</option>
+            <option value="max">越高越好 (max)</option>
+          </select>
+        </div>
+      </div>
+      <div class="handoff-row">
+        <div class="field" style="flex:1">
+          <label>目标阈值 (Target)</label>
+          <input id="autorunTarget" type="number" step="any" placeholder="如 10.0" />
+        </div>
+        <div class="field" style="flex:1">
+          <label>最小有效提升 (Min Delta)</label>
+          <input id="autorunMinDelta" type="number" step="any" value="0.001" />
+        </div>
+      </div>
+    </details>
+    <p id="autorunErr" class="proj-dlg-err" style="display:none"></p>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="this.closest('dialog').close()">CANCEL</button>
+      <button id="autorunStartBtn" type="submit" class="btn solid">⚡ START AUTORUN</button>
     </div>
   </form>
 </dialog>
@@ -1012,6 +1073,6 @@
 <script src="/assets/wallpaper.js"></script>
 <script src="/assets/voice.js"></script>
 <script src="/assets/projects.js"></script>
-<script src="/assets/app.js?v=20261210"></script>
+<script src="/assets/app.js"></script>
 </body>
 </html>

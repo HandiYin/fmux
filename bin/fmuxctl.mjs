@@ -439,10 +439,11 @@ async function main() {
         const title = take(args, '--title') || '';
         const force = has(args, '--force');
         const actor = take(args, '--from') || '';
+        const dispatchId = take(args, '--dispatch-id') || '';
         const workerRef = args.shift();
         const instruction = args.join(' ');
-        if (!workerRef) throw new Error('usage: fmuxctl team assign <worker> [--task T-01] [--title T] <instruction…>');
-        return printAck(await call('team.assign', { project, cwd, workerRef, taskId, title, instruction, force, actor }));
+        if (!workerRef) throw new Error('usage: fmuxctl team assign <worker> [--task T-01] [--title T] [--dispatch-id ID] <instruction…>');
+        return printAck(await call('team.assign', { project, cwd, workerRef, taskId, title, instruction, force, actor, dispatchId }));
       }
       if (sub === 'report') {
         const workerRef = take(args, '--worker') || envSession;
@@ -636,9 +637,10 @@ async function main() {
             depsRaw.push(...String(d).split(',').map((s) => s.trim()).filter(Boolean));
           }
           const status = take(args, '--status') || 'todo';
+          const dispatchId = take(args, '--dispatch-id') || '';
           const dependsOn = [...new Set(depsRaw)];
           const title = args.join(' ');
-          return printAck(await call('team.board.add', { project, cwd, title, description, assignee, dependsOn, deliverable, deliverTo, status }));
+          return printAck(await call('team.board.add', { project, cwd, title, description, assignee, dependsOn, deliverable, deliverTo, status, dispatchId }));
         }
         if (op === 'update' || op === 'done' || op === 'block') {
           const taskId = args.shift();
@@ -679,9 +681,90 @@ async function main() {
       if (sub === 'ask-user') {
         const taskId = take(args, '--task') || '';
         const from = take(args, '--from') || envSession || '';
+        const hardBlock = has(args, '--hard-block');
         const question = args.join(' ');
-        if (!question) throw new Error('usage: fmuxctl team ask-user <question…>');
-        return printAck(await call('team.ask_user', { project, cwd, from, taskId, question }));
+        if (!question) throw new Error('usage: fmuxctl team ask-user [--hard-block] <question…>');
+        return printAck(await call('team.ask_user', { project, cwd, from, taskId, question, hardBlock }));
+      }
+      if (sub === 'autorun') {
+        const op = (args.shift() || 'status').toLowerCase();
+        if (op === 'status') {
+          const r = await call('team.autorun', { project, cwd, sessionRef: envSession, action: 'status' });
+          if (json) return console.log(JSON.stringify(r, null, 2));
+          const ar = r.autorun || {};
+          console.log(`⚡ AUTORUN [${String(ar.state || 'off').toUpperCase()}] mode=${ar.mode || 'engineering'} waves=${ar.waveCount || 0}/${ar.maxWaves || 6} nudges=${ar.nudgeCount || 0}/${ar.maxConsecutiveNudges || 3}`);
+          if (ar.goal) console.log(`Goal: ${ar.goal}`);
+          if (ar.metricName) console.log(`Metric: ${ar.metricName} (${ar.metricDirection || 'min'}) best=${ar.bestVerifiedValue ?? '—'} target=${ar.targetValue ?? '—'} noGain=${ar.noGainStreak || 0}/${ar.plateauPatience || 2}`);
+          if (ar.deadlineAt) console.log(`Deadline: ${new Date(ar.deadlineAt).toISOString()}`);
+          if (ar.stopReason) console.log(`StopReason: ${ar.stopReason}`);
+          if (ar.digestPath) console.log(`Digest: ${ar.digestPath}`);
+          return undefined;
+        }
+        if (op === 'start') {
+          const goalFlag = take(args, '--goal') || '';
+          const hoursRaw = take(args, '--hours');
+          const maxWavesRaw = take(args, '--max-waves');
+          const metricName = take(args, '--metric-name') || '';
+          const direction = take(args, '--direction') || 'higher';
+          const targetRaw = take(args, '--target');
+          const minDeltaRaw = take(args, '--min-delta');
+          const plateauPatienceRaw = take(args, '--plateau-patience');
+          const softCouncilPolicy = take(args, '--soft-council-policy') || 'supervisor_provisional';
+          const goal = goalFlag || args.join(' ').trim();
+          return printAck(await call('team.autorun', {
+            project, cwd, sessionRef: envSession, action: 'start',
+            goal,
+            ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+            ...(maxWavesRaw !== undefined ? { maxWaves: Number(maxWavesRaw) } : {}),
+            ...(metricName ? { metricName, direction } : {}),
+            ...(targetRaw !== undefined ? { targetValue: Number(targetRaw) } : {}),
+            ...(minDeltaRaw !== undefined ? { minDelta: Number(minDeltaRaw) } : {}),
+            ...(plateauPatienceRaw !== undefined ? { plateauPatience: Number(plateauPatienceRaw) } : {}),
+            softCouncilPolicy,
+          }));
+        }
+        if (op === 'pause') {
+          const reason = take(args, '--reason') || args.join(' ').trim() || 'manual_pause';
+          return printAck(await call('team.autorun', { project, cwd, sessionRef: envSession, action: 'pause', reason }));
+        }
+        if (op === 'resume') {
+          const hoursRaw = take(args, '--hours');
+          return printAck(await call('team.autorun', {
+            project, cwd, sessionRef: envSession, action: 'resume',
+            ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+          }));
+        }
+        if (op === 'stop') {
+          const reason = take(args, '--reason') || args.join(' ').trim() || 'manual_stop';
+          return printAck(await call('team.autorun', { project, cwd, sessionRef: envSession, action: 'stop', reason }));
+        }
+        if (op === 'wave') {
+          const waveId = take(args, '--wave-id') || '';
+          const evidence = take(args, '--evidence') || '';
+          const metricValueRaw = take(args, '--metric-value');
+          const metricName = take(args, '--metric-name') || '';
+          const summaryFlag = take(args, '--summary');
+          const summary = summaryFlag ?? args.join(' ').trim();
+          return printAck(await call('team.autorun', {
+            project, cwd, sessionRef: envSession, action: 'wave',
+            waveId, evidence, summary,
+            ...(metricName ? { metricName } : {}),
+            ...(metricValueRaw !== undefined ? { metricValue: Number(metricValueRaw) } : {}),
+          }));
+        }
+        if (op === 'finish') {
+          const outcome = take(args, '--outcome') || 'converged';
+          const evidence = take(args, '--evidence') || '';
+          const metricValueRaw = take(args, '--metric-value');
+          const summaryFlag = take(args, '--summary');
+          const summary = summaryFlag ?? args.join(' ').trim();
+          return printAck(await call('team.autorun', {
+            project, cwd, sessionRef: envSession, action: 'finish',
+            outcome, evidence, summary,
+            ...(metricValueRaw !== undefined ? { metricValue: Number(metricValueRaw) } : {}),
+          }));
+        }
+        throw new Error('usage: fmuxctl team autorun status|start|pause|resume|stop|wave|finish [flags]');
       }
       if (sub === 'pause' || sub === 'resume') {
         return printAck(await call('team.config', { project, cwd, sessionRef: envSession, autoDispatch: sub === 'resume' }));
@@ -712,7 +795,7 @@ async function main() {
         if (!workerRef) throw new Error('usage: fmuxctl team role <worker> <role…>');
         return printAck(await call('team.role', { project, cwd, workerRef, role }));
       }
-      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|wait|board|ask-user|pause|resume|takeover|role');
+      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|wait|board|ask-user|autorun|pause|resume|takeover|role');
     }
     case 'dev': {
       const sub = args.shift();

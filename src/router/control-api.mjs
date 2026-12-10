@@ -495,10 +495,10 @@ export function createControlApi(router) {
       return router.team.reviveWorker(p.id, workerRef, { prompt, actor, force });
     },
     'team.assign': async (params = {}) => {
-      const { project = '', cwd = '', workerRef = '', taskId = '', title = '', instruction = '', force = false, actor = '' } = params;
+      const { project = '', cwd = '', workerRef = '', taskId = '', title = '', instruction = '', force = false, actor = '', dispatchId = '' } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = resolveScopedTeamProject(params, { project, sessionRef: workerRef, cwd });
-      return router.team.assignTask({ projectId: p.id, workerRef, taskId, title, instruction, force, actor });
+      return router.team.assignTask({ projectId: p.id, workerRef, taskId, title, instruction, force, actor, dispatchId });
     },
     'team.report': async (params = {}) => {
       const { project = '', cwd = '', workerRef = '', taskId = '', status = 'done', summary = '', artifacts = [], evidence = '' } = params;
@@ -515,10 +515,10 @@ export function createControlApi(router) {
       return router.team.inspectWorker({ projectId: effectiveProject, workerRef, turns, screen, lines });
     },
     'team.board.add': async (params = {}) => {
-      const { project = '', cwd = '', title = '', description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', actor = 'Supervisor' } = params;
+      const { project = '', cwd = '', title = '', description = '', assignee = '', dependsOn = [], deliverable = '', deliverTo = '', status = 'todo', actor = 'Supervisor', dispatchId = '' } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = resolveScopedTeamProject(params, { project, sessionRef: assignee, cwd });
-      return router.team.addTask(p.id, { title, description, assignee, dependsOn, deliverable, deliverTo, status, actor });
+      return router.team.addTask(p.id, { title, description, assignee, dependsOn, deliverable, deliverTo, status, actor, dispatchId });
     },
     'team.board.update': async (params = {}) => {
       const { project = '', cwd = '', taskId = '', title, description, status, summary, assignee, dependsOn, deliverable, deliverTo, artifacts, evidence, resetRounds = false, actor = 'Supervisor' } = params;
@@ -533,11 +533,11 @@ export function createControlApi(router) {
       return router.team.deleteTask(p.id, taskId);
     },
     'team.ask_user': async (params = {}) => {
-      const { project = '', cwd = '', from = '', taskId = '', question = '' } = params;
+      const { project = '', cwd = '', from = '', taskId = '', question = '', hardBlock = false } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const scope = resolveCallerScope(params);
       const effectiveProject = scope ? resolveScopedTeamProject(params, { project, sessionRef: from, cwd }).id : project;
-      return router.team.askUser({ projectId: effectiveProject, cwd, from, taskId, question });
+      return router.team.askUser({ projectId: effectiveProject, cwd, from, taskId, question, hardBlock: Boolean(hardBlock) });
     },
     'team.ask': async (params = {}) => {
       const { project = '', cwd = '', fromRef = '', toRef = '', taskId = '', question = '', force = false } = params;
@@ -616,6 +616,52 @@ export function createControlApi(router) {
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = resolveScopedTeamProject(params, { project, sessionRef: workerRef, cwd });
       return router.team.setMemberRole(p.id, workerRef, role);
+    },
+    'team.autorun': async (params = {}) => {
+      const { project = '', cwd = '', sessionRef = '', action = 'status' } = params;
+      if (!router.team) throw new Error('Team coordinator is not initialized');
+      const p = resolveScopedTeamProject(params, { project, sessionRef, cwd });
+      const op = String(action || 'status').trim().toLowerCase();
+      if (op === 'status') return router.team.autorunStatus(p.id);
+      if (op === 'start') {
+        return router.team.startAutorun(p.id, {
+          goal: params.goal,
+          hours: params.hours,
+          maxWaves: params.maxWaves,
+          metricName: params.metricName,
+          direction: params.direction,
+          targetValue: params.targetValue,
+          minDelta: params.minDelta,
+          plateauPatience: params.plateauPatience,
+          maxConsecutiveNudges: params.maxConsecutiveNudges,
+          idleNudgeMs: params.idleNudgeMs,
+          softCouncilPolicy: params.softCouncilPolicy,
+          actor: params.actor || 'user',
+        });
+      }
+      if (op === 'pause') return router.team.pauseAutorun(p.id, { reason: params.reason || 'manual_pause', actor: params.actor || 'user' });
+      if (op === 'resume') return router.team.resumeAutorun(p.id, { extendHours: params.hours, actor: params.actor || 'user' });
+      if (op === 'stop') return router.team.stopAutorun(p.id, { reason: params.reason || 'manual_stop', actor: params.actor || 'user' });
+      if (op === 'wave') {
+        return router.team.recordAutorunWave(p.id, {
+          waveId: params.waveId,
+          summary: params.summary,
+          evidence: params.evidence,
+          metricValue: params.metricValue,
+          metricName: params.metricName,
+          actor: params.actor || 'Supervisor',
+        });
+      }
+      if (op === 'finish') {
+        return router.team.finishAutorun(p.id, {
+          outcome: params.outcome,
+          summary: params.summary,
+          evidence: params.evidence,
+          metricValue: params.metricValue,
+          actor: params.actor || 'Supervisor',
+        });
+      }
+      throw new Error(`unknown team.autorun action: ${op} (use status|start|pause|resume|stop|wave|finish)`);
     },
   };
 }

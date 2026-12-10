@@ -429,17 +429,26 @@ export function startWebServer({
     router,
     projectStore,
     teamCoordinator,
+    gpuRegistry,
     queueMgr,
     btwMgr,
     cfg,
     webCfg,
+    stateDir: cfg?.stateDir || '',
     getCachedTurns,
     getHiddenSet,
     saveHiddenSet,
     sessionHideId,
     broadcast,
   });
-  teamCoordinator.setHandoffGuard((session) => handoffMgr.isHandingOff(session));
+  teamCoordinator.setGpuRegistry(gpuRegistry);
+  teamCoordinator.setHandoffGuard(
+    (session) => handoffMgr.isHandingOff(session),
+    (projectId) => handoffMgr.isProjectHandingOff(projectId),
+  );
+  teamCoordinator.setAutorunHandoffTrigger((session) => handoffMgr.maybeAutoHandoff(session, { fromAutorun: true }));
+  void handoffMgr.recoverFromDisk().catch((err) => log('warn', 'web.handoff_recover', { message: err?.message || String(err) }));
+  void teamCoordinator.recoverPendingDispatches().catch((err) => log('warn', 'web.outbox_recover', { message: err?.message || String(err) }));
 
   function executeHandoffLaunch(session, body = {}) {
     return handoffMgr.executeHandoffLaunch(session, body);
@@ -1339,6 +1348,61 @@ export function startWebServer({
           sendJson(res, 200, { ok: true, team });
           return;
         }
+        if (sub === 'autorun') {
+          if (req.method === 'GET') {
+            sendJson(res, 200, teamCoordinator.autorunStatus(projId), req);
+            return;
+          }
+          if (req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const op = String(body.action || 'status').trim().toLowerCase();
+            let out;
+            if (op === 'start') {
+              out = await teamCoordinator.startAutorun(projId, {
+                goal: body.goal,
+                hours: body.hours,
+                maxWaves: body.maxWaves,
+                metricName: body.metricName,
+                direction: body.direction,
+                targetValue: body.targetValue,
+                minDelta: body.minDelta,
+                plateauPatience: body.plateauPatience,
+                softCouncilPolicy: body.softCouncilPolicy,
+                actor: 'user',
+              });
+            } else if (op === 'pause') {
+              out = teamCoordinator.pauseAutorun(projId, { reason: body.reason || 'manual_pause', actor: 'user' });
+            } else if (op === 'resume') {
+              out = await teamCoordinator.resumeAutorun(projId, { extendHours: body.hours, actor: 'user' });
+            } else if (op === 'stop') {
+              out = await teamCoordinator.stopAutorun(projId, { reason: body.reason || 'manual_stop', actor: 'user' });
+            } else if (op === 'wave') {
+              out = await teamCoordinator.recordAutorunWave(projId, {
+                waveId: body.waveId,
+                summary: body.summary,
+                evidence: body.evidence,
+                metricValue: body.metricValue,
+                metricName: body.metricName,
+                actor: 'user',
+              });
+            } else if (op === 'finish') {
+              out = await teamCoordinator.finishAutorun(projId, {
+                outcome: body.outcome,
+                summary: body.summary,
+                evidence: body.evidence,
+                metricValue: body.metricValue,
+                actor: 'user',
+              });
+            } else if (op === 'status') {
+              out = teamCoordinator.autorunStatus(projId);
+            } else {
+              return sendJson(res, 400, { error: `unknown autorun action: ${op}` });
+            }
+            broadcast({ immediate: true });
+            sendJson(res, 200, out);
+            return;
+          }
+        }
       }
 
       // ---- Session-specific APIs ----
@@ -1402,11 +1466,13 @@ export function startWebServer({
               fetchImpl,
             });
             const taken = new Set(router.registry.list().map((s) => s.tmuxSession));
+            const teamBadge = teamCoordinator.sessionBadge(session);
             sendJson(res, 200, {
               ok: true,
               brief,
               source,
               health,
+              isSupervisor: Boolean(teamBadge?.isSupervisor),
               suggestedName: suggestSuccessorName(session.tmuxSession || session.name, taken),
               agent: session.kind,
               cwd: session.cwd || project?.rootCwd || '~',

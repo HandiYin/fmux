@@ -3721,3 +3721,62 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
 .ledger-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ledger-txt { font-size: 12px; color: var(--ink); word-break: break-word; }
 .ledger-src { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+/* AUTORUN controls & Morning Digest banner */
+.btn.btn-autorun-on {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #f59e0b;
+  font-weight: 700;
+}
+.btn.btn-autorun-paused {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.45);
+  color: var(--ink-2);
+}
+.team-autorun-banner {
+  margin: 6px 12px 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.team-autorun-banner.st-done { border-left-color: var(--green); background: rgba(16, 185, 129, 0.07); }
+.team-autorun-banner.st-alert { border-left-color: var(--red); background: rgba(239, 68, 68, 0.07); }
+.team-autorun-banner.st-paused { border-left-color: var(--muted); background: var(--bg-rail); }
+.autorun-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.autorun-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.autorun-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.autorun-goal { font-size: 12px; color: var(--ink); line-height: 1.4; word-break: break-word; }
+.autorun-metric-details {
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  background: var(--bg-rail);
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.autorun-metric-details > summary { cursor: pointer; font-weight: 600; color: var(--ink-2); }
+.u-chip.st-critical {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--red);
+  font-weight: 700;
+}

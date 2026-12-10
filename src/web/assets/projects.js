@@ -1584,9 +1584,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const agents = (state.agents || ['agy', 'claude', 'codex', 'dsh']).filter((a) => a !== 'shell');
     agentSel.replaceChildren(...agents.map((a) => new Option((KIND_LABEL[a] || a).toUpperCase(), a)));
     agentSel.value = agents.includes(session.kind) ? session.kind : (agents[0] || 'agy');
-    $('handoffArchiveOld').checked = true;
-    $('handoffKillOld').checked = false;
+    $('handoffArchiveOld').checked = false;
+    $('handoffKillOld').checked = true;
     $('handoffUseWt').checked = false;
+    const isSupInit = Boolean(session.team?.isSupervisor);
+    if ($('handoffInteractiveWrap')) $('handoffInteractiveWrap').style.display = isSupInit ? '' : 'none';
+    if ($('handoffInteractive')) $('handoffInteractive').checked = isSupInit;
 
     dlg.showModal();
     try {
@@ -1603,9 +1606,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         projSel.value = res.projectId;
         $('handoffSaveCtxWrap').style.display = '';
       }
+      const isSup = Boolean(res.isSupervisor || session.team?.isSupervisor);
+      if ($('handoffInteractiveWrap')) $('handoffInteractiveWrap').style.display = isSup ? '' : 'none';
+      if ($('handoffInteractive')) $('handoffInteractive').checked = isSup;
       $('handoffWtWrap').style.display = res.isGit ? '' : 'none';
       const srcTag = res.source === 'deepseek' ? 'DeepSeek 提纯完成' : '本地结构化摘要完成';
-      const hTxt = res.health?.turnCount ? `${res.health.turnCount} 轮 · ${fmtBytesShort(res.health.fileBytes)}` : '';
+      const tokPart = res.health?.contextTokens > 0
+        ? `${Math.round(res.health.contextTokens / 1000)}k/${Math.round((res.health.effectiveWindow || 600000) / 1000)}k (${Math.round((res.health.ratio || 0) * 100)}%)`
+        : '';
+      const hTxt = [tokPart, res.health?.turnCount ? `${res.health.turnCount} 轮` : '', res.health?.fileBytes ? fmtBytesShort(res.health.fileBytes) : ''].filter(Boolean).join(' · ');
       $('handoffStatus').textContent = `${srcTag}${hTxt ? `（原会话 ${hTxt}）` : ''} — 可在下方直接微调后再启动接力会话`;
       $('handoffStatus').className = 'handoff-status ready';
       $('handoffLaunchBtn').disabled = false;
@@ -1649,6 +1658,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             saveToProjectContext: $('handoffSaveCtx').checked,
             archiveOld: $('handoffArchiveOld').checked,
             killOld: $('handoffKillOld').checked,
+            interactive: Boolean($('handoffInteractive')?.checked && $('handoffInteractiveWrap')?.style.display !== 'none'),
             useWorktree: $('handoffUseWt').checked,
           }),
         });
@@ -1855,12 +1865,28 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     if (healthPill) {
       const h = s.health;
-      if (s.kind !== 'shell' && h && (h.turnCount >= 10 || h.fileBytes >= 2 * 1024 * 1024)) {
-        const lbl = h.turnCount ? `${h.turnCount}T · ${fmtBytesShort(h.fileBytes)}` : fmtBytesShort(h.fileBytes);
-        healthPill.textContent = h.pressure === 'high' ? `${lbl} · 建议交接` : lbl;
-        healthPill.className = `u-chip ws-health-pill${h.pressure === 'high' ? ' st-blocked' : (h.pressure === 'warm' ? ' st-background' : '')}`;
+      const hasRealTok = Boolean(h && h.contextTokens > 0 && h.effectiveWindow > 0);
+      const showPill = s.kind !== 'shell' && h && (
+        hasRealTok
+        || h.pressure === 'critical'
+        || h.pressure === 'high'
+        || h.pressure === 'warm'
+        || h.turnCount >= 10
+        || h.fileBytes >= 2 * 1024 * 1024
+      );
+      if (showPill) {
+        const lbl = hasRealTok
+          ? `${Math.round(h.contextTokens / 1000)}k/${Math.round(h.effectiveWindow / 1000)}k`
+          : (h.turnCount ? `${h.turnCount}T · ${fmtBytesShort(h.fileBytes)}` : fmtBytesShort(h.fileBytes));
+        healthPill.textContent = (h.pressure === 'critical' || h.pressure === 'high') ? `${lbl} · 建议交接` : lbl;
+        const pCls = h.pressure === 'critical'
+          ? ' st-critical'
+          : (h.pressure === 'high' ? ' st-blocked' : (h.pressure === 'warm' ? ' st-background' : ''));
+        healthPill.className = `u-chip ws-health-pill${pCls}`;
         healthPill.style.display = '';
-        healthPill.title = '点击发起一键长会话交接 (HANDOFF ↪)';
+        healthPill.title = hasRealTok
+          ? `真实上下文占用 ${Math.round((h.ratio || 0) * 100)}% (${h.contextTokens.toLocaleString()} / ${h.effectiveWindow.toLocaleString()} tokens) · 点击发起一键交接`
+          : '点击发起一键长会话交接 (HANDOFF ↪)';
         healthPill.onclick = () => openHandoffDialog(s);
       } else {
         healthPill.style.display = 'none';
@@ -1869,7 +1895,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     if (handoffBtn) {
       handoffBtn.style.display = s.kind === 'shell' ? 'none' : '';
-      handoffBtn.classList.toggle('handoff-warn', s.health?.pressure === 'high');
+      handoffBtn.classList.toggle('handoff-warn', s.health?.pressure === 'high' || s.health?.pressure === 'critical');
     }
     if (wsmHandoff) wsmHandoff.style.display = s.kind === 'shell' ? 'none' : '';
     if (wsmMove) wsmMove.style.display = (state.projects || []).length ? '' : 'none';
@@ -1980,6 +2006,199 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     } catch (err) {
       alert(err.message);
     }
+  }
+
+  let autorunDialogProjId = '';
+  const dismissedAutorunDigests = new Map();
+
+  function fmtAutorunRemain(deadlineAt) {
+    const ms = Math.max(0, Number(deadlineAt || 0) - Date.now());
+    const mins = Math.floor(ms / 60000);
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h > 0 ? `${h}h${String(m).padStart(2, '0')}m` : `${m}m`;
+  }
+
+  async function callProjectAutorun(projId, payload) {
+    const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/autorun`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.team) {
+      state.teams = { ...(state.teams || {}), [projId]: res.team };
+      renderProjectHub();
+    }
+    return res;
+  }
+
+  function openAutorunDialog(projId, project, team) {
+    const dlg = $('autorunDialog');
+    if (!dlg || !projId) return;
+    autorunDialogProjId = projId;
+    const ar = team?.autorun || {};
+    $('autorunDlgTitle').textContent = `⚡ AUTORUN // ${project?.name || projId}`;
+    $('autorunGoal').value = ar.goal || '';
+    $('autorunHours').value = '8';
+    $('autorunMaxWaves').value = String(ar.maxWaves || 6);
+    $('autorunPatience').value = String(ar.plateauPatience || 2);
+    $('autorunMetricName').value = ar.metricName || '';
+    $('autorunDirection').value = ar.metricDirection === 'max' ? 'max' : 'min';
+    $('autorunTarget').value = ar.targetValue != null ? String(ar.targetValue) : '';
+    $('autorunMinDelta').value = ar.minDelta != null ? String(ar.minDelta) : '0.001';
+    $('autorunErr').style.display = 'none';
+    dlg.showModal();
+  }
+
+  if ($('autorunForm')) {
+    $('autorunForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const dlg = $('autorunDialog');
+      const errEl = $('autorunErr');
+      const btn = $('autorunStartBtn');
+      errEl.style.display = 'none';
+      const goal = $('autorunGoal').value.trim();
+      if (!goal) return;
+      const metricName = $('autorunMetricName').value.trim();
+      const targetRaw = $('autorunTarget').value.trim();
+      const payload = {
+        action: 'start',
+        goal,
+        hours: Number($('autorunHours').value) || 8,
+        maxWaves: Number($('autorunMaxWaves').value) || 6,
+        plateauPatience: Number($('autorunPatience').value) || 2,
+        ...(metricName ? {
+          metricName,
+          direction: $('autorunDirection').value || 'min',
+          ...(targetRaw !== '' ? { targetValue: Number(targetRaw) } : {}),
+          minDelta: Number($('autorunMinDelta').value) || 0.001,
+        } : {}),
+      };
+      btn.disabled = true;
+      btn.textContent = 'STARTING…';
+      try {
+        await callProjectAutorun(autorunDialogProjId, payload);
+        dismissedAutorunDigests.delete(autorunDialogProjId);
+        dlg.close();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.style.display = '';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ START AUTORUN';
+      }
+    };
+  }
+
+  function renderProjectAutorun(projId, project, team) {
+    const btn = $('projTeamAutorunBtn');
+    const banner = $('projTeamAutorunBanner');
+    const ar = team?.autorun || null;
+    const st = String(ar?.state || 'off');
+    const hasLead = Boolean(team?.supervisorId);
+
+    if (btn) {
+      btn.style.display = hasLead ? '' : 'none';
+      if (st === 'running') {
+        btn.textContent = `⚡ ${ar.waveCount || 0}/${ar.maxWaves || 6}W · ${fmtAutorunRemain(ar.deadlineAt)}`;
+        btn.className = 'btn xs btn-autorun-on';
+        btn.title = 'AUTORUN 正在运行 · 点击可暂停或重设';
+        btn.onclick = () => openAutorunDialog(projId, project, team);
+      } else if (st === 'paused') {
+        btn.textContent = '⚡ PAUSED';
+        btn.className = 'btn xs btn-autorun-paused';
+        btn.title = 'AUTORUN 已暂停 · 点击配置或使用下方按钮恢复';
+        btn.onclick = () => openAutorunDialog(projId, project, team);
+      } else {
+        btn.textContent = '⚡ AUTORUN';
+        btn.className = 'btn xs ghost';
+        btn.title = '开启过夜无人值守自治模式 (AUTORUN)';
+        btn.onclick = () => openAutorunDialog(projId, project, team);
+      }
+    }
+
+    if (!banner) return;
+    if (!ar || st === 'off') {
+      banner.style.display = 'none';
+      return;
+    }
+
+    const terminalStates = new Set(['converged', 'plateau', 'stuck', 'deadline', 'max_waves', 'hard_block', 'stopped']);
+    const isTerminal = terminalStates.has(st);
+    const digestSig = `${st}:${ar.stoppedAt || ar.updatedAt || 0}`;
+    if (isTerminal && dismissedAutorunDigests.get(projId) === digestSig) {
+      banner.style.display = 'none';
+      return;
+    }
+
+    banner.style.display = '';
+    banner.className = `team-autorun-banner${st === 'paused' ? ' st-paused' : (st === 'converged' || st === 'plateau' ? ' st-done' : (st === 'hard_block' || st === 'stuck' ? ' st-alert' : ''))}`;
+    const metricPart = ar.metricName
+      ? `<span>指标: ${esc(ar.metricName)} (${esc(ar.metricDirection || 'min')}) best=${ar.bestVerifiedValue != null ? esc(String(ar.bestVerifiedValue)) : '—'} target=${ar.targetValue != null ? esc(String(ar.targetValue)) : '—'}</span>`
+      : '<span>模式: Engineering</span>';
+    const remPart = st === 'running' ? `<span>剩余 ${esc(fmtAutorunRemain(ar.deadlineAt))}</span>` : '';
+    const decCnt = Array.isArray(ar.autonomousDecisions) ? ar.autonomousDecisions.length : 0;
+
+    if (!isTerminal) {
+      banner.innerHTML = `
+        <div class="autorun-row">
+          <div class="autorun-meta">
+            <strong>⚡ AUTORUN [${esc(st.toUpperCase())}]</strong>
+            <span>波次 ${ar.waveCount || 0}/${ar.maxWaves || 6}</span>
+            ${metricPart}
+            ${remPart}
+            ${decCnt ? `<span>自主决策 ${decCnt} 项</span>` : ''}
+          </div>
+          <div class="autorun-actions">
+            ${st === 'running'
+              ? '<button type="button" class="btn xs ghost" data-ar-act="pause">PAUSE</button>'
+              : '<button type="button" class="btn xs btn-lead" data-ar-act="resume">RESUME</button>'}
+            <button type="button" class="btn xs ghost" data-ar-act="stop">STOP</button>
+          </div>
+        </div>
+        ${ar.goal ? `<div class="autorun-goal">目标：${esc(ar.goal)}</div>` : ''}
+      `;
+    } else {
+      const wavesList = (Array.isArray(ar.waves) ? ar.waves : []).slice(-6).map((w) =>
+        `<li><code>${esc(w.waveId || '?')}</code> ${w.verifiedValue != null ? `<strong>${esc(String(w.verifiedValue))}</strong> · ` : ''}${esc(w.summary || '')}</li>`,
+      ).join('');
+      banner.innerHTML = `
+        <div class="autorun-row">
+          <div class="autorun-meta">
+            <strong>🏁 AUTORUN 晨报 [${esc(st.toUpperCase())}]</strong>
+            <span>完成 ${ar.waveCount || 0}/${ar.maxWaves || 6} 波</span>
+            ${metricPart}
+            ${decCnt ? `<span>自主决策 ${decCnt} 项</span>` : ''}
+          </div>
+          <div class="autorun-actions">
+            <button type="button" class="btn xs btn-lead" data-ar-act="restart">重新开启</button>
+            <button type="button" class="btn xs ghost" data-ar-act="dismiss">关闭</button>
+          </div>
+        </div>
+        ${ar.stopReason ? `<div class="autorun-goal">原因：${esc(ar.stopReason)}</div>` : ''}
+        ${(wavesList || ar.digestPath) ? `<details style="font-size:11px;color:var(--ink-2)"><summary style="cursor:pointer">查看晨报摘要${ar.digestPath ? ` (${esc(ar.digestPath)})` : ''}</summary>${wavesList ? `<ul style="margin:4px 0 0 16px;padding:0">${wavesList}</ul>` : ''}</details>` : ''}
+      `;
+    }
+
+    banner.querySelectorAll('[data-ar-act]').forEach((el) => {
+      el.onclick = async () => {
+        const act = el.dataset.arAct;
+        if (act === 'dismiss') {
+          dismissedAutorunDigests.set(projId, digestSig);
+          banner.style.display = 'none';
+          return;
+        }
+        if (act === 'restart') {
+          openAutorunDialog(projId, project, team);
+          return;
+        }
+        try {
+          await callProjectAutorun(projId, { action: act });
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+    });
   }
 
   // ---- Dynamic Delivery Topology Node Graph (Who Delivers What To Whom) ----
@@ -2773,6 +2992,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       toggleBtn.className = `btn xs ${team.autoDispatch ? 'ghost' : 'btn-lead'}`;
       toggleBtn.onclick = () => toggleProjectAutoDispatch(projId, !team.autoDispatch);
     }
+
+    renderProjectAutorun(projId, project, team);
 
     // Populate inline Add Task selects (Assignee, DeliverTo, DependsOn)
     const workers = (activeSessions || []).filter((s) => s.kind !== 'shell' && !s.team?.isSupervisor && !s.team?.isReviewer);
