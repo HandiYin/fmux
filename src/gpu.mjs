@@ -678,6 +678,7 @@ export class GpuRegistry extends EventEmitter {
     }
     this.hetaoPolledAt = now;
     const ws = this.hetaoWorkspace.replace(/[^a-zA-Z0-9._-]/g, '');
+    const slimPy = 'import sys,json\nraw=sys.stdin.read()\ni=raw.find("[")\nif i<0: print("[]"); sys.exit(0)\ndata=json.loads(raw[i:])\nout=[]\nfor j in (data if isinstance(data,list) else []):\n  out.append({"name":j.get("name"),"display_name":j.get("display_name"),"status":j.get("status"),"state":j.get("state"),"create_time":j.get("create_time"),"resource_pool":j.get("resource_pool"),"roles":[{"total_replicas":r.get("total_replicas"),"resource_spec":[{"name":s.get("name"),"description":s.get("description"),"replicas":s.get("replicas"),"limits":s.get("limits"),"requests":s.get("requests")} for s in (r.get("resource_spec") or [])]} for r in (j.get("roles") or [])]})\nprint(json.dumps(out))';
     const remoteScript = [
       'SCO="$HOME/.sco/bin/sco"',
       'echo "---USAGE_01E---"',
@@ -685,9 +686,9 @@ export class GpuRegistry extends EventEmitter {
       'echo "---USAGE_01E_02---"',
       '"$SCO" aec2 clusters usage --name computing-cluster-01e-02 2>/dev/null || true',
       'echo "---JOBS_RUNNING---"',
-      `"$SCO" acp jobs list --workspace-name ${ws} --state RUNNING --page-size 200 --format json 2>/dev/null || true`,
+      `"$SCO" acp jobs list --workspace-name ${ws} --state RUNNING --page-size 200 --format json 2>/dev/null | python3 -c '${slimPy}' || echo "[]"`,
       'echo "---JOBS_QUEUEING---"',
-      `"$SCO" acp jobs list --workspace-name ${ws} --state QUEUEING --page-size 100 --format json 2>/dev/null || true`,
+      `"$SCO" acp jobs list --workspace-name ${ws} --state QUEUEING --page-size 100 --format json 2>/dev/null | python3 -c '${slimPy}' || echo "[]"`,
     ].join('\n');
     try {
       const stdout = await this.exec('ssh', [
