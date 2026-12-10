@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createDshLocator, dshAdapter } from '../src/dsh.mjs';
-import { GpuRegistry, normalizeCluster, parseHetaoProbeOutput, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
+import { GpuRegistry, normalizeCluster, parseHetaoScoOutput, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
 import { cronMatches, OpsEngine } from '../src/ops.mjs';
 import { classify } from '../src/procs/common.mjs';
 import { startWebServer } from '../src/web.mjs';
@@ -262,38 +262,51 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
   }
 });
 
-test('GpuRegistry polls hetao GPU via SSH, parses live nvidia-smi & NVML fallback, and tracks hetao leases', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-hetao-gpu-'));
+test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via htpc and filters handi* jobs', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-hetao-sco-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   assert.equal(normalizeCluster('hetao'), 'hetao');
-  assert.equal(normalizeCluster('', '100.64.0.12'), 'hetao');
+  assert.equal(normalizeCluster('', 'p18-eacv'), 'hetao');
+  assert.equal(normalizeCluster('sensecore'), 'hetao');
 
-  // 1) Parse NVML version mismatch fallback from /proc/driver/nvidia
-  const fallbackOut = [
-    '---GPUS---',
-    '---SMI_ERR---',
-    'Failed to initialize NVML: Driver/library version mismatch',
-    'NVML library version: 580.196',
-    '---PROC_INFO---',
-    '===GPU===',
-    'Model: \t\t NVIDIA GeForce RTX 5070 Ti Laptop GPU',
-    'GPU UUID: \t GPU-239750aa-b6ee-d76f-a4cc-2efdbcbb3a56',
-    'Device Minor: \t 0',
+  const scoOut = [
+    '---USAGE_01E---',
+    '| GPU_NUMBER | 200 | 71 | 124 | 200 | 124 | 3 |',
+    '---USAGE_01E_02---',
+    '| GPU_NUMBER | 232 | 133 | 91 | 232 | 90 | 1 |',
+    '---JOBS_RUNNING---',
+    JSON.stringify([
+      {
+        name: 'pt-h100-mine',
+        display_name: 'handi-hees-sco-16xh100',
+        status: { phase: 'RUNNING' },
+        resource_pool: { name: 'computing-cluster-01e-02' },
+        roles: [{ total_replicas: 2, resource_spec: [{ description: '8XN6lS-80GB', replicas: 2, limits: { 'nvidia.com/gpu': '8' } }] }],
+      },
+      {
+        name: 'pt-5090-other',
+        display_name: 'g2-other-5090-job',
+        status: { phase: 'RUNNING' },
+        resource_pool: { name: 'computing-cluster-5090-01g' },
+        roles: [{ total_replicas: 1, resource_spec: [{ description: '4Xn12lp-32GB', replicas: 1, limits: { 'nvidia.com/gpu': '4' } }] }],
+      },
+      {
+        name: 'pt-5090-mine',
+        display_name: 'handi-sim-5090-eval',
+        status: { phase: 'RUNNING' },
+        resource_pool: { name: 'computing-cluster-5090-01g' },
+        roles: [{ total_replicas: 1, resource_spec: [{ description: '4Xn12lp-32GB', replicas: 1, limits: { 'nvidia.com/gpu': '4' } }] }],
+      },
+    ]),
+    '---JOBS_QUEUEING---',
+    'No jobs found',
   ].join('\n');
-  const fb = parseHetaoProbeOutput(fallbackOut);
-  assert.equal(fb.gpus.length, 1);
-  assert.equal(fb.gpus[0].name, 'NVIDIA GeForce RTX 5070 Ti Laptop GPU');
-  assert.equal(fb.gpus[0].nvmlError, true);
-  assert.match(fb.error, /NVML 驱动版本不匹配/);
 
-  // 2) Live SSH poll with active compute process
-  const liveOut = [
-    '---GPUS---',
-    '0, GPU-hetao-0, NVIDIA GeForce RTX 5070 Ti Laptop GPU, 78, 9216, 12288, 67, 115.2, 140.0',
-    '---APPS---',
-    'GPU-hetao-0, 4242, /usr/bin/python3, 8800',
-  ].join('\n');
+  const parsed = parseHetaoScoOutput(scoOut);
+  assert.equal(parsed.error, '');
+  assert.equal(parsed.pools.length, 2);
+  assert.equal(parsed.jobs.length, 2);
 
   const h = harness({ sessions: [] });
   const gpu = new GpuRegistry({
@@ -302,21 +315,21 @@ test('GpuRegistry polls hetao GPU via SSH, parses live nvidia-smi & NVML fallbac
     gongjiEnabled: false,
     volcEnabled: false,
     hetaoEnabled: true,
-    hetaoHost: 'hetao',
+    hetaoHost: 'htpc',
     exec: async (cmd, args) => {
-      if (cmd === 'ssh' && args.includes('hetao')) return liveOut;
+      if (cmd === 'ssh' && args.includes('htpc')) return scoOut;
       return '';
     },
   });
   await gpu.poll({ forceHetao: true });
-  gpu.register({ cluster: 'hetao', gpus: '0', session: 'eval-node', task: 'handi-hetao-eval', model: 'RTX 5070 Ti' });
+  gpu.register({ cluster: 'hetao', jobId: 'pt-h100-mine', gpus: '16', session: 'proposal_reader', task: 'handi-hees-sco-16xh100', model: 'H100-80G' });
 
   const snap = gpu.snapshot();
-  assert.equal(snap.hetaoGpus.length, 1);
-  assert.equal(snap.hetaoGpus[0].utilization, 78);
-  assert.equal(snap.hetaoGpus[0].processes.length, 1);
-  assert.equal(snap.hetaoError, '');
-  assert.equal(snap.summary.hetaoCount, 1);
-  assert.equal(snap.summary.hetaoBusy, 1);
+  assert.equal(snap.summary.hetaoH100Total, 432);
+  assert.equal(snap.summary.hetaoH100Alloc, 204);
+  assert.equal(snap.summary.hetaoH100Free, 215);
+  assert.equal(snap.summary.hetao5090Running, 8);
+  assert.equal(snap.summary.hetaoHandiJobs, 2);
+  assert.equal(snap.summary.hetaoGpus, 20); // 16 H100 + 4 RTX 5090 (lease deduped by jobId)
   assert.equal(snap.clusters.hetao.leases.length, 1);
 });

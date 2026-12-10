@@ -10,7 +10,7 @@ const uid = () => `gpu_${crypto.randomBytes(4).toString('hex')}`;
 
 export const CLUSTER_META = {
   local: { id: 'local', label: '本机器', en: 'LOCAL MACHINE' },
-  hetao: { id: 'hetao', label: '河套节点', en: 'HETAO NODE' },
+  hetao: { id: 'hetao', label: '河套集群', en: 'HETAO SENSECORE' },
   gongji: { id: 'gongji', label: '共绩集群', en: 'GONGJI CLUSTER' },
   volc: { id: 'volc', label: '火山集群', en: 'VOLCANO MLP' },
 };
@@ -41,7 +41,7 @@ export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
 
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
-  if (/hetao|河套|100\.64\.0\.12/.test(raw)) return 'hetao';
+  if (/hetao|河套|sensecore|\bsco\b|n6ls|5090-01g|p18-eacv|htpc/.test(raw)) return 'hetao';
   if (/gongji|共绩|suanli|tj1q/.test(raw)) return 'gongji';
   if (/volc|volcano|火山|mlp|vepfs|cn-beijing|cn-shanghai|hpcpni/.test(raw)) return 'volc';
   if (/local|本机|localhost/.test(raw)) return 'local';
@@ -90,59 +90,158 @@ export function parseNvidiaApps(csv) {
   return apps;
 }
 
-export function parseHetaoProbeOutput(stdout = '') {
+export function parseScoAec2Usage(tableText = '') {
+  for (const raw of String(tableText || '').split('\n')) {
+    if (!/GPU_NUMBER/i.test(raw)) continue;
+    const cols = raw.split('|').map((c) => c.trim()).filter(Boolean);
+    // | GPU_NUMBER | RESERVED TOTAL | RESERVED USED | RESERVED IDLE | SPOT TOTAL | SPOT USED | SPOT IDLE |
+    if (cols.length >= 7) {
+      return {
+        reservedTotal: Number(cols[1]) || 0,
+        reservedUsed: Number(cols[2]) || 0,
+        reservedIdle: Number(cols[3]) || 0,
+        spotTotal: Number(cols[4]) || 0,
+        spotUsed: Number(cols[5]) || 0,
+        spotIdle: Number(cols[6]) || 0,
+      };
+    }
+  }
+  return null;
+}
+
+export function parseScoAcpJobs(jsonText = '', { taskPrefix = DEFAULT_GPU_TASK_PREFIX, now = Date.now() } = {}) {
+  const raw = String(jsonText || '').trim();
+  if (!raw || /^No jobs found/i.test(raw)) return [];
+  const start = raw.indexOf('[');
+  if (start < 0) return [];
+  let list;
+  try {
+    list = JSON.parse(raw.slice(start));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const j of list) {
+    if (!j || typeof j !== 'object') continue;
+    const displayName = String(j.display_name || j.name || '').trim();
+    const jobId = String(j.name || j.id || '').trim();
+    const pool = String(j.resource_pool?.name || j.resource_pool?.display_name || '').trim();
+    const status = String(j.status?.phase || j.state || 'RUNNING').trim().toUpperCase();
+    let gpuCount = 0;
+    let rawSpec = '';
+    for (const role of j.roles || []) {
+      const specs = Array.isArray(role?.resource_spec) ? role.resource_spec : [];
+      for (const sp of specs) {
+        const perRep = Number(sp?.limits?.['nvidia.com/gpu'] || sp?.limits?.device || sp?.requests?.['nvidia.com/gpu'] || 0) || 0;
+        const rep = Number(sp?.replicas || role?.total_replicas || 1) || 1;
+        gpuCount += perRep * rep;
+        if (!rawSpec) rawSpec = String(sp?.description || sp?.name || '').trim();
+      }
+    }
+    const is5090 = /5090|n12lp/i.test(`${pool} ${rawSpec}`);
+    const model = is5090 ? 'RTX 5090' : (/n6ls|h100|h800|01e/i.test(`${pool} ${rawSpec}`) ? 'H100-80G' : (rawSpec || 'GPU'));
+    const createTime = String(j.create_time || '').trim();
+    const createdMs = createTime ? Date.parse(createTime) : 0;
+    const elapsedSec = createdMs > 0 ? Math.max(0, Math.floor((now - createdMs) / 1000)) : 0;
+    out.push({
+      jobId,
+      name: displayName,
+      pool,
+      poolKind: is5090 ? '5090' : 'h100',
+      model,
+      gpuCount,
+      status,
+      createTime,
+      elapsedSec,
+      isHandi: isHandiJobName(displayName, taskPrefix),
+    });
+  }
+  return out;
+}
+
+export function parseHetaoScoOutput(stdout = '', { taskPrefix = DEFAULT_GPU_TASK_PREFIX, now = Date.now() } = {}) {
   const text = String(stdout || '');
   const getSection = (name) => {
-    const re = new RegExp(`---${name}---\\n([\\s\\S]*?)(?=\\n---[A-Z_]+---|$)`);
+    const re = new RegExp(`---${name}---\\n([\\s\\S]*?)(?=\\n---[A-Z0-9_]+---|$)`);
     const m = text.match(re);
     return m ? m[1].trim() : '';
   };
-  const gpuCsv = getSection('GPUS');
-  const appCsv = getSection('APPS');
-  const smiErr = getSection('SMI_ERR');
-  const procInfo = getSection('PROC_INFO');
+  const u01e = parseScoAec2Usage(getSection('USAGE_01E'));
+  const u01e2 = parseScoAec2Usage(getSection('USAGE_01E_02'));
+  const runningJobs = parseScoAcpJobs(getSection('JOBS_RUNNING'), { taskPrefix, now });
+  const queueingJobs = parseScoAcpJobs(getSection('JOBS_QUEUEING'), { taskPrefix, now });
 
-  const gpus = parseNvidiaGpus(gpuCsv);
-  if (gpus.length) {
-    const apps = parseNvidiaApps(appCsv);
-    const byUuid = new Map(gpus.map((g) => [g.uuid, g]));
-    for (const app of apps) {
-      const gpu = byUuid.get(app.gpuUuid);
-      if (gpu) gpu.processes.push({ ...app, session: '' });
-    }
-    return { gpus, error: '' };
+  const allActive = [...runningJobs, ...queueingJobs];
+  const seen = new Set();
+  const dedupActive = [];
+  for (const j of allActive) {
+    const k = j.jobId || j.name;
+    if (k && seen.has(k)) continue;
+    if (k) seen.add(k);
+    dedupActive.push(j);
   }
 
-  // Fallback: parse /proc/driver/nvidia/gpus/*/information when NVML is unavailable (e.g. driver/lib mismatch)
-  const fallbackGpus = [];
-  const blocks = procInfo ? procInfo.split(/===GPU===/).map((b) => b.trim()).filter(Boolean) : [];
-  for (const block of blocks) {
-    const model = (block.match(/^Model:\s*(.+)$/m)?.[1] || '').trim();
-    const uuid = (block.match(/^GPU UUID:\s*(.+)$/m)?.[1] || '').trim();
-    const minor = Number(block.match(/^Device Minor:\s*(\d+)$/m)?.[1] || fallbackGpus.length);
-    if (!model) continue;
-    fallbackGpus.push({
-      index: Number.isFinite(minor) ? minor : fallbackGpus.length,
-      uuid: uuid || `hetao-gpu-${fallbackGpus.length}`,
-      name: model,
-      utilization: 0,
-      memoryUsedMb: 0,
-      memoryTotalMb: 0,
-      temperatureC: 0,
-      powerW: 0,
-      powerLimitW: 0,
-      processes: [],
-      nvmlError: true,
-    });
-  }
+  const handiJobs = dedupActive.filter((j) => j.isHandi);
+  const h100HandiJobs = handiJobs.filter((j) => j.poolKind === 'h100');
+  const g5090HandiJobs = handiJobs.filter((j) => j.poolKind === '5090');
+  const g5090Running = runningJobs.filter((j) => j.poolKind === '5090');
+  const g5090Queueing = queueingJobs.filter((j) => j.poolKind === '5090');
+  const h100Running = runningJobs.filter((j) => j.poolKind === 'h100');
 
-  let error = '';
-  if (/version mismatch/i.test(smiErr)) {
-    error = 'NVML 驱动版本不匹配（需重启 hetao）';
-  } else if (smiErr) {
-    error = smiErr.split('\n')[0].trim().slice(0, 120);
-  }
-  return { gpus: fallbackGpus, error };
+  const h100Total = (u01e?.reservedTotal || 0) + (u01e2?.reservedTotal || 0);
+  const h100Used = (u01e?.reservedUsed || 0) + (u01e2?.reservedUsed || 0);
+  const h100Idle = (u01e?.reservedIdle || 0) + (u01e2?.reservedIdle || 0);
+  const h100SpotUsed = (u01e?.spotUsed || 0) + (u01e2?.spotUsed || 0);
+  const h100SpotIdle = (u01e?.spotIdle || 0) + (u01e2?.spotIdle || 0);
+  const h100HandiGpus = h100HandiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+
+  const g5090RunningGpus = g5090Running.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const g5090QueueingGpus = g5090Queueing.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const g5090HandiGpus = g5090HandiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+
+  const pools = [
+    {
+      id: 'hetao-h100',
+      name: 'H100',
+      model: 'N6lS-80G',
+      kind: 'h100',
+      gpuTotal: h100Total,
+      gpuAllocated: h100Used,
+      gpuFree: h100Idle,
+      spotUsed: h100SpotUsed,
+      spotIdle: h100SpotIdle,
+      freeWorkers8: Math.floor(h100Idle / 8),
+      runningJobs: h100Running.length,
+      handiJobs: h100HandiJobs.length,
+      handiGpus: h100HandiGpus,
+      subPools: [
+        ...(u01e ? [{ name: '01e', ...u01e }] : []),
+        ...(u01e2 ? [{ name: '01e-02', ...u01e2 }] : []),
+      ],
+    },
+    {
+      id: 'hetao-5090',
+      name: 'RTX 5090',
+      model: '5090-01g',
+      kind: '5090',
+      gpuTotal: 0, // SenseCore 5090-01g shared pool does not expose total capacity via aec2 usage
+      gpuAllocated: g5090RunningGpus,
+      gpuFree: 0,
+      queueingGpus: g5090QueueingGpus,
+      runningJobs: g5090Running.length,
+      queueingJobs: g5090Queueing.length,
+      handiJobs: g5090HandiJobs.length,
+      handiGpus: g5090HandiGpus,
+    },
+  ];
+
+  const hasData = Boolean(u01e || u01e2 || runningJobs.length || queueingJobs.length || /No jobs found|^\[/m.test(getSection('JOBS_RUNNING')));
+  return {
+    pools: hasData ? pools : [],
+    jobs: handiJobs,
+    error: hasData ? '' : 'SenseCore SCO 查询无返回',
+  };
 }
 
 // Read ~/gongji/.env safely without ever logging token values.
@@ -241,7 +340,7 @@ function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
 
 // Unified 4-cluster GPU telemetry & registration hub:
 //   1. local  (本机器)   — live nvidia-smi + registered local leases
-//   2. hetao  (河套节点) — live SSH nvidia-smi (with /proc/driver/nvidia fallback) + registered leases
+//   2. hetao  (河套集群) — live SenseCore SCO H100 (01e + 01e-02) & RTX 5090 (01g) via htpc + handi* jobs + leases
 //   3. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
 //   4. volc   (火山集群) — live Volcano MLP A100 & A800 queue quota + active handi* jobs + registered leases
 export class GpuRegistry extends EventEmitter {
@@ -249,11 +348,12 @@ export class GpuRegistry extends EventEmitter {
     registry,
     stateDir = '',
     pollMs = 5000,
-    hetaoPollMs = 15000,
+    hetaoPollMs = 45000,
     gongjiPollMs = 30000,
     volcPollMs = 45000,
     hetaoEnabled = true,
-    hetaoHost = process.env.HETAO_SSH_HOST || 'hetao',
+    hetaoHost = process.env.HETAO_SCO_SSH_HOST || 'htpc',
+    hetaoWorkspace = process.env.HETAO_SCO_WORKSPACE || 'p18-eacv',
     gongjiEnabled = true,
     volcEnabled = true,
     taskPrefix = DEFAULT_GPU_TASK_PREFIX,
@@ -273,7 +373,8 @@ export class GpuRegistry extends EventEmitter {
     this.gongjiPollMs = gongjiPollMs;
     this.volcPollMs = volcPollMs;
     this.hetaoEnabled = hetaoEnabled;
-    this.hetaoHost = String(hetaoHost || 'hetao').trim() || 'hetao';
+    this.hetaoHost = String(hetaoHost || 'htpc').trim() || 'htpc';
+    this.hetaoWorkspace = String(hetaoWorkspace || 'p18-eacv').trim() || 'p18-eacv';
     this.gongjiEnabled = gongjiEnabled;
     this.volcEnabled = volcEnabled;
     this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
@@ -286,7 +387,8 @@ export class GpuRegistry extends EventEmitter {
     this.fetchImpl = fetchImpl;
     this.leases = [];
     this.localGpus = [];
-    this.hetaoGpus = [];
+    this.hetaoPools = [];
+    this.hetaoJobs = [];
     this.gongjiJobs = [];
     this.gongjiTotalRaw = 0;
     this.volcQueues = [];
@@ -569,50 +671,53 @@ export class GpuRegistry extends EventEmitter {
   }
 
   async pollHetao({ force = false } = {}) {
-    if (!this.hetaoEnabled || !this.exec || !this.hetaoHost) return this.hetaoGpus;
+    if (!this.hetaoEnabled || !this.exec || !this.hetaoHost) return { pools: this.hetaoPools, jobs: this.hetaoJobs };
     const now = Date.now();
     if (!force && this.hetaoPolledAt && now - this.hetaoPolledAt < this.hetaoPollMs) {
-      return this.hetaoGpus;
+      return { pools: this.hetaoPools, jobs: this.hetaoJobs };
     }
     this.hetaoPolledAt = now;
+    const ws = this.hetaoWorkspace.replace(/[^a-zA-Z0-9._-]/g, '');
     const remoteScript = [
-      'echo "---GPUS---"',
-      'ERR=$(nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>&1)',
-      'RC=$?',
-      'if [ $RC -eq 0 ]; then',
-      '  printf "%s\\n" "$ERR"',
-      '  echo "---APPS---"',
-      '  nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true',
-      'else',
-      '  echo "---SMI_ERR---"',
-      '  printf "%s\\n" "$ERR"',
-      '  echo "---PROC_INFO---"',
-      '  for f in /proc/driver/nvidia/gpus/*/information; do [ -f "$f" ] && echo "===GPU===" && cat "$f"; done 2>/dev/null || true',
-      'fi',
+      'SCO="$HOME/.sco/bin/sco"',
+      'echo "---USAGE_01E---"',
+      '"$SCO" aec2 clusters usage --name computing-cluster-01e 2>/dev/null || true',
+      'echo "---USAGE_01E_02---"',
+      '"$SCO" aec2 clusters usage --name computing-cluster-01e-02 2>/dev/null || true',
+      'echo "---JOBS_RUNNING---"',
+      `"$SCO" acp jobs list --workspace-name ${ws} --state RUNNING --page-size 200 --format json 2>/dev/null || true`,
+      'echo "---JOBS_QUEUEING---"',
+      `"$SCO" acp jobs list --workspace-name ${ws} --state QUEUEING --page-size 100 --format json 2>/dev/null || true`,
     ].join('\n');
     try {
       const stdout = await this.exec('ssh', [
         '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=4',
+        '-o', 'ConnectTimeout=5',
         '-o', 'StrictHostKeyChecking=yes',
         this.hetaoHost,
         remoteScript,
-      ], { timeout: 6000 });
-      const parsed = parseHetaoProbeOutput(stdout);
-      this.hetaoGpus = parsed.gpus;
-      this.hetaoError = parsed.error;
+      ], { timeout: 12000 });
+      const parsed = parseHetaoScoOutput(stdout, { taskPrefix: this.taskPrefix, now });
+      if (parsed.pools.length) {
+        this.hetaoPools = parsed.pools;
+        this.hetaoJobs = parsed.jobs;
+        this.hetaoError = parsed.error;
+      } else {
+        this.hetaoError = parsed.error || 'SenseCore SCO 查询失败';
+      }
       this.emitIfChanged();
     } catch (err) {
-      this.hetaoError = err.message ? `SSH 不可达 (${err.message.split('\n')[0].slice(0, 60)})` : 'SSH 不可达';
+      this.hetaoError = err.message ? `HTPC/SCO 不可达 (${err.message.split('\n')[0].slice(0, 60)})` : 'HTPC/SCO 不可达';
       this.emitIfChanged();
     }
-    return this.hetaoGpus;
+    return { pools: this.hetaoPools, jobs: this.hetaoJobs };
   }
 
   emitIfChanged() {
     const sig = JSON.stringify([
       this.localGpus.map((g) => [g.index, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0]),
-      this.hetaoGpus.map((g) => [g.index, g.name, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0, Boolean(g.nvmlError)]),
+      this.hetaoPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.handiGpus]),
+      this.hetaoJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
       this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiGpus]),
@@ -707,7 +812,7 @@ export class GpuRegistry extends EventEmitter {
     ttlMinutes = 240,
   } = {}) {
     const normCluster = normalizeCluster(cluster, host);
-    const defaultHost = normCluster === 'gongji' ? 'gongji' : normCluster === 'volc' ? 'volc-mlp' : normCluster === 'hetao' ? this.hetaoHost : 'local';
+    const defaultHost = normCluster === 'gongji' ? 'gongji' : normCluster === 'volc' ? 'volc-mlp' : normCluster === 'hetao' ? this.hetaoWorkspace : 'local';
     const gpuList = Array.isArray(gpus)
       ? gpus.map((g) => String(g).trim()).filter(Boolean)
       : String(gpus || '0').split(',').map((g) => g.trim()).filter(Boolean);
@@ -815,7 +920,7 @@ export class GpuRegistry extends EventEmitter {
     }));
     const active = (list) => list.filter((l) => !l.expired && l.status !== 'done' && l.status !== 'stopped');
     const gpuUnits = (l) => {
-      if (l.gpus.length === 1 && /^x?\d+$/.test(l.gpus[0]) && l.cluster !== 'local' && l.cluster !== 'hetao' && Number(l.gpus[0].replace(/^x/, '')) > 0) {
+      if (l.gpus.length === 1 && /^x?\d+$/.test(l.gpus[0]) && l.cluster !== 'local' && Number(l.gpus[0].replace(/^x/, '')) > 0) {
         return Number(l.gpus[0].replace(/^x/, ''));
       }
       return l.gpus.length;
@@ -828,7 +933,13 @@ export class GpuRegistry extends EventEmitter {
 
     const activeLeases = active(leases);
     const localBusy = this.localGpus.filter((g) => g.utilization >= 10 || g.processes.length > 0).length;
-    const hetaoBusy = this.hetaoGpus.filter((g) => !g.nvmlError && (g.utilization >= 10 || (g.processes || []).length > 0)).length;
+    const hetaoLiveIds = new Set(this.hetaoJobs.map((j) => j.jobId));
+    const hetaoExtraLeaseGpus = active(hetaoLeases)
+      .filter((l) => !l.jobId || !hetaoLiveIds.has(l.jobId))
+      .reduce((sum, l) => sum + gpuUnits(l), 0);
+    const hetaoActiveGpus = this.hetaoJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + hetaoExtraLeaseGpus;
+    const h100Pool = this.hetaoPools.find((p) => p.kind === 'h100') || null;
+    const g5090Pool = this.hetaoPools.find((p) => p.kind === '5090') || null;
     const gongjiOwnJobs = this.gongjiJobs.filter((j) => j.own);
     const gongjiLiveIds = new Set(this.gongjiJobs.map((j) => j.taskId));
     const gongjiExtraLeaseGpus = active(gongjiLeases)
@@ -846,7 +957,7 @@ export class GpuRegistry extends EventEmitter {
 
     return {
       hostName: this.hostName,
-      hetaoHost: this.hetaoHost,
+      hetaoWorkspace: this.hetaoWorkspace,
       taskPrefix: this.taskPrefix,
       lastPolledAt: this.lastPolledAt,
       hetaoPolledAt: this.hetaoPolledAt,
@@ -856,22 +967,28 @@ export class GpuRegistry extends EventEmitter {
       volcPolledAt: this.volcPolledAt,
       volcError: this.volcError,
       localGpus: this.localGpus,
-      hetaoGpus: this.hetaoGpus,
+      hetaoPools: this.hetaoPools,
+      hetaoJobs: this.hetaoJobs,
       gongjiJobs: this.gongjiJobs,
       volcQueues: this.volcQueues,
       volcJobs: this.volcJobs,
       leases,
       clusters: {
         local: { ...CLUSTER_META.local, localGpus: this.localGpus, leases: localLeases, totalGpus: this.localGpus.length, busyGpus: localBusy },
-        hetao: { ...CLUSTER_META.hetao, host: this.hetaoHost, gpus: this.hetaoGpus, leases: hetaoLeases, totalGpus: this.hetaoGpus.length, busyGpus: hetaoBusy, error: this.hetaoError },
+        hetao: { ...CLUSTER_META.hetao, workspace: this.hetaoWorkspace, pools: this.hetaoPools, liveJobs: this.hetaoJobs, leases: hetaoLeases, activeGpus: hetaoActiveGpus, error: this.hetaoError },
         gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, totalRaw: this.gongjiTotalRaw, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
         volc: { ...CLUSTER_META.volc, queues: this.volcQueues, liveJobs: this.volcJobs, leases: volcLeases, activeGpus: volcActiveGpus },
       },
       summary: {
         localCount: this.localGpus.length,
         localBusy,
-        hetaoCount: this.hetaoGpus.length,
-        hetaoBusy,
+        hetaoH100Total: h100Pool?.gpuTotal ?? 0,
+        hetaoH100Free: h100Pool?.gpuFree ?? 0,
+        hetaoH100Alloc: h100Pool?.gpuAllocated ?? 0,
+        hetao5090Running: g5090Pool?.gpuAllocated ?? 0,
+        hetaoHandiJobs: this.hetaoJobs.length,
+        hetaoLeases: active(hetaoLeases).length,
+        hetaoGpus: hetaoActiveGpus,
         gongjiOwn: gongjiOwnJobs.length,
         gongjiTotal: this.gongjiJobs.length,
         gongjiGpus: gongjiOwnGpus,

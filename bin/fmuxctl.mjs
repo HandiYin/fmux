@@ -205,17 +205,20 @@ async function main() {
         for (const l of snap.clusters?.local?.leases || []) {
           console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
         }
-        console.log(`=== 河套节点 (hetao · ${snap.hetaoHost || 'hetao'}) ===`);
+        console.log(`=== 河套集群 (hetao · ${snap.hetaoWorkspace || 'p18-eacv'} · handi* ${snap.hetaoJobs?.length || 0} live · ${snap.clusters?.hetao?.leases?.length || 0} leases) ===`);
         if (snap.hetaoError) console.log(`  [WARN] ${snap.hetaoError}`);
-        for (const g of snap.hetaoGpus || []) {
-          if (g.nvmlError) {
-            console.log(`  GPU ${g.index} ${g.name} | NVML 不可用 (${g.uuid || '-'})`);
+        for (const p of snap.hetaoPools || []) {
+          if (p.kind === 'h100') {
+            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}/${p.gpuTotal} alloc | ${p.gpuFree} free (${p.freeWorkers8 || 0}x8G · spot_used=${p.spotUsed || 0}, spot_idle=${p.spotIdle || 0}) | handi=${p.handiJobs || 0}`);
           } else {
-            console.log(`  GPU ${g.index} ${g.name} | ${g.utilization}% | ${g.memoryUsedMb}/${g.memoryTotalMb} MiB | ${g.temperatureC}C | ${g.powerW}W`);
+            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}G running (${p.runningJobs || 0} jobs)${p.queueingGpus ? ` · ${p.queueingGpus}G queueing` : ''} | handi=${p.handiJobs || 0} (${p.handiGpus || 0}G)`);
           }
         }
+        for (const j of snap.hetaoJobs || []) {
+          console.log(`  [LIVE ${j.jobId}] ${j.model} ${j.status} ${j.gpuCount}x${j.model} — ${j.name}`);
+        }
         for (const l of snap.clusters?.hetao?.leases || []) {
-          console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
+          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
         }
         console.log(`=== 共绩集群 (gongji · handi* ${snap.gongjiJobs?.length || 0} live) ===`);
         for (const j of snap.gongjiJobs || []) {
