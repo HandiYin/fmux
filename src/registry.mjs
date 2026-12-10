@@ -236,6 +236,7 @@ export class Registry extends EventEmitter {
       s.agentSeenAt = isNew ? 0 : Date.now();
       s.transcript = null;
       s.tail = null;
+      s.contextUsage = null;
       s.bindingLostAt = 0;
       s.dialog = null;
       s.model = '';
@@ -370,6 +371,23 @@ export class Registry extends EventEmitter {
         if (applyTaskEvent(s.tasks, ev, { ownerId })) this.emit('task_update', s, ev);
         continue;
       }
+      if (ev.type === 'usage') {
+        let fileSizeAtRead = 0;
+        if (s.transcript) {
+          try { fileSizeAtRead = fs.statSync(s.transcript).size; } catch {}
+        }
+        // Monotonic overwrite with the latest single usage sample so native compaction drops pressure immediately.
+        s.contextUsage = {
+          engine: ev.engine || s.kind || '',
+          model: ev.model || s.model || '',
+          contextTokens: Number(ev.contextTokens) || 0,
+          modelContextWindow: Number(ev.modelContextWindow) || 0,
+          transcriptPath: s.transcript || '',
+          fileSizeAtRead,
+          updatedAt: Date.now(),
+        };
+        continue;
+      }
       if (ev.type === 'turn_end') {
         sawTurnEnd = true;
         if (s.turn) {
@@ -454,6 +472,7 @@ export class Registry extends EventEmitter {
           log('info', 'transcript.unbound', { session: s.name, kind, prevConvId: boundConvId, activeConvId });
           s.transcript = null;
           s.tail = null;
+          s.contextUsage = null;
           s.lastText = '';
           s.lastPrompt = '';
           s.turn = null;
@@ -473,6 +492,7 @@ export class Registry extends EventEmitter {
       if (kind === 'codex') this.codexBindings.forget(s);
       s.transcript = null;
       s.tail = null;
+      s.contextUsage = null;
       s.lastText = '';
       s.lastPrompt = '';
       s.turn = null;

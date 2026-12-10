@@ -42,6 +42,26 @@ export const adapters = {
     if (d.isSidechain) return [];
     if (d.type === 'assistant') {
       const out = [];
+      const u = d.message?.usage;
+      if (u && typeof u === 'object') {
+        const inTok = Number(u.input_tokens) || 0;
+        const ccTok = Number(u.cache_creation_input_tokens) || 0;
+        const crTok = Number(u.cache_read_input_tokens) || 0;
+        const total = inTok + ccTok + crTok;
+        if (total > 0) {
+          // Verified on live Claude JSONL: total prompt context = input + cache_creation + cache_read.
+          out.push({
+            type: 'usage',
+            engine: 'claude',
+            model: d.message?.model || '',
+            contextTokens: total,
+            inputTokens: inTok,
+            cacheCreationTokens: ccTok,
+            cacheReadTokens: crTok,
+            outputTokens: Number(u.output_tokens) || 0,
+          });
+        }
+      }
       for (const b of d.message?.content || []) {
         if (b.type === 'thinking' && b.thinking?.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
         else if (b.type === 'text' && b.text?.trim()) out.push({ type: 'text', text: b.text.trim() });
@@ -79,6 +99,23 @@ export const adapters = {
       return [];
     }
     if (d.type === 'event_msg') {
+      if (p.type === 'token_count' && p.info?.last_token_usage) {
+        const lu = p.info.last_token_usage;
+        const ctxTok = Number(lu.input_tokens) || 0;
+        if (ctxTok > 0) {
+          // Verified on live Codex rollout JSONL: last_token_usage.input_tokens ALREADY includes cached_input_tokens.
+          return [{
+            type: 'usage',
+            engine: 'codex',
+            model: '',
+            contextTokens: ctxTok,
+            cachedInputTokens: Number(lu.cached_input_tokens) || 0,
+            outputTokens: Number(lu.output_tokens) || 0,
+            modelContextWindow: Number(p.info.model_context_window) || 0,
+          }];
+        }
+        return [];
+      }
       if (p.type === 'task_complete') return [{ type: 'turn_end', durationMs: Number(p.duration_ms) || undefined }];
       if (p.type === 'user_message' && p.message?.trim()) return [{ type: 'user', text: p.message.trim() }];
       // Paginated-history Codex writes UserMessage items instead of user_message events.

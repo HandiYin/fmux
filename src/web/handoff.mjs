@@ -1,15 +1,111 @@
 import fs from 'node:fs';
 import { runningTasks } from '../agy-tasks.mjs';
 import { resolveDeepSeekKey } from '../highlight.mjs';
+import { readTailSlice } from '../jsonl.mjs';
 import { log, oneLine } from '../util.mjs';
 
 const WARM_TURNS = 35;
 const HIGH_TURNS = 65;
+const CRITICAL_TURNS = 90;
 const WARM_BYTES = 12 * 1024 * 1024;
 const HIGH_BYTES = 32 * 1024 * 1024;
 const HIGH_BYTES_MIN_TURNS = 25;
 
-export function computeSessionHealth(session, turnsEntry = null) {
+export const DEFAULT_SOFT_CONTEXT_CAP = 600_000;
+export const DEFAULT_WARM_RATIO = 0.45;
+export const DEFAULT_HIGH_RATIO = 0.65;
+export const DEFAULT_CRITICAL_RATIO = 0.78;
+const USAGE_STALE_MS = 30 * 60 * 1000;
+const USAGE_STALE_GROWTH_BYTES = 256 * 1024;
+const TAIL_USAGE_BYTES = 64 * 1024;
+
+// Resolve effective context window per engine/model with soft degradation cap for 1M-window models.
+export function resolveEffectiveWindow(kind = '', model = '', nativeWindow = 0, { softCap = DEFAULT_SOFT_CONTEXT_CAP } = {}) {
+  const k = String(kind || '').toLowerCase();
+  const m = String(model || '').toLowerCase();
+  const cap = Math.max(64_000, Number(softCap) || DEFAULT_SOFT_CONTEXT_CAP);
+  if (nativeWindow && Number(nativeWindow) > 0) {
+    return Math.min(Number(nativeWindow), cap);
+  }
+  if (k === 'agy' || /gemini/.test(m)) {
+    return Math.min(1_000_000, cap);
+  }
+  if (k === 'claude' || /claude|opus|sonnet|haiku/.test(m)) {
+    if (/\[1m\]|1m\b/.test(m)) return Math.min(1_000_000, cap);
+    return 200_000;
+  }
+  if (k === 'codex' || /gpt-|codex|o3|o4/.test(m)) {
+    return 200_000;
+  }
+  return 0;
+}
+
+// Parse the latest valid token usage entry from the tail 64KB of a transcript file.
+// Strictly follows verified per-engine semantics (zero double-counting, zero under-counting):
+//   - agy:    input_tokens + cache_read_tokens
+//   - claude: input_tokens + cache_creation_input_tokens + cache_read_input_tokens
+//   - codex:  last_token_usage.input_tokens (already includes cached_input_tokens)
+export function readTailContextUsage(kind = '', transcriptFile = '', modelHint = '') {
+  if (!transcriptFile) return null;
+  const tail = readTailSlice(transcriptFile, TAIL_USAGE_BYTES);
+  if (!tail) return null;
+  const k = String(kind || '').toLowerCase();
+  const lines = tail.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw || raw[0] !== '{') continue;
+    let d;
+    try { d = JSON.parse(raw); } catch { continue; }
+    if (!d || typeof d !== 'object') continue;
+    if ((k === 'agy' || !k) && d.type === 'PLANNER_RESPONSE') {
+      const inTok = Number(d.input_tokens) || 0;
+      const crTok = Number(d.cache_read_tokens) || 0;
+      if (inTok > 0 || crTok > 0) {
+        return {
+          engine: 'agy',
+          model: d.model || modelHint || '',
+          contextTokens: inTok + crTok,
+          modelContextWindow: 0,
+          source: 'tail',
+        };
+      }
+    }
+    if ((k === 'claude' || !k) && d.type === 'assistant' && d.message?.usage) {
+      const u = d.message.usage;
+      const total = (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0);
+      if (total > 0) {
+        return {
+          engine: 'claude',
+          model: d.message?.model || modelHint || '',
+          contextTokens: total,
+          modelContextWindow: 0,
+          source: 'tail',
+        };
+      }
+    }
+    if ((k === 'codex' || !k) && d.type === 'event_msg' && d.payload?.type === 'token_count' && d.payload?.info?.last_token_usage) {
+      const ctxTok = Number(d.payload.info.last_token_usage.input_tokens) || 0;
+      if (ctxTok > 0) {
+        return {
+          engine: 'codex',
+          model: modelHint || '',
+          contextTokens: ctxTok,
+          modelContextWindow: Number(d.payload.info.model_context_window) || 0,
+          source: 'tail',
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function computeSessionHealth(session, turnsEntry = null, {
+  softCap = DEFAULT_SOFT_CONTEXT_CAP,
+  warmRatio = DEFAULT_WARM_RATIO,
+  highRatio = DEFAULT_HIGH_RATIO,
+  criticalRatio = DEFAULT_CRITICAL_RATIO,
+  now = Date.now(),
+} = {}) {
   let fileBytes = 0;
   if (session?.transcript) {
     try { fileBytes = fs.statSync(session.transcript).size; } catch {}
@@ -17,15 +113,64 @@ export function computeSessionHealth(session, turnsEntry = null) {
   const omittedTurns = Number(turnsEntry?.omittedTurns || 0);
   const visibleTurns = Array.isArray(turnsEntry?.turns) ? turnsEntry.turns.length : 0;
   const turnCount = visibleTurns + omittedTurns;
-  let pressure = 'ok';
-  // Require real high turn count OR extreme transcript size combined with meaningful turns.
-  // Never let a few large tool outputs (omittedTurns > 0 or 12MB log) single-handedly force handoff.
-  if (turnCount >= HIGH_TURNS || (fileBytes >= HIGH_BYTES && turnCount >= HIGH_BYTES_MIN_TURNS)) {
-    pressure = 'high';
-  } else if (turnCount >= WARM_TURNS || fileBytes >= WARM_BYTES || omittedTurns > 0) {
-    pressure = 'warm';
+
+  // Prefer live monotonically-updated session.contextUsage if fresh and matching transcript path;
+  // otherwise fall back to fast 64KB tail scan.
+  let usage = null;
+  let tokenSource = 'none';
+  const liveUsage = session?.contextUsage;
+  if (liveUsage && Number(liveUsage.contextTokens) > 0) {
+    const pathMatches = !liveUsage.transcriptPath || !session?.transcript || liveUsage.transcriptPath === session.transcript;
+    const ageMs = liveUsage.updatedAt ? Math.max(0, now - Number(liveUsage.updatedAt)) : 0;
+    const grewBytes = fileBytes > 0 && Number(liveUsage.fileSizeAtRead) > 0
+      ? Math.max(0, fileBytes - Number(liveUsage.fileSizeAtRead))
+      : 0;
+    const isStale = ageMs > USAGE_STALE_MS && grewBytes > USAGE_STALE_GROWTH_BYTES;
+    if (pathMatches && !isStale) {
+      usage = liveUsage;
+      tokenSource = 'live';
+    }
   }
-  return { turnCount, fileBytes, omittedTurns, pressure };
+  if (!usage && session?.transcript) {
+    const tailed = readTailContextUsage(session.kind, session.transcript, session.model || '');
+    if (tailed) {
+      usage = tailed;
+      tokenSource = 'tail';
+    }
+  }
+
+  const contextTokens = usage ? Number(usage.contextTokens) || 0 : null;
+  const effectiveWindow = usage
+    ? resolveEffectiveWindow(usage.engine || session?.kind, usage.model || session?.model, usage.modelContextWindow || 0, { softCap })
+    : 0;
+  const ratio = (contextTokens !== null && effectiveWindow > 0) ? (contextTokens / effectiveWindow) : null;
+
+  let pressure = 'ok';
+  if (ratio !== null) {
+    if (ratio >= criticalRatio) pressure = 'critical';
+    else if (ratio >= highRatio) pressure = 'high';
+    else if (ratio >= warmRatio) pressure = 'warm';
+  } else {
+    // Explicit fallback when engine does not expose token usage or window is unknown.
+    if (turnCount >= CRITICAL_TURNS) {
+      pressure = 'critical';
+    } else if (turnCount >= HIGH_TURNS || (fileBytes >= HIGH_BYTES && turnCount >= HIGH_BYTES_MIN_TURNS)) {
+      pressure = 'high';
+    } else if (turnCount >= WARM_TURNS || fileBytes >= WARM_BYTES || omittedTurns > 0) {
+      pressure = 'warm';
+    }
+  }
+
+  return {
+    turnCount,
+    fileBytes,
+    omittedTurns,
+    contextTokens,
+    effectiveWindow: effectiveWindow || null,
+    ratio,
+    tokenSource,
+    pressure,
+  };
 }
 
 export function suggestSuccessorName(baseName, takenNames = new Set()) {
@@ -205,21 +350,24 @@ export function buildHandoffMilestoneEntry({ sourceName, successorName, brief })
 
 // ---- Interactive Leader-to-Leader Handoff Protocol (Draft -> up to 2 Q&A rounds -> ACK -> Release) ----
 
-export function buildOldLeaderDraftPrompt({ sourceName = '', project = null, gitInfo = null } = {}) {
+export function buildOldLeaderDraftPrompt({ sourceName = '', project = null, gitInfo = null, hasMachineSnapshot = true } = {}) {
   const ctxLine = [
     project ? `项目：**${project.name}**` : '',
     gitInfo?.isGit && gitInfo.branch ? `当前分支：\`${gitInfo.branch}\`${gitInfo.dirty ? `（${gitInfo.dirty} 处未提交变更）` : ''}` : '',
   ].filter(Boolean).join(' · ');
+  const snapNote = hasMachineSnapshot
+    ? '系统已自动采集机器权威现场快照（Git 状态、未完成任务、活跃 GPU 租约与 LEDGER），**无需重复罗列客观清单**，请聚焦补充**尚未落盘的架构直觉、隐性踩坑、已否决思路与下一步判断**。'
+    : '请基于你脑中完整的上下文与早期约定整理完整交接简报。';
   return [
     `[HANDOFF_DRAFT_REQUEST] 系统即将为长会话 \`${sourceName}\` 启动新旧 Leader 交互式交接。`,
     ctxLine,
     '你当前已进入**只读交接态**（严禁修改任何文件、执行写命令、提交 git 或向 Worker 派工）。',
-    '请基于你脑中完整的上下文与早期约定，在 `[HANDOFF_BRIEF_START]` 与 `[HANDOFF_BRIEF_END]` 之间输出一份高密度、准确的结构化交接简报（Markdown，600–1500 字）：',
-    '1. `## 当前目标与已完成进展`（保留精确 commit、路径、实测数字）',
+    snapNote,
+    '请在 `[HANDOFF_BRIEF_START]` 与 `[HANDOFF_BRIEF_END]` 之间输出高密度 Markdown 交接补充（400–1200 字）：',
+    '1. `## 当前目标与阶段判断`',
     '2. `## 关键约束、红线与已否决路线`（重点写清容易踩的坑、禁止触碰的文件）',
-    '3. `## 未完成待办、阻塞点与活跃 Worker/后台任务`',
-    '4. `## 下一步建议`',
-    '输出完毕后等待新 Leader 核对（新 Leader 可能会向你发起最多 2 轮只读答疑，确认签收后系统才会释放本会话）。',
+    '3. `## 隐性上下文与下一步建议`',
+    '输出完毕后等待新 Leader 核对（新 Leader 可能会向你发起最多 2 轮只读答疑，显式签收后系统才会释放本会话）。',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -236,25 +384,31 @@ export function extractOldLeaderBrief(text = '') {
 }
 
 export function buildInteractiveHandoffLaunchPrompt({
+  handoverId = '',
   sourceName,
   project,
   brief,
+  snapshotMarkdown = '',
   projectInstructions = '',
   userNote = '',
   maxQaRounds = 2,
 } = {}) {
+  const ackTag = handoverId ? `[HANDOFF_ACK ${handoverId}]` : '[HANDOFF_ACK]';
   const parts = [];
-  parts.push(`这是一次来自长会话 \`${sourceName}\`${project ? `（项目 **${project.name}**）` : ''} 的**交互式上下文交接（Interactive Handoff）**。`);
+  parts.push(`这是一次来自长会话 \`${sourceName}\`${project ? `（项目 **${project.name}**）` : ''} 的**交互式上下文交接（Interactive Handoff · \`${handoverId || 'legacy'}\`）**。`);
   if (projectInstructions?.trim()) {
     parts.push(`## Project Instructions\n${projectInstructions.trim()}`);
   }
-  parts.push(String(brief || '').trim());
+  if (String(snapshotMarkdown || '').trim()) {
+    parts.push(String(snapshotMarkdown).trim());
+  }
+  parts.push(`## 旧 Leader 亲笔交接补充\n${String(brief || '').trim()}`);
   parts.push([
-    '## 交接签收协议（最多与旧 Leader 交谈 ' + maxQaRounds + ' 轮）',
-    `旧 Leader \`${sourceName}\` 当前仍处于**只读待命态**，直到你签收后系统才会正式切权并释放旧会话。`,
+    `## 交接签收协议（最多与旧 Leader 交谈 ${maxQaRounds} 轮 · 必须显式绑定签收）`,
+    `旧 Leader \`${sourceName}\` 当前仍处于**只读待命态**，直到你输出精确签收标签 \`${ackTag}\` 后系统才会原子切权并释放旧会话（普通回复或超时不会切权）。`,
     '请先快速核对当前工作区关键状态（只读检查，暂不执行破坏性操作）：',
-    `- 如果交接简报已清晰完整、没有盲区：直接在回复中包含 \`[HANDOFF_ACK]\` 完成签收接管；`,
-    `- 如果存在关键疑点需要向旧 Leader 求证（例如早期约定、未落盘踩坑、禁止触碰的文件或实验状态）：在回复中使用 \`[HANDOFF_ASK]\` 后紧跟你的精准问题（最多 ${maxQaRounds} 轮），系统会自动转发给旧 Leader 只读答疑并将答复带回给你。`,
+    `- 如果交接快照与简报已清晰完整、没有盲区：直接在回复中包含 \`${ackTag}\` 完成签收接管；`,
+    `- 如果存在关键疑点需要向旧 Leader 求证：在回复中使用 \`[HANDOFF_ASK]\` 后紧跟你的精准问题（最多 ${maxQaRounds} 轮），系统会自动转发给旧 Leader 只读答疑并将答复带回给你。`,
   ].join('\n'));
   if (String(userNote || '').trim()) {
     parts.push(`## 交接备注\n${String(userNote).trim()}`);
@@ -270,11 +424,12 @@ export function buildOldLeaderQaPrompt({ newName = '', round = 1, maxRounds = 2,
   ].join('\n\n');
 }
 
-export function buildNewLeaderQaReplyPrompt({ sourceName = '', round = 1, maxRounds = 2, answer = '' } = {}) {
+export function buildNewLeaderQaReplyPrompt({ handoverId = '', sourceName = '', round = 1, maxRounds = 2, answer = '' } = {}) {
+  const ackTag = handoverId ? `[HANDOFF_ACK ${handoverId}]` : '[HANDOFF_ACK]';
   const isLast = round >= maxRounds;
   const tail = isLast
-    ? `已达到最多 ${maxRounds} 轮交接答疑上限。请消化上述答复并在本轮回复中包含 \`[HANDOFF_ACK]\` 以正式完成接管并释放旧 Leader。`
-    : `若已完全清楚请回复 \`[HANDOFF_ACK]\` 完成接管；如仍有关键盲区可继续使用 \`[HANDOFF_ASK]\` 发起最后一轮追问（剩余 ${maxRounds - round} 轮）。`;
+    ? `已达到最多 ${maxRounds} 轮交接答疑上限。请消化上述答复并在本轮回复中显式包含 \`${ackTag}\` 以正式完成原子切权并释放旧 Leader（若不签收将中止交接并保留旧 Leader）。`
+    : `若已完全清楚请回复 \`${ackTag}\` 完成接管；如仍有关键盲区可继续使用 \`[HANDOFF_ASK]\` 发起最后一轮追问（剩余 ${maxRounds - round} 轮）。`;
   return [
     `[HANDOFF_QA_REPLY R${round}/${maxRounds}] 旧 Leader \`${sourceName}\` 的答复：`,
     String(answer || '').trim(),
@@ -282,17 +437,29 @@ export function buildNewLeaderQaReplyPrompt({ sourceName = '', round = 1, maxRou
   ].join('\n\n');
 }
 
-export function parseHandoffDirective(text = '') {
+export function buildAckRequiredPrompt({ handoverId = '', sourceName = '' } = {}) {
+  const ackTag = handoverId ? `[HANDOFF_ACK ${handoverId}]` : '[HANDOFF_ACK]';
+  return [
+    `[HANDOFF_ACK_REQUIRED ${handoverId}] 检测到你上一轮回复未包含绑定本次交接的显式签收标签 \`${ackTag}\`（普通回复不会触发切权）。`,
+    `如已确认接管来自 \`${sourceName}\` 的工作，请在本轮回复中明确输出 \`${ackTag}\`；否则本次交接将中止并保留旧 Leader。`,
+  ].join('\n\n');
+}
+
+// Strict directive parser: when expectedHandoverId is provided, ONLY `[HANDOFF_ACK <expectedHandoverId>]` counts as valid ACK.
+export function parseHandoffDirective(text = '', expectedHandoverId = '') {
   const raw = String(text || '').trim();
-  if (!raw) return { type: 'implicit_ack', question: '' };
-  const ackRe = /\[HANDOFF_ACK\]/i;
+  if (!raw) return { type: 'missing_ack', question: '' };
+  const expected = String(expectedHandoverId || '').trim();
+  const ackBoundRe = expected
+    ? new RegExp(`\\[HANDOFF_ACK\\s+${expected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]`, 'i')
+    : /\[HANDOFF_ACK(?:\s+[a-z0-9_-]+)?\]/i;
   const askRe = /\[HANDOFF_ASK\](?:\s*[:：-]?\s*)([\s\S]*)/i;
-  const hasAck = ackRe.test(raw);
+  const hasValidAck = ackBoundRe.test(raw);
   const askMatch = raw.match(askRe);
-  if (askMatch && !hasAck) {
+  if (hasValidAck) return { type: 'ack', question: '' };
+  if (askMatch) {
     const q = askMatch[1].trim().slice(0, 2400);
     if (q) return { type: 'ask', question: q };
   }
-  if (hasAck) return { type: 'ack', question: '' };
-  return { type: 'implicit_ack', question: '' };
+  return { type: 'missing_ack', question: '' };
 }

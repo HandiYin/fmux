@@ -185,6 +185,21 @@ export function agyAdapter(d) {
   if (d.type === 'PLANNER_RESPONSE') {
     const out = [];
     if (d.model) out.push({ type: 'model', model: d.model });
+    const inTok = Number(d.input_tokens) || 0;
+    const cacheReadTok = Number(d.cache_read_tokens) || 0;
+    const outTok = Number(d.output_tokens) || 0;
+    if (inTok > 0 || cacheReadTok > 0) {
+      // Verified on live agy transcript_full.jsonl: input_tokens is uncached delta, separate from cache_read_tokens.
+      out.push({
+        type: 'usage',
+        engine: 'agy',
+        model: d.model || '',
+        contextTokens: inTok + cacheReadTok,
+        inputTokens: inTok,
+        cacheReadTokens: cacheReadTok,
+        outputTokens: outTok,
+      });
+    }
     if (typeof d.thinking === 'string' && d.thinking.trim()) {
       out.push({ type: 'thinking', text: d.thinking.trim() });
     }
