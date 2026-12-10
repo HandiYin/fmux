@@ -2259,86 +2259,54 @@ function renderGpu() {
     }
   }
 
-  // 1.5) Hetao SenseCore H100 & RTX 5090 Pool Ring Cards
+  // 1.5) Hetao SenseCore p18-eacv Standard Quota Ring Card (H100 + RTX 5090 combined <= 80 GPUs)
   const hetaoWrap = $('gpuHetaoList');
   if (hetaoWrap) {
     const hErr = g.hetaoError || cl.hetao?.error || '';
-    const hetaoSig = JSON.stringify([f, animCls, hErr, hetaoPools.map((p) => [p.id, p.name, p.model, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.spotUsed, p.runningJobs, p.queueingGpus, p.handiJobs, p.handiGpus])]);
+    const hetaoSig = JSON.stringify([f, animCls, hErr, hetaoPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.h100Used, p.g5090Used, p.spotUsed, p.queueingGpus, p.handiJobs, p.handiGpus])]);
     if (hetaoWrap.dataset.sig !== hetaoSig) {
       hetaoWrap.dataset.sig = hetaoSig;
       if (!hetaoPools.length) {
         const offline = Boolean(hErr);
         hetaoWrap.innerHTML = `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:1">
-          <div class="gr-head"><span class="gr-badge cl-hetao">河套</span><span class="gr-title">H100 / RTX 5090</span><span class="gr-pill ${offline ? 'st-error' : 'st-idle'}">${offline ? 'OFFLINE' : 'SYNC'}</span></div>
+          <div class="gr-head"><span class="gr-badge cl-hetao">河套</span><span class="gr-title">H100 + 5090</span><span class="gr-pill ${offline ? 'st-error' : 'st-idle'}">${offline ? 'OFFLINE' : 'SYNC'}</span></div>
           ${buildGpuRingSvg({ rings: [{ r: 47, sw: 8.5, segments: [] }], centerVal: '--', centerSub: offline ? 'OFFLINE' : 'PENDING', centerCls: offline ? 'danger' : 'muted' })}
-          <div class="gr-foot"><span title="${esc(hErr)}">${esc(hErr ? hErr.slice(0, 26) : '点 SYNC 同步河套集群')}</span><span>SCO</span></div>
+          <div class="gr-foot"><span title="${esc(hErr)}">${esc(hErr ? hErr.slice(0, 26) : '点 SYNC 同步河套额度')}</span><span>p18-eacv</span></div>
         </div>`;
       } else {
         hetaoWrap.innerHTML = hetaoPools.map((p, idx) => {
-          if (p.kind === 'h100') {
-            const tot = Math.max(1, Number(p.gpuTotal) || 0);
-            const free = Math.max(0, Number(p.gpuFree) || 0);
-            const alloc = Math.max(0, Number(p.gpuAllocated) || 0);
-            const mine = Math.max(0, Math.min(tot, Number(p.handiGpus) || 0));
-            const other = Math.max(0, alloc - mine);
-            const allocPct = Math.round((alloc / tot) * 100);
-            const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
-            const pillTxt = free > 0 ? (p.freeWorkers8 > 0 ? `${p.freeWorkers8}×8卡` : `${free}卡`) : 'FULL';
-            const centerCls = free > 0 ? 'free' : 'danger';
-            return `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:${idx + 1}">
-              <div class="gr-head">
-                <span class="gr-badge cl-hetao">河套</span>
-                <span class="gr-title">${esc(p.name)} · ${esc(p.model || 'N6lS-80G')}</span>
-                <span class="gr-pill ${availCls}">${pillTxt}</span>
-              </div>
-              ${buildGpuRingSvg({
-                rings: [{
-                  r: 47,
-                  sw: 8.5,
-                  segments: [
-                    { frac: free / tot, cls: 'free' },
-                    { frac: mine / tot, cls: 'mine' },
-                    { frac: other / tot, cls: 'used' },
-                  ],
-                }],
-                centerVal: String(free),
-                centerSub: `FREE / ${tot}`,
-                centerCls,
-              })}
-              <div class="gr-foot">
-                <span>已占 <strong>${alloc}/${tot}</strong> (${allocPct}%)</span>
-                <span>handi <strong>${mine}G</strong></span>
-              </div>
-            </div>`;
-          }
-          // RTX 5090 (5090-01g shared pool: shows workspace running & handi* GPUs)
-          const wsRun = Math.max(0, Number(p.gpuAllocated) || 0);
-          const mine = Math.max(0, Number(p.handiGpus) || 0);
-          const other = Math.max(0, wsRun - mine);
-          const qGpus = Math.max(0, Number(p.queueingGpus) || 0);
-          const denom = Math.max(1, wsRun + qGpus);
-          const segs = (wsRun + qGpus) > 0
-            ? [
-                ...(mine ? [{ frac: mine / denom, cls: 'mine' }] : []),
-                ...(other ? [{ frac: other / denom, cls: 'used' }] : []),
-                ...(qGpus ? [{ frac: qGpus / denom, cls: 'warn' }] : []),
-              ]
-            : [];
-          const pillTxt = p.runningJobs ? `${p.runningJobs} 作业` : 'IDLE';
+          const tot = Math.max(1, Number(p.gpuTotal) || 80);
+          const alloc = Math.max(0, Number(p.gpuAllocated) || 0);
+          const free = Math.max(0, Number(p.gpuFree) ?? Math.max(0, tot - alloc));
+          const mine = Math.max(0, Math.min(alloc, Number(p.handiGpus) || 0));
+          const other = Math.max(0, alloc - mine);
+          const h100 = Math.max(0, Number(p.h100Used) || 0);
+          const g5090 = Math.max(0, Number(p.g5090Used) || 0);
+          const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
+          const pillTxt = free > 0 ? (p.freeWorkers8 > 0 ? `${p.freeWorkers8}×8卡` : `${free}卡`) : 'FULL';
+          const centerCls = free > 0 ? 'free' : 'danger';
           return `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:${idx + 1}">
             <div class="gr-head">
               <span class="gr-badge cl-hetao">河套</span>
-              <span class="gr-title">${esc(p.name)} · ${esc(p.model || '5090-01g')}</span>
-              <span class="gr-pill ${wsRun > 0 ? 'st-background' : 'st-idle'}">${pillTxt}</span>
+              <span class="gr-title" title="p18-eacv 标准任务限额（H100 与 5090 均按 1 卡计，上限 ${tot} 卡）">H100 + 5090 · 标准</span>
+              <span class="gr-pill ${availCls}">${pillTxt}</span>
             </div>
             ${buildGpuRingSvg({
-              rings: [{ r: 47, sw: 8.5, segments: segs }],
-              centerVal: String(wsRun),
-              centerSub: wsRun > 0 ? 'RUN GPUs' : 'IDLE',
-              centerCls: mine > 0 ? 'mine' : (wsRun > 0 ? 'free' : 'muted'),
+              rings: [{
+                r: 47,
+                sw: 8.5,
+                segments: [
+                  { frac: free / tot, cls: 'free' },
+                  { frac: mine / tot, cls: 'mine' },
+                  { frac: other / tot, cls: 'used' },
+                ],
+              }],
+              centerVal: String(free),
+              centerSub: `FREE / ${tot}`,
+              centerCls,
             })}
             <div class="gr-foot">
-              <span>空间在跑 <strong>${wsRun}G</strong>${qGpus ? ` · 排队 ${qGpus}G` : ''}</span>
+              <span>H100 <strong>${h100}</strong> · 5090 <strong>${g5090}</strong> (${alloc}/${tot})</span>
               <span>handi <strong>${mine}G</strong></span>
             </div>
           </div>`;

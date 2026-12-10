@@ -281,6 +281,7 @@ test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via h
         name: 'pt-h100-mine',
         display_name: 'handi-hees-sco-16xh100',
         status: { phase: 'RUNNING' },
+        scheduling: { quota_type: 'RESERVED' },
         resource_pool: { name: 'computing-cluster-01e-02' },
         roles: [{ total_replicas: 2, resource_spec: [{ description: '8XN6lS-80GB', replicas: 2, limits: { 'nvidia.com/gpu': '8' } }] }],
       },
@@ -288,6 +289,7 @@ test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via h
         name: 'pt-5090-other',
         display_name: 'g2-other-5090-job',
         status: { phase: 'RUNNING' },
+        scheduling: { quota_type: 'RESERVED' },
         resource_pool: { name: 'computing-cluster-5090-01g' },
         roles: [{ total_replicas: 1, resource_spec: [{ description: '4Xn12lp-32GB', replicas: 1, limits: { 'nvidia.com/gpu': '4' } }] }],
       },
@@ -295,8 +297,17 @@ test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via h
         name: 'pt-5090-mine',
         display_name: 'handi-sim-5090-eval',
         status: { phase: 'RUNNING' },
+        scheduling: { quota_type: 'RESERVED' },
         resource_pool: { name: 'computing-cluster-5090-01g' },
         roles: [{ total_replicas: 1, resource_spec: [{ description: '4Xn12lp-32GB', replicas: 1, limits: { 'nvidia.com/gpu': '4' } }] }],
+      },
+      {
+        name: 'pt-spot-other',
+        display_name: 'other-spot-h100',
+        status: { phase: 'RUNNING' },
+        scheduling: { quota_type: 'SPOT' },
+        resource_pool: { name: 'computing-cluster-01e' },
+        roles: [{ total_replicas: 1, resource_spec: [{ description: '8XN6lS-80GB', replicas: 1, limits: { 'nvidia.com/gpu': '8' } }] }],
       },
     ]),
     '---JOBS_QUEUEING---',
@@ -305,7 +316,7 @@ test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via h
 
   const parsed = parseHetaoScoOutput(scoOut);
   assert.equal(parsed.error, '');
-  assert.equal(parsed.pools.length, 2);
+  assert.equal(parsed.pools.length, 1);
   assert.equal(parsed.jobs.length, 2);
 
   const h = harness({ sessions: [] });
@@ -325,10 +336,12 @@ test('GpuRegistry polls Hetao SenseCore H100 (01e+01e-02) & RTX 5090 (01g) via h
   gpu.register({ cluster: 'hetao', jobId: 'pt-h100-mine', gpus: '16', session: 'proposal_reader', task: 'handi-hees-sco-16xh100', model: 'H100-80G' });
 
   const snap = gpu.snapshot();
-  assert.equal(snap.summary.hetaoH100Total, 432);
-  assert.equal(snap.summary.hetaoH100Alloc, 204);
-  assert.equal(snap.summary.hetaoH100Free, 215);
-  assert.equal(snap.summary.hetao5090Running, 8);
+  assert.equal(snap.summary.hetaoQuotaTotal, 80);
+  assert.equal(snap.summary.hetaoH100Used, 16);
+  assert.equal(snap.summary.hetao5090Used, 8);
+  assert.equal(snap.summary.hetaoQuotaUsed, 24); // 16 H100 + 8 RTX 5090 (SPOT excluded from 80 standard quota)
+  assert.equal(snap.summary.hetaoQuotaFree, 56);
+  assert.equal(snap.summary.hetaoSpotUsed, 8);
   assert.equal(snap.summary.hetaoHandiJobs, 2);
   assert.equal(snap.summary.hetaoGpus, 20); // 16 H100 + 4 RTX 5090 (lease deduped by jobId)
   assert.equal(snap.clusters.hetao.leases.length, 1);

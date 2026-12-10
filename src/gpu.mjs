@@ -16,6 +16,7 @@ export const CLUSTER_META = {
 };
 
 export const DEFAULT_GPU_TASK_PREFIX = 'handi';
+export const DEFAULT_HETAO_STANDARD_QUOTA = 80;
 
 export const DEFAULT_VOLC_QUEUES = [
   { id: 'q-20260723185157-pwvrx', name: 'A100', model: 'A100-80G', region: 'cn-beijing' },
@@ -144,6 +145,8 @@ export function parseScoAcpJobs(jsonText = '', { taskPrefix = DEFAULT_GPU_TASK_P
     const createTime = String(j.create_time || '').trim();
     const createdMs = createTime ? Date.parse(createTime) : 0;
     const elapsedSec = createdMs > 0 ? Math.max(0, Math.floor((now - createdMs) / 1000)) : 0;
+    const quotaType = String(j.scheduling?.quota_type || 'RESERVED').trim().toUpperCase() || 'RESERVED';
+    const isStandard = quotaType !== 'SPOT';
     out.push({
       jobId,
       name: displayName,
@@ -152,6 +155,8 @@ export function parseScoAcpJobs(jsonText = '', { taskPrefix = DEFAULT_GPU_TASK_P
       model,
       gpuCount,
       status,
+      quotaType,
+      isStandard,
       createTime,
       elapsedSec,
       isHandi: isHandiJobName(displayName, taskPrefix),
@@ -160,7 +165,11 @@ export function parseScoAcpJobs(jsonText = '', { taskPrefix = DEFAULT_GPU_TASK_P
   return out;
 }
 
-export function parseHetaoScoOutput(stdout = '', { taskPrefix = DEFAULT_GPU_TASK_PREFIX, now = Date.now() } = {}) {
+export function parseHetaoScoOutput(stdout = '', {
+  taskPrefix = DEFAULT_GPU_TASK_PREFIX,
+  standardQuota = DEFAULT_HETAO_STANDARD_QUOTA,
+  now = Date.now(),
+} = {}) {
   const text = String(stdout || '');
   const getSection = (name) => {
     const re = new RegExp(`---${name}---\\n([\\s\\S]*?)(?=\\n---[A-Z0-9_]+---|$)`);
@@ -182,57 +191,50 @@ export function parseHetaoScoOutput(stdout = '', { taskPrefix = DEFAULT_GPU_TASK
     dedupActive.push(j);
   }
 
+  // Workspace standard quota rule (p18-eacv):
+  // All standard (RESERVED) jobs combined <= 80 GPUs; H100 and RTX 5090 each count as 1 GPU.
+  const standardRunning = runningJobs.filter((j) => j.isStandard);
+  const spotRunning = runningJobs.filter((j) => !j.isStandard);
+  const standardQueueing = queueingJobs.filter((j) => j.isStandard);
+
+  const h100Used = standardRunning.filter((j) => j.poolKind === 'h100').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const g5090Used = standardRunning.filter((j) => j.poolKind === '5090').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const standardUsed = h100Used + g5090Used;
+  const quotaTotal = Math.max(1, Number(standardQuota) || DEFAULT_HETAO_STANDARD_QUOTA);
+  const standardFree = Math.max(0, quotaTotal - standardUsed);
+  const spotUsed = spotRunning.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const queueingGpus = standardQueueing.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+
   const handiJobs = dedupActive.filter((j) => j.isHandi);
-  const h100HandiJobs = handiJobs.filter((j) => j.poolKind === 'h100');
-  const g5090HandiJobs = handiJobs.filter((j) => j.poolKind === '5090');
-  const g5090Running = runningJobs.filter((j) => j.poolKind === '5090');
-  const g5090Queueing = queueingJobs.filter((j) => j.poolKind === '5090');
-  const h100Running = runningJobs.filter((j) => j.poolKind === 'h100');
+  const handiStandardGpus = standardRunning.filter((j) => j.isHandi).reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const handiH100Gpus = standardRunning.filter((j) => j.isHandi && j.poolKind === 'h100').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const handi5090Gpus = standardRunning.filter((j) => j.isHandi && j.poolKind === '5090').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
 
-  const h100Total = (u01e?.reservedTotal || 0) + (u01e2?.reservedTotal || 0);
-  const h100Used = (u01e?.reservedUsed || 0) + (u01e2?.reservedUsed || 0);
-  const h100Idle = (u01e?.reservedIdle || 0) + (u01e2?.reservedIdle || 0);
-  const h100SpotUsed = (u01e?.spotUsed || 0) + (u01e2?.spotUsed || 0);
-  const h100SpotIdle = (u01e?.spotIdle || 0) + (u01e2?.spotIdle || 0);
-  const h100HandiGpus = h100HandiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
-
-  const g5090RunningGpus = g5090Running.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
-  const g5090QueueingGpus = g5090Queueing.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
-  const g5090HandiGpus = g5090HandiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const physicalH100Total = (u01e?.reservedTotal || 0) + (u01e2?.reservedTotal || 0);
+  const physicalH100Free = (u01e?.reservedIdle || 0) + (u01e2?.reservedIdle || 0);
 
   const pools = [
     {
-      id: 'hetao-h100',
-      name: 'H100',
-      model: 'N6lS-80G',
-      kind: 'h100',
-      gpuTotal: h100Total,
-      gpuAllocated: h100Used,
-      gpuFree: h100Idle,
-      spotUsed: h100SpotUsed,
-      spotIdle: h100SpotIdle,
-      freeWorkers8: Math.floor(h100Idle / 8),
-      runningJobs: h100Running.length,
-      handiJobs: h100HandiJobs.length,
-      handiGpus: h100HandiGpus,
-      subPools: [
-        ...(u01e ? [{ name: '01e', ...u01e }] : []),
-        ...(u01e2 ? [{ name: '01e-02', ...u01e2 }] : []),
-      ],
-    },
-    {
-      id: 'hetao-5090',
-      name: 'RTX 5090',
-      model: '5090-01g',
-      kind: '5090',
-      gpuTotal: 0, // SenseCore 5090-01g shared pool does not expose total capacity via aec2 usage
-      gpuAllocated: g5090RunningGpus,
-      gpuFree: 0,
-      queueingGpus: g5090QueueingGpus,
-      runningJobs: g5090Running.length,
-      queueingJobs: g5090Queueing.length,
-      handiJobs: g5090HandiJobs.length,
-      handiGpus: g5090HandiGpus,
+      id: 'hetao-standard',
+      name: 'H100 + 5090',
+      model: '标准限额',
+      kind: 'standard',
+      gpuTotal: quotaTotal,
+      gpuAllocated: standardUsed,
+      gpuFree: standardFree,
+      h100Used,
+      g5090Used,
+      spotUsed,
+      queueingGpus,
+      freeWorkers8: Math.floor(standardFree / 8),
+      runningJobs: standardRunning.length,
+      queueingJobs: standardQueueing.length,
+      handiJobs: handiJobs.length,
+      handiGpus: handiStandardGpus,
+      handiH100Gpus,
+      handi5090Gpus,
+      physicalH100Total,
+      physicalH100Free,
     },
   ];
 
@@ -354,6 +356,7 @@ export class GpuRegistry extends EventEmitter {
     hetaoEnabled = true,
     hetaoHost = process.env.HETAO_SCO_SSH_HOST || 'htpc',
     hetaoWorkspace = process.env.HETAO_SCO_WORKSPACE || 'p18-eacv',
+    hetaoStandardQuota = DEFAULT_HETAO_STANDARD_QUOTA,
     gongjiEnabled = true,
     volcEnabled = true,
     taskPrefix = DEFAULT_GPU_TASK_PREFIX,
@@ -375,6 +378,7 @@ export class GpuRegistry extends EventEmitter {
     this.hetaoEnabled = hetaoEnabled;
     this.hetaoHost = String(hetaoHost || 'htpc').trim() || 'htpc';
     this.hetaoWorkspace = String(hetaoWorkspace || 'p18-eacv').trim() || 'p18-eacv';
+    this.hetaoStandardQuota = Math.max(1, Number(hetaoStandardQuota) || DEFAULT_HETAO_STANDARD_QUOTA);
     this.gongjiEnabled = gongjiEnabled;
     this.volcEnabled = volcEnabled;
     this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
@@ -678,7 +682,7 @@ export class GpuRegistry extends EventEmitter {
     }
     this.hetaoPolledAt = now;
     const ws = this.hetaoWorkspace.replace(/[^a-zA-Z0-9._-]/g, '');
-    const slimPy = 'import sys,json\nraw=sys.stdin.read()\ni=raw.find("[")\nif i<0: print("[]"); sys.exit(0)\ndata=json.loads(raw[i:])\nout=[]\nfor j in (data if isinstance(data,list) else []):\n  out.append({"name":j.get("name"),"display_name":j.get("display_name"),"status":j.get("status"),"state":j.get("state"),"create_time":j.get("create_time"),"resource_pool":j.get("resource_pool"),"roles":[{"total_replicas":r.get("total_replicas"),"resource_spec":[{"name":s.get("name"),"description":s.get("description"),"replicas":s.get("replicas"),"limits":s.get("limits"),"requests":s.get("requests")} for s in (r.get("resource_spec") or [])]} for r in (j.get("roles") or [])]})\nprint(json.dumps(out))';
+    const slimPy = 'import sys,json\nraw=sys.stdin.read()\ni=raw.find("[")\nif i<0: print("[]"); sys.exit(0)\ndata=json.loads(raw[i:])\nout=[]\nfor j in (data if isinstance(data,list) else []):\n  out.append({"name":j.get("name"),"display_name":j.get("display_name"),"status":j.get("status"),"state":j.get("state"),"scheduling":j.get("scheduling"),"create_time":j.get("create_time"),"resource_pool":j.get("resource_pool"),"roles":[{"total_replicas":r.get("total_replicas"),"resource_spec":[{"name":s.get("name"),"description":s.get("description"),"replicas":s.get("replicas"),"limits":s.get("limits"),"requests":s.get("requests")} for s in (r.get("resource_spec") or [])]} for r in (j.get("roles") or [])]})\nprint(json.dumps(out))';
     const remoteScript = [
       'SCO="$HOME/.sco/bin/sco"',
       'echo "---USAGE_01E---"',
@@ -698,7 +702,11 @@ export class GpuRegistry extends EventEmitter {
         this.hetaoHost,
         remoteScript,
       ], { timeout: 12000 });
-      const parsed = parseHetaoScoOutput(stdout, { taskPrefix: this.taskPrefix, now });
+      const parsed = parseHetaoScoOutput(stdout, {
+        taskPrefix: this.taskPrefix,
+        standardQuota: this.hetaoStandardQuota,
+        now,
+      });
       if (parsed.pools.length) {
         this.hetaoPools = parsed.pools;
         this.hetaoJobs = parsed.jobs;
@@ -939,8 +947,7 @@ export class GpuRegistry extends EventEmitter {
       .filter((l) => !l.jobId || !hetaoLiveIds.has(l.jobId))
       .reduce((sum, l) => sum + gpuUnits(l), 0);
     const hetaoActiveGpus = this.hetaoJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + hetaoExtraLeaseGpus;
-    const h100Pool = this.hetaoPools.find((p) => p.kind === 'h100') || null;
-    const g5090Pool = this.hetaoPools.find((p) => p.kind === '5090') || null;
+    const stdPool = this.hetaoPools.find((p) => p.kind === 'standard') || null;
     const gongjiOwnJobs = this.gongjiJobs.filter((j) => j.own);
     const gongjiLiveIds = new Set(this.gongjiJobs.map((j) => j.taskId));
     const gongjiExtraLeaseGpus = active(gongjiLeases)
@@ -983,10 +990,12 @@ export class GpuRegistry extends EventEmitter {
       summary: {
         localCount: this.localGpus.length,
         localBusy,
-        hetaoH100Total: h100Pool?.gpuTotal ?? 0,
-        hetaoH100Free: h100Pool?.gpuFree ?? 0,
-        hetaoH100Alloc: h100Pool?.gpuAllocated ?? 0,
-        hetao5090Running: g5090Pool?.gpuAllocated ?? 0,
+        hetaoQuotaTotal: stdPool?.gpuTotal ?? this.hetaoStandardQuota,
+        hetaoQuotaUsed: stdPool?.gpuAllocated ?? 0,
+        hetaoQuotaFree: stdPool?.gpuFree ?? this.hetaoStandardQuota,
+        hetaoH100Used: stdPool?.h100Used ?? 0,
+        hetao5090Used: stdPool?.g5090Used ?? 0,
+        hetaoSpotUsed: stdPool?.spotUsed ?? 0,
         hetaoHandiJobs: this.hetaoJobs.length,
         hetaoLeases: active(hetaoLeases).length,
         hetaoGpus: hetaoActiveGpus,

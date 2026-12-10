@@ -208,10 +208,10 @@ async function main() {
         console.log(`=== 河套集群 (hetao · ${snap.hetaoWorkspace || 'p18-eacv'} · handi* ${snap.hetaoJobs?.length || 0} live · ${snap.clusters?.hetao?.leases?.length || 0} leases) ===`);
         if (snap.hetaoError) console.log(`  [WARN] ${snap.hetaoError}`);
         for (const p of snap.hetaoPools || []) {
-          if (p.kind === 'h100') {
-            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}/${p.gpuTotal} alloc | ${p.gpuFree} free (${p.freeWorkers8 || 0}x8G · spot_used=${p.spotUsed || 0}, spot_idle=${p.spotIdle || 0}) | handi=${p.handiJobs || 0}`);
+          if (p.kind === 'standard') {
+            console.log(`  [QUOTA ${snap.hetaoWorkspace || 'p18-eacv'}] ${p.gpuAllocated}/${p.gpuTotal} standard (H100=${p.h100Used || 0} + 5090=${p.g5090Used || 0}) | ${p.gpuFree} free (${p.freeWorkers8 || 0}x8G) | handi=${p.handiGpus || 0}G${p.spotUsed ? ` | spot=${p.spotUsed}G` : ''}`);
           } else {
-            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}G running (${p.runningJobs || 0} jobs)${p.queueingGpus ? ` · ${p.queueingGpus}G queueing` : ''} | handi=${p.handiJobs || 0} (${p.handiGpus || 0}G)`);
+            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}G running (${p.runningJobs || 0} jobs) | handi=${p.handiJobs || 0} (${p.handiGpus || 0}G)`);
           }
         }
         for (const j of snap.hetaoJobs || []) {
