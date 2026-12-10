@@ -371,7 +371,7 @@ function selectedSession() { return state.sessions.find((s) => s.key === state.s
 
 const MODE_ORDER = { sessions: 0, gpu: 1 };
 const SUBTAB_ORDER = { chat: 0, tasks: 1, term: 2 };
-const CLUSTER_ORDER = { all: 0, local: 1, gongji: 2, volc: 3 };
+const CLUSTER_ORDER = { all: 0, local: 1, hetao: 2, gongji: 3, volc: 4 };
 
 function setMode(mode) {
   const nextMode = mode === 'gpu' ? 'gpu' : 'sessions';
@@ -638,6 +638,7 @@ function renderHeader() {
   ]);
   const unlinkedLeases = (g.leases || []).filter((l) => !l.expired && (!l.jobId || !liveJobIds.has(String(l.jobId)))).length;
   const gpuActive = (g.summary?.localBusy || 0)
+    + (g.summary?.hetaoBusy || 0)
     + (g.summary?.gongjiOwn || 0)
     + (g.summary?.volcHandiJobs || 0)
     + unlinkedLeases;
@@ -2174,10 +2175,11 @@ function shortGpuName(raw) {
 }
 
 function renderGpu() {
-  const g = state.gpu || { localGpus: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
+  const g = state.gpu || { localGpus: [], hetaoGpus: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
   const cl = g.clusters || {};
   const allLeases = Array.isArray(g.leases) ? g.leases : [];
   const localLeases = cl.local?.leases || allLeases.filter((l) => (l.cluster || 'local') === 'local');
+  const hetaoLeases = cl.hetao?.leases || allLeases.filter((l) => l.cluster === 'hetao');
   const gongjiLeases = cl.gongji?.leases || allLeases.filter((l) => l.cluster === 'gongji');
   const volcLeases = cl.volc?.leases || allLeases.filter((l) => l.cluster === 'volc');
   const gongjiLive = g.gongjiJobs || cl.gongji?.liveJobs || [];
@@ -2188,10 +2190,14 @@ function renderGpu() {
   $('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => b.classList.toggle('active', b.dataset.cluster === f));
   syncSubtabGlider($('gpuClusterTabs'));
 
-  const syncTs = Math.max(Number(g.lastPolledAt || 0), Number(g.gongjiPolledAt || 0), Number(g.volcPolledAt || 0));
+  const syncTs = Math.max(Number(g.lastPolledAt || 0), Number(g.hetaoPolledAt || 0), Number(g.gongjiPolledAt || 0), Number(g.volcPolledAt || 0));
   if ($('gpuSyncMeta')) $('gpuSyncMeta').textContent = syncTs ? `SYNC ${fmtTime(syncTs)}` : '';
 
-  const errs = [g.gongjiError ? `共绩: ${g.gongjiError}` : '', g.volcError ? `火山: ${g.volcError}` : ''].filter(Boolean);
+  const errs = [
+    g.hetaoError ? `河套: ${g.hetaoError}` : '',
+    g.gongjiError ? `共绩: ${g.gongjiError}` : '',
+    g.volcError ? `火山: ${g.volcError}` : '',
+  ].filter(Boolean);
   const errEl = $('gpuErrBadge');
   if (errEl) {
     errEl.style.display = errs.length ? '' : 'none';
@@ -2228,6 +2234,76 @@ function renderGpu() {
           return `<div class="gpu-ring-card cl-local${cardFilterCls('local')}${animCls}" data-gcluster="local" style="--card-i:${i}">
             <div class="gr-head">
               <span class="gr-badge cl-local">本机</span>
+              <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
+              <span class="gr-pill ${pillCls}">${pillText}</span>
+            </div>
+            ${buildGpuRingSvg({
+              rings: [
+                { r: 47, sw: 8.5, segments: [{ frac: util / 100, cls: utilCls }] },
+                { r: 35.5, sw: 5.5, segments: [{ frac: memPct / 100, cls: memCls }] },
+              ],
+              centerVal: `${util}%`,
+              centerSub: 'UTIL',
+              centerCls: util >= 85 ? 'warn' : (isBusy ? 'free' : 'muted'),
+            })}
+            <div class="gr-foot">
+              <span>显存 <strong>${usedGb}/${totGb}G</strong></span>
+              <span><strong>${card.temperatureC}°C</strong> · ${Math.round(card.powerW)}W</span>
+            </div>
+          </div>`;
+        }).join('');
+      }
+    }
+  }
+
+  // 1.5) Hetao Node GPU Ring Cards
+  const hetaoWrap = $('gpuHetaoList');
+  if (hetaoWrap) {
+    const hGpus = g.hetaoGpus || cl.hetao?.gpus || [];
+    const hErr = g.hetaoError || cl.hetao?.error || '';
+    const hetaoSig = JSON.stringify([f, animCls, hErr, hGpus.map((c) => [c.index, c.name, c.utilization, c.memoryUsedMb, c.memoryTotalMb, c.temperatureC, Math.round(c.powerW || 0), (c.processes || []).length, Boolean(c.nvmlError)])]);
+    if (hetaoWrap.dataset.sig !== hetaoSig) {
+      hetaoWrap.dataset.sig = hetaoSig;
+      if (!hGpus.length) {
+        const offline = Boolean(hErr);
+        hetaoWrap.innerHTML = `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:1">
+          <div class="gr-head"><span class="gr-badge cl-hetao">河套</span><span class="gr-title">${esc(g.hetaoHost || 'hetao')}</span><span class="gr-pill ${offline ? 'st-error' : 'st-idle'}">${offline ? 'OFFLINE' : 'SYNC'}</span></div>
+          ${buildGpuRingSvg({ rings: [{ r: 46, sw: 8.5, segments: [] }], centerVal: '--', centerSub: offline ? 'OFFLINE' : 'NO GPU', centerCls: offline ? 'danger' : 'muted' })}
+          <div class="gr-foot"><span title="${esc(hErr)}">${esc(hErr ? hErr.slice(0, 26) : '等待河套节点同步')}</span><span>SSH</span></div>
+        </div>`;
+      } else {
+        hetaoWrap.innerHTML = hGpus.map((card, i) => {
+          if (card.nvmlError) {
+            return `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:${i + 1}">
+              <div class="gr-head">
+                <span class="gr-badge cl-hetao">河套</span>
+                <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
+                <span class="gr-pill st-error">NVML ERR</span>
+              </div>
+              ${buildGpuRingSvg({
+                rings: [{ r: 47, sw: 8.5, segments: [{ frac: 1, cls: 'danger' }] }],
+                centerVal: 'ERR',
+                centerSub: 'NVML',
+                centerCls: 'danger',
+              })}
+              <div class="gr-foot">
+                <span title="${esc(hErr)}">${esc(hErr ? hErr.slice(0, 24) : 'NVML 不可用')}</span>
+                <span>${esc(g.hetaoHost || 'hetao')}</span>
+              </div>
+            </div>`;
+          }
+          const util = Math.max(0, Math.min(100, Number(card.utilization) || 0));
+          const memPct = card.memoryTotalMb ? Math.max(0, Math.min(100, Math.round((card.memoryUsedMb / card.memoryTotalMb) * 100))) : 0;
+          const utilCls = util >= 85 ? 'warn' : util > 0 ? 'free' : '';
+          const memCls = memPct >= 85 ? 'danger' : 'mine';
+          const usedGb = (card.memoryUsedMb / 1024).toFixed(1);
+          const totGb = Math.round(card.memoryTotalMb / 1024);
+          const isBusy = util >= 10 || memPct >= 15 || (card.processes || []).length > 0;
+          const pillText = isBusy ? 'BUSY' : 'IDLE';
+          const pillCls = isBusy ? 'st-working' : 'st-idle';
+          return `<div class="gpu-ring-card cl-hetao${cardFilterCls('hetao')}${animCls}" data-gcluster="hetao" style="--card-i:${i + 1}">
+            <div class="gr-head">
+              <span class="gr-badge cl-hetao">河套</span>
               <span class="gr-title" title="${esc(card.name)}">${esc(shortGpuName(card.name))}</span>
               <span class="gr-pill ${pillCls}">${pillText}</span>
             </div>
@@ -2406,6 +2482,38 @@ function renderGpu() {
     });
   }
 
+  // Hetao active processes & registered leases
+  for (const card of g.hetaoGpus || cl.hetao?.gpus || []) {
+    for (const p of card.processes || []) {
+      rows.push({
+        cluster: 'hetao',
+        clusterLabel: `河套 G${card.index}`,
+        status: 'BUSY',
+        statusCls: 'st-working',
+        name: `${p.processName} (PID ${p.pid})`,
+        subId: `${g.hetaoHost || 'hetao'} GPU ${card.index}`,
+        spec: `${(p.usedMemoryMb / 1024).toFixed(1)} GiB`,
+        session: p.session || '',
+        meta: `${card.utilization}%`,
+        leaseId: '',
+      });
+    }
+  }
+  for (const l of hetaoLeases) {
+    rows.push({
+      cluster: 'hetao',
+      clusterLabel: '河套',
+      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
+      statusCls: l.expired ? 'st-error' : 'st-working',
+      name: l.task || l.jobId || l.id,
+      subId: l.jobId || l.id,
+      spec: `GPU ${l.gpus.join(',')}${l.model ? ` · ${l.model}` : ''}`,
+      session: l.session || '',
+      meta: l.memoryGb ? `${l.memoryGb}GB` : (l.host || 'hetao'),
+      leaseId: l.id,
+    });
+  }
+
   // Gongji live jobs merged with registered leases by jobId
   for (const j of gongjiLive) {
     const matchLease = gongjiLeases.find((l) => l.jobId && String(l.jobId) === String(j.taskId));
@@ -2484,7 +2592,7 @@ function renderGpu() {
     if (jobsEl.dataset.sig !== jobsSig) {
       jobsEl.dataset.sig = jobsSig;
       if (!visibleRows.length) {
-        jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
+        jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'hetao' ? '河套' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
       } else {
         jobsEl.innerHTML = visibleRows.map((r) => {
           const sKey = r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '';
@@ -3352,8 +3460,8 @@ $('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => {
 });
 $('gpuCluster').onchange = () => {
   const c = $('gpuCluster').value;
-  $('gpuHost').value = c === 'gongji' ? 'tj1q' : c === 'volc' ? 'cn-beijing' : 'local';
-  $('gpuIds').value = c === 'local' ? '0' : '1';
+  $('gpuHost').value = c === 'gongji' ? 'tj1q' : c === 'volc' ? 'cn-beijing' : c === 'hetao' ? 'hetao' : 'local';
+  $('gpuIds').value = (c === 'local' || c === 'hetao') ? '0' : '1';
 };
 if ($('copyGpuCli')) {
   $('copyGpuCli').onclick = () => {

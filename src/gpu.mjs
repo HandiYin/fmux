@@ -10,6 +10,7 @@ const uid = () => `gpu_${crypto.randomBytes(4).toString('hex')}`;
 
 export const CLUSTER_META = {
   local: { id: 'local', label: '本机器', en: 'LOCAL MACHINE' },
+  hetao: { id: 'hetao', label: '河套节点', en: 'HETAO NODE' },
   gongji: { id: 'gongji', label: '共绩集群', en: 'GONGJI CLUSTER' },
   volc: { id: 'volc', label: '火山集群', en: 'VOLCANO MLP' },
 };
@@ -40,11 +41,12 @@ export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
 
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
+  if (/hetao|河套|100\.64\.0\.12/.test(raw)) return 'hetao';
   if (/gongji|共绩|suanli|tj1q/.test(raw)) return 'gongji';
   if (/volc|volcano|火山|mlp|vepfs|cn-beijing|cn-shanghai|hpcpni/.test(raw)) return 'volc';
   if (/local|本机|localhost/.test(raw)) return 'local';
   const c = String(cluster || '').trim().toLowerCase();
-  if (c === 'gongji' || c === 'volc' || c === 'local') return c;
+  if (c === 'hetao' || c === 'gongji' || c === 'volc' || c === 'local') return c;
   return 'local';
 }
 
@@ -86,6 +88,61 @@ export function parseNvidiaApps(csv) {
     });
   }
   return apps;
+}
+
+export function parseHetaoProbeOutput(stdout = '') {
+  const text = String(stdout || '');
+  const getSection = (name) => {
+    const re = new RegExp(`---${name}---\\n([\\s\\S]*?)(?=\\n---[A-Z_]+---|$)`);
+    const m = text.match(re);
+    return m ? m[1].trim() : '';
+  };
+  const gpuCsv = getSection('GPUS');
+  const appCsv = getSection('APPS');
+  const smiErr = getSection('SMI_ERR');
+  const procInfo = getSection('PROC_INFO');
+
+  const gpus = parseNvidiaGpus(gpuCsv);
+  if (gpus.length) {
+    const apps = parseNvidiaApps(appCsv);
+    const byUuid = new Map(gpus.map((g) => [g.uuid, g]));
+    for (const app of apps) {
+      const gpu = byUuid.get(app.gpuUuid);
+      if (gpu) gpu.processes.push({ ...app, session: '' });
+    }
+    return { gpus, error: '' };
+  }
+
+  // Fallback: parse /proc/driver/nvidia/gpus/*/information when NVML is unavailable (e.g. driver/lib mismatch)
+  const fallbackGpus = [];
+  const blocks = procInfo ? procInfo.split(/===GPU===/).map((b) => b.trim()).filter(Boolean) : [];
+  for (const block of blocks) {
+    const model = (block.match(/^Model:\s*(.+)$/m)?.[1] || '').trim();
+    const uuid = (block.match(/^GPU UUID:\s*(.+)$/m)?.[1] || '').trim();
+    const minor = Number(block.match(/^Device Minor:\s*(\d+)$/m)?.[1] || fallbackGpus.length);
+    if (!model) continue;
+    fallbackGpus.push({
+      index: Number.isFinite(minor) ? minor : fallbackGpus.length,
+      uuid: uuid || `hetao-gpu-${fallbackGpus.length}`,
+      name: model,
+      utilization: 0,
+      memoryUsedMb: 0,
+      memoryTotalMb: 0,
+      temperatureC: 0,
+      powerW: 0,
+      powerLimitW: 0,
+      processes: [],
+      nvmlError: true,
+    });
+  }
+
+  let error = '';
+  if (/version mismatch/i.test(smiErr)) {
+    error = 'NVML 驱动版本不匹配（需重启 hetao）';
+  } else if (smiErr) {
+    error = smiErr.split('\n')[0].trim().slice(0, 120);
+  }
+  return { gpus: fallbackGpus, error };
 }
 
 // Read ~/gongji/.env safely without ever logging token values.
@@ -182,17 +239,21 @@ function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
   return { gpuCount: total || 8, model, flavor };
 }
 
-// Unified 3-cluster GPU telemetry & registration hub:
-//   1. local  (本机器)  — live nvidia-smi + registered local leases
-//   2. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
-//   3. volc   (火山集群) — live Volcano MLP A100 & A800 queue quota + active handi* jobs + registered leases
+// Unified 4-cluster GPU telemetry & registration hub:
+//   1. local  (本机器)   — live nvidia-smi + registered local leases
+//   2. hetao  (河套节点) — live SSH nvidia-smi (with /proc/driver/nvidia fallback) + registered leases
+//   3. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
+//   4. volc   (火山集群) — live Volcano MLP A100 & A800 queue quota + active handi* jobs + registered leases
 export class GpuRegistry extends EventEmitter {
   constructor({
     registry,
     stateDir = '',
     pollMs = 5000,
+    hetaoPollMs = 15000,
     gongjiPollMs = 30000,
     volcPollMs = 45000,
+    hetaoEnabled = true,
+    hetaoHost = process.env.HETAO_SSH_HOST || 'hetao',
     gongjiEnabled = true,
     volcEnabled = true,
     taskPrefix = DEFAULT_GPU_TASK_PREFIX,
@@ -208,8 +269,11 @@ export class GpuRegistry extends EventEmitter {
     this.registry = registry;
     this.file = stateDir ? path.join(stateDir, 'gpu-leases.json') : '';
     this.pollMs = pollMs;
+    this.hetaoPollMs = hetaoPollMs;
     this.gongjiPollMs = gongjiPollMs;
     this.volcPollMs = volcPollMs;
+    this.hetaoEnabled = hetaoEnabled;
+    this.hetaoHost = String(hetaoHost || 'hetao').trim() || 'hetao';
     this.gongjiEnabled = gongjiEnabled;
     this.volcEnabled = volcEnabled;
     this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
@@ -222,11 +286,14 @@ export class GpuRegistry extends EventEmitter {
     this.fetchImpl = fetchImpl;
     this.leases = [];
     this.localGpus = [];
+    this.hetaoGpus = [];
     this.gongjiJobs = [];
     this.gongjiTotalRaw = 0;
     this.volcQueues = [];
     this.volcJobs = [];
     this.lastPolledAt = 0;
+    this.hetaoPolledAt = 0;
+    this.hetaoError = '';
     this.gongjiPolledAt = 0;
     this.gongjiError = '';
     this.volcPolledAt = 0;
@@ -235,7 +302,7 @@ export class GpuRegistry extends EventEmitter {
     this.timer = null;
     this._pollPromise = null;
     this._queuedPollPromise = null;
-    this._pendingForce = { gongji: false, volc: false };
+    this._pendingForce = { hetao: false, gongji: false, volc: false };
     this.load();
   }
 
@@ -501,12 +568,55 @@ export class GpuRegistry extends EventEmitter {
     return { queues: this.volcQueues, jobs: this.volcJobs };
   }
 
+  async pollHetao({ force = false } = {}) {
+    if (!this.hetaoEnabled || !this.exec || !this.hetaoHost) return this.hetaoGpus;
+    const now = Date.now();
+    if (!force && this.hetaoPolledAt && now - this.hetaoPolledAt < this.hetaoPollMs) {
+      return this.hetaoGpus;
+    }
+    this.hetaoPolledAt = now;
+    const remoteScript = [
+      'echo "---GPUS---"',
+      'ERR=$(nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>&1)',
+      'RC=$?',
+      'if [ $RC -eq 0 ]; then',
+      '  printf "%s\\n" "$ERR"',
+      '  echo "---APPS---"',
+      '  nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true',
+      'else',
+      '  echo "---SMI_ERR---"',
+      '  printf "%s\\n" "$ERR"',
+      '  echo "---PROC_INFO---"',
+      '  for f in /proc/driver/nvidia/gpus/*/information; do [ -f "$f" ] && echo "===GPU===" && cat "$f"; done 2>/dev/null || true',
+      'fi',
+    ].join('\n');
+    try {
+      const stdout = await this.exec('ssh', [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=4',
+        '-o', 'StrictHostKeyChecking=yes',
+        this.hetaoHost,
+        remoteScript,
+      ], { timeout: 6000 });
+      const parsed = parseHetaoProbeOutput(stdout);
+      this.hetaoGpus = parsed.gpus;
+      this.hetaoError = parsed.error;
+      this.emitIfChanged();
+    } catch (err) {
+      this.hetaoError = err.message ? `SSH 不可达 (${err.message.split('\n')[0].slice(0, 60)})` : 'SSH 不可达';
+      this.emitIfChanged();
+    }
+    return this.hetaoGpus;
+  }
+
   emitIfChanged() {
     const sig = JSON.stringify([
       this.localGpus.map((g) => [g.index, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0]),
+      this.hetaoGpus.map((g) => [g.index, g.name, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0, Boolean(g.nvmlError)]),
       this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
       this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiGpus]),
+      this.hetaoError,
       this.gongjiError,
       this.volcError,
     ]);
@@ -516,7 +626,7 @@ export class GpuRegistry extends EventEmitter {
     return true;
   }
 
-  _runPoll({ forceGongji = false, forceVolc = false } = {}) {
+  _runPoll({ forceHetao = false, forceGongji = false, forceVolc = false } = {}) {
     const p = (async () => {
       try {
         const gpuCsv = await this.exec('nvidia-smi', [
@@ -543,6 +653,7 @@ export class GpuRegistry extends EventEmitter {
         this.lastPolledAt = Date.now();
       }
       await Promise.all([
+        this.pollHetao({ force: forceHetao || forceGongji }),
         this.pollGongji({ force: forceGongji }),
         this.pollVolc({ force: forceVolc || forceGongji }),
       ]);
@@ -555,26 +666,29 @@ export class GpuRegistry extends EventEmitter {
     return p;
   }
 
-  poll({ forceGongji = false, forceVolc = false } = {}) {
+  poll({ forceHetao = false, forceGongji = false, forceVolc = false } = {}) {
     if (this._pollPromise) {
-      if (!forceGongji && !forceVolc) return this._pollPromise;
+      if (!forceHetao && !forceGongji && !forceVolc) return this._pollPromise;
+      if (forceHetao || forceGongji) this._pendingForce.hetao = true;
       if (forceGongji) this._pendingForce.gongji = true;
       if (forceVolc || forceGongji) this._pendingForce.volc = true;
       if (!this._queuedPollPromise) {
         this._queuedPollPromise = this._pollPromise
           .catch(() => {})
           .then(() => {
+            const nextForceHetao = this._pendingForce.hetao;
             const nextForceGongji = this._pendingForce.gongji;
             const nextForceVolc = this._pendingForce.volc;
+            this._pendingForce.hetao = false;
             this._pendingForce.gongji = false;
             this._pendingForce.volc = false;
             this._queuedPollPromise = null;
-            return this._runPoll({ forceGongji: nextForceGongji, forceVolc: nextForceVolc });
+            return this._runPoll({ forceHetao: nextForceHetao, forceGongji: nextForceGongji, forceVolc: nextForceVolc });
           });
       }
       return this._queuedPollPromise;
     }
-    return this._runPoll({ forceGongji, forceVolc });
+    return this._runPoll({ forceHetao, forceGongji, forceVolc });
   }
 
   register({
@@ -593,7 +707,7 @@ export class GpuRegistry extends EventEmitter {
     ttlMinutes = 240,
   } = {}) {
     const normCluster = normalizeCluster(cluster, host);
-    const defaultHost = normCluster === 'gongji' ? 'gongji' : normCluster === 'volc' ? 'volc-mlp' : 'local';
+    const defaultHost = normCluster === 'gongji' ? 'gongji' : normCluster === 'volc' ? 'volc-mlp' : normCluster === 'hetao' ? this.hetaoHost : 'local';
     const gpuList = Array.isArray(gpus)
       ? gpus.map((g) => String(g).trim()).filter(Boolean)
       : String(gpus || '0').split(',').map((g) => g.trim()).filter(Boolean);
@@ -701,18 +815,20 @@ export class GpuRegistry extends EventEmitter {
     }));
     const active = (list) => list.filter((l) => !l.expired && l.status !== 'done' && l.status !== 'stopped');
     const gpuUnits = (l) => {
-      if (l.gpus.length === 1 && /^x?\d+$/.test(l.gpus[0]) && l.cluster !== 'local' && Number(l.gpus[0].replace(/^x/, '')) > 0) {
+      if (l.gpus.length === 1 && /^x?\d+$/.test(l.gpus[0]) && l.cluster !== 'local' && l.cluster !== 'hetao' && Number(l.gpus[0].replace(/^x/, '')) > 0) {
         return Number(l.gpus[0].replace(/^x/, ''));
       }
       return l.gpus.length;
     };
 
     const localLeases = leases.filter((l) => l.cluster === 'local');
+    const hetaoLeases = leases.filter((l) => l.cluster === 'hetao');
     const gongjiLeases = leases.filter((l) => l.cluster === 'gongji');
     const volcLeases = leases.filter((l) => l.cluster === 'volc');
 
     const activeLeases = active(leases);
     const localBusy = this.localGpus.filter((g) => g.utilization >= 10 || g.processes.length > 0).length;
+    const hetaoBusy = this.hetaoGpus.filter((g) => !g.nvmlError && (g.utilization >= 10 || (g.processes || []).length > 0)).length;
     const gongjiOwnJobs = this.gongjiJobs.filter((j) => j.own);
     const gongjiLiveIds = new Set(this.gongjiJobs.map((j) => j.taskId));
     const gongjiExtraLeaseGpus = active(gongjiLeases)
@@ -730,25 +846,32 @@ export class GpuRegistry extends EventEmitter {
 
     return {
       hostName: this.hostName,
+      hetaoHost: this.hetaoHost,
       taskPrefix: this.taskPrefix,
       lastPolledAt: this.lastPolledAt,
+      hetaoPolledAt: this.hetaoPolledAt,
+      hetaoError: this.hetaoError,
       gongjiPolledAt: this.gongjiPolledAt,
       gongjiError: this.gongjiError,
       volcPolledAt: this.volcPolledAt,
       volcError: this.volcError,
       localGpus: this.localGpus,
+      hetaoGpus: this.hetaoGpus,
       gongjiJobs: this.gongjiJobs,
       volcQueues: this.volcQueues,
       volcJobs: this.volcJobs,
       leases,
       clusters: {
         local: { ...CLUSTER_META.local, localGpus: this.localGpus, leases: localLeases, totalGpus: this.localGpus.length, busyGpus: localBusy },
+        hetao: { ...CLUSTER_META.hetao, host: this.hetaoHost, gpus: this.hetaoGpus, leases: hetaoLeases, totalGpus: this.hetaoGpus.length, busyGpus: hetaoBusy, error: this.hetaoError },
         gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, totalRaw: this.gongjiTotalRaw, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
         volc: { ...CLUSTER_META.volc, queues: this.volcQueues, liveJobs: this.volcJobs, leases: volcLeases, activeGpus: volcActiveGpus },
       },
       summary: {
         localCount: this.localGpus.length,
         localBusy,
+        hetaoCount: this.hetaoGpus.length,
+        hetaoBusy,
         gongjiOwn: gongjiOwnJobs.length,
         gongjiTotal: this.gongjiJobs.length,
         gongjiGpus: gongjiOwnGpus,

@@ -528,6 +528,7 @@
       <div id="gpuClusterTabs" class="subtabs">
         <button class="subtab active" data-cluster="all">ALL</button>
         <button class="subtab" data-cluster="local">本机</button>
+        <button class="subtab" data-cluster="hetao">河套</button>
         <button class="subtab" data-cluster="gongji">共绩</button>
         <button class="subtab" data-cluster="volc">火山</button>
       </div>
@@ -543,9 +544,10 @@
     </div>
   </div>
 
-  <!-- 4-Pool Ring-Gauge Overview Deck -->
+  <!-- 5-Pool Ring-Gauge Overview Deck -->
   <div id="gpuRingDeck" class="gpu-ring-deck">
     <div id="gpuLocalList" class="gpu-deck-slot"></div>
+    <div id="gpuHetaoList" class="gpu-deck-slot"></div>
     <div id="gpuGongjiRing" class="gpu-deck-slot"></div>
     <div id="gpuVolcQueues" class="gpu-deck-slot"></div>
   </div>
@@ -629,6 +631,7 @@
       <label class="field">CLUSTER (集群分类)
         <select id="gpuCluster">
           <option value="local">本机器 (local)</option>
+          <option value="hetao">河套节点 (hetao)</option>
           <option value="gongji">共绩集群 (gongji)</option>
           <option value="volc">火山集群 (volc)</option>
         </select>

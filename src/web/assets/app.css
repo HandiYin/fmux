@@ -1562,7 +1562,7 @@ html[data-theme="day"].has-wallpaper .queue-tray { background: rgba(246, 249, 25
   .kpi-box { padding: 9px 11px; min-width: 0; }
   .kpi-val { font-size: 18px; }
   .kpi-lbl { font-size: 9px; letter-spacing: 0.08em; }
-  #gpuClusterTabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+  #gpuClusterTabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); width: 100%; }
   #gpuClusterTabs .subtab { padding: 6px 2px; font-size: 9.5px; }
   .cli-hint { font-size: 10.5px; padding: 8px 10px; max-width: 100%; }
   .cli-hint code { word-break: break-all; }
@@ -3479,6 +3479,7 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   transition: border-color .16s ease, transform .16s ease, opacity .18s ease, box-shadow .16s ease;
 }
 .gpu-ring-card.cl-local { border-top-color: var(--green); }
+.gpu-ring-card.cl-hetao { border-top-color: var(--violet); }
 .gpu-ring-card.cl-gongji { border-top-color: var(--cyan); }
 .gpu-ring-card.cl-volc { border-top-color: var(--amber); }
 .gpu-ring-card:hover {
@@ -3503,6 +3504,7 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   flex-shrink: 0; white-space: nowrap;
 }
 .gr-badge.cl-local { color: var(--green); border-color: color-mix(in srgb, var(--green) 42%, var(--line)); background: var(--green-dim); }
+.gr-badge.cl-hetao { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 42%, var(--line)); background: var(--violet-dim); }
 .gr-badge.cl-gongji { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 42%, var(--line)); background: var(--cyan-dim); }
 .gr-badge.cl-volc { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, var(--line)); background: var(--amber-dim); }
 .gr-title {

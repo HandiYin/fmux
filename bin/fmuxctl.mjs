@@ -205,6 +205,18 @@ async function main() {
         for (const l of snap.clusters?.local?.leases || []) {
           console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
         }
+        console.log(`=== 河套节点 (hetao · ${snap.hetaoHost || 'hetao'}) ===`);
+        if (snap.hetaoError) console.log(`  [WARN] ${snap.hetaoError}`);
+        for (const g of snap.hetaoGpus || []) {
+          if (g.nvmlError) {
+            console.log(`  GPU ${g.index} ${g.name} | NVML 不可用 (${g.uuid || '-'})`);
+          } else {
+            console.log(`  GPU ${g.index} ${g.name} | ${g.utilization}% | ${g.memoryUsedMb}/${g.memoryTotalMb} MiB | ${g.temperatureC}C | ${g.powerW}W`);
+          }
+        }
+        for (const l of snap.clusters?.hetao?.leases || []) {
+          console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
+        }
         console.log(`=== 共绩集群 (gongji · handi* ${snap.gongjiJobs?.length || 0} live) ===`);
         for (const j of snap.gongjiJobs || []) {
           console.log(`  [LIVE ${j.taskId}] ${j.status}/${j.jobStatus} ${j.subType} ${j.gpuCount}x${j.model} ¥${j.costYuan} — ${j.name}`);

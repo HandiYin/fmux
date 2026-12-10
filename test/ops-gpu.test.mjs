@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createDshLocator, dshAdapter } from '../src/dsh.mjs';
-import { GpuRegistry, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
+import { GpuRegistry, normalizeCluster, parseHetaoProbeOutput, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
 import { cronMatches, OpsEngine } from '../src/ops.mjs';
 import { classify } from '../src/procs/common.mjs';
 import { startWebServer } from '../src/web.mjs';
@@ -260,4 +260,63 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
   } finally {
     await web.close();
   }
+});
+
+test('GpuRegistry polls hetao GPU via SSH, parses live nvidia-smi & NVML fallback, and tracks hetao leases', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-hetao-gpu-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  assert.equal(normalizeCluster('hetao'), 'hetao');
+  assert.equal(normalizeCluster('', '100.64.0.12'), 'hetao');
+
+  // 1) Parse NVML version mismatch fallback from /proc/driver/nvidia
+  const fallbackOut = [
+    '---GPUS---',
+    '---SMI_ERR---',
+    'Failed to initialize NVML: Driver/library version mismatch',
+    'NVML library version: 580.196',
+    '---PROC_INFO---',
+    '===GPU===',
+    'Model: \t\t NVIDIA GeForce RTX 5070 Ti Laptop GPU',
+    'GPU UUID: \t GPU-239750aa-b6ee-d76f-a4cc-2efdbcbb3a56',
+    'Device Minor: \t 0',
+  ].join('\n');
+  const fb = parseHetaoProbeOutput(fallbackOut);
+  assert.equal(fb.gpus.length, 1);
+  assert.equal(fb.gpus[0].name, 'NVIDIA GeForce RTX 5070 Ti Laptop GPU');
+  assert.equal(fb.gpus[0].nvmlError, true);
+  assert.match(fb.error, /NVML 驱动版本不匹配/);
+
+  // 2) Live SSH poll with active compute process
+  const liveOut = [
+    '---GPUS---',
+    '0, GPU-hetao-0, NVIDIA GeForce RTX 5070 Ti Laptop GPU, 78, 9216, 12288, 67, 115.2, 140.0',
+    '---APPS---',
+    'GPU-hetao-0, 4242, /usr/bin/python3, 8800',
+  ].join('\n');
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    gongjiEnabled: false,
+    volcEnabled: false,
+    hetaoEnabled: true,
+    hetaoHost: 'hetao',
+    exec: async (cmd, args) => {
+      if (cmd === 'ssh' && args.includes('hetao')) return liveOut;
+      return '';
+    },
+  });
+  await gpu.poll({ forceHetao: true });
+  gpu.register({ cluster: 'hetao', gpus: '0', session: 'eval-node', task: 'handi-hetao-eval', model: 'RTX 5070 Ti' });
+
+  const snap = gpu.snapshot();
+  assert.equal(snap.hetaoGpus.length, 1);
+  assert.equal(snap.hetaoGpus[0].utilization, 78);
+  assert.equal(snap.hetaoGpus[0].processes.length, 1);
+  assert.equal(snap.hetaoError, '');
+  assert.equal(snap.summary.hetaoCount, 1);
+  assert.equal(snap.summary.hetaoBusy, 1);
+  assert.equal(snap.clusters.hetao.leases.length, 1);
 });
