@@ -331,6 +331,7 @@
           <span id="wsStatus" class="u-chip"></span>
           <span id="wsTeamBadge" class="u-chip ws-team-pill" style="display:none"></span>
           <button id="wsTeamActionBtn" type="button" class="btn xs ghost ws-team-btn" style="display:none"></button>
+          <button id="wsAutorunBtn" type="button" class="btn xs ghost ws-team-btn" style="display:none" title="开启或管理本项目过夜自治模式 (AUTORUN)">⚡ AUTORUN</button>
           <button id="wsTeamLeadJump" type="button" class="btn xs ghost ws-team-btn" style="display:none"></button>
           <span id="wsModel" class="u-chip" style="display:none"></span>
           <button id="wsHealthPill" type="button" class="u-chip ws-health-pill" style="display:none"></button>
@@ -999,6 +1000,7 @@
   <div class="modal-stripe"></div>
   <form id="autorunForm" class="modal-body">
     <h3 id="autorunDlgTitle" style="margin:0 0 6px;font-size:16px">⚡ AUTORUN // 过夜无人值守自治模式</h3>
+    <div id="autorunLiveControls" class="team-autorun-banner" style="display:none;margin:0 0 8px"></div>
     <div class="handoff-status">开启后：非红线问题不再询问人类，持续并行迭代直至指标收敛、平台期或时间/波次预算耗尽，自动生成 MORNING_DIGEST.md 晨报；你随时发消息给主管将立即自动暂停接管。</div>
     <div class="field">
       <label>收敛目标 / 过夜任务指令（必填）</label>

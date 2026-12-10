@@ -1903,8 +1903,36 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     // Team Supervisor / Worker controls in Session Header (PRTS tactical style, zero emoji)
     const teamBadge = $('wsTeamBadge');
     const teamActBtn = $('wsTeamActionBtn');
+    const wsAutorunBtn = $('wsAutorunBtn');
     const leadJumpBtn = $('wsTeamLeadJump');
     const tb = s.team || null;
+    if (wsAutorunBtn) {
+      const arProjId = tb?.projectId || s.projectId || '';
+      const arTeam = arProjId ? (state.teams || {})[arProjId] : null;
+      const arProj = arProjId ? (state.projects || []).find((p) => p.id === arProjId) : null;
+      const showAr = Boolean(arProjId && (tb?.isSupervisor || arTeam?.supervisorId));
+      if (showAr) {
+        const ar = arTeam?.autorun || null;
+        const st = String(ar?.state || 'off');
+        wsAutorunBtn.style.display = '';
+        if (st === 'running') {
+          wsAutorunBtn.textContent = `⚡ ${ar.waveCount || 0}/${ar.maxWaves || 6}W · ${fmtAutorunRemain(ar.deadlineAt)}`;
+          wsAutorunBtn.className = 'btn xs btn-autorun-on ws-team-btn';
+          wsAutorunBtn.title = '本项目 AUTORUN 运行中 · 点击管理或调整';
+        } else if (st === 'paused') {
+          wsAutorunBtn.textContent = '⚡ PAUSED';
+          wsAutorunBtn.className = 'btn xs btn-autorun-paused ws-team-btn';
+          wsAutorunBtn.title = '本项目 AUTORUN 已暂停 · 点击恢复或重设';
+        } else {
+          wsAutorunBtn.textContent = '⚡ AUTORUN';
+          wsAutorunBtn.className = 'btn xs ghost ws-team-btn';
+          wsAutorunBtn.title = '开启本项目过夜无人值守自治模式 (AUTORUN)';
+        }
+        wsAutorunBtn.onclick = () => openAutorunDialog(arProjId, arProj, arTeam);
+      } else {
+        wsAutorunBtn.style.display = 'none';
+      }
+    }
     if (teamBadge && teamActBtn && leadJumpBtn) {
       if (tb?.isSupervisor) {
         teamBadge.style.display = '';
@@ -2028,6 +2056,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (res.team) {
       state.teams = { ...(state.teams || {}), [projId]: res.team };
       renderProjectHub();
+      const cur = state.sessions.find((x) => x.key === state.selectedKey);
+      if (cur) syncSessionProjectControls(cur);
     }
     return res;
   }
@@ -2047,6 +2077,42 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     $('autorunTarget').value = ar.targetValue != null ? String(ar.targetValue) : '';
     $('autorunMinDelta').value = ar.minDelta != null ? String(ar.minDelta) : '0.001';
     $('autorunErr').style.display = 'none';
+    const liveCtl = $('autorunLiveControls');
+    if (liveCtl) {
+      const st = String(ar.state || 'off');
+      if (st === 'running' || st === 'paused') {
+        liveCtl.style.display = '';
+        liveCtl.className = `team-autorun-banner${st === 'paused' ? ' st-paused' : ''}`;
+        liveCtl.innerHTML = `
+          <div class="autorun-row">
+            <div class="autorun-meta">
+              <strong>当前状态: ${esc(st.toUpperCase())}</strong>
+              <span>波次 ${ar.waveCount || 0}/${ar.maxWaves || 6}</span>
+              ${st === 'running' ? `<span>剩余 ${esc(fmtAutorunRemain(ar.deadlineAt))}</span>` : ''}
+            </div>
+            <div class="autorun-actions">
+              ${st === 'running'
+                ? '<button type="button" class="btn xs ghost" data-dlg-ar="pause">PAUSE</button>'
+                : '<button type="button" class="btn xs btn-lead" data-dlg-ar="resume">RESUME</button>'}
+              <button type="button" class="btn xs danger" data-dlg-ar="stop">STOP</button>
+            </div>
+          </div>
+        `;
+        liveCtl.querySelectorAll('[data-dlg-ar]').forEach((b) => {
+          b.onclick = async () => {
+            try {
+              await callProjectAutorun(projId, { action: b.dataset.dlgAr });
+              dlg.close();
+            } catch (err) {
+              $('autorunErr').textContent = err.message;
+              $('autorunErr').style.display = '';
+            }
+          };
+        });
+      } else {
+        liveCtl.style.display = 'none';
+      }
+    }
     dlg.showModal();
   }
 
