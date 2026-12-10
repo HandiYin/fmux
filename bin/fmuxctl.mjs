@@ -797,6 +797,78 @@ async function main() {
       }
       throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|wait|board|ask-user|autorun|pause|resume|takeover|role');
     }
+    case 'autorun': {
+      const envSession = process.env.FMUX_SESSION || process.env.TMUX_PANE || '';
+      const sessionRef = take(args, '--session') || take(args, '-s') || envSession;
+      const scope = take(args, '--scope') || 'auto';
+      const op = (args.shift() || 'status').toLowerCase();
+      if (op === 'status') {
+        const r = await call('session.autorun', { sessionRef, action: 'status', scope });
+        if (json) return console.log(JSON.stringify(r, null, 2));
+        const ar = r.autorun || {};
+        console.log(`⚡ AUTORUN [${String(ar.state || 'off').toUpperCase()}] (${r.scope || 'session'}:${r.sessionName || r.projectId || ''}) mode=${ar.mode || 'engineering'} waves=${ar.waveCount || 0}/${ar.maxWaves || 6} nudges=${ar.nudgeCount || 0}/${ar.maxConsecutiveNudges || 3}`);
+        if (ar.goal) console.log(`Goal: ${ar.goal}`);
+        if (ar.metricName) console.log(`Metric: ${ar.metricName} (${ar.metricDirection || 'min'}) best=${ar.bestVerifiedValue ?? '—'} target=${ar.targetValue ?? '—'} noGain=${ar.noGainStreak || 0}/${ar.plateauPatience || 2}`);
+        if (ar.deadlineAt) console.log(`Deadline: ${new Date(ar.deadlineAt).toISOString()}`);
+        if (ar.stopReason) console.log(`StopReason: ${ar.stopReason}`);
+        if (ar.digestPath) console.log(`Digest: ${ar.digestPath}`);
+        return undefined;
+      }
+      if (op === 'start') {
+        const goalFlag = take(args, '--goal') || '';
+        const hoursRaw = take(args, '--hours');
+        const maxWavesRaw = take(args, '--max-waves');
+        const metricName = take(args, '--metric-name') || '';
+        const direction = take(args, '--direction') || 'min';
+        const targetRaw = take(args, '--target');
+        const minDeltaRaw = take(args, '--min-delta');
+        const plateauPatienceRaw = take(args, '--plateau-patience');
+        const goal = goalFlag || args.join(' ').trim();
+        return printAck(await call('session.autorun', {
+          sessionRef, scope, action: 'start', goal,
+          ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+          ...(maxWavesRaw !== undefined ? { maxWaves: Number(maxWavesRaw) } : {}),
+          ...(metricName ? { metricName, direction } : {}),
+          ...(targetRaw !== undefined ? { targetValue: Number(targetRaw) } : {}),
+          ...(minDeltaRaw !== undefined ? { minDelta: Number(minDeltaRaw) } : {}),
+          ...(plateauPatienceRaw !== undefined ? { plateauPatience: Number(plateauPatienceRaw) } : {}),
+        }));
+      }
+      if (op === 'pause' || op === 'stop') {
+        const reason = take(args, '--reason') || args.join(' ').trim() || `manual_${op}`;
+        return printAck(await call('session.autorun', { sessionRef, scope, action: op, reason }));
+      }
+      if (op === 'resume') {
+        const hoursRaw = take(args, '--hours');
+        return printAck(await call('session.autorun', {
+          sessionRef, scope, action: 'resume',
+          ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+        }));
+      }
+      if (op === 'wave') {
+        const waveId = take(args, '--wave-id') || '';
+        const evidence = take(args, '--evidence') || '';
+        const metricValueRaw = take(args, '--metric-value');
+        const summaryFlag = take(args, '--summary');
+        const summary = summaryFlag ?? args.join(' ').trim();
+        return printAck(await call('session.autorun', {
+          sessionRef, scope, action: 'wave', waveId, evidence, summary,
+          ...(metricValueRaw !== undefined ? { metricValue: Number(metricValueRaw) } : {}),
+        }));
+      }
+      if (op === 'finish') {
+        const outcome = take(args, '--outcome') || 'converged';
+        const evidence = take(args, '--evidence') || '';
+        const metricValueRaw = take(args, '--metric-value');
+        const summaryFlag = take(args, '--summary');
+        const summary = summaryFlag ?? args.join(' ').trim();
+        return printAck(await call('session.autorun', {
+          sessionRef, scope, action: 'finish', outcome, evidence, summary,
+          ...(metricValueRaw !== undefined ? { metricValue: Number(metricValueRaw) } : {}),
+        }));
+      }
+      throw new Error('usage: fmuxctl autorun [--session S] status|start|pause|resume|stop|wave|finish [flags]');
+    }
     case 'dev': {
       const sub = args.shift();
       if (sub === 'say') return console.log(JSON.stringify(await call('dev.say', { replyTo: take(args, '--reply-to'), text: args.join(' ') })));

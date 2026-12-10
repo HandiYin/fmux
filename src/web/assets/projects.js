@@ -257,7 +257,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<span class="u-rail-0" aria-hidden="true"></span><div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-branch" aria-hidden="true"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div>`;
+      card.innerHTML = `<span class="u-rail-0" aria-hidden="true"></span><div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-branch" aria-hidden="true"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-ar" style="display:none"></span><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div>`;
       card.onclick = () => selectSessionKey(s.key);
       card.querySelector('.u-move-btn').onclick = (ev) => {
         ev.stopPropagation();
@@ -283,6 +283,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (card.dataset.depth !== String(depth)) card.dataset.depth = String(depth);
     if (card.dataset.branch !== branch) card.dataset.branch = branch;
 
+    const ar = s.autorun || (isLead && s.projectId ? state.teams?.[s.projectId]?.autorun : null);
+    const arState = String(ar?.state || 'off');
+    const isAutorunOn = arState === 'running';
+    const isAutorunPaused = arState === 'paused';
     const dispSt = getDisplayStatus(s);
     const isActive = !state.selectedProjectId && s.key === state.selectedKey;
     const active = isActive ? ' active' : '';
@@ -290,6 +294,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       isLead ? 'is-lead' : '',
       isReviewer ? 'is-reviewer' : '',
       isFork ? 'is-fork' : '',
+      isAutorunOn ? 'is-autorun' : '',
       isBranchLast ? 'is-branch-last' : '',
       hasOuterRail0 ? 'has-outer-rail-0' : '',
       state.drafts.has(s.key) ? 'has-draft' : '',
@@ -297,6 +302,23 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     ].filter(Boolean).map((c) => ` ${c}`).join('');
     const nextCls = `unit-card st-${dispSt}${active}${extraFlags}`;
     if (card.className !== nextCls) card.className = nextCls;
+
+    const arEl = card.querySelector('.u-ar');
+    if (arEl) {
+      if (isAutorunOn) {
+        arEl.style.display = '';
+        arEl.className = 'u-ar running';
+        arEl.textContent = '⚡';
+        arEl.title = `AUTORUN 运行中 · ${ar.waveCount || 0}/${ar.maxWaves || 6}W · 剩余 ${fmtAutorunRemain(ar.deadlineAt)}`;
+      } else if (isAutorunPaused) {
+        arEl.style.display = '';
+        arEl.className = 'u-ar paused';
+        arEl.textContent = '⚡‖';
+        arEl.title = 'AUTORUN 已暂停';
+      } else {
+        arEl.style.display = 'none';
+      }
+    }
 
     const fixedId = pad2(globalIdx + 1);
     const idxEl = card.querySelector('.u-idx');
@@ -326,6 +348,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (s.attention?.summary) tipParts.push(`${s.attention.detailLabel || s.attention.label}: ${s.attention.summary}`);
     if (s.team?.discussing) tipParts.push(`${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}`);
     if (isLead) tipParts.push('LEAD');
+    if (isAutorunOn) tipParts.push(`⚡ AUTORUN ${ar.waveCount || 0}/${ar.maxWaves || 6}W`);
+    else if (isAutorunPaused) tipParts.push('⚡ AUTORUN PAUSED');
     if (isReviewer) tipParts.push('REVIEWER');
     if (s.team?.humanTakeover) tipParts.push('MANUAL');
     if (s.kind) tipParts.push(KIND_LABEL[s.kind] || s.kind);
@@ -487,6 +511,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         ? pTeam.openCouncilCount
         : pCouncils.filter((c) => c.status === 'open').length;
       const pillParts = [];
+      const projArRunning = pTeam?.autorun?.state === 'running' || pSessions.some((x) => x.autorun?.state === 'running');
+      const projArPaused = !projArRunning && (pTeam?.autorun?.state === 'paused' || pSessions.some((x) => x.autorun?.state === 'paused'));
+      if (projArRunning) {
+        pillParts.push('<span class="proj-pill autorun" title="⚡ AUTORUN 过夜自治运行中">⚡</span>');
+      } else if (projArPaused) {
+        pillParts.push('<span class="proj-pill autorun-paused" title="⚡ AUTORUN 已暂停">⚡‖</span>');
+      }
       if (attnSess.length) {
         const tip = attnSess.map((x) => `${x.name} (${getDisplayStatusLabel(x, { detailed: true })})`).join('、');
         pillParts.push(`<span class="proj-pill attn" title="${attnSess.length} 个待你处理：${esc(tip)}">!${attnSess.length}</span>`);
@@ -1910,25 +1941,29 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const arProjId = tb?.projectId || s.projectId || '';
       const arTeam = arProjId ? (state.teams || {})[arProjId] : null;
       const arProj = arProjId ? (state.projects || []).find((p) => p.id === arProjId) : null;
-      const showAr = Boolean(arProjId && (tb?.isSupervisor || arTeam?.supervisorId));
-      if (showAr) {
-        const ar = arTeam?.autorun || null;
+      const isLeadSess = Boolean(tb?.isSupervisor && arProjId);
+      const canAutorun = s.kind !== 'shell' && !tb?.isReviewer;
+      if (canAutorun) {
+        const ar = isLeadSess ? (arTeam?.autorun || s.autorun || null) : (s.autorun || null);
         const st = String(ar?.state || 'off');
         wsAutorunBtn.style.display = '';
         if (st === 'running') {
           wsAutorunBtn.textContent = `⚡ ${ar.waveCount || 0}/${ar.maxWaves || 6}W · ${fmtAutorunRemain(ar.deadlineAt)}`;
           wsAutorunBtn.className = 'btn xs btn-autorun-on ws-team-btn';
-          wsAutorunBtn.title = '本项目 AUTORUN 运行中 · 点击管理或调整';
+          wsAutorunBtn.title = isLeadSess ? '本项目 AUTORUN 运行中 · 点击管理或调整' : '本会话 AUTORUN 运行中 · 点击管理或调整';
         } else if (st === 'paused') {
           wsAutorunBtn.textContent = '⚡ PAUSED';
           wsAutorunBtn.className = 'btn xs btn-autorun-paused ws-team-btn';
-          wsAutorunBtn.title = '本项目 AUTORUN 已暂停 · 点击恢复或重设';
+          wsAutorunBtn.title = 'AUTORUN 已暂停 · 点击恢复或重设';
         } else {
           wsAutorunBtn.textContent = '⚡ AUTORUN';
           wsAutorunBtn.className = 'btn xs ghost ws-team-btn';
-          wsAutorunBtn.title = '开启本项目过夜无人值守自治模式 (AUTORUN)';
+          wsAutorunBtn.title = isLeadSess ? '开启本项目过夜无人值守自治模式 (AUTORUN)' : '开启本会话过夜无人值守自治模式 (AUTORUN)';
         }
-        wsAutorunBtn.onclick = () => openAutorunDialog(arProjId, arProj, arTeam);
+        wsAutorunBtn.onclick = () => {
+          if (isLeadSess) openAutorunDialog(arProjId, arProj, arTeam);
+          else openSessionAutorunDialog(s);
+        };
       } else {
         wsAutorunBtn.style.display = 'none';
       }
@@ -2036,7 +2071,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
   }
 
-  let autorunDialogProjId = '';
+  let autorunDialogCtx = { scope: 'project', projId: '', sessionKey: '' };
   const dismissedAutorunDigests = new Map();
 
   function fmtAutorunRemain(deadlineAt) {
@@ -2056,18 +2091,33 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (res.team) {
       state.teams = { ...(state.teams || {}), [projId]: res.team };
       renderProjectHub();
+      renderSessions();
       const cur = state.sessions.find((x) => x.key === state.selectedKey);
       if (cur) syncSessionProjectControls(cur);
     }
     return res;
   }
 
-  function openAutorunDialog(projId, project, team) {
+  async function callSessionAutorun(sessionKey, payload) {
+    const res = await api(`/api/session/${encodeURIComponent(sessionKey)}/autorun`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'session', ...payload }),
+    });
+    const target = state.sessions.find((x) => x.key === sessionKey);
+    if (target && res.autorun) {
+      target.autorun = { scope: 'session', ...res.autorun };
+      renderSessions();
+      if (state.selectedKey === sessionKey) syncSessionProjectControls(target);
+    }
+    return res;
+  }
+
+  function populateAutorunDialog({ scope = 'project', projId = '', sessionKey = '', title = '', ar = {} } = {}) {
     const dlg = $('autorunDialog');
-    if (!dlg || !projId) return;
-    autorunDialogProjId = projId;
-    const ar = team?.autorun || {};
-    $('autorunDlgTitle').textContent = `⚡ AUTORUN // ${project?.name || projId}`;
+    if (!dlg) return;
+    autorunDialogCtx = { scope, projId, sessionKey };
+    $('autorunDlgTitle').textContent = title || '⚡ AUTORUN // 过夜无人值守自治模式';
     $('autorunGoal').value = ar.goal || '';
     $('autorunHours').value = '8';
     $('autorunMaxWaves').value = String(ar.maxWaves || 6);
@@ -2080,6 +2130,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const liveCtl = $('autorunLiveControls');
     if (liveCtl) {
       const st = String(ar.state || 'off');
+      const terminalStates = new Set(['converged', 'plateau', 'stuck', 'deadline', 'max_waves', 'hard_block', 'stopped']);
       if (st === 'running' || st === 'paused') {
         liveCtl.style.display = '';
         liveCtl.className = `team-autorun-banner${st === 'paused' ? ' st-paused' : ''}`;
@@ -2101,7 +2152,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         liveCtl.querySelectorAll('[data-dlg-ar]').forEach((b) => {
           b.onclick = async () => {
             try {
-              await callProjectAutorun(projId, { action: b.dataset.dlgAr });
+              if (scope === 'session') await callSessionAutorun(sessionKey, { action: b.dataset.dlgAr });
+              else await callProjectAutorun(projId, { action: b.dataset.dlgAr });
               dlg.close();
             } catch (err) {
               $('autorunErr').textContent = err.message;
@@ -2109,11 +2161,44 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             }
           };
         });
+      } else if (terminalStates.has(st) && (ar.stopReason || ar.digestPath)) {
+        liveCtl.style.display = '';
+        liveCtl.className = `team-autorun-banner${st === 'converged' || st === 'plateau' ? ' st-done' : (st === 'hard_block' || st === 'stuck' ? ' st-alert' : '')}`;
+        liveCtl.innerHTML = `
+          <div class="autorun-row">
+            <div class="autorun-meta">
+              <strong>上次晨报 [${esc(st.toUpperCase())}]</strong>
+              <span>完成 ${ar.waveCount || 0}/${ar.maxWaves || 6} 波</span>
+            </div>
+          </div>
+          ${ar.stopReason ? `<div class="autorun-goal">原因：${esc(ar.stopReason)}</div>` : ''}
+          ${ar.digestPath ? `<div class="autorun-meta">晨报路径：<code>${esc(ar.digestPath)}</code></div>` : ''}
+        `;
       } else {
         liveCtl.style.display = 'none';
       }
     }
     dlg.showModal();
+  }
+
+  function openAutorunDialog(projId, project, team) {
+    if (!projId) return;
+    populateAutorunDialog({
+      scope: 'project',
+      projId,
+      title: `⚡ AUTORUN // 项目: ${project?.name || projId}`,
+      ar: team?.autorun || {},
+    });
+  }
+
+  function openSessionAutorunDialog(session) {
+    if (!session) return;
+    populateAutorunDialog({
+      scope: 'session',
+      sessionKey: session.key,
+      title: `⚡ AUTORUN // 会话: ${session.name || session.key}`,
+      ar: session.autorun || {},
+    });
   }
 
   if ($('autorunForm')) {
@@ -2143,8 +2228,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       btn.disabled = true;
       btn.textContent = 'STARTING…';
       try {
-        await callProjectAutorun(autorunDialogProjId, payload);
-        dismissedAutorunDigests.delete(autorunDialogProjId);
+        if (autorunDialogCtx.scope === 'session') {
+          await callSessionAutorun(autorunDialogCtx.sessionKey, payload);
+        } else {
+          await callProjectAutorun(autorunDialogCtx.projId, payload);
+          dismissedAutorunDigests.delete(autorunDialogCtx.projId);
+        }
         dlg.close();
       } catch (err) {
         errEl.textContent = err.message;

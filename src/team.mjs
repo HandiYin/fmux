@@ -11,6 +11,7 @@ import {
   AUTORUN_STATES,
   buildAutorunCouncilPolicy,
   buildAutorunProtocol,
+  buildSessionAutorunProtocol,
   classifyCouncilEscalation,
   computeMetricImprovement,
   computeObjectiveProgressSig,
@@ -18,6 +19,7 @@ import {
   DEFAULT_AUTORUN_MAX_WAVES,
   defaultAutorunState,
   detectProjectTrainingStatus,
+  detectSessionTrainingStatus,
   extractEvalRecordAndMetric,
   isMetricTargetMet,
   normalizeAutorunState,
@@ -438,7 +440,7 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultOfflinePeerGraceMs = typeof cfgOfflinePeer === 'number' && Number.isFinite(cfgOfflinePeer)
       ? Math.max(0, cfgOfflinePeer)
       : 90 * 1000;
-    this.data = { version: 1, teams: {}, manualModelOverrides: [] };
+    this.data = { version: 1, teams: {}, sessionAutoruns: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
     this.eventSeq = new Map(); // projectId -> monotonic event seq
@@ -852,6 +854,14 @@ export class TeamCoordinator extends EventEmitter {
         ? [...new Set(parsed.manualModelOverrides.filter(Boolean).map(String))]
         : [];
       for (const sid of this.data.manualModelOverrides) this.manualModelOverrides.add(sid);
+      this.data.sessionAutoruns = {};
+      if (parsed?.sessionAutoruns && typeof parsed.sessionAutoruns === 'object') {
+        for (const [sid, rawAr] of Object.entries(parsed.sessionAutoruns)) {
+          if (sid && rawAr && typeof rawAr === 'object') {
+            this.data.sessionAutoruns[sid] = normalizeAutorunState(rawAr);
+          }
+        }
+      }
       if (parsed && typeof parsed.teams === 'object' && parsed.teams) {
         this.data.teams = parsed.teams;
         for (const t of Object.values(this.data.teams)) {
@@ -1328,6 +1338,11 @@ export class TeamCoordinator extends EventEmitter {
       this.manualModelOverrides.delete(oldName);
       this.manualModelOverrides.add(newName);
       this.data.manualModelOverrides = [...this.manualModelOverrides];
+      overrideRenamed = true;
+    }
+    if (this.data.sessionAutoruns?.[oldName] && !this.data.sessionAutoruns[newName]) {
+      this.data.sessionAutoruns[newName] = this.data.sessionAutoruns[oldName];
+      delete this.data.sessionAutoruns[oldName];
       overrideRenamed = true;
     }
     let anyTeamDirty = false;
@@ -2897,6 +2912,16 @@ export class TeamCoordinator extends EventEmitter {
   onHumanMessage(session, text = '', { council = false } = {}) {
     if (!session) return null;
     const cleanReply = String(text || '').trim();
+    // Standalone / non-Lead session AUTORUN immediately pauses when the human sends a direct message!
+    const rawSid = sessionProjectIdentity(session);
+    if (cleanReply && !cleanReply.startsWith('/') && rawSid && this.data.sessionAutoruns?.[rawSid]?.state === 'running') {
+      const ar = this.data.sessionAutoruns[rawSid];
+      ar.state = 'paused';
+      ar.enabled = false;
+      ar.stopReason = 'human_message_auto_pause';
+      ar.updatedAt = Date.now();
+      this.changed('');
+    }
     const explicitManual = Boolean(council || /\[council\]/i.test(cleanReply))
       && !/\[no-council\]|#quick\b/i.test(cleanReply)
       && !cleanReply.startsWith('/');
@@ -4721,6 +4746,25 @@ export class TeamCoordinator extends EventEmitter {
           };
           emitted.push({ projectId, kind: kindMap[arRes.action], ...arRes });
         }
+      }
+    }
+    // Standalone / non-Lead session AUTORUN watchdog pass
+    for (const [sid, rawAr] of Object.entries(this.data.sessionAutoruns || {})) {
+      if (!rawAr || rawAr.state !== 'running') continue;
+      const arRes = await this.runSessionAutorunWatchdog(sid, { now, liveAll, filterProjectId }).catch((err) => {
+        log('warn', 'session.autorun.watchdog', { sid, message: err.message });
+        return null;
+      });
+      if (arRes && ['nudged', 'training_heartbeat', 'stuck', 'deadline', 'max_waves', 'handoff_triggered'].includes(arRes.action)) {
+        const kindMap = {
+          nudged: 'session_autorun_nudge',
+          training_heartbeat: 'session_autorun_training_heartbeat',
+          stuck: 'session_autorun_stuck',
+          deadline: 'session_autorun_deadline',
+          max_waves: 'session_autorun_max_waves',
+          handoff_triggered: 'session_autorun_handoff_triggered',
+        };
+        emitted.push({ sessionId: sid, kind: kindMap[arRes.action], ...arRes });
       }
     }
     for (const k of [...this.watchdogRepeatCounts.keys()]) {
@@ -6850,6 +6894,443 @@ export class TeamCoordinator extends EventEmitter {
       fallbackText: `[AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}] 检测到项目处于空闲（无在跑 GPU/任务）且尚未收敛（波次 ${autorun.waveCount}/${autorun.maxWaves}）。请立即检查最新进展并启动下一波实验/任务；若已满足收敛条件或达到平台期，请调用 \`fmuxctl team autorun finish --project ${projectId} --outcome converged|plateau --evidence <path> "<晨报摘要>"\` 优雅收口。`,
     }).catch(() => {});
     return { action: 'nudged', nudgeCount: autorun.nudgeCount };
+  }
+
+  // ---- Standalone / Non-Lead Session AUTORUN (Universal Support for Any Non-Shell Session) ----
+
+  resolveSessionForAutorun(sessionRef) {
+    if (!sessionRef) throw new TeamError(400, '必须指定会话标识 (--session)。');
+    const live = (typeof sessionRef === 'object' && sessionRef.key)
+      ? sessionRef
+      : this.findLiveSessionByIdOrRef(String(sessionRef), { allowFuzzy: true });
+    if (!live) throw new TeamError(404, `找不到会话: ${sessionRef}`);
+    if (live.kind === 'shell') throw new TeamError(400, 'Shell 会话不支持 AUTORUN 自治模式。');
+    const sid = sessionProjectIdentity(live);
+    const found = this.resolveTeamForSession(live);
+    const isProjectSupervisor = Boolean(found?.team?.supervisorId && this.syncSupervisorIdIfDrifted(found.projectId, found.team, live, sid));
+    return { live, sid, found, isProjectSupervisor };
+  }
+
+  getSessionAutorunState(session) {
+    if (!session || session.kind === 'shell') return null;
+    const sid = sessionProjectIdentity(session);
+    const found = this.resolveTeamForSession(session);
+    if (found?.team?.supervisorId && this.syncSupervisorIdIfDrifted(found.projectId, found.team, session, sid)) {
+      return {
+        scope: 'project',
+        projectId: found.projectId,
+        ...normalizeAutorunState(found.team.autorun),
+      };
+    }
+    const raw = sid ? this.data.sessionAutoruns?.[sid] : null;
+    if (!raw) return null;
+    const norm = normalizeAutorunState(raw);
+    if (norm.state === 'off' && !norm.stopReason && !norm.digestPath) return null;
+    return {
+      scope: 'session',
+      sessionId: sid,
+      sessionName: session.name || '',
+      ...norm,
+    };
+  }
+
+  sessionAutorunStatus(sessionRef) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (isProjectSupervisor && found?.projectId) {
+      return { ...this.autorunStatus(found.projectId), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
+  }
+
+  async startSessionAutorun(sessionRef, {
+    goal = '',
+    hours = DEFAULT_AUTORUN_HOURS,
+    maxWaves = DEFAULT_AUTORUN_MAX_WAVES,
+    metricName = '',
+    direction = 'min',
+    targetValue = null,
+    minDelta = 0.001,
+    plateauPatience = 2,
+    idleNudgeMs = null,
+    maxConsecutiveNudges = null,
+    trainingHeartbeatMs = null,
+    maxAutoHandoffs = 3,
+    scope = 'auto',
+  } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      const res = await this.startAutorun(found.projectId, {
+        goal, hours, maxWaves, metricName, direction, targetValue, minDelta, plateauPatience,
+        idleNudgeMs, maxConsecutiveNudges, trainingHeartbeatMs, maxAutoHandoffs,
+      });
+      return { ...res, scope: 'project' };
+    }
+    const cleanGoal = String(goal || '').trim();
+    if (!cleanGoal) throw new TeamError(400, '启动 AUTORUN 必须提供收敛目标 (--goal)。');
+    const cleanMetric = String(metricName || '').trim();
+    const numHours = Math.max(0.1, Math.min(24, Number(hours) || DEFAULT_AUTORUN_HOURS));
+    const numWaves = Math.max(1, Math.min(30, Math.floor(Number(maxWaves) || DEFAULT_AUTORUN_MAX_WAVES)));
+    const numTarget = (targetValue !== null && targetValue !== undefined && targetValue !== '') ? Number(targetValue) : null;
+    if (cleanMetric && (numTarget === null || !Number.isFinite(numTarget))) {
+      throw new TeamError(400, '指标模式（指定了 --metric-name）必须同时提供数值型 --target。');
+    }
+    const now = Date.now();
+    const autorun = defaultAutorunState();
+    autorun.enabled = true;
+    autorun.state = 'running';
+    autorun.mode = cleanMetric ? 'metric' : 'engineering';
+    autorun.goal = cleanGoal.slice(0, 1200);
+    autorun.metricName = cleanMetric;
+    autorun.metricDirection = (String(direction || '').toLowerCase() === 'max' || String(direction || '').toLowerCase() === 'higher') ? 'max' : 'min';
+    autorun.targetValue = numTarget;
+    autorun.minDelta = Math.max(0, Number(minDelta) || 0.001);
+    autorun.plateauPatience = Math.max(1, Math.min(10, Math.floor(Number(plateauPatience) || 2)));
+    autorun.startedAt = now;
+    autorun.updatedAt = now;
+    autorun.deadlineAt = now + Math.round(numHours * 3600 * 1000);
+    autorun.maxWaves = numWaves;
+    if (Number.isFinite(Number(idleNudgeMs)) && idleNudgeMs !== null) autorun.idleNudgeMs = Math.max(100, Number(idleNudgeMs));
+    if (Number.isFinite(Number(maxConsecutiveNudges)) && maxConsecutiveNudges !== null) autorun.maxConsecutiveNudges = Math.max(1, Math.min(20, Math.floor(Number(maxConsecutiveNudges))));
+    if (Number.isFinite(Number(trainingHeartbeatMs)) && trainingHeartbeatMs !== null) autorun.trainingHeartbeatMs = Math.max(100, Number(trainingHeartbeatMs));
+    autorun.maxAutoHandoffs = Math.max(0, Math.min(10, Math.floor(Number(maxAutoHandoffs) ?? 3)));
+    if (!this.data.sessionAutoruns || typeof this.data.sessionAutoruns !== 'object') this.data.sessionAutoruns = {};
+    this.data.sessionAutoruns[sid] = autorun;
+    this.changed(found?.projectId || '');
+
+    const proto = buildSessionAutorunProtocol(autorun, live);
+    if (proto) {
+      await this.deliver(live, proto).catch(() => {});
+    }
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
+  }
+
+  pauseSessionAutorun(sessionRef, { reason = 'manual_pause', scope = 'auto' } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...this.pauseAutorun(found.projectId, { reason }), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    if (autorun.state === 'running') {
+      autorun.state = 'paused';
+      autorun.enabled = false;
+      autorun.stopReason = String(reason || 'manual_pause');
+      autorun.updatedAt = Date.now();
+      this.data.sessionAutoruns[sid] = autorun;
+      this.changed(found?.projectId || '');
+    }
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
+  }
+
+  async resumeSessionAutorun(sessionRef, { extendHours = 0, scope = 'auto' } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.resumeAutorun(found.projectId, { extendHours })), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    if (autorun.state !== 'paused') {
+      throw new TeamError(409, `会话 AUTORUN 当前状态为 ${autorun.state}，仅 paused 状态可恢复。`);
+    }
+    const now = Date.now();
+    if (Number(extendHours) > 0) {
+      autorun.deadlineAt = Math.max(autorun.deadlineAt || now, now) + Math.round(Number(extendHours) * 3600 * 1000);
+    } else if (!autorun.deadlineAt || autorun.deadlineAt <= now) {
+      autorun.deadlineAt = now + DEFAULT_AUTORUN_HOURS * 3600 * 1000;
+    }
+    autorun.state = 'running';
+    autorun.enabled = true;
+    autorun.stopReason = '';
+    autorun.nudgeCount = 0;
+    autorun.updatedAt = now;
+    this.data.sessionAutoruns[sid] = autorun;
+    this.changed(found?.projectId || '');
+
+    const proto = buildSessionAutorunProtocol(autorun, live);
+    if (proto) {
+      await this.deliver(live, `[AUTORUN RESUMED]\n${proto}`).catch(() => {});
+    }
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
+  }
+
+  async stopSessionAutorun(sessionRef, { reason = 'manual_stop', scope = 'auto' } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.stopAutorun(found.projectId, { reason })), scope: 'project' };
+    }
+    return this.finalizeSessionAutorun(sid, 'stopped', String(reason || 'manual_stop'), { live, found });
+  }
+
+  async recordSessionAutorunWave(sessionRef, {
+    waveId = '',
+    summary = '',
+    evidence = '',
+    metricValue = null,
+    scope = 'auto',
+  } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.recordAutorunWave(found.projectId, { waveId, summary, evidence, metricValue })), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    if (autorun.state !== 'running') {
+      throw new TeamError(409, `会话 AUTORUN 当前未处于 running 状态 (${autorun.state})，无法上报波次。`);
+    }
+    const cleanWaveId = String(waveId || '').trim();
+    if (!cleanWaveId) throw new TeamError(400, '上报波次必须提供 --wave-id <id>。');
+    const rootDir = live.cwd || (found?.projectId ? this.projectStore?.get?.(found.projectId)?.rootCwd : '') || '';
+    const evCheck = validateProjectEvidencePath(rootDir, evidence);
+
+    let evalRecordId = '';
+    let verifiedValue = null;
+    if (autorun.mode === 'metric') {
+      const parsed = extractEvalRecordAndMetric(evCheck.realPath, autorun.metricName);
+      evalRecordId = parsed.evalRecordId;
+      verifiedValue = parsed.verifiedValue;
+      if (metricValue !== null && metricValue !== undefined && metricValue !== '') {
+        const claimed = Number(metricValue);
+        if (!Number.isFinite(claimed) || Math.abs(claimed - verifiedValue) > 1e-6) {
+          throw new TeamError(400, `自报指标值 (${metricValue}) 与评测产物内真实值 (${verifiedValue}) 不一致，已拒绝。`);
+        }
+      }
+    }
+
+    const existingByWave = autorun.waves.find((w) => w && w.waveId === cleanWaveId);
+    if (existingByWave) {
+      const sameRecord = autorun.mode !== 'metric'
+        || (existingByWave.evalRecordId === evalRecordId && Math.abs(Number(existingByWave.verifiedValue) - Number(verifiedValue)) <= 1e-6);
+      if (sameRecord) {
+        return { ok: true, idempotent: true, scope: 'session', sessionId: sid, wave: existingByWave, autorun };
+      }
+      throw new TeamError(409, `波次 ${cleanWaveId} 已存在且数值/记录身份冲突。`);
+    }
+    if (autorun.mode === 'metric' && evalRecordId) {
+      const dupRec = autorun.waves.find((w) => w && w.evalRecordId === evalRecordId);
+      if (dupRec) {
+        throw new TeamError(409, `评测记录 ${evalRecordId} 已在波次 ${dupRec.waveId} 中记账，拒绝重复计波。`);
+      }
+    }
+
+    const now = Date.now();
+    let improved = false;
+    if (autorun.mode === 'metric') {
+      const delta = computeMetricImprovement(autorun.bestVerifiedValue, verifiedValue, autorun.metricDirection);
+      if (autorun.bestVerifiedValue === null || delta >= autorun.minDelta) {
+        autorun.bestVerifiedValue = verifiedValue;
+        autorun.noGainStreak = 0;
+        improved = true;
+      } else {
+        autorun.noGainStreak = (autorun.noGainStreak || 0) + 1;
+      }
+    }
+
+    const waveRec = {
+      waveId: cleanWaveId,
+      evalRecordId,
+      evidenceRel: evCheck.relativePath,
+      evidencePath: evCheck.realPath,
+      verifiedValue,
+      improved,
+      summary: String(summary || '').trim().slice(0, 600),
+      ts: now,
+    };
+    autorun.waves.push(waveRec);
+    autorun.waveCount = autorun.waves.length;
+    autorun.updatedAt = now;
+    this.data.sessionAutoruns[sid] = autorun;
+    this.changed(found?.projectId || '');
+
+    if (autorun.mode === 'metric' && isMetricTargetMet(verifiedValue, autorun.targetValue, autorun.metricDirection)) {
+      const fin = await this.finalizeSessionAutorun(sid, 'converged', `指标 ${autorun.metricName}=${verifiedValue} 已达标 (目标 ${autorun.targetValue})`, { live, found });
+      return { ...fin, wave: waveRec };
+    }
+    if (autorun.mode === 'metric' && autorun.waves.length >= autorun.plateauPatience && autorun.noGainStreak >= autorun.plateauPatience) {
+      const fin = await this.finalizeSessionAutorun(sid, 'plateau', `连续 ${autorun.noGainStreak} 个独立已核验波次未达最小改善 (${autorun.minDelta})`, { live, found });
+      return { ...fin, wave: waveRec };
+    }
+    if (autorun.waveCount >= autorun.maxWaves) {
+      const fin = await this.finalizeSessionAutorun(sid, 'max_waves', `已达最大波次上限 (${autorun.waveCount}/${autorun.maxWaves})`, { live, found });
+      return { ...fin, wave: waveRec };
+    }
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, wave: waveRec, autorun };
+  }
+
+  async finishSessionAutorun(sessionRef, {
+    outcome = 'converged',
+    summary = '',
+    evidence = '',
+    metricValue = null,
+    scope = 'auto',
+  } = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.finishAutorun(found.projectId, { outcome, summary, evidence, metricValue })), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    if (autorun.state !== 'running' && autorun.state !== 'paused') {
+      throw new TeamError(409, `会话 AUTORUN 当前状态为 ${autorun.state}，无需重复结束。`);
+    }
+    const out = String(outcome || 'converged').trim().toLowerCase();
+    if (!['converged', 'plateau', 'hard_block', 'stopped'].includes(out)) {
+      throw new TeamError(400, `无效的 finish outcome: ${outcome}（可选 converged | plateau | hard_block | stopped）`);
+    }
+    const rootDir = live.cwd || (found?.projectId ? this.projectStore?.get?.(found.projectId)?.rootCwd : '') || '';
+    if (out === 'converged') {
+      const evCheck = validateProjectEvidencePath(rootDir, evidence);
+      if (autorun.mode === 'metric') {
+        const parsed = extractEvalRecordAndMetric(evCheck.realPath, autorun.metricName);
+        if (metricValue !== null && metricValue !== undefined && metricValue !== '' && Math.abs(Number(metricValue) - parsed.verifiedValue) > 1e-6) {
+          throw new TeamError(400, `finish 自报值 (${metricValue}) 与产物真值 (${parsed.verifiedValue}) 不一致。`);
+        }
+        if (!isMetricTargetMet(parsed.verifiedValue, autorun.targetValue, autorun.metricDirection)) {
+          throw new TeamError(400, `指标 ${autorun.metricName}=${parsed.verifiedValue} 尚未达到收敛目标 (${autorun.metricDirection} ${autorun.targetValue})，拒绝宣称 converged。`);
+        }
+        autorun.bestVerifiedValue = parsed.verifiedValue;
+      }
+    } else if (out === 'plateau') {
+      if (autorun.waves.length < autorun.plateauPatience || (autorun.noGainStreak || 0) < autorun.plateauPatience) {
+        throw new TeamError(400, `拒绝提前宣称 plateau：需至少 ${autorun.plateauPatience} 个独立已核验波次且连续无改善 >= ${autorun.plateauPatience}。`);
+      }
+    }
+    return this.finalizeSessionAutorun(sid, out, String(summary || '').trim() || `会话报告 ${out}`, { live, found });
+  }
+
+  async finalizeSessionAutorun(sid, nextState, stopReason = '', { live = null, found = null } = {}) {
+    const sess = live || this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false });
+    const teamCtx = found || (sess ? this.resolveTeamForSession(sess) : null);
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    const now = Date.now();
+    autorun.state = AUTORUN_STATES.has(nextState) ? nextState : 'stopped';
+    autorun.enabled = false;
+    autorun.stopReason = String(stopReason || '').trim().slice(0, 600);
+    autorun.stoppedAt = now;
+    autorun.updatedAt = now;
+
+    const gpuSnap = this.gpuRegistry?.snapshot?.() || null;
+    const trainInfo = detectSessionTrainingStatus({ session: sess, gpuSnapshot: gpuSnap, now });
+    const proj = teamCtx?.projectId ? this.projectStore?.get?.(teamCtx.projectId) : null;
+    const digest = writeMorningDigest({
+      project: proj,
+      team: null,
+      autorun,
+      gpuLeases: [...trainInfo.activeLeases, ...trainInfo.staleLeases],
+      sessionName: sess?.name || sid,
+      digestRoot: sess?.cwd || proj?.rootCwd || '',
+    });
+    autorun.digestPath = digest.digestPath || '';
+    if (!this.data.sessionAutoruns || typeof this.data.sessionAutoruns !== 'object') this.data.sessionAutoruns = {};
+    this.data.sessionAutoruns[sid] = autorun;
+    this.changed(teamCtx?.projectId || '');
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: sess?.name || sid, autorun, digestPath: autorun.digestPath };
+  }
+
+  async runSessionAutorunWatchdog(sid, { now = Date.now(), liveAll = null, filterProjectId = '' } = {}) {
+    const rawAr = this.data.sessionAutoruns?.[sid];
+    if (!rawAr) return null;
+    const autorun = normalizeAutorunState(rawAr);
+    this.data.sessionAutoruns[sid] = autorun;
+    if (autorun.state !== 'running') return null;
+
+    const sessions = liveAll || this.liveSessions();
+    const sess = sessions.find((s) => s && sessionProjectIdentity(s) === sid) || this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false });
+    if (!sess) return null;
+    const found = this.resolveTeamForSession(sess);
+    if (filterProjectId && found?.projectId !== filterProjectId) return null;
+    if (this.handoffGuard?.(sess)) return { action: 'handing_off' };
+
+    if (autorun.deadlineAt > 0 && now >= autorun.deadlineAt) {
+      await this.finalizeSessionAutorun(sid, 'deadline', `已到达设定截止时间 (${new Date(autorun.deadlineAt).toISOString()})`, { live: sess, found });
+      return { action: 'deadline' };
+    }
+    if (autorun.waveCount >= autorun.maxWaves) {
+      await this.finalizeSessionAutorun(sid, 'max_waves', `已达到最大波次上限 (${autorun.waveCount}/${autorun.maxWaves})`, { live: sess, found });
+      return { action: 'max_waves' };
+    }
+
+    const gpuSnap = this.gpuRegistry?.snapshot?.() || null;
+    const trainInfo = detectSessionTrainingStatus({ session: sess, gpuSnapshot: gpuSnap, now });
+    const gitInfo = await readGitHeadSummary(sess.cwd || '');
+    const progressSig = computeObjectiveProgressSig({
+      gitHeadSha: gitInfo.headSha,
+      dirtyCount: gitInfo.dirtyCount,
+      autorun,
+      activeGpuJobIds: trainInfo.activeGpuJobIds,
+    });
+    const progressed = Boolean(autorun.lastProgressSig && progressSig !== autorun.lastProgressSig);
+    if (!autorun.lastProgressSig || progressed) {
+      autorun.lastProgressSig = progressSig;
+      if (progressed) {
+        autorun.nudgeCount = 0;
+        autorun.lastProgressAt = now;
+        autorun.lastTrainingHeartbeatAt = now;
+        autorun.updatedAt = now;
+        this.save();
+      }
+    }
+
+    if (trainInfo.busyTraining) {
+      const hbInterval = Math.max(100, Number(autorun.trainingHeartbeatMs) || 25 * 60 * 1000);
+      const lastHb = Number(autorun.lastTrainingHeartbeatAt || autorun.startedAt || 0);
+      if (now - lastHb >= hbInterval) {
+        autorun.lastTrainingHeartbeatAt = now;
+        autorun.updatedAt = now;
+        this.save();
+        await this.deliver(
+          sess,
+          `[TRAINING SUPERVISION HEARTBEAT] 当前处于 BUSY_TRAINING（活跃 GPU：${trainInfo.activeGpuJobIds.join(', ') || '后台计算'}）。本提醒不计入 STUCK 惩罚，请核查作业存活、GPU Util ≥85%、收敛早停/中间 ckpt 先行并并行准备下一步评测代码。`,
+        ).catch(() => {});
+        return { action: 'training_heartbeat' };
+      }
+      return { action: 'busy_training' };
+    }
+
+    if (!isSupervisorPassivelyIdle(sess)) {
+      return { action: 'active' };
+    }
+
+    if (typeof this.autorunHandoffTrigger === 'function' && (autorun.handoffCount || 0) < (autorun.maxAutoHandoffs ?? 3)) {
+      const hoRes = await this.autorunHandoffTrigger(sess).catch(() => null);
+      if (hoRes) return { action: 'handoff_triggered' };
+    }
+
+    const idleAnchor = Math.max(
+      Number(sess.statusSince || 0),
+      Number(autorun.lastNudgeAt || 0),
+      Number(autorun.lastProgressAt || 0),
+      Number(autorun.startedAt || 0),
+    );
+    const idleThreshold = Math.max(100, Number(autorun.idleNudgeMs) || 3 * 60 * 1000);
+    if (now - idleAnchor < idleThreshold) return { action: progressed ? 'progressed' : 'waiting_idle' };
+
+    autorun.nudgeCount = (autorun.nudgeCount || 0) + 1;
+    autorun.lastNudgeAt = now;
+    autorun.updatedAt = now;
+    if (autorun.nudgeCount >= (autorun.maxConsecutiveNudges || 3)) {
+      await this.finalizeSessionAutorun(
+        sid,
+        'stuck',
+        `连续 ${autorun.nudgeCount} 次 AUTORUN NUDGE 后外部客观进展指纹无变化，触发防空转 StuckDetector 熔断停机`,
+        { live: sess, found },
+      );
+      return { action: 'stuck' };
+    }
+    this.save();
+    await this.deliver(
+      sess,
+      `[AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}] 检测到当前会话处于空闲且尚未收口（波次 ${autorun.waveCount}/${autorun.maxWaves}，目标：${oneLine(autorun.goal, 140)}）。请继续推进下一阶段验证/实现；若已达成目标或进入平台期，请调用 \`fmuxctl autorun finish --session ${sess.name} --outcome converged|plateau --evidence <path> "<晨报摘要>"\` 优雅收口。`,
+    ).catch(() => {});
+    return { action: 'nudged', nudgeCount: autorun.nudgeCount };
+  }
+
+  async dispatchSessionAutorun(sessionRef, action = 'status', params = {}) {
+    const op = String(action || 'status').trim().toLowerCase();
+    if (op === 'status') return this.sessionAutorunStatus(sessionRef);
+    if (op === 'start') return this.startSessionAutorun(sessionRef, params);
+    if (op === 'pause') return this.pauseSessionAutorun(sessionRef, params);
+    if (op === 'resume') return this.resumeSessionAutorun(sessionRef, { extendHours: params.hours, scope: params.scope });
+    if (op === 'stop') return this.stopSessionAutorun(sessionRef, params);
+    if (op === 'wave') return this.recordSessionAutorunWave(sessionRef, params);
+    if (op === 'finish') return this.finishSessionAutorun(sessionRef, params);
+    throw new TeamError(400, `unknown autorun action: ${op} (use status|start|pause|resume|stop|wave|finish)`);
   }
 
   snapshotAllSummary() {

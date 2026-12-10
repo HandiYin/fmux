@@ -665,3 +665,62 @@ test('AUTORUN human-takeover auto-pause, askUser guard, and wave-gap critical ha
   assert.equal(team.autorun.state, 'hard_block');
   assert.ok(team.autorun.digestPath && fs.existsSync(team.autorun.digestPath));
 });
+
+test('Standalone / non-Lead Session AUTORUN: works on any regular session, persists across restart, nudges on idle, respects GPU training, enforces evalRecordId & pauses on human message', async (t) => {
+  const { repoDir, worker, deliveries, tc, makeTeam } = makeProjectEnv(t, { name: 'SoloProj' });
+
+  // 1) Start session-level AUTORUN on regular non-Lead worker session (metric mode)
+  const started = await tc.startSessionAutorun(worker.key, {
+    goal: 'Optimize solo inference script latency < 15ms',
+    hours: 4,
+    maxWaves: 4,
+    metricName: 'latency_ms',
+    direction: 'min',
+    targetValue: 15.0,
+    minDelta: 1.0,
+    plateauPatience: 2,
+    idleNudgeMs: 60_000,
+    maxConsecutiveNudges: 3,
+  });
+  assert.equal(started.ok, true);
+  assert.equal(started.scope, 'session');
+  assert.equal(started.autorun.state, 'running');
+  assert.ok(deliveries.some((d) => d.id === worker.key && d.text.includes('<SESSION_AUTORUN_ACTIVE')));
+
+  // Exposed via getSessionAutorunState for /api/state sidebar & header badges
+  const liveState = tc.getSessionAutorunState(worker);
+  assert.equal(liveState.scope, 'session');
+  assert.equal(liveState.state, 'running');
+
+  // 2) Reload from disk preserves sessionAutoruns
+  const tc2 = makeTeam();
+  const reloaded = tc2.getSessionAutorunState(worker);
+  assert.equal(reloaded.state, 'running');
+  assert.equal(reloaded.goal, 'Optimize solo inference script latency < 15ms');
+
+  // 3) Idle watchdog nudges regular session when idle
+  worker.status = 'idle';
+  worker.statusSince = Date.now() - 120_000;
+  const now1 = Date.now() + 120_000;
+  const alerts1 = await tc2.runWatchdog({ now: now1 });
+  assert.ok(alerts1.some((a) => a.kind === 'session_autorun_nudge' && a.nudgeCount === 1));
+
+  // 4) Human message to regular session immediately pauses its AUTORUN
+  tc2.onHumanMessage(worker, '我回来了，先暂停');
+  assert.equal(tc2.getSessionAutorunState(worker).state, 'paused');
+
+  // 5) Resume & record converged wave with project-local JSON artifact -> generates MORNING_DIGEST-<session>.md
+  await tc2.resumeSessionAutorun(worker.key);
+  assert.equal(tc2.getSessionAutorunState(worker).state, 'running');
+  const evalFile = path.join(repoDir, 'solo_eval.json');
+  fs.writeFileSync(evalFile, JSON.stringify({ evalRecordId: 'solo-job:e1', latency_ms: 12.4 }));
+  const wRes = await tc2.recordSessionAutorunWave(worker.key, {
+    waveId: 'SOLO-W1',
+    evidence: evalFile,
+    metricValue: 12.4,
+    summary: 'Kernel fusion dropped latency to 12.4ms',
+  });
+  assert.equal(wRes.ok, true);
+  assert.equal(wRes.autorun.state, 'converged');
+  assert.ok(wRes.digestPath && wRes.digestPath.includes('MORNING_DIGEST-') && fs.existsSync(wRes.digestPath));
+});

@@ -299,6 +299,58 @@ export function detectProjectTrainingStatus({
   };
 }
 
+// Standalone / non-Lead session training detector (matches leases by session name + substantive non-wait tasks).
+export function detectSessionTrainingStatus({
+  session = null,
+  gpuSnapshot = null,
+  now = Date.now(),
+  staleLeaseMs = DEFAULT_STALE_LEASE_MS,
+} = {}) {
+  const activeGpuJobIds = [];
+  const activeLeases = [];
+  const staleLeases = [];
+  const sName = String(session?.name || '').trim().toLowerCase();
+
+  if (sName && gpuSnapshot && typeof gpuSnapshot === 'object') {
+    const liveGongji = new Set((gpuSnapshot.gongjiJobs || []).map((j) => String(j.taskId || '')).filter(Boolean));
+    const liveVolc = new Set((gpuSnapshot.volcJobs || []).map((j) => String(j.jobId || '')).filter(Boolean));
+    const liveHetao = new Set((gpuSnapshot.hetaoJobs || []).map((j) => String(j.jobId || '')).filter(Boolean));
+
+    const gongjiPolledOk = Boolean(gpuSnapshot.gongjiPolledAt && !gpuSnapshot.gongjiError);
+    const volcPolledOk = Boolean(gpuSnapshot.volcPolledAt && !gpuSnapshot.volcError);
+    const hetaoPolledOk = Boolean(gpuSnapshot.hetaoPolledAt && !gpuSnapshot.hetaoError);
+
+    for (const l of gpuSnapshot.leases || []) {
+      if (!l || l.expired || l.status === 'done' || l.status === 'stopped') continue;
+      if (String(l.session || '').trim().toLowerCase() !== sName) continue;
+      const jid = String(l.jobId || '').trim();
+      const ageSinceUpdate = Math.max(0, now - Number(l.updatedAt || l.startedAt || 0));
+      let isStale = false;
+      if (jid && ageSinceUpdate > staleLeaseMs) {
+        if (l.cluster === 'gongji' && gongjiPolledOk && !liveGongji.has(jid)) isStale = true;
+        if (l.cluster === 'volc' && volcPolledOk && !liveVolc.has(jid)) isStale = true;
+        if (l.cluster === 'hetao' && hetaoPolledOk && !liveHetao.has(jid)) isStale = true;
+      }
+      if (isStale) {
+        staleLeases.push(l);
+      } else {
+        activeLeases.push(l);
+        activeGpuJobIds.push(`${l.cluster}:${jid || l.id}`);
+      }
+    }
+  }
+
+  const substantive = session ? runningTasks(session).filter((t) => !isPassiveTeamWaitTask(t)) : [];
+  const hasSubstantiveBgTask = substantive.length > 0;
+  return {
+    busyTraining: activeLeases.length > 0 || hasSubstantiveBgTask,
+    activeGpuJobIds: [...new Set(activeGpuJobIds)].sort(),
+    activeLeases,
+    staleLeases,
+    hasSubstantiveBgTask,
+  };
+}
+
 export async function readGitHeadSummary(cwd) {
   if (!cwd || !fs.existsSync(cwd)) return { headSha: '', dirtyCount: 0 };
   try {
@@ -322,6 +374,7 @@ export function computeObjectiveProgressSig({
   gitHeadSha = '',
   dirtyCount = 0,
   team = null,
+  autorun = null,
   activeGpuJobIds = [],
 } = {}) {
   const doneVerified = (Array.isArray(team?.tasks) ? team.tasks : [])
@@ -329,11 +382,33 @@ export function computeObjectiveProgressSig({
     .map((t) => t.id)
     .sort()
     .join(',');
-  const verifiedWaves = (Array.isArray(team?.autorun?.waves) ? team.autorun.waves : [])
+  const ar = autorun || team?.autorun;
+  const verifiedWaves = (Array.isArray(ar?.waves) ? ar.waves : [])
     .map((w) => `${w.waveId}:${w.evalRecordId || w.evidenceRel || ''}:${w.verifiedValue ?? ''}`)
     .join(',');
   const gpuSig = [...activeGpuJobIds].sort().join(',');
   return `${gitHeadSha}|${dirtyCount}|${doneVerified}|${gpuSig}|${verifiedWaves}`;
+}
+
+export function buildSessionAutorunProtocol(autorun, session = null) {
+  if (!autorun || autorun.state !== 'running') return '';
+  const sessName = session?.name || '';
+  const sessFlag = sessName ? ` --session ${sessName}` : '';
+  const remainMin = autorun.deadlineAt ? Math.max(0, Math.round((autorun.deadlineAt - Date.now()) / 60000)) : 0;
+  const metricLine = autorun.mode === 'metric'
+    ? `- **数值收敛模式**：指标 \`${autorun.metricName}\`（方向 \`${autorun.metricDirection}\`，目标 \`${autorun.targetValue}\`，最小改善 \`${autorun.minDelta}\`，平台期耐心 \`${autorun.plateauPatience}\` 波）。每波必须产出工作目录内带持久化 \`evaluation_id\`/\`job_id\` 的 JSON 评测产物并上报 \`fmuxctl autorun wave${sessFlag} --wave-id <id> --evidence <path> "<结论>"\`。`
+    : `- **工程推进模式**：每波产出验证产物（测试日志/报告）后可上报 \`fmuxctl autorun wave${sessFlag} --wave-id <id> --evidence <path> "<结论>"\`（无需伪造数值）。`;
+  return [
+    `<SESSION_AUTORUN_ACTIVE session="${sessName}" mode="${autorun.mode}" waves="${autorun.waveCount}/${autorun.maxWaves}" remain_min="${remainMin}">`,
+    `**⚡ AUTORUN 无人值守自治模式已开启（独立会话：${sessName || '当前会话'}）**`,
+    `- **设定目标**：${autorun.goal || '持续自主推进直至收敛或完成'}`,
+    '1. **禁止向人类提开放式选择题**：用户正在休息或离开，默认不要停下来问「要不要做 / 选方案 A 还是 B」；遇到可逆工程或超参选择，直接选最稳健、可回滚的方案持续推进并用实际运行/测试数据验证。',
+    '2. **算力与训练铁律**：涉及训练优先上共绩多卡并行（默认 4×5090 DDP 起步、GPU Util ≥85%）、遵循收敛早停 + 中间优质 ckpt 先行 + 动态调权，训练期并行写好下游评测/下一波代码。',
+    '3. **安全硬红线**：严禁删除 NAS 原始数据、严禁 `git push --force` 或合并主干 PR、严禁给外部人员发飞书消息；仅遇不可恢复硬阻塞（集群全挂/缺外部凭证/硬件故障）才停机并在回复中标明 `[HARD_BLOCK]`。',
+    metricLine,
+    `4. **优雅收口**：达成目标后运行 \`fmuxctl autorun finish${sessFlag} --outcome converged --evidence <path> "<晨报摘要>"\` 自动收口生成晨报，并确保释放全部 GPU 租约。`,
+    '</SESSION_AUTORUN_ACTIVE>',
+  ].join('\n');
 }
 
 export function buildAutorunProtocol(autorun, project = null) {
@@ -368,11 +443,12 @@ export function buildAutorunCouncilPolicy(autorun) {
   ].join('\n');
 }
 
-export function renderMorningDigestMarkdown({ project, team, autorun, gpuLeases = [] }) {
+export function renderMorningDigestMarkdown({ project, team, autorun, gpuLeases = [], sessionName = '' }) {
   const now = new Date();
   const durMin = autorun.startedAt ? Math.max(1, Math.round(((autorun.stoppedAt || Date.now()) - autorun.startedAt) / 60000)) : 0;
+  const titleTarget = sessionName ? `会话 ${sessionName}` : (project?.name || team?.projectId || '');
   const lines = [
-    `# 晨间复盘简报（Morning Digest）— ${project?.name || team?.projectId || ''}`,
+    `# 晨间复盘简报（Morning Digest）— ${titleTarget}`,
     '',
     `- **生成时间**：${now.toISOString()}`,
     `- **最终状态**：\`${autorun.state}\`${autorun.stopReason ? `（${autorun.stopReason}）` : ''}`,
@@ -424,15 +500,17 @@ export function renderMorningDigestMarkdown({ project, team, autorun, gpuLeases 
   return lines.join('\n') + '\n';
 }
 
-export function writeMorningDigest({ project, team, autorun, gpuLeases = [] }) {
-  const md = renderMorningDigestMarkdown({ project, team, autorun, gpuLeases });
+export function writeMorningDigest({ project, team, autorun, gpuLeases = [], sessionName = '', digestRoot = '' }) {
+  const md = renderMorningDigestMarkdown({ project, team, autorun, gpuLeases, sessionName });
   let digestPath = '';
-  const root = project?.rootCwd || '';
+  const root = digestRoot || project?.rootCwd || '';
   if (root && fs.existsSync(root)) {
     try {
       const dir = path.join(root, '.fmux');
       fs.mkdirSync(dir, { recursive: true });
-      digestPath = path.join(dir, 'MORNING_DIGEST.md');
+      const slug = sessionName ? String(sessionName).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 48) : '';
+      const fname = slug ? `MORNING_DIGEST-${slug}.md` : 'MORNING_DIGEST.md';
+      digestPath = path.join(dir, fname);
       fs.writeFileSync(digestPath, md, 'utf8');
     } catch {
       digestPath = '';

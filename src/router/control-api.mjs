@@ -663,5 +663,22 @@ export function createControlApi(router) {
       }
       throw new Error(`unknown team.autorun action: ${op} (use status|start|pause|resume|stop|wave|finish)`);
     },
+    'session.autorun': async (params = {}) => {
+      const { sessionRef = '', action = 'status' } = params;
+      if (!router.team) throw new Error('Team coordinator is not initialized');
+      const ref = String(sessionRef || params.callerSession || '').trim();
+      if (!ref) throw new Error('sessionRef is required');
+      const scope = resolveCallerScope(params);
+      if (scope) {
+        const sess = router.registry.resolve(ref) || router.registry.sessions.get(ref);
+        if (sess) {
+          const sp = router.team.projectStore?.resolveForSession?.(sess);
+          if (sp?.projectId && sp.projectId !== scope.projectId) {
+            throw Object.assign(new Error('跨项目操作被严格项目隔离拦截'), { status: 403 });
+          }
+        }
+      }
+      return router.team.dispatchSessionAutorun(ref, action, params);
+    },
   };
 }

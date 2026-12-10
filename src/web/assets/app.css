@@ -3780,3 +3780,39 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   color: var(--red);
   font-weight: 700;
 }
+
+/* Sidebar AUTORUN indicators (both session rows & project headers) */
+.u-ar {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.u-ar.running {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.25);
+}
+.u-ar.paused {
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--line);
+}
+.unit-card.is-autorun {
+  box-shadow: inset 2px 0 0 #f59e0b;
+}
+.proj-pill.autorun {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
+  font-weight: 800;
+}
+.proj-pill.autorun-paused {
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.12);
+  border-color: var(--line);
+}

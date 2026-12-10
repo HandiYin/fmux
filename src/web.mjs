@@ -383,6 +383,7 @@ export function startWebServer({
         projectAuto: proj.auto,
         health,
         team: teamBadge,
+        autorun: teamCoordinator.getSessionAutorunState(live),
         attention,
         btwParentKey: branchRec?.parentKey || '',
         btwParentName: branchRec?.parentName || '',
@@ -1445,6 +1446,36 @@ export function startWebServer({
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, projectId: assigned });
           return;
+        }
+        if (action === 'autorun') {
+          if (req.method === 'GET') {
+            sendJson(res, 200, teamCoordinator.sessionAutorunStatus(session), req);
+            return;
+          }
+          if (req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const op = String(body.action || 'status').trim().toLowerCase();
+            const out = await teamCoordinator.dispatchSessionAutorun(session, op, {
+              goal: body.goal,
+              hours: body.hours,
+              maxWaves: body.maxWaves,
+              metricName: body.metricName,
+              direction: body.direction,
+              targetValue: body.targetValue,
+              minDelta: body.minDelta,
+              plateauPatience: body.plateauPatience,
+              reason: body.reason,
+              waveId: body.waveId,
+              summary: body.summary,
+              evidence: body.evidence,
+              metricValue: body.metricValue,
+              outcome: body.outcome,
+              scope: body.scope || 'auto',
+            });
+            broadcast({ immediate: true });
+            sendJson(res, 200, out);
+            return;
+          }
         }
         if (req.method === 'POST' && action === 'handoff') {
           if (session.kind === 'shell') return sendJson(res, 400, { error: 'Shell 会话没有 Agent 对话上下文，不支持交接。' });
