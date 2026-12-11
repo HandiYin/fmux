@@ -1106,7 +1106,8 @@ export function startWebServer({
       // ---- Paper Reading Library APIs (03 // PAPERS) ----
       if (req.method === 'GET' && url.pathname === '/api/papers') {
         const q = url.searchParams.get('q') || '';
-        const list = paperLib.listPapers({ q });
+        const sort = url.searchParams.get('sort') || '';
+        const list = paperLib.listPapers({ q, sort });
         sendJson(res, 200, { ok: true, ...list }, req);
         return;
       }

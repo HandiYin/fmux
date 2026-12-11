@@ -716,3 +716,279 @@ test('03 // PAPERS remove paper (trash), delete notes, highlights CRUD, symlink 
   const listAfterDel = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
   assert.equal(listAfterDel.papers.some((x) => x.id === '2612.11111_removable'), false);
 });
+
+test('03 // PAPERS time sorting: publishedAt/publishedLabel extraction, 4 sort modes, q+sort, and frontend sort/timeline toggle', async (t) => {
+  const { h, papersDir, p1 } = makeEnv(t);
+
+  // Set p1 (2611.18562_pear_rurl) mtime to a controlled timestamp (2026-12-05)
+  const setMtime = (filePath, iso) => {
+    const dt = new Date(iso);
+    fs.utimesSync(filePath, dt, dt);
+  };
+  for (const rel of ['README.md', 'rl101/RL101_Tutorial.md', 'figures/fig1.png', 'figures/diag.svg', 'rl101/animations/demo1.gif', 'PEAR_2611.18562.pdf']) {
+    setMtime(path.join(p1, rel), '2026-12-05T10:00:00Z');
+  }
+
+  // Older arXiv paper (2510.25889) but most recently read/updated (2026-12-11)
+  const pOldArxiv = path.join(papersDir, '2510.25889_old_arxiv');
+  fs.mkdirSync(pOldArxiv, { recursive: true });
+  fs.writeFileSync(path.join(pOldArxiv, 'README.md'), '# Old Arxiv RL Paper\n\n> **Takeaway**: Published in 2025-10 but read today.\n');
+  setMtime(path.join(pOldArxiv, 'README.md'), '2026-12-11T10:00:00Z');
+
+  // Same month as p1 (2611.01000 < 2611.18562) updated 2026-12-02
+  const pSameMonth = path.join(papersDir, '2611.01000_early_nov');
+  fs.mkdirSync(pSameMonth, { recursive: true });
+  fs.writeFileSync(path.join(pSameMonth, 'README.md'), '# Early Nov RL Paper\n\n> **Takeaway**: Same month earlier arXiv seq.\n');
+  setMtime(path.join(pSameMonth, 'README.md'), '2026-12-02T10:00:00Z');
+
+  // Non-arXiv blog with README header date 2026-12-09, updated 2026-12-01
+  const pBlogDate = path.join(papersDir, 'pi05_blog_report');
+  fs.mkdirSync(pBlogDate, { recursive: true });
+  fs.writeFileSync(path.join(pBlogDate, 'README.md'), [
+    '# Blog Report RL',
+    '',
+    '> **Date**: 2026-12-09',
+    '> **Takeaway**: Non-arXiv paper with explicit ISO date in README.',
+  ].join('\n'));
+  setMtime(path.join(pBlogDate, 'README.md'), '2026-12-01T10:00:00Z');
+
+  // Non-arXiv paper with Chinese date in README (2024 年 6 月), updated 2026-12-08
+  const pCnDate = path.join(papersDir, 'cn_date_study');
+  fs.mkdirSync(pCnDate, { recursive: true });
+  fs.writeFileSync(path.join(pCnDate, 'README.md'), [
+    '# Chinese Date Study',
+    '',
+    '> **发表日期**：2024 年 6 月',
+    '> **Takeaway**: Uses Chinese year-month header.',
+  ].join('\n'));
+  setMtime(path.join(pCnDate, 'README.md'), '2026-12-08T10:00:00Z');
+
+  // Non-arXiv paper with directory year prefix (2023_*), updated 2026-12-03
+  const pYearDir = path.join(papersDir, '2023_legacy_baseline');
+  fs.mkdirSync(pYearDir, { recursive: true });
+  fs.writeFileSync(path.join(pYearDir, 'README.md'), '# Legacy Baseline\n\n> **Takeaway**: Inferred from dir year prefix.\n');
+  setMtime(path.join(pYearDir, 'README.md'), '2026-12-03T10:00:00Z');
+
+  // Undated non-arXiv paper -> publishedAt=0, publishedLabel='', falls back to updatedAt (2026-12-04)
+  const pUndated = path.join(papersDir, 'undated_memo');
+  fs.mkdirSync(pUndated, { recursive: true });
+  fs.writeFileSync(path.join(pUndated, 'README.md'), '# Undated Memo\n\n> **Takeaway**: No date anywhere.\n');
+  setMtime(path.join(pUndated, 'README.md'), '2026-12-04T10:00:00Z');
+
+  // Standalone PDF-only draft (should always remain after completed briefings)
+  const pPdfOnly = path.join(papersDir, '2612.90001_pdf_draft');
+  fs.mkdirSync(pPdfOnly, { recursive: true });
+  fs.writeFileSync(path.join(pPdfOnly, 'draft.pdf'), '%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+  setMtime(path.join(pPdfOnly, 'draft.pdf'), '2026-12-11T12:00:00Z');
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok' };
+
+  // 1) Verify UI HTML exposes #papersSort and #papersGroupToggle
+  const html = await (await fetch(`${base}/`, { headers: auth })).text();
+  assert.ok(html.includes('id="papersSort"'));
+  assert.ok(html.includes('id="papersGroupToggle"'));
+
+  // 2) Verify publishedAt & publishedLabel extraction
+  const defRes = await (await fetch(`${base}/api/papers?sort=updated_desc`, { headers: auth })).json();
+  assert.equal(defRes.ok, true);
+  assert.equal(defRes.sort, 'updated_desc');
+  const byId = new Map(defRes.papers.map((p) => [p.id, p]));
+  assert.equal(byId.get('2611.18562_pear_rurl').publishedLabel, '2026-11');
+  assert.equal(byId.get('2611.18562_pear_rurl').publishedAt, Date.UTC(2026, 10, 1) + 18562);
+  assert.equal(byId.get('2510.25889_old_arxiv').publishedLabel, '2025-10');
+  assert.equal(byId.get('2510.25889_old_arxiv').publishedAt, Date.UTC(2025, 9, 1) + 25889);
+  assert.equal(byId.get('pi05_blog_report').publishedLabel, '2026-12');
+  assert.equal(byId.get('pi05_blog_report').publishedAt, Date.UTC(2026, 11, 9));
+  assert.equal(byId.get('cn_date_study').publishedLabel, '2024-06');
+  assert.equal(byId.get('cn_date_study').publishedAt, Date.UTC(2024, 5, 1));
+  assert.equal(byId.get('2023_legacy_baseline').publishedLabel, '2023');
+  assert.equal(byId.get('2023_legacy_baseline').publishedAt, Date.UTC(2023, 0, 1));
+  assert.equal(byId.get('undated_memo').publishedLabel, '');
+  assert.equal(byId.get('undated_memo').publishedAt, 0);
+
+  // 3) updated_desc: newest mtime first, PDF draft last
+  assert.deepEqual(defRes.papers.map((p) => p.id), [
+    '2510.25889_old_arxiv', // 12-11
+    'cn_date_study', // 12-08
+    '2611.18562_pear_rurl', // 12-05
+    'undated_memo', // 12-04
+    '2023_legacy_baseline', // 12-03
+    '2611.01000_early_nov', // 12-02
+    'pi05_blog_report', // 12-01
+    '2612.90001_pdf_draft', // PDF-only stays last
+  ]);
+
+  // 4) updated_asc: oldest mtime first, PDF draft last
+  const updAsc = await (await fetch(`${base}/api/papers?sort=updated_asc`, { headers: auth })).json();
+  assert.equal(updAsc.sort, 'updated_asc');
+  assert.deepEqual(updAsc.papers.map((p) => p.id), [
+    'pi05_blog_report', // 12-01
+    '2611.01000_early_nov', // 12-02
+    '2023_legacy_baseline', // 12-03
+    'undated_memo', // 12-04
+    '2611.18562_pear_rurl', // 12-05
+    'cn_date_study', // 12-08
+    '2510.25889_old_arxiv', // 12-11
+    '2612.90001_pdf_draft',
+  ]);
+
+  // 5) published_desc: newest published first (undated falls back to updatedAt 2026-12-04), same-month arXiv deterministic
+  const pubDesc = await (await fetch(`${base}/api/papers?sort=published_desc`, { headers: auth })).json();
+  assert.equal(pubDesc.sort, 'published_desc');
+  assert.deepEqual(pubDesc.papers.map((p) => p.id), [
+    'pi05_blog_report', // 2026-12-09
+    'undated_memo', // fallback updatedAt 2026-12-04
+    '2611.18562_pear_rurl', // 2026-11 + 18562
+    '2611.01000_early_nov', // 2026-11 + 01000
+    '2510.25889_old_arxiv', // 2025-10
+    'cn_date_study', // 2024-06
+    '2023_legacy_baseline', // 2023-01
+    '2612.90001_pdf_draft',
+  ]);
+
+  // 6) published_asc: oldest published first, PDF draft last
+  const pubAsc = await (await fetch(`${base}/api/papers?sort=published_asc`, { headers: auth })).json();
+  assert.equal(pubAsc.sort, 'published_asc');
+  assert.deepEqual(pubAsc.papers.map((p) => p.id), [
+    '2023_legacy_baseline', // 2023-01
+    'cn_date_study', // 2024-06
+    '2510.25889_old_arxiv', // 2025-10
+    '2611.01000_early_nov', // 2026-11 + 01000
+    '2611.18562_pear_rurl', // 2026-11 + 18562
+    'undated_memo', // fallback 2026-12-04
+    'pi05_blog_report', // 2026-12-09
+    '2612.90001_pdf_draft',
+  ]);
+
+  // 7) Combined ?q=RL&sort=published_asc / published_desc
+  const qPubAsc = await (await fetch(`${base}/api/papers?q=RL&sort=published_asc`, { headers: auth })).json();
+  assert.deepEqual(qPubAsc.papers.map((p) => p.id), [
+    '2510.25889_old_arxiv',
+    '2611.01000_early_nov',
+    '2611.18562_pear_rurl',
+    'pi05_blog_report',
+  ]);
+  const qPubDesc = await (await fetch(`${base}/api/papers?q=RL&sort=published_desc`, { headers: auth })).json();
+  assert.deepEqual(qPubDesc.papers.map((p) => p.id), [
+    'pi05_blog_report',
+    '2611.18562_pear_rurl',
+    '2611.01000_early_nov',
+    '2510.25889_old_arxiv',
+  ]);
+
+  // 8) Frontend VM test: folder grouping vs flat timeline toggle, search auto-flat, and card date rendering
+  const fCreated = await (await fetch(`${base}/api/papers/folders`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'RL Topic', color: 'cyan' }),
+  })).json();
+  await fetch(`${base}/api/papers/2510.25889_old_arxiv/folder`, {
+    method: 'PUT',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folderId: fCreated.folder.id }),
+  });
+
+  const papersJsSrc = fs.readFileSync(path.resolve('src/web/assets/papers.js'), 'utf8');
+  const els = new Map();
+  const makeEl = (id = '') => {
+    const cls = new Set();
+    const attrs = new Map();
+    const labelEl = { textContent: '' };
+    return {
+      id,
+      style: {},
+      dataset: {},
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      scrollTop: 0,
+      setAttribute: (k, v) => attrs.set(k, v),
+      getAttribute: (k) => attrs.get(k),
+      querySelector: (sel) => (sel === '.p-grp-label' ? labelEl : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      replaceChildren: () => {},
+      showModal: () => {},
+      close: () => {},
+      classList: {
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (cls.has(name)) cls.delete(name);
+            else cls.add(name);
+          } else if (force) cls.add(name);
+          else cls.delete(name);
+        },
+        contains: (name) => cls.has(name),
+      },
+      _labelEl: labelEl,
+    };
+  };
+  for (const id of [
+    'navPaperCnt', 'papersList', 'papersCountBadge', 'papersSearch', 'papersSort', 'papersGroupToggle',
+    'paperReaderHead', 'paperReaderBody', 'paperToc', 'paperDetailTitle', 'paperDetailMeta',
+    'paperDocTabs', 'paperDetailActions',
+  ]) {
+    els.set(id, makeEl(id));
+  }
+  const win = {
+    document: {
+      getElementById: (id) => els.get(id) || null,
+      querySelectorAll: () => [],
+    },
+  };
+  const ctxObj = vm.createContext({
+    window: win,
+    document: win.document,
+    encodeURIComponent,
+    decodeURIComponent,
+    URL,
+    Date,
+    Number,
+    String,
+    Array,
+    Set,
+    Map,
+    Math,
+    console,
+  });
+  vm.runInContext(papersJsSrc, ctxObj);
+  win.FMUX_PAPERS.init({
+    state: { agents: ['agy'] },
+    $: (id) => els.get(id) || null,
+    api: async (p, opts) => {
+      const r = await fetch(`${base}${p}`, { ...(opts || {}), headers: { ...auth, ...(opts?.headers || {}) } });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      return data;
+    },
+  });
+  await win.FMUX_PAPERS.loadList({ keepSelection: false });
+
+  // Default grouped view includes folder headers and MM-DD card date
+  assert.ok(els.get('papersList').innerHTML.includes('paper-folder-group'));
+  assert.ok(els.get('papersList').innerHTML.includes('paper-card-date'));
+
+  // Switch sort to published_desc -> card date shows YYYY-MM (e.g. 2026-12)
+  els.get('papersSort').value = 'published_desc';
+  els.get('papersSort').onchange();
+  assert.ok(els.get('papersList').innerHTML.includes('>2026-12<'));
+
+  // Toggle flat timeline -> removes folder groups and renders global order (pi05_blog_report first)
+  els.get('papersGroupToggle').onclick();
+  const flatHtml = els.get('papersList').innerHTML;
+  assert.equal(flatHtml.includes('paper-folder-group'), false);
+  assert.equal(els.get('papersGroupToggle')._labelEl.textContent, '时间线');
+  assert.ok(flatHtml.indexOf('data-paper-id="pi05_blog_report"') < flatHtml.indexOf('data-paper-id="2510.25889_old_arxiv"'));
+
+  // Toggle back to grouped, then type search query -> auto-flattens search results strictly by time
+  els.get('papersGroupToggle').onclick();
+  assert.ok(els.get('papersList').innerHTML.includes('paper-folder-group'));
+  els.get('papersSearch').value = 'RL';
+  els.get('papersSearch').oninput();
+  const searchHtml = els.get('papersList').innerHTML;
+  assert.equal(searchHtml.includes('paper-folder-group'), false);
+  assert.ok(searchHtml.indexOf('data-paper-id="pi05_blog_report"') < searchHtml.indexOf('data-paper-id="2510.25889_old_arxiv"'));
+});

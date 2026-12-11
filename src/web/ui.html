@@ -599,6 +599,21 @@
         <button type="button" class="p-flt-pill" data-pfilter="gif">动图</button>
         <button type="button" class="p-flt-pill" data-pfilter="notes">笔记</button>
       </div>
+      <div class="papers-sort-row">
+        <label class="papers-sort-box" for="papersSort" title="按时间排序">
+          <svg class="ps-sort-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 4h11M2.5 8h7.5M2.5 12h4.5"/><path d="M12 7v6m0 0l-2-2m2 2l2-2"/></svg>
+          <select id="papersSort" class="papers-sort-select" aria-label="论文排序方式">
+            <option value="updated_desc">最新阅读</option>
+            <option value="updated_asc">最早阅读</option>
+            <option value="published_desc">发表新→旧</option>
+            <option value="published_asc">发表旧→新</option>
+          </select>
+        </label>
+        <button id="papersGroupToggle" type="button" class="p-grp-toggle" title="切换文件夹分组 / 按时间全局平铺" aria-pressed="false">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+          <span class="p-grp-label">分组</span>
+        </button>
+      </div>
     </div>
     <div id="papersList" class="papers-list"></div>
   </aside>

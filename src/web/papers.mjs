@@ -517,6 +517,110 @@ function extractMarkdownSummary(text = '', fallbackTitle = '') {
   };
 }
 
+const VALID_PAPER_SORTS = new Set(['updated_desc', 'updated_asc', 'published_desc', 'published_asc']);
+const EN_MONTH_MAP = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+export function normalizePaperSort(raw = '') {
+  const s = String(raw || '').trim().toLowerCase();
+  return VALID_PAPER_SORTS.has(s) ? s : 'updated_desc';
+}
+
+function parseDateFromLine(line = '') {
+  const s = String(line || '');
+  if (!s) return null;
+  let m = s.match(/(?:^|[^\d])((?:199\d|20\d{2}))[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])(?:[^\d]|$)/);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    return { publishedAt: Date.UTC(y, mo - 1, d), publishedLabel: `${y}-${String(mo).padStart(2, '0')}` };
+  }
+  m = s.match(/((?:199\d|20\d{2}))\s*年\s*(0?[1-9]|1[0-2])\s*月(?:\s*(0?[1-9]|[12]\d|3[01])\s*日)?/);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = m[3] ? Number(m[3]) : 1;
+    return { publishedAt: Date.UTC(y, mo - 1, d), publishedLabel: `${y}-${String(mo).padStart(2, '0')}` };
+  }
+  m = s.match(/(?:^|[^\d])((?:199\d|20\d{2}))[-/.](0?[1-9]|1[0-2])(?:[^\d]|$)/);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    return { publishedAt: Date.UTC(y, mo - 1, 1), publishedLabel: `${y}-${String(mo).padStart(2, '0')}` };
+  }
+  m = s.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+((?:199\d|20\d{2}))\b/i);
+  if (m) {
+    const mo = EN_MONTH_MAP[m[1].toLowerCase()];
+    const y = Number(m[2]);
+    if (mo) return { publishedAt: Date.UTC(y, mo - 1, 1), publishedLabel: `${y}-${String(mo).padStart(2, '0')}` };
+  }
+  return null;
+}
+
+export function inferPublishedInfo({ arxivId = '', text = '', id = '' } = {}) {
+  const aid = String(arxivId || '').trim();
+  if (aid) {
+    const am = aid.match(/^(\d{2})(\d{2})\.(\d{4,5})$/);
+    if (am) {
+      const yy = Number(am[1]);
+      const mm = Number(am[2]);
+      const seq = Number(am[3]);
+      if (mm >= 1 && mm <= 12) {
+        const year = 2000 + yy;
+        return {
+          publishedAt: Date.UTC(year, mm - 1, 1) + seq,
+          publishedLabel: `${year}-${String(mm).padStart(2, '0')}`,
+        };
+      }
+    }
+  }
+
+  const head = String(text || '').slice(0, 2400);
+  if (head) {
+    const lines = head.split('\n').slice(0, 36);
+    const dateHintRe = /(?:date|published|发布|发表|日期|时间|venue|year|arxiv|preprint|blog|report)/i;
+    let inFence = false;
+    let fallback = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (line.startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || !line) continue;
+      const parsed = parseDateFromLine(line);
+      if (!parsed) continue;
+      if (dateHintRe.test(line)) return parsed;
+      if (!fallback && i < 24) fallback = parsed;
+    }
+    if (fallback) return fallback;
+  }
+
+  const dirId = String(id || '').trim();
+  let dm = dirId.match(/^((?:199\d|20\d{2}))[_-](0[1-9]|1[0-2])(?:[_-]|$)/);
+  if (dm) {
+    const y = Number(dm[1]);
+    const mo = Number(dm[2]);
+    return {
+      publishedAt: Date.UTC(y, mo - 1, 1),
+      publishedLabel: `${y}-${String(mo).padStart(2, '0')}`,
+    };
+  }
+  dm = dirId.match(/^((?:199\d|20\d{2}))(?:[_-]|$)/);
+  if (dm) {
+    const y = Number(dm[1]);
+    return {
+      publishedAt: Date.UTC(y, 0, 1),
+      publishedLabel: String(y),
+    };
+  }
+
+  return { publishedAt: 0, publishedLabel: '' };
+}
+
 function paperAssetUrl(paperId, relPath) {
   return `/api/papers/${encodeURIComponent(paperId)}/asset?path=${encodeURIComponent(relPath)}`;
 }
@@ -769,6 +873,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       ...allVisuals.map((f) => f.mtimeMs),
     ].filter((n) => n > 0);
     const updatedAt = mtimes.length ? Math.max(...mtimes) : dirStat.mtimeMs;
+    const { publishedAt, publishedLabel } = inferPublishedInfo({ arxivId, text: primaryText, id });
 
     return {
       id,
@@ -791,19 +896,22 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       pdfCount: pdfs.length,
       notebookCount: notebooks.length,
       updatedAt: Math.round(updatedAt),
+      publishedAt,
+      publishedLabel,
     };
   }
 
-  function listPapers({ q = '' } = {}) {
+  function listPapers({ q = '', sort = 'updated_desc' } = {}) {
+    const sortMode = normalizePaperSort(sort);
     const rootReal = resolveRootReal();
-    if (!rootReal) return { papersDir: configuredDir, folders: [], assignments: {}, papers: [] };
+    if (!rootReal) return { papersDir: configuredDir, folders: [], assignments: {}, sort: sortMode, papers: [] };
     const manifest = loadFeishuManifest(rootReal);
     const libMeta = readLibraryMeta(rootReal);
     let entries;
     try {
       entries = fs.readdirSync(rootReal, { withFileTypes: true });
     } catch {
-      return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, papers: [] };
+      return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, sort: sortMode, papers: [] };
     }
     const items = [];
     for (const ent of entries) {
@@ -815,13 +923,26 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       const aDone = (a.hasBriefing || a.hasRl101) ? 1 : 0;
       const bDone = (b.hasBriefing || b.hasRl101) ? 1 : 0;
       if (aDone !== bDone) return bDone - aDone;
+      if (sortMode === 'updated_asc') {
+        return (a.updatedAt - b.updatedAt) || a.id.localeCompare(b.id);
+      }
+      if (sortMode === 'published_desc') {
+        const aPub = a.publishedAt || a.updatedAt || 0;
+        const bPub = b.publishedAt || b.updatedAt || 0;
+        return (bPub - aPub) || (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id);
+      }
+      if (sortMode === 'published_asc') {
+        const aPub = a.publishedAt || a.updatedAt || 0;
+        const bPub = b.publishedAt || b.updatedAt || 0;
+        return (aPub - bPub) || (a.updatedAt - b.updatedAt) || a.id.localeCompare(b.id);
+      }
       return (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id);
     });
     const cleanQ = String(q || '').trim().toLowerCase();
     const filtered = cleanQ
-      ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost} ${p.sourceUrl}`.toLowerCase().includes(cleanQ))
+      ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost} ${p.sourceUrl} ${p.publishedLabel || ''}`.toLowerCase().includes(cleanQ))
       : items;
-    return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, papers: filtered };
+    return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, sort: sortMode, papers: filtered };
   }
 
   function getPaper(paperId) {

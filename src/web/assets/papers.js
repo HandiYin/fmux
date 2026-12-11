@@ -11,6 +11,28 @@
     slate: '#94a3b8',
   };
 
+  const VALID_SORTS = new Set(['updated_desc', 'updated_asc', 'published_desc', 'published_asc']);
+  const STORAGE_SORT_KEY = 'fmux.papers.sort';
+  const STORAGE_FLAT_KEY = 'fmux.papers.flatTimeline';
+
+  function readPref(key, fallback = '') {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const v = localStorage.getItem(key);
+        if (v !== null) return v;
+      }
+    } catch {}
+    return fallback;
+  }
+
+  function writePref(key, val) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(key, String(val));
+    } catch {}
+  }
+
+  const savedSort = readPref(STORAGE_SORT_KEY, 'updated_desc');
+
   const pState = {
     papers: [],
     folders: [],
@@ -19,6 +41,8 @@
     papersDir: '',
     loading: false,
     filter: 'all', // all | rl101 | gif | notes
+    sort: VALID_SORTS.has(savedSort) ? savedSort : 'updated_desc',
+    flatTimeline: readPref(STORAGE_FLAT_KEY, '0') === '1',
     query: '',
     selectedId: '',
     detail: null,
@@ -81,15 +105,65 @@
     return `/api/papers/${encodeURIComponent(paperId)}/asset?path=${encodeURIComponent(stack.join('/'))}`;
   }
 
+  function comparePapers(a, b, sortMode = pState.sort) {
+    const aDone = (a.hasBriefing || a.hasRl101) ? 1 : 0;
+    const bDone = (b.hasBriefing || b.hasRl101) ? 1 : 0;
+    if (aDone !== bDone) return bDone - aDone;
+    if (sortMode === 'updated_asc') {
+      return ((a.updatedAt || 0) - (b.updatedAt || 0)) || String(a.id || '').localeCompare(String(b.id || ''));
+    }
+    if (sortMode === 'published_desc') {
+      const aPub = a.publishedAt || a.updatedAt || 0;
+      const bPub = b.publishedAt || b.updatedAt || 0;
+      return (bPub - aPub) || ((b.updatedAt || 0) - (a.updatedAt || 0)) || String(a.id || '').localeCompare(String(b.id || ''));
+    }
+    if (sortMode === 'published_asc') {
+      const aPub = a.publishedAt || a.updatedAt || 0;
+      const bPub = b.publishedAt || b.updatedAt || 0;
+      return (aPub - bPub) || ((a.updatedAt || 0) - (b.updatedAt || 0)) || String(a.id || '').localeCompare(String(b.id || ''));
+    }
+    return ((b.updatedAt || 0) - (a.updatedAt || 0)) || String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
+  function fmtCardDate(p) {
+    const isPub = pState.sort === 'published_desc' || pState.sort === 'published_asc';
+    if (isPub && p.publishedLabel) {
+      return { text: p.publishedLabel, title: `发表时间 ${p.publishedLabel}` };
+    }
+    const shortStr = fmtDateShort(p.updatedAt);
+    if (!shortStr) return { text: '', title: '' };
+    return {
+      text: shortStr.slice(0, 5),
+      title: `最近更新 ${shortStr}`,
+    };
+  }
+
+  function syncSortControls() {
+    const sortEl = $('papersSort');
+    if (sortEl && sortEl.value !== pState.sort) sortEl.value = pState.sort;
+    const grpBtn = $('papersGroupToggle');
+    if (grpBtn) {
+      grpBtn.classList.toggle('active', pState.flatTimeline);
+      if (typeof grpBtn.setAttribute === 'function') {
+        grpBtn.setAttribute('aria-pressed', pState.flatTimeline ? 'true' : 'false');
+      }
+      grpBtn.title = pState.flatTimeline
+        ? '当前：按时间全局平铺（点击切回文件夹分组）'
+        : '当前：按文件夹分组（点击切换为时间线平铺）';
+      const lbl = grpBtn.querySelector?.('.p-grp-label');
+      if (lbl) lbl.textContent = pState.flatTimeline ? '时间线' : '分组';
+    }
+  }
+
   function filteredPapers() {
     const q = pState.query.trim().toLowerCase();
     return pState.papers.filter((p) => {
       if (pState.filter === 'rl101' && !p.hasRl101) return false;
       if (pState.filter === 'gif' && !(p.gifCount > 0)) return false;
       if (pState.filter === 'notes' && !(p.hasNotes || p.commentCount > 0 || p.highlightCount > 0)) return false;
-      if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost || ''} ${p.sourceUrl || ''}`.toLowerCase().includes(q)) return false;
+      if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost || ''} ${p.sourceUrl || ''} ${p.publishedLabel || ''}`.toLowerCase().includes(q)) return false;
       return true;
-    });
+    }).sort((a, b) => comparePapers(a, b, pState.sort));
   }
 
   function updateNavCount() {
@@ -109,12 +183,16 @@
       p.highlightCount > 0 ? `<span class="p-dot-tag hl">✦ ${p.highlightCount}</span>` : '',
       (p.hasNotes || p.commentCount > 0) ? `<span class="p-dot-tag notes">📝${p.commentCount ? ` ${p.commentCount}` : ''}</span>` : '',
     ].filter(Boolean).join('');
+    const cardDate = fmtCardDate(p);
     return `<div class="paper-card-wrap${active}">
       <button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}" title="${esc(p.takeaway || p.title || p.id)}">
         <div class="paper-card-title">${esc(p.title || p.id)}</div>
         <div class="paper-card-meta-row">
           <span class="paper-card-id">${esc(p.arxivId || p.sourceHost || p.id)}</span>
-          <span class="paper-card-tags">${badges}</span>
+          <span class="paper-card-right">
+            ${cardDate.text ? `<span class="paper-card-date" title="${esc(cardDate.title)}">${esc(cardDate.text)}</span>` : ''}
+            ${badges ? `<span class="paper-card-tags">${badges}</span>` : ''}
+          </span>
         </div>
       </button>
       <button type="button" class="paper-card-del" data-paper-del="${esc(p.id)}" title="移除此论文（移入 .trash 可恢复）" aria-label="移除论文">✕</button>
@@ -125,6 +203,7 @@
     const listEl = $('papersList');
     const cntEl = $('papersCountBadge');
     if (!listEl) return;
+    syncSortControls();
     const items = filteredPapers();
     if (cntEl) cntEl.textContent = `${items.length}/${pState.papers.length}`;
     if (!items.length) {
@@ -134,8 +213,9 @@
       return;
     }
 
+    const qActive = Boolean(pState.query.trim());
     const hasFolders = Array.isArray(pState.folders) && pState.folders.length > 0;
-    if (!hasFolders) {
+    if (!hasFolders || pState.flatTimeline || qActive) {
       listEl.innerHTML = items.map(renderPaperCardHtml).join('');
     } else {
       const byFolder = new Map();
@@ -148,7 +228,6 @@
       }
 
       const chunks = [];
-      const qActive = Boolean(pState.query.trim());
       for (const f of pState.folders) {
         const fp = byFolder.get(f.id) || [];
         if (qActive && !fp.length) continue;
@@ -1088,7 +1167,7 @@
     pState.loading = true;
     renderList();
     try {
-      const res = await ctx.api('/api/papers');
+      const res = await ctx.api(`/api/papers?sort=${encodeURIComponent(pState.sort)}`);
       pState.papers = Array.isArray(res.papers) ? res.papers : [];
       pState.folders = Array.isArray(res.folders) ? res.folders : [];
       pState.assignments = (res.assignments && typeof res.assignments === 'object') ? res.assignments : {};
@@ -1320,6 +1399,25 @@
         renderList();
       };
     }
+    const sortEl = $('papersSort');
+    if (sortEl) {
+      sortEl.value = pState.sort;
+      sortEl.onchange = () => {
+        const next = sortEl.value || 'updated_desc';
+        pState.sort = VALID_SORTS.has(next) ? next : 'updated_desc';
+        writePref(STORAGE_SORT_KEY, pState.sort);
+        renderList();
+      };
+    }
+    const grpBtn = $('papersGroupToggle');
+    if (grpBtn) {
+      grpBtn.onclick = () => {
+        pState.flatTimeline = !pState.flatTimeline;
+        writePref(STORAGE_FLAT_KEY, pState.flatTimeline ? '1' : '0');
+        renderList();
+      };
+    }
+    syncSortControls();
     document.querySelectorAll('[data-pfilter]').forEach((btn) => {
       btn.onclick = () => {
         pState.filter = btn.dataset.pfilter || 'all';
@@ -1616,7 +1714,7 @@
   function init(nextCtx) {
     ctx = nextCtx;
     bindEvents();
-    ctx.api('/api/papers').then((res) => {
+    ctx.api(`/api/papers?sort=${encodeURIComponent(pState.sort)}`).then((res) => {
       pState.papers = Array.isArray(res.papers) ? res.papers : [];
       pState.folders = Array.isArray(res.folders) ? res.folders : [];
       pState.assignments = (res.assignments && typeof res.assignments === 'object') ? res.assignments : {};
