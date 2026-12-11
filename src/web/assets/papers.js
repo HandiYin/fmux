@@ -1005,12 +1005,46 @@
     }
 
     if (actionsEl) {
+      const hasPrintPdf = Boolean(d.printPdf?.exists && d.printPdf?.url);
       actionsEl.innerHTML = [
+        d.briefing?.exists
+          ? `<button type="button" id="paperPrintPdfBtn" class="p-pill-btn${hasPrintPdf ? ' print' : ''}" title="${hasPrintPdf ? `新标签打开可打印 A4 PDF (${fmtBytes(d.printPdf.size)})` : '即时生成并打开可打印 A4 PDF 版本'}">🖨 打印版</button>`
+          : '',
         !d.rl101?.exists ? '<button type="button" id="paperUpgradeRl101Btn" class="p-pill-btn accent" title="基于当前论文生成 RL101 教程与 GIF 动画">⚡ 生成 RL101</button>' : '',
         '<button type="button" id="paperOpenNotesBtn" class="p-pill-btn" title="打开右侧笔记栏">笔记</button>',
         '<button type="button" id="paperFollowupBtn" class="p-pill-btn" title="带入当前论文上下文开启新会话追问">追问</button>',
         '<button type="button" id="paperDeleteBtn" class="p-ico-btn danger" title="从论文库移除此论文（移入 .trash 可恢复）" aria-label="移除论文"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.2 4.5l.6 8.6a1.2 1.2 0 0 0 1.2 1.1h4a1.2 1.2 0 0 0 1.2-1.1l.6-8.6"/></svg></button>',
       ].filter(Boolean).join('');
+      const printBtn = $('paperPrintPdfBtn');
+      if (printBtn) {
+        printBtn.onclick = async () => {
+          if (d.printPdf?.exists && d.printPdf.url) {
+            window.open(d.printPdf.url, '_blank', 'noopener,noreferrer');
+            return;
+          }
+          printBtn.disabled = true;
+          printBtn.textContent = '⏳ 生成中…';
+          try {
+            const res = await ctx.api(`/api/papers/${encodeURIComponent(m.id)}/print-pdf`, {
+              method: 'POST',
+            });
+            if (res?.printPdf?.exists && res.printPdf.url) {
+              d.printPdf = res.printPdf;
+              m.hasPrintPdf = true;
+              const item = pState.papers.find((x) => x.id === m.id);
+              if (item) item.hasPrintPdf = true;
+              printBtn.classList.add('print');
+              printBtn.title = `新标签打开可打印 A4 PDF (${fmtBytes(res.printPdf.size)})`;
+              window.open(res.printPdf.url, '_blank', 'noopener,noreferrer');
+            }
+          } catch (err) {
+            alert(`生成打印版 PDF 失败：${err.message}`);
+          } finally {
+            printBtn.disabled = false;
+            printBtn.textContent = '🖨 打印版';
+          }
+        };
+      }
       const upBtn = $('paperUpgradeRl101Btn');
       if (upBtn) upBtn.onclick = () => openReadDialog({ upgradePaperId: m.id, upgradeTitle: m.title || m.id });
       const noteBtn = $('paperOpenNotesBtn');

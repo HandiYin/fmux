@@ -1158,6 +1158,14 @@ export function startWebServer({
         servePaperAsset(req, res, asset);
         return;
       }
+      const paperPrintPdfMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/print-pdf$/);
+      if (paperPrintPdfMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperPrintPdfMatch[1]);
+        const out = await paperLib.buildPrintPdf(paperId);
+        sendJson(res, 200, out);
+        return;
+      }
       const paperFollowupMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/followup$/);
       if (paperFollowupMatch && req.method === 'POST') {
         if (!verifySameOriginWrite(req, res)) return;

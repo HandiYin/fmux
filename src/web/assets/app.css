@@ -4402,6 +4402,13 @@ html[data-theme="day"] .paper-seg-btn.active {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 .p-pill-btn:hover { background: var(--panel-2); color: var(--ink); border-color: var(--line-strong); }
+.p-pill-btn:disabled { opacity: 0.6; cursor: wait; }
+.p-pill-btn.print {
+  color: var(--cyan, #22d3ee);
+  background: rgba(34, 211, 238, 0.08);
+  border-color: rgba(34, 211, 238, 0.28);
+}
+.p-pill-btn.print:hover { background: rgba(34, 211, 238, 0.16); color: var(--cyan, #22d3ee); border-color: rgba(34, 211, 238, 0.45); }
 .p-pill-btn.primary {
   background: var(--inv-bg);
   color: var(--inv-fg);

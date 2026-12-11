@@ -992,3 +992,107 @@ test('03 // PAPERS time sorting: publishedAt/publishedLabel extraction, 4 sort m
   assert.equal(searchHtml.includes('paper-folder-group'), false);
   assert.ok(searchHtml.indexOf('data-paper-id="pi05_blog_report"') < searchHtml.indexOf('data-paper-id="2510.25889_old_arxiv"'));
 });
+
+test('03 // PAPERS title prefix stripping, briefing_print.pdf separation, and POST /api/papers/:id/print-pdf CSRF & symlink guards', async (t) => {
+  const { h, papersDir, outsideDir, p1, launchedCalls } = makeEnv(t);
+
+  // Paper with redundant prefixes in H1
+  const pPrefixed = path.join(papersDir, '2612.02557_neso');
+  fs.mkdirSync(pPrefixed, { recursive: true });
+  fs.writeFileSync(path.join(pPrefixed, 'README.md'), [
+    '# 文献精读：Neso——高效解锁开源机器人操控能力',
+    '',
+    '> **Takeaway**: Clean title stripping without losing the actual title.',
+  ].join('\n'));
+  fs.writeFileSync(path.join(pPrefixed, 'neso_orig.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+  fs.writeFileSync(path.join(pPrefixed, 'briefing_print.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+
+  const pEnPrefix = path.join(papersDir, '2612.02558_en_prefix');
+  fs.mkdirSync(pEnPrefix, { recursive: true });
+  fs.writeFileSync(path.join(pEnPrefix, 'README.md'), '# Paper Briefing: Fast-RUA Real-Time Agent\n\n> **Takeaway**: Strips English prefix too.\n');
+
+  // Paper with symlink README.md (must be rejected 403 by buildPrintPdf)
+  const extMd = path.join(outsideDir, 'ext_readme.md');
+  fs.writeFileSync(extMd, '# External Secret\n');
+  const pSymReadme = path.join(papersDir, '2612.02559_sym_readme');
+  fs.mkdirSync(pSymReadme, { recursive: true });
+  fs.symlinkSync(extMd, path.join(pSymReadme, 'README.md'));
+  fs.writeFileSync(path.join(pSymReadme, 'orig.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+
+  // Paper with symlink briefing_print.pdf (must NOT be exposed as printPdf and must be rejected 403 on rebuild)
+  const extPdf = path.join(outsideDir, 'ext_print.pdf');
+  fs.writeFileSync(extPdf, Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+  const pSymOut = path.join(papersDir, '2612.02560_sym_out');
+  fs.mkdirSync(pSymOut, { recursive: true });
+  fs.writeFileSync(path.join(pSymOut, 'README.md'), '# Symlink Print Target Paper\n');
+  fs.symlinkSync(extPdf, path.join(pSymOut, 'briefing_print.pdf'));
+
+  // PDF-only paper without README.md (must return 404 on POST /print-pdf)
+  const pNoReadme = path.join(papersDir, '2612.02561_no_readme');
+  fs.mkdirSync(pNoReadme, { recursive: true });
+  fs.writeFileSync(path.join(pNoReadme, 'only.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
+  const cookie = 'fmux_token=paper-tok';
+
+  // 1) Title prefix stripping & printPdf separation in list + detail
+  const listRes = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  const byId = new Map(listRes.papers.map((p) => [p.id, p]));
+  assert.equal(byId.get('2612.02557_neso').title, 'Neso——高效解锁开源机器人操控能力');
+  assert.equal(byId.get('2612.02557_neso').hasPrintPdf, true);
+  assert.equal(byId.get('2612.02557_neso').pdfCount, 1, 'briefing_print.pdf must be excluded from pdfCount');
+  assert.equal(byId.get('2612.02558_en_prefix').title, 'Fast-RUA Real-Time Agent');
+  assert.equal(byId.get('2612.02558_en_prefix').hasPrintPdf, false);
+  assert.equal(byId.get('2612.02560_sym_out').hasPrintPdf, false, 'symlink briefing_print.pdf must not be treated as valid printPdf');
+
+  const nesoDetail = await (await fetch(`${base}/api/papers/2612.02557_neso`, { headers: auth })).json();
+  assert.equal(nesoDetail.paper.printPdf.exists, true);
+  assert.equal(nesoDetail.paper.printPdf.name, 'briefing_print.pdf');
+  assert.equal(nesoDetail.paper.printPdf.url, '/api/papers/2612.02557_neso/asset?path=briefing_print.pdf');
+  assert.deepEqual(nesoDetail.paper.pdfs.map((p) => p.name), ['neso_orig.pdf']);
+
+  // 2) CSRF 403 guard on POST /api/papers/:id/print-pdf
+  const csrfRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/print-pdf`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: 'http://127.0.0.1:8888', 'X-Fmux-Request': '1' },
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // 3) Security boundaries: missing README (404), symlink README (403), symlink output (403)
+  const noReadmeRes = await fetch(`${base}/api/papers/2612.02561_no_readme/print-pdf`, { method: 'POST', headers: auth });
+  assert.equal(noReadmeRes.status, 404);
+
+  const symReadmeRes = await fetch(`${base}/api/papers/2612.02559_sym_readme/print-pdf`, { method: 'POST', headers: auth });
+  assert.equal(symReadmeRes.status, 403);
+
+  const symOutRes = await fetch(`${base}/api/papers/2612.02560_sym_out/print-pdf`, { method: 'POST', headers: auth });
+  assert.equal(symOutRes.status, 403);
+
+  // 4) Real POST /api/papers/:id/print-pdf compiles briefing_print.pdf atomically with zero .tmp-* leftovers
+  const buildRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/print-pdf`, { method: 'POST', headers: auth });
+  assert.equal(buildRes.status, 200);
+  const buildData = await buildRes.json();
+  assert.equal(buildData.ok, true);
+  assert.equal(buildData.printPdf.exists, true);
+  assert.ok(buildData.printPdf.size > 1000);
+  assert.equal(buildData.printPdf.url, '/api/papers/2611.18562_pear_rurl/asset?path=briefing_print.pdf');
+  assert.deepEqual(fs.readdirSync(p1).filter((n) => n.startsWith('.tmp-')), []);
+
+  const p1Detail = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl`, { headers: auth })).json();
+  assert.equal(p1Detail.paper.meta.hasPrintPdf, true);
+  assert.equal(p1Detail.paper.printPdf.exists, true);
+  assert.deepEqual(p1Detail.paper.pdfs.map((p) => p.name), ['PEAR_2611.18562.pdf']);
+
+  // 5) prepareReadSession prompt requires clean H1 title and md_to_print_pdf.py generation
+  const readRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'arxiv', source: '2612.02557', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(readRes.status, 200);
+  assert.match(launchedCalls.at(-1).prompt, /禁止.*文献精读/);
+  assert.match(launchedCalls.at(-1).prompt, /md_to_print_pdf\.py --paper-dir/);
+});

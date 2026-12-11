@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isBlockedSecretPath, resolveLocalPath } from './files.mjs';
 
 export const DEFAULT_PAPERS_DIR = path.join(os.homedir(), 'research', 'papers');
@@ -22,6 +24,9 @@ const LIBRARY_META_FILE = '.fmux-library.json';
 const NOTES_FILE = 'NOTES.md';
 const COMMENTS_FILE = '.fmux-comments.json';
 const HIGHLIGHTS_FILE = '.fmux-highlights.json';
+export const PRINT_PDF_FILE = 'briefing_print.pdf';
+const REDUNDANT_TITLE_PREFIX_RE = /^(?:文献精读|论文精读|论文速读|精读报告|Paper\s+Briefing)\s*[:：\-—|｜]\s*/i;
+const PRINT_PDF_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/md_to_print_pdf.py');
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif']);
 const ASSET_MIME = {
@@ -484,7 +489,9 @@ function extractMarkdownSummary(text = '', fallbackTitle = '') {
     const line = rawLine.trim();
     if (!line) continue;
     if (!title && /^#\s+/.test(line)) {
-      title = line.replace(/^#\s+/, '').replace(/[`*]/g, '').trim().slice(0, 180);
+      const rawTitle = line.replace(/^#\s+/, '').replace(/[`*]/g, '').trim();
+      const stripped = rawTitle.replace(REDUNDANT_TITLE_PREFIX_RE, '').trim();
+      title = (stripped || rawTitle).slice(0, 180);
       continue;
     }
     if (!takeaway && /^>\s*\*\*Takeaway\*\*/i.test(line)) {
@@ -812,6 +819,27 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     }
   }
 
+  function inspectPrintPdf(paperRealDir, paperId) {
+    const empty = { exists: false, name: PRINT_PDF_FILE, relPath: PRINT_PDF_FILE, size: 0, url: '' };
+    const targetPath = path.join(paperRealDir, PRINT_PDF_FILE);
+    let lst;
+    try {
+      lst = fs.lstatSync(targetPath);
+    } catch {
+      return empty;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) return empty;
+    const info = statBoundedRegularFile(paperRealDir, targetPath);
+    if (!info || !isCompletePdfFile(info.realPath, info.size)) return empty;
+    return {
+      exists: true,
+      name: PRINT_PDF_FILE,
+      relPath: PRINT_PDF_FILE,
+      size: info.size,
+      url: paperAssetUrl(paperId, PRINT_PDF_FILE),
+    };
+  }
+
   function inspectPaperDir(rootReal, id, manifest, libMeta = null) {
     if (!PAPER_ID_RE.test(id) || id === '_inbox' || NON_PAPER_DIR_RE.test(id)) return null;
     let paperRealDir;
@@ -828,7 +856,8 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     const briefingHead = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_HEAD_BYTES });
     const rl101Head = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'rl101', 'RL101_Tutorial.md'), { maxBytes: MAX_HEAD_BYTES });
     const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']))
-      .filter((p) => isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size));
+      .filter((p) => p.name.toLowerCase() !== PRINT_PDF_FILE && isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size));
+    const printPdf = inspectPrintPdf(paperRealDir, id);
     const rootScripts = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.py', '.sh']));
     const figures = scanBoundedSubdirFiles(paperRealDir, 'figures', IMAGE_EXTS);
     const animations = scanBoundedSubdirFiles(paperRealDir, 'rl101/animations', IMAGE_EXTS);
@@ -887,6 +916,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       folderId: libMeta?.assignments?.[id] || '',
       hasBriefing: Boolean(briefingHead),
       hasRl101: Boolean(rl101Head),
+      hasPrintPdf: Boolean(printPdf.exists),
       hasNotes: Boolean(notesStat && notesStat.size > 0),
       commentCount: comments.length,
       unresolvedCommentCount,
@@ -978,13 +1008,14 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       });
     }
     const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']))
-      .filter((p) => isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size))
+      .filter((p) => p.name.toLowerCase() !== PRINT_PDF_FILE && isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size))
       .map((p) => ({
         name: p.name,
         relPath: p.relPath,
         size: p.size,
         url: paperAssetUrl(id, p.relPath),
       }));
+    const printPdf = inspectPrintPdf(paperRealDir, id);
     const notebooks = scanBoundedSubdirFiles(paperRealDir, 'rl101', new Set(['.ipynb', '.py'])).map((n) => ({
       name: n.name,
       relPath: n.relPath,
@@ -1000,6 +1031,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       rl101: rl101File
         ? { exists: true, relPath: 'rl101/RL101_Tutorial.md', docSubdir: 'rl101', truncated: rl101File.truncated, content: rl101File.content }
         : { exists: false, relPath: 'rl101/RL101_Tutorial.md', docSubdir: 'rl101', truncated: false, content: '' },
+      printPdf,
       notes: notesFile
         ? { exists: true, content: notesFile.content, updatedAt: Math.round(notesFile.mtimeMs) }
         : { exists: false, content: '', updatedAt: 0 },
@@ -1525,7 +1557,8 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
       lockedDir = paperRealDir;
       suggestedSlug = id;
-      const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']));
+      const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']))
+        .filter((p) => p.name.toLowerCase() !== PRINT_PDF_FILE);
       const arxivId = parseArxivId(id);
       const existingHead = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_HEAD_BYTES });
       const existingSourceUrl = existingHead ? extractSourceUrl(existingHead.content) : '';
@@ -1577,6 +1610,13 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       '   - **防卡死与下载提速要求**：下载外部网页/arXiv/GitHub/PDF 前，先检测本机代理 `127.0.0.1:7897`（如 `(exec 3<>/dev/tcp/127.0.0.1/7897) 2>/dev/null && export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897`，可比直连提速 50×+）；所有 `curl` 必须带 `--connect-timeout 15 --max-time 120` 严禁无超时挂死；大文件先下载到 `/tmp/` 或 `.part` 临时文件，下载完成后再原子 `mv` 入目标目录（避免半成品 PDF 提前暴露在 03 // PAPERS）。',
     ];
 
+    const printPdfDirective = cleanMode === 'briefing'
+      ? [
+        '   - **标题规范**：`README.md` 一级标题 `# <标题>` 直接写论文标题，**禁止**以「文献精读：」「论文精读：」开头。',
+        `   - **可打印 A4 PDF 版本**：写完 \`README.md\` 后默认执行 \`python3 /home/ubuntu/.local/share/fmux-release/scripts/md_to_print_pdf.py --paper-dir ${lockedDir || `${rootReal}/<arxiv_id_or_slug>`}\` 生成 \`briefing_print.pdf\`。`,
+      ]
+      : [];
+
     const prompt = [
       `请先完整读取并严格遵循 \`/home/ubuntu/.agents/skills/paper-reading/SKILL.md\` 规范，以 **\`${cleanMode}\`** 模式精读以下论文/技术报告：`,
       '',
@@ -1585,6 +1625,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       ...((stype === 'url' || stype === 'web' || stype === 'arxiv') && !lockedDir ? downloadGuard : []),
       `2. **精读模式**：\`${cleanMode}\`${cleanMode === 'rl101' ? '（第一性原理递进教程 + 真实可运行 Toy Demo + OmniEgoCap 风格 GIF 动画）' : '（Takeaway-First 速读简报 + 直观 OmniEgoCap 图解 + Supplement 数学推导）'}`,
       outputDirective,
+      ...printPdfDirective,
       ...(cleanFocus ? [`4. **用户特别关注点**：${cleanFocus}`] : []),
       '',
       '完成后请确认所有图片/GIF 已逐张目视核验，并在末尾给出落盘文件路径。',
@@ -1628,11 +1669,81 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     };
   }
 
+  async function buildPrintPdf(paperId) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
+
+    const readmePath = path.join(paperRealDir, 'README.md');
+    let readmeLst;
+    try {
+      readmeLst = fs.lstatSync(readmePath);
+    } catch {
+      throw httpError(404, '该论文缺少 README.md，无法生成打印版 PDF');
+    }
+    if (readmeLst.isSymbolicLink()) {
+      throw httpError(403, '拒绝编译符号链接 README.md');
+    }
+    if (!readmeLst.isFile()) {
+      throw httpError(400, 'README.md 不是普通文件');
+    }
+    let readmeReal;
+    try {
+      readmeReal = fs.realpathSync(readmePath);
+    } catch {
+      throw httpError(404, '无法解析 README.md 路径');
+    }
+    if (!isSubpath(paperRealDir, readmeReal)) {
+      throw httpError(403, 'README.md 路径越界，已拒绝');
+    }
+
+    const outPdfPath = path.join(paperRealDir, PRINT_PDF_FILE);
+    try {
+      const outLst = fs.lstatSync(outPdfPath);
+      if (outLst.isSymbolicLink()) {
+        throw httpError(403, `拒绝覆盖符号链接 ${PRINT_PDF_FILE}`);
+      }
+      if (!outLst.isFile()) {
+        throw httpError(400, `${PRINT_PDF_FILE} 不是普通文件`);
+      }
+    } catch (err) {
+      if (err.status) throw err;
+      if (err.code !== 'ENOENT') throw httpError(400, `无法访问目标 PDF: ${err.message}`);
+    }
+
+    if (!fs.existsSync(PRINT_PDF_SCRIPT)) {
+      throw httpError(500, '找不到打印版 PDF 编译脚本 md_to_print_pdf.py');
+    }
+
+    await new Promise((resolve, reject) => {
+      execFile(
+        'python3',
+        [PRINT_PDF_SCRIPT, '--paper-dir', paperRealDir],
+        { timeout: 60_000, maxBuffer: 1024 * 1024 },
+        (err, _stdout, stderr) => {
+          if (err) {
+            const detail = String(stderr || err.message || '').trim().slice(0, 300);
+            reject(httpError(500, `生成打印版 PDF 失败: ${detail}`));
+            return;
+          }
+          resolve();
+        },
+      );
+    });
+
+    const printPdf = inspectPrintPdf(paperRealDir, id);
+    if (!printPdf.exists) {
+      throw httpError(500, '生成打印版 PDF 失败：输出文件缺失或不完整');
+    }
+    return { ok: true, paperId: id, printPdf };
+  }
+
   return {
     papersDir: configuredDir,
     resolveRootReal,
     listPapers,
     getPaper,
+    buildPrintPdf,
     resolvePaperAsset,
     streamUploadPdf,
     validateLocalPaperSource,
