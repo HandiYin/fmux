@@ -640,7 +640,31 @@ export function createControlApi(router) {
         });
       }
       if (op === 'pause') return router.team.pauseAutorun(p.id, { reason: params.reason || 'manual_pause', actor: params.actor || 'user' });
-      if (op === 'resume') return router.team.resumeAutorun(p.id, { extendHours: params.hours, actor: params.actor || 'user' });
+      if (op === 'update') {
+        return router.team.updateAutorun(p.id, {
+          goal: params.goal,
+          hours: params.hours,
+          maxWaves: params.maxWaves,
+          metricName: params.metricName,
+          direction: params.direction,
+          targetValue: params.targetValue,
+          minDelta: params.minDelta,
+          plateauPatience: params.plateauPatience,
+        });
+      }
+      if (op === 'resume') {
+        return router.team.resumeAutorun(p.id, {
+          goal: params.goal,
+          hours: params.hours,
+          maxWaves: params.maxWaves,
+          metricName: params.metricName,
+          direction: params.direction,
+          targetValue: params.targetValue,
+          minDelta: params.minDelta,
+          plateauPatience: params.plateauPatience,
+          actor: params.actor || 'user',
+        });
+      }
       if (op === 'stop') return router.team.stopAutorun(p.id, { reason: params.reason || 'manual_stop', actor: params.actor || 'user' });
       if (op === 'wave') {
         return router.team.recordAutorunWave(p.id, {

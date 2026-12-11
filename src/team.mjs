@@ -6547,28 +6547,147 @@ export class TeamCoordinator extends EventEmitter {
     return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
   }
 
-  async resumeAutorun(projectId) {
+  applyAutorunPatch(autorun, {
+    goal,
+    hours,
+    extendHours,
+    maxWaves,
+    metricName,
+    direction,
+    targetValue,
+    minDelta,
+    plateauPatience,
+  } = {}, now = Date.now()) {
+    const changes = [];
+    if (goal !== undefined) {
+      const cleanGoal = String(goal || '').trim().slice(0, 1200);
+      if (!cleanGoal) throw new TeamError(400, 'AUTORUN 目标 (--goal) 不能为空。');
+      if (cleanGoal !== autorun.goal) {
+        autorun.goal = cleanGoal;
+        changes.push(`goal="${oneLine(cleanGoal, 80)}"`);
+      }
+    }
+    if (maxWaves !== undefined && maxWaves !== null && maxWaves !== '') {
+      const nextWaves = Math.max(1, Math.min(30, Math.floor(Number(maxWaves) || autorun.maxWaves || DEFAULT_AUTORUN_MAX_WAVES)));
+      if (nextWaves !== autorun.maxWaves) {
+        autorun.maxWaves = nextWaves;
+        changes.push(`maxWaves=${nextWaves}`);
+      }
+    }
+    if (plateauPatience !== undefined && plateauPatience !== null && plateauPatience !== '') {
+      const nextPat = Math.max(1, Math.min(10, Math.floor(Number(plateauPatience) || autorun.plateauPatience || 2)));
+      if (nextPat !== autorun.plateauPatience) {
+        autorun.plateauPatience = nextPat;
+        changes.push(`patience=${nextPat}`);
+      }
+    }
+    const hrs = (hours !== undefined && hours !== null && hours !== '')
+      ? Number(hours)
+      : ((extendHours !== undefined && extendHours !== null && extendHours !== '') ? Number(extendHours) : NaN);
+    if (Number.isFinite(hrs) && hrs > 0) {
+      const clampedHrs = Math.max(0.1, Math.min(24, hrs));
+      autorun.deadlineAt = now + Math.round(clampedHrs * 3600 * 1000);
+      changes.push(`hours=${clampedHrs}h`);
+    }
+    if (metricName !== undefined) {
+      const cleanMetric = String(metricName || '').trim();
+      if (!cleanMetric) {
+        if (autorun.mode !== 'engineering' || autorun.metricName) {
+          autorun.mode = 'engineering';
+          autorun.metricName = '';
+          autorun.targetValue = null;
+          changes.push('mode=engineering');
+        }
+      } else {
+        const nextDir = direction !== undefined
+          ? ((String(direction || '').toLowerCase() === 'max' || String(direction || '').toLowerCase() === 'higher') ? 'max' : 'min')
+          : autorun.metricDirection;
+        const nextTarget = (targetValue !== undefined && targetValue !== null && targetValue !== '')
+          ? Number(targetValue)
+          : autorun.targetValue;
+        if (nextTarget === null || !Number.isFinite(nextTarget)) {
+          throw new TeamError(400, '指标模式（指定了 --metric-name）必须同时提供数值型 --target。');
+        }
+        const metricSwitched = cleanMetric !== autorun.metricName || nextDir !== autorun.metricDirection;
+        autorun.mode = 'metric';
+        autorun.metricName = cleanMetric;
+        autorun.metricDirection = nextDir;
+        autorun.targetValue = nextTarget;
+        if (minDelta !== undefined && minDelta !== null && minDelta !== '') {
+          autorun.minDelta = Math.max(0, Number(minDelta) || 0.001);
+        }
+        if (metricSwitched) {
+          autorun.bestVerifiedValue = null;
+          autorun.noGainStreak = 0;
+        }
+        changes.push(`metric=${cleanMetric}(${nextDir} ${nextTarget})`);
+      }
+    }
+    return changes;
+  }
+
+  async updateAutorun(projectId, patch = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    team.autorun = normalizeAutorunState(team.autorun);
+    if (team.autorun.state !== 'running' && team.autorun.state !== 'paused') {
+      throw new TeamError(409, `当前 AUTORUN 状态为 ${team.autorun.state}，仅 running / paused 状态可修改目标。`);
+    }
+    const now = Date.now();
+    const changes = this.applyAutorunPatch(team.autorun, patch, now);
+    team.autorun.updatedAt = now;
+    this.pushFeed(team, {
+      type: 'system',
+      from: 'user',
+      text: `✏️ 已更新 AUTORUN 目标/参数${changes.length ? `（${changes.join(' · ')}）` : ''}`,
+    });
+    this.changed(project.id);
+    if (team.autorun.state === 'running') {
+      const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId: project.id }) : null;
+      if (supLive) {
+        await this.deliverSupervisorNotice(project.id, supLive, {
+          kind: 'autorun_updated',
+          workerName: 'user',
+          summary: `AUTORUN 目标/参数已更新：${oneLine(team.autorun.goal, 120)}`,
+          fallbackText: `[AUTORUN UPDATED] 人类已在线更新本次 AUTORUN 的目标/参数（原有波次 ${team.autorun.waveCount}/${team.autorun.maxWaves} 完整保留）。请立刻按最新目标继续推进：\n${buildAutorunProtocol(team.autorun, project)}`,
+        }).catch(() => {});
+      }
+    }
+    return { ok: true, projectId: project.id, changes, autorun: team.autorun, team: this.snapshotProject(project.id) };
+  }
+
+  async resumeAutorun(projectId, patch = {}) {
     const { project, team } = this.ensureTeam(projectId);
     team.autorun = normalizeAutorunState(team.autorun);
     if (team.autorun.state !== 'paused') {
       throw new TeamError(409, `当前 AUTORUN 状态为 ${team.autorun.state}，仅 paused 状态可恢复。`);
     }
+    const now = Date.now();
+    const changes = this.applyAutorunPatch(team.autorun, patch, now);
+    if (!team.autorun.deadlineAt || team.autorun.deadlineAt <= now) {
+      team.autorun.deadlineAt = now + DEFAULT_AUTORUN_HOURS * 3600 * 1000;
+    }
     team.autorun.state = 'running';
     team.autorun.enabled = true;
+    team.autorun.stopReason = '';
     team.autorun.nudgeCount = 0;
-    team.autorun.updatedAt = Date.now();
-    this.pushFeed(team, { type: 'system', from: 'user', text: '▶ AUTORUN 已恢复运行' });
+    team.autorun.updatedAt = now;
+    this.pushFeed(team, {
+      type: 'system',
+      from: 'user',
+      text: `▶ AUTORUN 已恢复运行${changes.length ? `（已更新：${changes.join(' · ')}）` : ''}`,
+    });
     this.changed(project.id);
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId: project.id }) : null;
     if (supLive) {
+      const changeNote = changes.length ? `（目标/参数已更新：${changes.join(' · ')}；原有波次进度已保留）` : '';
       await this.deliverSupervisorNotice(project.id, supLive, {
         kind: 'autorun_resumed',
         workerName: 'user',
-        summary: 'AUTORUN 已恢复运行，请继续推进',
-        fallbackText: `${buildAutorunProtocol(team.autorun, project)}\n\nAUTORUN 已恢复运行，请继续推进当前目标。`,
+        summary: `AUTORUN 已恢复运行${changeNote}，请继续推进`,
+        fallbackText: `${buildAutorunProtocol(team.autorun, project)}\n\nAUTORUN 已恢复运行${changeNote}，请按上述最新目标继续推进。`,
       }).catch(() => {});
     }
-    return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
+    return { ok: true, projectId: project.id, changes, autorun: team.autorun, team: this.snapshotProject(project.id) };
   }
 
   async stopAutorun(projectId, reason = '用户手动关闭') {
@@ -7022,19 +7141,41 @@ export class TeamCoordinator extends EventEmitter {
     return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
   }
 
-  async resumeSessionAutorun(sessionRef, { extendHours = 0, scope = 'auto' } = {}) {
+  async updateSessionAutorun(sessionRef, patch = {}) {
     const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
-    if (scope !== 'session' && isProjectSupervisor && found?.projectId) {
-      return { ...(await this.resumeAutorun(found.projectId, { extendHours })), scope: 'project' };
+    if (patch.scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.updateAutorun(found.projectId, patch)), scope: 'project' };
+    }
+    const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
+    if (autorun.state !== 'running' && autorun.state !== 'paused') {
+      throw new TeamError(409, `会话 AUTORUN 当前状态为 ${autorun.state}，仅 running / paused 状态可修改目标。`);
+    }
+    const now = Date.now();
+    const changes = this.applyAutorunPatch(autorun, patch, now);
+    autorun.updatedAt = now;
+    this.data.sessionAutoruns[sid] = autorun;
+    this.changed(found?.projectId || '');
+    if (autorun.state === 'running') {
+      const proto = buildSessionAutorunProtocol(autorun, live);
+      if (proto) {
+        await this.deliver(live, `[AUTORUN UPDATED] 人类已更新本会话 AUTORUN 目标/参数（保留原波次 ${autorun.waveCount}/${autorun.maxWaves}）：\n${proto}`).catch(() => {});
+      }
+    }
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, changes, autorun };
+  }
+
+  async resumeSessionAutorun(sessionRef, patch = {}) {
+    const { live, sid, found, isProjectSupervisor } = this.resolveSessionForAutorun(sessionRef);
+    if (patch.scope !== 'session' && isProjectSupervisor && found?.projectId) {
+      return { ...(await this.resumeAutorun(found.projectId, patch)), scope: 'project' };
     }
     const autorun = normalizeAutorunState(this.data.sessionAutoruns?.[sid]);
     if (autorun.state !== 'paused') {
       throw new TeamError(409, `会话 AUTORUN 当前状态为 ${autorun.state}，仅 paused 状态可恢复。`);
     }
     const now = Date.now();
-    if (Number(extendHours) > 0) {
-      autorun.deadlineAt = Math.max(autorun.deadlineAt || now, now) + Math.round(Number(extendHours) * 3600 * 1000);
-    } else if (!autorun.deadlineAt || autorun.deadlineAt <= now) {
+    const changes = this.applyAutorunPatch(autorun, patch, now);
+    if (!autorun.deadlineAt || autorun.deadlineAt <= now) {
       autorun.deadlineAt = now + DEFAULT_AUTORUN_HOURS * 3600 * 1000;
     }
     autorun.state = 'running';
@@ -7047,9 +7188,10 @@ export class TeamCoordinator extends EventEmitter {
 
     const proto = buildSessionAutorunProtocol(autorun, live);
     if (proto) {
-      await this.deliver(live, `[AUTORUN RESUMED]\n${proto}`).catch(() => {});
+      const note = changes.length ? `（已更新：${changes.join(' · ')}；保留原波次进度）` : '';
+      await this.deliver(live, `[AUTORUN RESUMED]${note}\n${proto}`).catch(() => {});
     }
-    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, autorun };
+    return { ok: true, scope: 'session', sessionId: sid, sessionName: live.name, changes, autorun };
   }
 
   async stopSessionAutorun(sessionRef, { reason = 'manual_stop', scope = 'auto' } = {}) {
@@ -7326,7 +7468,8 @@ export class TeamCoordinator extends EventEmitter {
     if (op === 'status') return this.sessionAutorunStatus(sessionRef);
     if (op === 'start') return this.startSessionAutorun(sessionRef, params);
     if (op === 'pause') return this.pauseSessionAutorun(sessionRef, params);
-    if (op === 'resume') return this.resumeSessionAutorun(sessionRef, { extendHours: params.hours, scope: params.scope });
+    if (op === 'update') return this.updateSessionAutorun(sessionRef, params);
+    if (op === 'resume') return this.resumeSessionAutorun(sessionRef, params);
     if (op === 'stop') return this.stopSessionAutorun(sessionRef, params);
     if (op === 'wave') return this.recordSessionAutorunWave(sessionRef, params);
     if (op === 'finish') return this.finishSessionAutorun(sessionRef, params);

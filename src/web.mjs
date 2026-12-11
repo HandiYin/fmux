@@ -1633,8 +1633,29 @@ export function startWebServer({
               });
             } else if (op === 'pause') {
               out = teamCoordinator.pauseAutorun(projId, { reason: body.reason || 'manual_pause', actor: 'user' });
+            } else if (op === 'update') {
+              out = await teamCoordinator.updateAutorun(projId, {
+                goal: body.goal,
+                hours: body.hours,
+                maxWaves: body.maxWaves,
+                metricName: body.metricName,
+                direction: body.direction,
+                targetValue: body.targetValue,
+                minDelta: body.minDelta,
+                plateauPatience: body.plateauPatience,
+              });
             } else if (op === 'resume') {
-              out = await teamCoordinator.resumeAutorun(projId, { extendHours: body.hours, actor: 'user' });
+              out = await teamCoordinator.resumeAutorun(projId, {
+                goal: body.goal,
+                hours: body.hours,
+                maxWaves: body.maxWaves,
+                metricName: body.metricName,
+                direction: body.direction,
+                targetValue: body.targetValue,
+                minDelta: body.minDelta,
+                plateauPatience: body.plateauPatience,
+                actor: 'user',
+              });
             } else if (op === 'stop') {
               out = await teamCoordinator.stopAutorun(projId, { reason: body.reason || 'manual_stop', actor: 'user' });
             } else if (op === 'wave') {

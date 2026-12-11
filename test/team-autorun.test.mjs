@@ -724,3 +724,68 @@ test('Standalone / non-Lead Session AUTORUN: works on any regular session, persi
   assert.equal(wRes.autorun.state, 'converged');
   assert.ok(wRes.digestPath && wRes.digestPath.includes('MORNING_DIGEST-') && fs.existsSync(wRes.digestPath));
 });
+
+test('AUTORUN pause -> edit goal/waves/metric -> lossless resume preserves waves, and running live update notifies Lead/session', async (t) => {
+  const { repoDir, project, sup, worker, deliveries, tc } = makeProjectEnv(t, { name: 'EditResumeProj' });
+  const eval1 = path.join(repoDir, 'e1.json');
+  fs.writeFileSync(eval1, JSON.stringify({ evalRecordId: 'j1:e1', mpjpe: 14.0 }));
+
+  // 1) Project-level: start -> record Wave 1 -> pause -> edit goal/maxWaves/target -> resume (must preserve Wave 1!)
+  await tc.startAutorun(project.id, {
+    goal: 'Initial goal v1',
+    hours: 4,
+    maxWaves: 4,
+    metricName: 'mpjpe',
+    direction: 'min',
+    targetValue: 10.0,
+  });
+  await tc.recordAutorunWave(project.id, { waveId: 'W-1', evidence: eval1, metricValue: 14.0, summary: 'Wave 1 done' });
+  tc.pauseAutorun(project.id, { reason: 'user_edit' });
+
+  const resumed = await tc.resumeAutorun(project.id, {
+    goal: 'Updated goal v2: focus on wrist rotation',
+    hours: 6,
+    maxWaves: 8,
+    metricName: 'mpjpe',
+    direction: 'min',
+    targetValue: 8.5,
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.autorun.state, 'running');
+  assert.equal(resumed.autorun.goal, 'Updated goal v2: focus on wrist rotation');
+  assert.equal(resumed.autorun.maxWaves, 8);
+  assert.equal(resumed.autorun.targetValue, 8.5);
+  assert.equal(resumed.autorun.waveCount, 1, 'lossless resume MUST preserve existing waves');
+  assert.equal(resumed.autorun.bestVerifiedValue, 14.0, 'same metric must preserve bestVerifiedValue');
+  assert.ok(deliveries.some((d) => d.id === sup.key && d.text.includes('Updated goal v2')));
+
+  // Live hot-update while running (switching metric resets bestVerifiedValue cleanly without losing wave history)
+  const updated = await tc.updateAutorun(project.id, {
+    goal: 'Live hot-updated goal v3',
+    metricName: 'pck_20',
+    direction: 'max',
+    targetValue: 0.92,
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.autorun.state, 'running');
+  assert.equal(updated.autorun.goal, 'Live hot-updated goal v3');
+  assert.equal(updated.autorun.metricName, 'pck_20');
+  assert.equal(updated.autorun.metricDirection, 'max');
+  assert.equal(updated.autorun.bestVerifiedValue, null, 'switching metric resets bestVerifiedValue');
+  assert.equal(updated.autorun.waveCount, 1);
+
+  // 2) Standalone session-level: pause -> edit goal -> lossless resume + live update
+  await tc.startSessionAutorun(worker.key, { goal: 'Solo v1', hours: 3, maxWaves: 3 });
+  await tc.recordSessionAutorunWave(worker.key, { waveId: 'SW-1', evidence: path.join(repoDir, 'README.md'), summary: 'step 1' });
+  tc.pauseSessionAutorun(worker.key);
+  const sRes = await tc.resumeSessionAutorun(worker.key, { goal: 'Solo v2 refined', maxWaves: 6, hours: 5 });
+  assert.equal(sRes.autorun.state, 'running');
+  assert.equal(sRes.autorun.goal, 'Solo v2 refined');
+  assert.equal(sRes.autorun.maxWaves, 6);
+  assert.equal(sRes.autorun.waveCount, 1, 'session resume MUST preserve existing waves');
+  assert.ok(deliveries.some((d) => d.id === worker.key && d.text.includes('Solo v2 refined')));
+
+  const sUpd = await tc.updateSessionAutorun(worker.key, { goal: 'Solo v3 live' });
+  assert.equal(sUpd.autorun.goal, 'Solo v3 live');
+  assert.equal(sUpd.autorun.state, 'running');
+});

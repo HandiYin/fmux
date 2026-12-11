@@ -2113,13 +2113,69 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     return res;
   }
 
+  function buildAutorunFormPayload(action) {
+    const goal = $('autorunGoal').value.trim();
+    const metricName = $('autorunMetricName').value.trim();
+    const targetRaw = $('autorunTarget').value.trim();
+    return {
+      action,
+      goal,
+      hours: Number($('autorunHours').value) || 8,
+      maxWaves: Number($('autorunMaxWaves').value) || 6,
+      plateauPatience: Number($('autorunPatience').value) || 2,
+      metricName,
+      ...(metricName ? {
+        direction: $('autorunDirection').value || 'min',
+        ...(targetRaw !== '' ? { targetValue: Number(targetRaw) } : {}),
+        minDelta: Number($('autorunMinDelta').value) || 0.001,
+      } : {}),
+    };
+  }
+
+  async function submitAutorunAction(action, btnEl, busyLabel, idleLabel) {
+    const dlg = $('autorunDialog');
+    const errEl = $('autorunErr');
+    errEl.style.display = 'none';
+    const payload = buildAutorunFormPayload(action);
+    if (!payload.goal) {
+      errEl.textContent = '目标不能为空';
+      errEl.style.display = '';
+      return;
+    }
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = busyLabel;
+    }
+    try {
+      if (autorunDialogCtx.scope === 'session') {
+        await callSessionAutorun(autorunDialogCtx.sessionKey, payload);
+      } else {
+        await callProjectAutorun(autorunDialogCtx.projId, payload);
+        dismissedAutorunDigests.delete(autorunDialogCtx.projId);
+      }
+      dlg.close();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = '';
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = idleLabel;
+      }
+    }
+  }
+
   function populateAutorunDialog({ scope = 'project', projId = '', sessionKey = '', title = '', ar = {} } = {}) {
     const dlg = $('autorunDialog');
     if (!dlg) return;
-    autorunDialogCtx = { scope, projId, sessionKey };
+    const st = String(ar.state || 'off');
+    autorunDialogCtx = { scope, projId, sessionKey, state: st };
     $('autorunDlgTitle').textContent = title || '⚡ AUTORUN // 过夜无人值守自治模式';
     $('autorunGoal').value = ar.goal || '';
-    $('autorunHours').value = '8';
+    const remainHrs = (st === 'running' || st === 'paused') && ar.deadlineAt > Date.now()
+      ? Math.max(0.5, Math.round(((ar.deadlineAt - Date.now()) / 3600000) * 2) / 2)
+      : 8;
+    $('autorunHours').value = String(remainHrs);
     $('autorunMaxWaves').value = String(ar.maxWaves || 6);
     $('autorunPatience').value = String(ar.plateauPatience || 2);
     $('autorunMetricName').value = ar.metricName || '';
@@ -2127,9 +2183,21 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     $('autorunTarget').value = ar.targetValue != null ? String(ar.targetValue) : '';
     $('autorunMinDelta').value = ar.minDelta != null ? String(ar.minDelta) : '0.001';
     $('autorunErr').style.display = 'none';
+
+    const startBtn = $('autorunStartBtn');
+    const restartBtn = $('autorunRestartBtn');
+    if (startBtn) {
+      startBtn.textContent = st === 'paused'
+        ? '▶ 保存修改并 RESUME'
+        : (st === 'running' ? '💾 更新当前目标' : '⚡ START AUTORUN');
+    }
+    if (restartBtn) {
+      restartBtn.style.display = (st === 'running' || st === 'paused') ? '' : 'none';
+      restartBtn.onclick = () => submitAutorunAction('start', restartBtn, 'RESTARTING…', '重置重开');
+    }
+
     const liveCtl = $('autorunLiveControls');
     if (liveCtl) {
-      const st = String(ar.state || 'off');
       const terminalStates = new Set(['converged', 'plateau', 'stuck', 'deadline', 'max_waves', 'hard_block', 'stopped']);
       if (st === 'running' || st === 'paused') {
         liveCtl.style.display = '';
@@ -2139,7 +2207,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             <div class="autorun-meta">
               <strong>当前状态: ${esc(st.toUpperCase())}</strong>
               <span>波次 ${ar.waveCount || 0}/${ar.maxWaves || 6}</span>
-              ${st === 'running' ? `<span>剩余 ${esc(fmtAutorunRemain(ar.deadlineAt))}</span>` : ''}
+              ${st === 'running' ? `<span>剩余 ${esc(fmtAutorunRemain(ar.deadlineAt))}</span>` : '<span>可修改下方目标后无损恢复</span>'}
             </div>
             <div class="autorun-actions">
               ${st === 'running'
@@ -2151,9 +2219,14 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         `;
         liveCtl.querySelectorAll('[data-dlg-ar]').forEach((b) => {
           b.onclick = async () => {
+            const act = b.dataset.dlgAr;
+            if (act === 'resume') {
+              await submitAutorunAction('resume', startBtn, 'RESUMING…', '▶ 保存修改并 RESUME');
+              return;
+            }
             try {
-              if (scope === 'session') await callSessionAutorun(sessionKey, { action: b.dataset.dlgAr });
-              else await callProjectAutorun(projId, { action: b.dataset.dlgAr });
+              if (scope === 'session') await callSessionAutorun(sessionKey, { action: act });
+              else await callProjectAutorun(projId, { action: act });
               dlg.close();
             } catch (err) {
               $('autorunErr').textContent = err.message;
@@ -2204,43 +2277,14 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   if ($('autorunForm')) {
     $('autorunForm').onsubmit = async (e) => {
       e.preventDefault();
-      const dlg = $('autorunDialog');
-      const errEl = $('autorunErr');
       const btn = $('autorunStartBtn');
-      errEl.style.display = 'none';
-      const goal = $('autorunGoal').value.trim();
-      if (!goal) return;
-      const metricName = $('autorunMetricName').value.trim();
-      const targetRaw = $('autorunTarget').value.trim();
-      const payload = {
-        action: 'start',
-        goal,
-        hours: Number($('autorunHours').value) || 8,
-        maxWaves: Number($('autorunMaxWaves').value) || 6,
-        plateauPatience: Number($('autorunPatience').value) || 2,
-        ...(metricName ? {
-          metricName,
-          direction: $('autorunDirection').value || 'min',
-          ...(targetRaw !== '' ? { targetValue: Number(targetRaw) } : {}),
-          minDelta: Number($('autorunMinDelta').value) || 0.001,
-        } : {}),
-      };
-      btn.disabled = true;
-      btn.textContent = 'STARTING…';
-      try {
-        if (autorunDialogCtx.scope === 'session') {
-          await callSessionAutorun(autorunDialogCtx.sessionKey, payload);
-        } else {
-          await callProjectAutorun(autorunDialogCtx.projId, payload);
-          dismissedAutorunDigests.delete(autorunDialogCtx.projId);
-        }
-        dlg.close();
-      } catch (err) {
-        errEl.textContent = err.message;
-        errEl.style.display = '';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '⚡ START AUTORUN';
+      const st = autorunDialogCtx.state || 'off';
+      if (st === 'paused') {
+        await submitAutorunAction('resume', btn, 'RESUMING…', '▶ 保存修改并 RESUME');
+      } else if (st === 'running') {
+        await submitAutorunAction('update', btn, 'SAVING…', '💾 更新当前目标');
+      } else {
+        await submitAutorunAction('start', btn, 'STARTING…', '⚡ START AUTORUN');
       }
     };
   }

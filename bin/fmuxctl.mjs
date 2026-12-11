@@ -727,11 +727,27 @@ async function main() {
           const reason = take(args, '--reason') || args.join(' ').trim() || 'manual_pause';
           return printAck(await call('team.autorun', { project, cwd, sessionRef: envSession, action: 'pause', reason }));
         }
-        if (op === 'resume') {
+        if (op === 'resume' || op === 'update') {
+          const goalFlag = take(args, '--goal');
           const hoursRaw = take(args, '--hours');
+          const maxWavesRaw = take(args, '--max-waves');
+          const metricName = take(args, '--metric-name');
+          const direction = take(args, '--direction');
+          const targetRaw = take(args, '--target');
+          const minDeltaRaw = take(args, '--min-delta');
+          const plateauPatienceRaw = take(args, '--plateau-patience');
+          const restGoal = args.join(' ').trim();
+          const goal = goalFlag !== undefined ? goalFlag : (restGoal || undefined);
           return printAck(await call('team.autorun', {
-            project, cwd, sessionRef: envSession, action: 'resume',
+            project, cwd, sessionRef: envSession, action: op,
+            ...(goal !== undefined ? { goal } : {}),
             ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+            ...(maxWavesRaw !== undefined ? { maxWaves: Number(maxWavesRaw) } : {}),
+            ...(metricName !== undefined ? { metricName } : {}),
+            ...(direction !== undefined ? { direction } : {}),
+            ...(targetRaw !== undefined ? { targetValue: Number(targetRaw) } : {}),
+            ...(minDeltaRaw !== undefined ? { minDelta: Number(minDeltaRaw) } : {}),
+            ...(plateauPatienceRaw !== undefined ? { plateauPatience: Number(plateauPatienceRaw) } : {}),
           }));
         }
         if (op === 'stop') {
@@ -838,11 +854,27 @@ async function main() {
         const reason = take(args, '--reason') || args.join(' ').trim() || `manual_${op}`;
         return printAck(await call('session.autorun', { sessionRef, scope, action: op, reason }));
       }
-      if (op === 'resume') {
+      if (op === 'resume' || op === 'update') {
+        const goalFlag = take(args, '--goal');
         const hoursRaw = take(args, '--hours');
+        const maxWavesRaw = take(args, '--max-waves');
+        const metricName = take(args, '--metric-name');
+        const direction = take(args, '--direction');
+        const targetRaw = take(args, '--target');
+        const minDeltaRaw = take(args, '--min-delta');
+        const plateauPatienceRaw = take(args, '--plateau-patience');
+        const restGoal = args.join(' ').trim();
+        const goal = goalFlag !== undefined ? goalFlag : (restGoal || undefined);
         return printAck(await call('session.autorun', {
-          sessionRef, scope, action: 'resume',
+          sessionRef, scope, action: op,
+          ...(goal !== undefined ? { goal } : {}),
           ...(hoursRaw !== undefined ? { hours: Number(hoursRaw) } : {}),
+          ...(maxWavesRaw !== undefined ? { maxWaves: Number(maxWavesRaw) } : {}),
+          ...(metricName !== undefined ? { metricName } : {}),
+          ...(direction !== undefined ? { direction } : {}),
+          ...(targetRaw !== undefined ? { targetValue: Number(targetRaw) } : {}),
+          ...(minDeltaRaw !== undefined ? { minDelta: Number(minDeltaRaw) } : {}),
+          ...(plateauPatienceRaw !== undefined ? { plateauPatience: Number(plateauPatienceRaw) } : {}),
         }));
       }
       if (op === 'wave') {
