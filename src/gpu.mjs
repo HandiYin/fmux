@@ -20,8 +20,16 @@ export const DEFAULT_HETAO_STANDARD_QUOTA = 80;
 
 export const DEFAULT_VOLC_QUEUES = [
   { id: 'q-20260723185157-pwvrx', name: 'A100', model: 'A100-80G', region: 'cn-beijing' },
-  { id: 'q-20260926181759-hj7bc', name: 'A800', model: 'A800-80G', region: 'cn-beijing' },
 ];
+
+const REMOVED_VOLC_QUEUE_IDS = new Set([
+  'q-20260926181759-hj7bc',
+]);
+
+function isRemovedVolcA800({ queueId = '', queueName = '', model = '', flavor = '' } = {}) {
+  if (REMOVED_VOLC_QUEUE_IDS.has(String(queueId || '').trim())) return true;
+  return /a800/i.test(`${queueName || ''} ${model || ''} ${flavor || ''}`);
+}
 
 const KNOWN_VOLC_FLAVOR_GPUS = {
   'ml.hpcpni2.16xlarge': { gpus: 8, model: 'A100-80G' },
@@ -344,7 +352,7 @@ function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
 //   1. local  (本机器)   — live nvidia-smi + registered local leases
 //   2. hetao  (河套集群) — live SenseCore SCO H100 (01e + 01e-02) & RTX 5090 (01g) via htpc + handi* jobs + leases
 //   3. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
-//   4. volc   (火山集群) — live Volcano MLP A100 & A800 queue quota + active handi* jobs + registered leases
+//   4. volc   (火山集群) — live Volcano MLP A100 queue quota + active handi* jobs + registered leases
 export class GpuRegistry extends EventEmitter {
   constructor({
     registry,
@@ -384,7 +392,10 @@ export class GpuRegistry extends EventEmitter {
     this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
     this.gongjiHome = gongjiHome;
     this.gongjiEnvFile = gongjiEnvFile || path.join(gongjiHome, '.env');
-    this.volcQueuesConfig = Array.isArray(volcQueues) && volcQueues.length ? volcQueues : DEFAULT_VOLC_QUEUES;
+    const rawVolcQueues = Array.isArray(volcQueues) && volcQueues.length ? volcQueues : DEFAULT_VOLC_QUEUES;
+    this.volcQueuesConfig = rawVolcQueues.filter(
+      (q) => q && !isRemovedVolcA800({ queueId: q.id, queueName: q.name, model: q.model }),
+    );
     this.volcMlpctlPath = volcMlpctlPath;
     this.volcBinPath = volcBinPath;
     this.exec = exec;
@@ -523,7 +534,7 @@ export class GpuRegistry extends EventEmitter {
     return this.gongjiJobs;
   }
 
-  // Poll Volcano MLP A100 & A800 live queue quota and active `handi*` jobs.
+  // Poll Volcano MLP A100 live queue quota and active `handi*` jobs.
   async pollVolc({ force = false } = {}) {
     if (!this.volcEnabled || !this.exec) return { queues: this.volcQueues, jobs: this.volcJobs };
     const now = Date.now();
@@ -538,8 +549,15 @@ export class GpuRegistry extends EventEmitter {
     }
     this.volcPolledAt = now;
     const prefix = this.taskPrefix || DEFAULT_GPU_TASK_PREFIX;
-    const queueById = new Map(this.volcQueuesConfig.map((q) => [q.id, q]));
-    const cachedById = new Map((this.volcQueues || []).map((q) => [q.id, q]));
+    const activeQueues = (this.volcQueuesConfig || []).filter(
+      (q) => q && !isRemovedVolcA800({ queueId: q.id, queueName: q.name, model: q.model }),
+    );
+    const queueById = new Map(activeQueues.map((q) => [q.id, q]));
+    const cachedById = new Map(
+      (this.volcQueues || [])
+        .filter((q) => q && queueById.has(q.id) && !isRemovedVolcA800({ queueId: q.id, queueName: q.name, model: q.model }))
+        .map((q) => [q.id, q]),
+    );
     const jobsById = new Map();
     const queueSnaps = [];
     const succeededQueueIds = new Set();
@@ -547,11 +565,13 @@ export class GpuRegistry extends EventEmitter {
     const errors = [];
 
     if (mlpctl) {
-      const results = await Promise.all(this.volcQueuesConfig.map(async (q) => {
+      const results = await Promise.all(activeQueues.map(async (q) => {
         try {
           const raw = await this.exec('python3', [mlpctl, 'status', '--queue-id', q.id, '--json'], { timeout: 15000 });
           const data = JSON.parse(raw);
           const qObj = data.queue || {};
+          const qName = String(qObj.Name || q.name);
+          if (isRemovedVolcA800({ queueId: q.id, queueName: qName, model: q.model })) return null;
           const gpu = data.gpu || {};
           const total = Number(gpu.total ?? 0) || 0;
           const allocated = Number(gpu.allocated ?? 0) || 0;
@@ -563,12 +583,13 @@ export class GpuRegistry extends EventEmitter {
             if (!jid || !isHandiJobName(jname, prefix)) continue;
             const roleSpecs = j.ResourceConfig?.TaskRoleSpecs || j.TaskRoleSpecs || [];
             const specInfo = parseVolcRoleSpecs(roleSpecs, q.model || q.name);
+            if (isRemovedVolcA800({ queueId: q.id, queueName: qName, model: specInfo.model, flavor: specInfo.flavor })) continue;
             jobsById.set(jid, {
               jobId: jid,
               name: jname,
               own: true,
               queueId: q.id,
-              queueName: String(qObj.Name || q.name),
+              queueName: qName,
               region: String(data.region || q.region || 'cn-beijing'),
               status: String(j.Status?.State || j.State || 'Running'),
               gpuCount: specInfo.gpuCount,
@@ -581,7 +602,7 @@ export class GpuRegistry extends EventEmitter {
           succeededQueueIds.add(q.id);
           return {
             id: q.id,
-            name: String(qObj.Name || q.name),
+            name: qName,
             model: q.model || q.name,
             region: String(data.region || q.region || 'cn-beijing'),
             gpuTotal: total,
@@ -598,12 +619,12 @@ export class GpuRegistry extends EventEmitter {
           return null;
         }
       }));
-      for (let i = 0; i < this.volcQueuesConfig.length; i++) {
+      for (let i = 0; i < activeQueues.length; i++) {
         const r = results[i];
         if (r) {
           queueSnaps.push(r);
         } else {
-          const cached = cachedById.get(this.volcQueuesConfig[i].id);
+          const cached = cachedById.get(activeQueues[i].id);
           if (cached) queueSnaps.push({ ...cached });
         }
       }
@@ -621,15 +642,22 @@ export class GpuRegistry extends EventEmitter {
             const jid = String(j.JobId || j.Id || '');
             const jname = String(j.JobName || j.Name || '');
             if (!jid || !isHandiJobName(jname, prefix)) continue;
-            const qid = String(j.ResourceQueueId || '');
+            const qid = String(j.ResourceQueueId || '').trim();
             const qMeta = queueById.get(qid);
             const specInfo = parseVolcRoleSpecs(j.TaskRoleSpecs, qMeta?.model || 'GPU');
+            if (isRemovedVolcA800({
+              queueId: qid,
+              queueName: qMeta?.name || j.ResourceQueueName || '',
+              model: specInfo.model,
+              flavor: specInfo.flavor,
+            })) continue;
+            if (qid && activeQueues.length && !qMeta) continue;
             jobsById.set(jid, {
               jobId: jid,
               name: jname,
               own: true,
               queueId: qid,
-              queueName: qMeta?.name || (specInfo.model.includes('A800') ? 'A800' : specInfo.model.includes('A100') ? 'A100' : qid || 'MLP'),
+              queueName: qMeta?.name || (specInfo.model.includes('A100') ? 'A100' : qid || 'MLP'),
               region: qMeta?.region || 'cn-beijing',
               status: String(j.Status || 'Running'),
               gpuCount: specInfo.gpuCount,
@@ -647,7 +675,7 @@ export class GpuRegistry extends EventEmitter {
 
     if (failedQueueIds.size > 0 && !volcBinOk) {
       for (const j of this.volcJobs || []) {
-        if (failedQueueIds.has(j.queueId) && !jobsById.has(j.jobId)) {
+        if (failedQueueIds.has(j.queueId) && !jobsById.has(j.jobId) && !isRemovedVolcA800(j)) {
           jobsById.set(j.jobId, j);
         }
       }
@@ -961,7 +989,6 @@ export class GpuRegistry extends EventEmitter {
       .reduce((sum, l) => sum + gpuUnits(l), 0);
     const volcActiveGpus = this.volcJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + volcExtraLeaseGpus;
     const a100Queue = this.volcQueues.find((q) => /a100/i.test(q.name)) || null;
-    const a800Queue = this.volcQueues.find((q) => /a800/i.test(q.name)) || null;
 
     return {
       hostName: this.hostName,
@@ -1008,9 +1035,6 @@ export class GpuRegistry extends EventEmitter {
         volcA100Total: a100Queue?.gpuTotal ?? 0,
         volcA100Free: a100Queue?.gpuFree ?? 0,
         volcA100Alloc: a100Queue?.gpuAllocated ?? 0,
-        volcA800Total: a800Queue?.gpuTotal ?? 0,
-        volcA800Free: a800Queue?.gpuFree ?? 0,
-        volcA800Alloc: a800Queue?.gpuAllocated ?? 0,
         activeLeases: activeLeases.length,
         registeredGpus: activeLeases.reduce((sum, l) => sum + gpuUnits(l), 0),
       },

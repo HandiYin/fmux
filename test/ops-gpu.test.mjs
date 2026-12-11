@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config.mjs';
 import { createDshLocator, dshAdapter } from '../src/dsh.mjs';
-import { GpuRegistry, normalizeCluster, parseHetaoScoOutput, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
+import { DEFAULT_VOLC_QUEUES, GpuRegistry, normalizeCluster, parseHetaoScoOutput, parseNvidiaApps, parseNvidiaGpus } from '../src/gpu.mjs';
 import { cronMatches, OpsEngine } from '../src/ops.mjs';
 import { classify } from '../src/procs/common.mjs';
 import { startWebServer } from '../src/web.mjs';
@@ -123,7 +123,10 @@ test('OpsEngine runs Heartbeat tasks and Long-Horizon Goal supervision with pers
   assert.equal(opsReloaded.data.goals[0].progress, 45);
 });
 
-test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi* prefix and classifies leases over HTTP', async () => {
+test('GpuRegistry filters Gongji & Volcano A100 live jobs strictly to handi* prefix, removes A800 queue/jobs, and classifies leases over HTTP', async () => {
+  assert.deepEqual(DEFAULT_VOLC_QUEUES.map((q) => q.id), ['q-20260723185157-pwvrx']);
+  assert.equal(DEFAULT_VOLC_QUEUES.some((q) => /a800/i.test(`${q.name} ${q.model}`)), false);
+
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-gpu-'));
   const gjEnv = path.join(dir, 'gongji.env');
   fs.writeFileSync(gjEnv, 'SUANLI_TOKEN=fake_tok\nSUANLI_BASE_URL=https://openapi.suanli.test\nGONGJI_TASK_PREFIX=handi-\n');
@@ -136,6 +139,7 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
   assert.equal(apps.length, 1);
   assert.equal(apps[0].processName, 'python3');
 
+  const polledVolcQueueIds = [];
   const h = harness({ sessions: [session({ key: '%1', name: 'train_hand', kind: 'agy' })] });
   const mockExec = async (cmd, args) => {
     if (cmd === 'nvidia-smi' && args[0].includes('query-gpu')) {
@@ -143,6 +147,10 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
     }
     if (cmd === 'nvidia-smi') {
       return 'GPU-abc, 4242, /usr/bin/python3, 18200\n';
+    }
+    if (cmd === 'python3') {
+      const qIdx = args.indexOf('--queue-id');
+      if (qIdx >= 0 && args[qIdx + 1]) polledVolcQueueIds.push(args[qIdx + 1]);
     }
     if (cmd === 'python3' && args.includes('q-20260723185157-pwvrx')) {
       return JSON.stringify({
@@ -156,20 +164,14 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
       });
     }
     if (cmd === 'python3' && args.includes('q-20260926181759-hj7bc')) {
-      return JSON.stringify({
-        region: 'cn-beijing',
-        queue: { Id: 'q-20260926181759-hj7bc', Name: 'A800' },
-        gpu: { total: 16, allocated: 8, available_by_quota: 8 },
-        running_jobs: [
-          { Id: 't-handi-a800', Name: 'handi-body-a800x8', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.28xlarge' }] } },
-        ],
-      });
+      throw new Error('removed A800 queue must not be polled');
     }
     if (args[0] === 'ml_task') {
       return JSON.stringify([
         { JobId: 't-other-1', JobName: 'yihan-pear-eval-a', Status: 'Running', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] },
         { JobId: 't-handi-a100', JobName: 'handi-sft-a100x8', Status: 'Running', Elapsed: 600, ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] },
         { JobId: 't-handi-a800', JobName: 'handi-body-a800x8', Status: 'Running', Elapsed: 120, ResourceQueueId: 'q-20260926181759-hj7bc', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.28xlarge' }] },
+        { JobId: 't-handi-a800-noqid', JobName: 'handi-eval-a800', Status: 'Running', Elapsed: 60, ResourceQueueId: '', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.16xlarge' }] },
       ]);
     }
     return '';
@@ -197,12 +199,15 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
   await gpu.poll({ forceGongji: true, forceVolc: true });
   assert.equal(gpu.localGpus.length, 1);
   assert.equal(gpu.localGpus[0].processes.length, 1);
-  // Strictly filtered to handi* jobs only (colleague-job & yihan-pear-eval-a excluded!)
+  // Strictly filtered to handi* jobs only (colleague-job & yihan-pear-eval-a excluded!) and A800 queue/jobs dropped.
   assert.equal(gpu.gongjiJobs.length, 1);
   assert.equal(gpu.gongjiJobs[0].name, 'handi-train-1card-5090');
-  assert.equal(gpu.volcQueues.length, 2);
-  assert.equal(gpu.volcJobs.length, 2);
-  assert.deepEqual(gpu.volcJobs.map((j) => j.name).sort(), ['handi-body-a800x8', 'handi-sft-a100x8']);
+  assert.deepEqual(polledVolcQueueIds, ['q-20260723185157-pwvrx']);
+  assert.equal(gpu.volcQueues.length, 1);
+  assert.equal(gpu.volcQueues[0].id, 'q-20260723185157-pwvrx');
+  assert.equal(gpu.volcQueues[0].name, 'A100');
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.deepEqual(gpu.volcJobs.map((j) => j.name), ['handi-sft-a100x8']);
 
   h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'gpu-tok' };
   h.cfg.highlight = { enabled: false };
@@ -242,11 +247,14 @@ test('GpuRegistry filters Gongji & Volcano A100/A800 live jobs strictly to handi
     assert.equal(snap.summary.gongjiTotal, 1);
     assert.equal(snap.summary.volcA100Total, 48);
     assert.equal(snap.summary.volcA100Free, 8);
-    assert.equal(snap.summary.volcA800Total, 16);
-    assert.equal(snap.summary.volcA800Free, 8);
-    assert.equal(snap.summary.volcHandiJobs, 2);
+    assert.equal('volcA800Total' in snap.summary, false);
+    assert.equal('volcA800Free' in snap.summary, false);
+    assert.equal('volcA800Alloc' in snap.summary, false);
+    assert.equal(snap.volcQueues.length, 1);
+    assert.equal(snap.volcJobs.length, 1);
+    assert.equal(snap.summary.volcHandiJobs, 1);
     assert.equal(snap.summary.volcLeases, 1);
-    assert.equal(snap.summary.volcGpus, 24);
+    assert.equal(snap.summary.volcGpus, 16);
     assert.equal(snap.clusters.gongji.leases.length, 1);
     assert.equal(snap.clusters.volc.leases.length, 1);
 
