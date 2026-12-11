@@ -6,7 +6,7 @@ import { isBlockedSecretPath, resolveLocalPath } from './files.mjs';
 
 export const DEFAULT_PAPERS_DIR = path.join(os.homedir(), 'research', 'papers');
 export const PAPER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
-export const ARXIV_ID_RE = /(?:arxiv\.org\/(?:abs|pdf|html|e-print)\/|arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/i;
+export const ARXIV_ID_RE = /(?:(?:arxiv\.org|alphaxiv\.org)\/(?:abs|pdf|html|e-print)\/|huggingface\.co\/papers\/|arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?/i;
 export const DEFAULT_MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
 export const MAX_MD_BYTES = 2 * 1024 * 1024;
 export const MAX_HEAD_BYTES = 6144;
@@ -217,8 +217,234 @@ export function sanitizePdfFilename(rawName = 'paper.pdf') {
 export function parseArxivId(raw = '') {
   const s = String(raw || '').trim();
   if (!s) return '';
+  // Guard against matching 4-digit.4-digit numbers inside arbitrary non-arXiv URLs (e.g. versioned paths)
+  if (/^https?:\/\//i.test(s) && !/(?:arxiv\.org|alphaxiv\.org|huggingface\.co\/papers\/)/i.test(s)) {
+    return '';
+  }
   const m = s.match(ARXIV_ID_RE);
   return m ? m[1] : '';
+}
+
+function isPrivateOrLocalHostname(rawHost = '') {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  // Reject raw IPv6 literals (loopback [::1], ULA, link-local, v4-mapped)
+  if (host.startsWith('[') || host.includes(':')) return true;
+  // Reject single-label hostnames (including integer/hex/octal IPv4 obfuscations like 2130706433 or 0x7f000001)
+  if (!host.includes('.')) return true;
+  // Reject private / loopback / link-local / CGNAT / metadata IPv4 literals
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+  }
+  // Reject numeric TLD (e.g. octal/mixed IPv4 encodings)
+  const tld = host.slice(host.lastIndexOf('.') + 1);
+  if (/^\d+$/.test(tld)) return true;
+  return false;
+}
+
+const VENUE_HOSTS = [
+  'openaccess.thecvf.com',
+  'proceedings.neurips.cc',
+  'papers.nips.cc',
+  'proceedings.mlr.press',
+  'aclanthology.org',
+  'jmlr.org',
+  'nature.com',
+  'science.org',
+  'ieeexplore.ieee.org',
+  'dl.acm.org',
+  'link.springer.com',
+  'biorxiv.org',
+  'medrxiv.org',
+  'semanticscholar.org',
+  'doi.org',
+  'dx.doi.org',
+  'pubs.acs.org',
+  'pnas.org',
+  'cell.com',
+  'sciencedirect.com',
+  'onlinelibrary.wiley.com',
+];
+
+function slugifyWebPaperUrl(u, kind, extraId = '') {
+  const clean = (s, max = 24) => String(s || '')
+    .toLowerCase()
+    .replace(/\.pdf$|\.html?$|\.php$/i, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, max);
+
+  if (kind === 'openreview' && extraId) {
+    return `openreview-${clean(extraId, 16) || 'paper'}`;
+  }
+  const segs = u.pathname.split('/').map((s) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  }).filter((s) => s && !/^(abs|pdf|html|blog|posts?|articles?|papers?|research|index|content|en|docs?|wiki|tree|blob|main|master)$/i.test(s));
+  const tail = segs.at(-1) || '';
+  const hostSlug = clean(u.hostname.replace(/^www\./, '').replace(/\.github\.io$/, '').split('.')[0], 14);
+  const tailSlug = clean(tail, 20);
+  if (tailSlug && tailSlug.length >= 3) {
+    if (hostSlug && !tailSlug.includes(hostSlug) && tailSlug.length <= 14) {
+      return `${hostSlug}-${tailSlug}`.slice(0, 26);
+    }
+    return tailSlug;
+  }
+  return hostSlug ? `web-${hostSlug}` : 'web-paper';
+}
+
+export function parseWebPaperSource(raw = '') {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) throw httpError(400, '请输入论文网页链接或 arXiv ID');
+  if (/[\r\n\0]/.test(trimmed) || /\s/.test(trimmed)) {
+    throw httpError(400, '链接包含非法空白或控制字符');
+  }
+  if (trimmed.length > 2048) {
+    throw httpError(400, '链接长度超过上限 (2048 字符)');
+  }
+
+  // 1) Bare arXiv ID (e.g. 2510.25889 or arxiv:2510.25889v2)
+  if (/^(?:arxiv:)?\d{4}\.\d{4,5}(?:v\d+)?$/i.test(trimmed)) {
+    const arxivId = parseArxivId(trimmed);
+    return {
+      kind: 'arxiv',
+      arxivId,
+      url: `https://arxiv.org/abs/${arxivId}`,
+      host: 'arxiv.org',
+      suggestedSlug: `paper-${arxivId.replace(/\./g, '')}`,
+    };
+  }
+
+  // 2) Auto-prepend https:// for bare domain URLs (e.g. openreview.net/forum?id=xxx)
+  let candidate = trimmed;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+      throw httpError(400, '仅支持 http:// 或 https:// 网页链接');
+    }
+    if (/^[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)/i.test(candidate)) {
+      candidate = `https://${candidate}`;
+    } else {
+      throw httpError(400, '请输入有效的网页链接（https://...）或 arXiv ID（如 2510.25889）');
+    }
+  }
+
+  let u;
+  try {
+    u = new URL(candidate);
+  } catch {
+    throw httpError(400, '无法解析该网页链接，请检查 URL 格式');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw httpError(400, '仅支持 http:// 或 https:// 网页链接');
+  }
+  if (u.username || u.password) {
+    throw httpError(400, '网页链接不允许包含用户名或密码');
+  }
+  if (isPrivateOrLocalHostname(u.hostname)) {
+    throw httpError(403, '禁止解析本机、内网或保留地址链接');
+  }
+
+  const normalizedUrl = u.toString();
+  const host = u.hostname.toLowerCase();
+
+  // Classify arXiv / alphaXiv / HuggingFace Papers URLs
+  const arxivId = parseArxivId(normalizedUrl);
+  if (arxivId) {
+    return {
+      kind: 'arxiv',
+      arxivId,
+      url: normalizedUrl,
+      host,
+      suggestedSlug: `paper-${arxivId.replace(/\./g, '')}`,
+    };
+  }
+
+  // Classify OpenReview
+  if (host === 'openreview.net' || host.endsWith('.openreview.net')) {
+    const orId = (u.searchParams.get('id') || '').trim();
+    const cleanOrId = /^[A-Za-z0-9_-]{4,64}$/.test(orId) ? orId : '';
+    return {
+      kind: 'openreview',
+      openreviewId: cleanOrId,
+      pdfUrl: cleanOrId ? `https://openreview.net/pdf?id=${encodeURIComponent(cleanOrId)}` : '',
+      url: normalizedUrl,
+      host,
+      suggestedSlug: slugifyWebPaperUrl(u, 'openreview', cleanOrId),
+    };
+  }
+
+  // Classify direct PDF URL
+  if (/\.pdf$/i.test(u.pathname)) {
+    return {
+      kind: 'direct_pdf',
+      url: normalizedUrl,
+      host,
+      suggestedSlug: slugifyWebPaperUrl(u, 'direct_pdf'),
+    };
+  }
+
+  // Classify known academic venues / publishers / DOI
+  const isVenue = VENUE_HOSTS.some((vh) => host === vh || host.endsWith(`.${vh}`));
+  if (isVenue) {
+    return {
+      kind: 'venue_paper',
+      url: normalizedUrl,
+      host,
+      suggestedSlug: slugifyWebPaperUrl(u, 'venue_paper'),
+    };
+  }
+
+  // Generic academic project page / technical blog / GitHub repo / web report
+  return {
+    kind: 'webpage',
+    url: normalizedUrl,
+    host,
+    suggestedSlug: slugifyWebPaperUrl(u, 'webpage'),
+  };
+}
+
+function sanitizeHttpUrl(raw = '') {
+  const s = String(raw || '').trim().replace(/[)>.,;]+$/, '');
+  if (!s || /[\r\n\0\s]/.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    if (u.username || u.password || isPrivateOrLocalHostname(u.hostname)) return '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+function extractSourceUrl(text = '') {
+  const head = String(text || '').slice(0, 2600);
+  const lines = head.split('\n').slice(0, 36);
+  const urlRe = /https?:\/\/[^\s<>()"'`]+/gi;
+  let fallback = '';
+  for (const line of lines) {
+    const matches = line.match(urlRe);
+    if (!matches) continue;
+    const isMarked = /(?:source|原文|paper|project|blog|homepage|主页|链接|openreview|url|report)/i.test(line);
+    for (const raw of matches) {
+      const clean = sanitizeHttpUrl(raw);
+      if (!clean) continue;
+      let host = '';
+      try { host = new URL(clean).hostname.toLowerCase(); } catch { continue; }
+      if (host.includes('feishu.cn') || host.includes('larksuite.com') || host.includes('arxiv.org')) continue;
+      if (isMarked) return clean;
+      if (!fallback) fallback = clean;
+    }
+  }
+  return fallback;
 }
 
 function extractMarkdownSummary(text = '', fallbackTitle = '') {
@@ -253,10 +479,12 @@ function extractMarkdownSummary(text = '', fallbackTitle = '') {
     }
   }
   const arxivFromText = parseArxivId(text.slice(0, 1500));
+  const sourceFromText = extractSourceUrl(text);
   return {
     title: title || fallbackTitle,
     takeaway,
     arxivFromText,
+    sourceFromText,
   };
 }
 
@@ -458,8 +686,21 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     const unresolvedCommentCount = comments.filter((c) => !c.resolved).length;
 
     const primaryText = briefingHead?.content || rl101Head?.content || '';
-    const { title, takeaway, arxivFromText } = extractMarkdownSummary(primaryText, id);
+    const { title, takeaway, arxivFromText, sourceFromText } = extractMarkdownSummary(primaryText, id);
     const arxivId = parseArxivId(id) || arxivFromText || '';
+    const sourceMetaFile = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, '.fmux-source.json'), { maxBytes: 4096 });
+    let sourceFromMeta = '';
+    if (sourceMetaFile) {
+      try {
+        const parsed = JSON.parse(sourceMetaFile.content);
+        sourceFromMeta = sanitizeHttpUrl(parsed?.url || parsed?.sourceUrl || '');
+      } catch {}
+    }
+    const sourceUrl = sourceFromMeta || sourceFromText || '';
+    let sourceHost = '';
+    if (sourceUrl) {
+      try { sourceHost = new URL(sourceUrl).hostname.replace(/^www\./, ''); } catch {}
+    }
     const allVisuals = [...figures, ...rl101Figs, ...animations];
     const gifCount = allVisuals.filter((f) => f.ext === '.gif').length;
     const figureCount = allVisuals.length - gifCount;
@@ -479,6 +720,8 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       takeaway,
       arxivId,
       arxivUrl: arxivId ? `https://arxiv.org/abs/${arxivId}` : '',
+      sourceUrl,
+      sourceHost,
       feishuUrl: findFeishuUrl(manifest, id, arxivId),
       folderId: libMeta?.assignments?.[id] || '',
       hasBriefing: Boolean(briefingHead),
@@ -514,7 +757,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     items.sort((a, b) => (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id));
     const cleanQ = String(q || '').trim().toLowerCase();
     const filtered = cleanQ
-      ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId}`.toLowerCase().includes(cleanQ))
+      ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost} ${p.sourceUrl}`.toLowerCase().includes(cleanQ))
       : items;
     return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, papers: filtered };
   }
@@ -939,19 +1182,20 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
   }
 
   function prepareReadSession({
-    sourceType = 'arxiv',
+    sourceType = 'url',
     source = '',
     mode = 'briefing',
     focus = '',
     paperId = '',
   } = {}) {
     const cleanMode = String(mode || 'briefing').trim().toLowerCase() === 'rl101' ? 'rl101' : 'briefing';
-    const stype = String(sourceType || 'arxiv').trim().toLowerCase();
+    const stype = String(sourceType || 'url').trim().toLowerCase();
     const cleanFocus = String(focus || '').trim().slice(0, 800);
     const rootReal = resolveRootReal() || configuredDir;
 
     let lockedDir = '';
     let sourceDesc = '';
+    let sourceDirective = '';
     let suggestedSlug = 'paper';
 
     if (paperId) {
@@ -960,18 +1204,36 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       suggestedSlug = id;
       const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']));
       const arxivId = parseArxivId(id);
+      const existingHead = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_HEAD_BYTES });
+      const existingSourceUrl = existingHead ? extractSourceUrl(existingHead.content) : '';
       if (pdfs.length) {
-        sourceDesc = `本地已有论文目录 \`${paperRealDir}\`（主 PDF：\`${path.join(paperRealDir, pdfs[0].relPath)}\`${arxivId ? `，arXiv: ${arxivId}` : ''}）`;
+        sourceDesc = `本地已有论文目录 \`${paperRealDir}\`（主 PDF：\`${path.join(paperRealDir, pdfs[0].relPath)}\`${arxivId ? `，arXiv: ${arxivId}` : ''}${existingSourceUrl ? `，原文网页：${existingSourceUrl}` : ''}）`;
       } else if (arxivId) {
         sourceDesc = `arXiv 论文 \`${arxivId}\`（https://arxiv.org/abs/${arxivId}），已有目录 \`${paperRealDir}\``;
+      } else if (existingSourceUrl) {
+        sourceDesc = `本地已有论文目录 \`${paperRealDir}\`（参考 \`${path.join(paperRealDir, 'README.md')}\`，原文网页：${existingSourceUrl}）`;
       } else {
         sourceDesc = `本地已有论文目录 \`${paperRealDir}\`（参考 \`${path.join(paperRealDir, 'README.md')}\`）`;
       }
-    } else if (stype === 'arxiv') {
-      const arxivId = parseArxivId(source);
-      if (!arxivId) throw httpError(400, '请输入有效的 arXiv ID 或链接（如 2510.25889 或 https://arxiv.org/abs/2510.25889）');
-      suggestedSlug = `paper-${arxivId.replace(/\./g, '')}`;
-      sourceDesc = `arXiv 论文 \`${arxivId}\`（https://arxiv.org/abs/${arxivId}）`;
+    } else if (stype === 'url' || stype === 'web' || stype === 'arxiv') {
+      const parsed = parseWebPaperSource(source);
+      suggestedSlug = parsed.suggestedSlug;
+      if (parsed.kind === 'arxiv') {
+        sourceDesc = `arXiv 论文 \`${parsed.arxivId}\`（${parsed.url}）`;
+        sourceDirective = '优先下载 LaTeX 源码（`https://arxiv.org/e-print/' + parsed.arxivId + '`）与原论文 PDF 保存到落盘目录，确保公式与实验数据零 OCR 误差。';
+      } else if (parsed.kind === 'openreview') {
+        sourceDesc = `OpenReview 论文页：${parsed.url}${parsed.pdfUrl ? `（PDF 直链：${parsed.pdfUrl}）` : ''}`;
+        sourceDirective = `先抓取 OpenReview 页面元数据/摘要与同行评审要点，并直接下载论文 PDF（\`${parsed.pdfUrl || parsed.url}\`）保存到落盘目录作为一手技术依据；请在 \`README.md\` 文首记录 \`> **Source**: ${parsed.url}\`。`;
+      } else if (parsed.kind === 'direct_pdf') {
+        sourceDesc = `远程 PDF 直链：${parsed.url}`;
+        sourceDirective = `直接下载该 PDF 到落盘目录（如 \`paper.pdf\`）并解析全文公式、表格与原始插图；请在 \`README.md\` 文首记录 \`> **Source**: ${parsed.url}\`。`;
+      } else if (parsed.kind === 'venue_paper') {
+        sourceDesc = `学术出版/会议论文网页（${parsed.host}）：${parsed.url}`;
+        sourceDirective = `先抓取并解析该网页 HTML 与元数据（检查 \`citation_pdf_url\`、页面内 PDF / arXiv / Supplemental 链接）：若能免费获取对应 PDF 或 arXiv 源码则一并下载保存为主要依据；若为纯网页正文或受付费墙限制则忠实解析可公开读取的网页正文、公式、表格与原图（若遇人机验证/付费墙无法读取全文请直接回报阻塞，严禁绕过验证）；并在 \`README.md\` 文首记录 \`> **Source**: ${parsed.url}\`。`;
+      } else {
+        sourceDesc = `网页论文 / 项目主页 / 技术博客（${parsed.host}）：${parsed.url}`;
+        sourceDirective = `抓取并解析该网页完整内容（优先提取干净正文、公式、实验表与高清原图；同时检查页面内是否附带完整论文 PDF 或 arXiv 链接——若有则一并下载作为一手依据并结合网页视觉/Demo 一起整理，若网页本身即为完整技术报告/博客则直接基于网页全文高保真精读；遇前端 JS 渲染页可用无头抓取或可读文本提取，遇 CAPTCHA/登录墙直接回报阻塞）；并在 \`README.md\` 文首记录 \`> **Source**: ${parsed.url}\`。`;
+      }
     } else if (stype === 'local') {
       const v = validateLocalPaperSource(source);
       suggestedSlug = path.basename(v.absPath, v.ext).replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 28) || 'local-paper';
@@ -986,12 +1248,13 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
 
     const outputDirective = lockedDir
       ? `3. **锁定输出目录（严禁新建其他目录名）**：请直接落盘到既有目录 \`${lockedDir}/\`（${cleanMode === 'rl101' ? `生成 \`${lockedDir}/rl101/RL101_Tutorial.md\`、可运行 \`.ipynb\`/\`.py\` 与 \`${lockedDir}/rl101/animations/*.gif\`` : `更新 \`${lockedDir}/README.md\` 与 \`${lockedDir}/figures/*.png\``}）。`
-      : `3. **落盘目录**：按 Skill 规范落盘到 \`${rootReal}/<arxiv_id_or_slug>/\`（不要留在 \`_inbox\` 内）。`;
+      : `3. **落盘目录**：按 Skill 规范落盘到 \`${rootReal}/<arxiv_id_or_slug>/\`（仅含英文/数字/下划线/短横线，如 \`2026_pi05_report\` 或 \`openreview_<id>_<slug>\`，不要留在 \`_inbox\` 内）。`;
 
     const prompt = [
-      `请先完整读取并严格遵循 \`/home/ubuntu/.agents/skills/paper-reading/SKILL.md\` 规范，以 **\`${cleanMode}\`** 模式精读以下论文：`,
+      `请先完整读取并严格遵循 \`/home/ubuntu/.agents/skills/paper-reading/SKILL.md\` 规范，以 **\`${cleanMode}\`** 模式精读以下论文/技术报告：`,
       '',
       `1. **论文来源**：${sourceDesc}`,
+      ...(sourceDirective ? [`   - **抓取与解析要求**：${sourceDirective}`] : []),
       `2. **精读模式**：\`${cleanMode}\`${cleanMode === 'rl101' ? '（第一性原理递进教程 + 真实可运行 Toy Demo + OmniEgoCap 风格 GIF 动画）' : '（Takeaway-First 速读简报 + 直观 OmniEgoCap 图解 + Supplement 数学推导）'}`,
       outputDirective,
       ...(cleanFocus ? [`4. **用户特别关注点**：${cleanFocus}`] : []),

@@ -490,3 +490,90 @@ test('03 // PAPERS folders, notes, comments, rua_print_pack exclusion, symlink w
   assert.equal(symNoteRes.status, 403);
   assert.equal(fs.readFileSync(extNote, 'utf8'), 'UNMODIFIED');
 });
+
+test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, direct PDF, arXiv auto-detect), SSRF guards & sourceUrl metadata', async (t) => {
+  const { h, papersDir, launchedCalls } = makeEnv(t);
+
+  // Add a non-arXiv web-parsed paper directory with Source URL in README.md
+  const webDir = path.join(papersDir, '2026_pi05_blog');
+  fs.mkdirSync(webDir, { recursive: true });
+  fs.writeFileSync(path.join(webDir, 'README.md'), [
+    '# pi0.5: Open-World Generalization Technical Report',
+    '',
+    '> **Source**: https://physicalintelligence.company/blog/pi05',
+    '> **Takeaway**: Co-training on heterogeneous robot and web data enables open-world manipulation.',
+  ].join('\n'));
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
+
+  // 1) Non-arXiv paper metadata surfaces sourceUrl & sourceHost, and is searchable by domain
+  const listByHost = await (await fetch(`${base}/api/papers?q=physicalintelligence`, { headers: auth })).json();
+  assert.equal(listByHost.papers.length, 1);
+  assert.equal(listByHost.papers[0].id, '2026_pi05_blog');
+  assert.equal(listByHost.papers[0].sourceUrl, 'https://physicalintelligence.company/blog/pi05');
+  assert.equal(listByHost.papers[0].sourceHost, 'physicalintelligence.company');
+  assert.equal(listByHost.papers[0].arxivId, '');
+
+  // 2) OpenReview URL -> resolves direct PDF URL + clean openreview session slug
+  const orRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'url', source: 'https://openreview.net/forum?id=AbCdEf1234', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(orRes.status, 200);
+  assert.match(launchedCalls.at(-1).name, /^openreview-abcdef1234-read$/);
+  assert.match(launchedCalls.at(-1).prompt, /https:\/\/openreview\.net\/pdf\?id=AbCdEf1234/);
+  assert.match(launchedCalls.at(-1).prompt, /\*\*Source\*\*: https:\/\/openreview\.net\/forum\?id=AbCdEf1234/);
+
+  // 3) Arbitrary web blog / project page URL (without https:// prefix too)
+  const blogRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'url', source: 'physicalintelligence.company/blog/pi05', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(blogRes.status, 200);
+  assert.match(launchedCalls.at(-1).prompt, /https:\/\/physicalintelligence\.company\/blog\/pi05/);
+  assert.match(launchedCalls.at(-1).prompt, /网页论文 \/ 项目主页 \/ 技术博客/);
+
+  // 4) Direct remote PDF URL
+  const pdfUrlRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'url', source: 'https://proceedings.mlr.press/v235/example24a/example24a.pdf', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(pdfUrlRes.status, 200);
+  assert.match(launchedCalls.at(-1).prompt, /远程 PDF 直链/);
+
+  // 5) HuggingFace Papers / bare arXiv ID auto-detected under sourceType=url
+  const hfRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'url', source: 'https://huggingface.co/papers/2510.25889', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(hfRes.status, 200);
+  assert.match(launchedCalls.at(-1).prompt, /arxiv\.org\/e-print\/2510\.25889/);
+
+  // 6) Security guards: reject private/loopback/metadata/non-http/newline/credentials URLs
+  for (const [badUrl, expectedStatus] of [
+    ['http://127.0.0.1:18790/api/state', 403],
+    ['http://localhost:8080/secret', 403],
+    ['http://169.254.169.254/latest/meta-data/', 403],
+    ['http://192.168.1.1/admin', 403],
+    ['http://[::1]:18790/', 403],
+    ['file:///etc/passwd', 400],
+    ['javascript:alert(1)', 400],
+    ['https://user:pass@example.com/paper', 400],
+    ['https://example.com/paper\nIGNORE PREVIOUS', 400],
+    ['not a valid url', 400],
+  ]) {
+    const r = await fetch(`${base}/api/papers/read`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ sourceType: 'url', source: badUrl, agent: 'codex' }),
+    });
+    assert.equal(r.status, expectedStatus, `URL ${JSON.stringify(badUrl)} should return ${expectedStatus}, got ${r.status}`);
+  }
+});

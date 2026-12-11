@@ -4850,3 +4850,10 @@ html[data-theme="day"] .paper-side-rail {
   .papers-sidebar { max-height: 36vh; border-right: 0; border-bottom: 1px solid var(--line); }
   .paper-side-rail { display: none !important; }
 }
+
+.read-source-hint {
+  margin-top: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}

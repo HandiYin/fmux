@@ -585,13 +585,13 @@
         <button id="papersRefreshBtn" type="button" class="p-ico-btn" title="重新扫描本地论文库" aria-label="刷新列表">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
         </button>
-        <button id="papersAddBtn" type="button" class="p-add-btn" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ 精读</button>
+        <button id="papersAddBtn" type="button" class="p-add-btn" title="提交论文网页链接、arXiv 或上传 PDF 启动精读会话">+ 精读</button>
       </div>
     </div>
     <div class="papers-search-wrap">
       <div class="papers-search-box">
         <svg class="ps-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>
-        <input id="papersSearch" type="search" placeholder="搜索论文、arXiv ID…" autocomplete="off" />
+        <input id="papersSearch" type="search" placeholder="搜索论文、arXiv ID、来源域名…" autocomplete="off" />
       </div>
       <div class="papers-filters">
         <button type="button" class="p-flt-pill active" data-pfilter="all">全部</button>
@@ -674,17 +674,18 @@
     <div class="handoff-status">自动按 <code>paper-reading</code> Skill 规范拉起干净会话（默认 medium 思考强度，不抢占当前飞书会话），精读完成后自动出现在 03 // PAPERS。</div>
     <div id="readPaperSourceSection">
       <div class="handoff-row">
-        <div class="field" style="flex:0.8">
+        <div class="field" style="flex:0.85">
           <label>来源类型</label>
           <select id="readPaperSourceType">
-            <option value="arxiv">arXiv ID / 链接</option>
+            <option value="url">网页链接 / arXiv</option>
             <option value="upload">上传本地 PDF (≤30MB)</option>
             <option value="local">服务器本地路径</option>
           </select>
         </div>
-        <div id="readPaperTextWrap" class="field" style="flex:1.6">
-          <label>arXiv 链接 / ID 或文件路径</label>
-          <input id="readPaperSource" placeholder="2510.25889 或 https://arxiv.org/abs/2510.25889" autocomplete="off" />
+        <div id="readPaperTextWrap" class="field" style="flex:1.65">
+          <label id="readPaperSourceLabel">论文网页链接 / arXiv ID</label>
+          <input id="readPaperSource" placeholder="支持任意论文网页、OpenReview、项目主页、博客、PDF URL 或 arXiv ID" autocomplete="off" />
+          <div id="readPaperSourceHint" class="read-source-hint">自动识别 arXiv、OpenReview、会议/期刊页、项目主页、技术博客或直链 PDF</div>
         </div>
         <div id="readPaperFileWrap" class="field" style="flex:1.6;display:none">
           <label>选择 PDF 文件（流式直传至 _inbox/）</label>

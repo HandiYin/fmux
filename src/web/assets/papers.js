@@ -87,7 +87,7 @@
       if (pState.filter === 'rl101' && !p.hasRl101) return false;
       if (pState.filter === 'gif' && !(p.gifCount > 0)) return false;
       if (pState.filter === 'notes' && !(p.hasNotes || p.commentCount > 0)) return false;
-      if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId}`.toLowerCase().includes(q)) return false;
+      if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost || ''} ${p.sourceUrl || ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
   }
@@ -110,7 +110,7 @@
     return `<button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}" title="${esc(p.takeaway || p.title || p.id)}">
       <div class="paper-card-title">${esc(p.title || p.id)}</div>
       <div class="paper-card-meta-row">
-        <span class="paper-card-id">${esc(p.arxivId || p.id)}</span>
+        <span class="paper-card-id">${esc(p.arxivId || p.sourceHost || p.id)}</span>
         <span class="paper-card-tags">${badges}</span>
       </div>
     </button>`;
@@ -125,7 +125,7 @@
     if (!items.length) {
       listEl.innerHTML = pState.loading
         ? '<div class="papers-empty">正在扫描论文库…</div>'
-        : '<div class="papers-empty">暂未找到匹配的论文。<br/>点击右上角 <strong>+ READ</strong> 即可输入 arXiv 链接或上传 PDF 开始精读。</div>';
+        : '<div class="papers-empty">暂未找到匹配的论文。<br/>点击右上角 <strong>+ 精读</strong> 即可输入任意论文网页、arXiv 链接或上传 PDF 开始精读。</div>';
       return;
     }
 
@@ -565,7 +565,9 @@
     const curFolder = (pState.folders || []).find((f) => f.id === curFid);
     const heroBadges = [
       curFolder ? `<span class="hero-pill folder"><i style="background:${FOLDER_COLORS[curFolder.color] || FOLDER_COLORS.cyan}"></i>${esc(curFolder.name)}</span>` : '',
-      m.arxivUrl ? `<a class="hero-pill link" href="${esc(m.arxivUrl)}" target="_blank" rel="noopener noreferrer">arXiv:${esc(m.arxivId)} ↗</a>` : `<span class="hero-pill mono">${esc(m.id)}</span>`,
+      m.arxivUrl ? `<a class="hero-pill link" href="${esc(m.arxivUrl)}" target="_blank" rel="noopener noreferrer">arXiv:${esc(m.arxivId)} ↗</a>` : '',
+      (m.sourceUrl && m.sourceUrl !== m.arxivUrl) ? `<a class="hero-pill link" href="${esc(m.sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(m.sourceHost || '原文网页')} ↗</a>` : '',
+      (!m.arxivUrl && !m.sourceUrl) ? `<span class="hero-pill mono">${esc(m.id)}</span>` : '',
       m.feishuUrl ? `<a class="hero-pill link" href="${esc(m.feishuUrl)}" target="_blank" rel="noopener noreferrer">飞书 Wiki ↗</a>` : '',
       m.figureCount ? `<span class="hero-pill subtle">${m.figureCount} Figures</span>` : '',
       m.gifCount ? `<span class="hero-pill subtle">${m.gifCount} GIFs</span>` : '',
@@ -802,18 +804,51 @@
     dlg.showModal();
   }
 
+  function updateReadSourceHint() {
+    const hintEl = $('readPaperSourceHint');
+    if (!hintEl) return;
+    const stype = $('readPaperSourceType')?.value || 'url';
+    const raw = ($('readPaperSource')?.value || '').trim();
+    if (stype === 'local') {
+      hintEl.textContent = '支持服务器上的 .pdf / .md / .txt 文件（敏感路径自动拦截）';
+      return;
+    }
+    if (!raw) {
+      hintEl.textContent = '自动识别 arXiv、OpenReview、会议/期刊页、项目主页、技术博客或直链 PDF';
+      return;
+    }
+    if (/^(?:arxiv:)?\d{4}\.\d{4,5}(?:v\d+)?$/i.test(raw) || /(?:arxiv\.org|alphaxiv\.org|huggingface\.co\/papers\/)/i.test(raw)) {
+      hintEl.textContent = '✓ 自动识别：arXiv 论文（将优先拉取 LaTeX 源码 + 原论文 PDF）';
+    } else if (/openreview\.net/i.test(raw)) {
+      hintEl.textContent = '✓ 自动识别：OpenReview 论文页（将自动关联直链 PDF 与评审信息）';
+    } else if (/\.pdf(?:[?#].*)?$/i.test(raw)) {
+      hintEl.textContent = '✓ 自动识别：远程 PDF 直链（将直接下载并高保真解析）';
+    } else if (/(?:openaccess\.thecvf\.com|proceedings\.neurips\.cc|proceedings\.mlr\.press|aclanthology\.org|jmlr\.org|nature\.com|science\.org|ieeexplore\.ieee\.org|dl\.acm\.org|springer\.com|biorxiv\.org|medrxiv\.org|doi\.org)/i.test(raw)) {
+      hintEl.textContent = '✓ 自动识别：学术会议 / 期刊网页（自动提取正文并优先探测开放 PDF）';
+    } else if (/^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)/i.test(raw)) {
+      hintEl.textContent = '✓ 自动识别：网页论文 / 项目主页 / 技术博客（自动抓取正文、插图与关联 PDF）';
+    } else {
+      hintEl.textContent = '请输入有效的 https:// 网页链接或 arXiv ID（如 2510.25889）';
+    }
+  }
+
   function syncReadSourceUi() {
-    const stype = $('readPaperSourceType')?.value || 'arxiv';
+    const stype = $('readPaperSourceType')?.value || 'url';
     const textWrap = $('readPaperTextWrap');
     const fileWrap = $('readPaperFileWrap');
     const srcInput = $('readPaperSource');
+    const srcLabel = $('readPaperSourceLabel');
     if (textWrap) textWrap.style.display = stype === 'upload' ? 'none' : '';
     if (fileWrap) fileWrap.style.display = stype === 'upload' ? '' : 'none';
+    if (srcLabel) {
+      srcLabel.textContent = stype === 'local' ? '服务器本地文件路径' : '论文网页链接 / arXiv ID';
+    }
     if (srcInput) {
       srcInput.placeholder = stype === 'local'
         ? '/home/ubuntu/downloads/paper.pdf'
-        : '2510.25889 或 https://arxiv.org/abs/2510.25889';
+        : '支持任意论文网页、OpenReview、项目主页、博客、PDF URL 或 arXiv ID';
     }
+    updateReadSourceHint();
   }
 
   function openFollowupDialog(detail, prefill = '') {
@@ -886,6 +921,7 @@
       };
     }
     if ($('readPaperSourceType')) $('readPaperSourceType').onchange = syncReadSourceUi;
+    if ($('readPaperSource')) $('readPaperSource').oninput = updateReadSourceHint;
 
     if ($('paperNotesInput')) {
       $('paperNotesInput').oninput = () => {
@@ -1015,7 +1051,7 @@
           if (pState.readUpgradePaperId) {
             payload = { paperId: pState.readUpgradePaperId, mode, agent, focus };
           } else {
-            const sourceType = $('readPaperSourceType')?.value || 'arxiv';
+            const sourceType = $('readPaperSourceType')?.value || 'url';
             let source = $('readPaperSource')?.value.trim() || '';
             if (sourceType === 'upload') {
               const file = $('readPaperFile')?.files?.[0];
@@ -1033,7 +1069,7 @@
               if (!upRes.ok) throw new Error(upData.error || `PDF 上传失败 (HTTP ${upRes.status})`);
               source = upData.inboxRelPath || upData.absPath;
             }
-            if (!source) throw new Error('请输入 arXiv 链接/ID 或本地文件路径');
+            if (!source) throw new Error(sourceType === 'local' ? '请输入服务器本地文件路径' : '请输入论文网页链接或 arXiv ID');
             payload = { sourceType, source, mode, agent, focus };
           }
           const res = await ctx.api('/api/papers/read', {
