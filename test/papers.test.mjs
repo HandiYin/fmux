@@ -591,3 +591,128 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
     assert.equal(r.status, expectedStatus, `URL ${JSON.stringify(badUrl)} should return ${expectedStatus}, got ${r.status}`);
   }
 });
+
+test('03 // PAPERS remove paper (trash), delete notes, highlights CRUD, symlink & CSRF guards', async (t) => {
+  const { h, papersDir, outsideDir, p1 } = makeEnv(t);
+
+  // Add a second paper to test safe trash removal
+  const p2 = path.join(papersDir, '2612.11111_removable');
+  fs.mkdirSync(p2, { recursive: true });
+  fs.writeFileSync(path.join(p2, 'README.md'), '# Removable Test Paper\n\n> **Takeaway**: Can be safely moved to .trash.\n');
+
+  // Add an external symlink paper dir to verify DELETE rejects symlinks (403)
+  const extDir = path.join(outsideDir, 'ext_paper_dir');
+  fs.mkdirSync(extDir, { recursive: true });
+  fs.writeFileSync(path.join(extDir, 'README.md'), '# External Dir\n');
+  fs.symlinkSync(extDir, path.join(papersDir, '2612.22222_symlink_dir'));
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
+  const cookie = 'fmux_token=paper-tok';
+
+  // 1) Cross-port CSRF rejected on DELETE paper, DELETE notes, POST highlights
+  for (const [method, endpoint, body] of [
+    ['DELETE', '/api/papers/2612.11111_removable', null],
+    ['DELETE', '/api/papers/2611.18562_pear_rurl/notes', null],
+    ['POST', '/api/papers/2611.18562_pear_rurl/highlights', { text: 'hello world' }],
+  ]) {
+    const r = await fetch(`${base}${endpoint}`, {
+      method,
+      headers: { Cookie: cookie, Origin: 'http://127.0.0.1:8888', 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(r.status, 403, `cross-port CSRF ${method} ${endpoint} must be rejected 403`);
+  }
+
+  // 2) Delete notes (DELETE /api/papers/:id/notes) removes NOTES.md and flips hasNotes=false
+  const saveN = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/notes`, {
+    method: 'PUT', headers: auth, body: JSON.stringify({ content: 'Temporary personal note' }),
+  })).json();
+  assert.equal(saveN.notes.exists, true);
+  assert.equal(fs.existsSync(path.join(p1, 'NOTES.md')), true);
+
+  const delN = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/notes`, {
+    method: 'DELETE', headers: auth,
+  })).json();
+  assert.equal(delN.ok, true);
+  assert.equal(delN.notes.exists, false);
+  assert.equal(fs.existsSync(path.join(p1, 'NOTES.md')), false);
+
+  // Symlink NOTES.md delete must be rejected 403 and external file preserved
+  const extNote = path.join(outsideDir, 'protected_note.md');
+  fs.writeFileSync(extNote, 'KEEP_ME');
+  fs.symlinkSync(extNote, path.join(p1, 'NOTES.md'));
+  const symDelN = await fetch(`${base}/api/papers/2611.18562_pear_rurl/notes`, {
+    method: 'DELETE', headers: auth,
+  });
+  assert.equal(symDelN.status, 403);
+  assert.equal(fs.readFileSync(extNote, 'utf8'), 'KEEP_ME');
+  fs.unlinkSync(path.join(p1, 'NOTES.md'));
+
+  // 3) Highlights CRUD (POST -> PATCH color -> GET detail/list -> DELETE)
+  const hlAdd = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/highlights`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({
+      doc: 'briefing',
+      text: 'Pure simulation RL transfers directly to real robots',
+      prefix: 'Takeaway: ',
+      suffix: '.',
+      section: 'Overview',
+      color: 'yellow',
+    }),
+  })).json();
+  assert.equal(hlAdd.ok, true);
+  assert.equal(hlAdd.highlights.length, 1);
+  const hlId = hlAdd.highlight.id;
+  assert.equal(hlAdd.highlight.color, 'yellow');
+
+  const hlPatch = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/highlights/${hlId}`, {
+    method: 'PATCH',
+    headers: auth,
+    body: JSON.stringify({ color: 'pink', note: 'Key claim' }),
+  })).json();
+  assert.equal(hlPatch.highlight.color, 'pink');
+  assert.equal(hlPatch.highlight.note, 'Key claim');
+
+  const listAfterHl = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  const p1Meta = listAfterHl.papers.find((x) => x.id === '2611.18562_pear_rurl');
+  assert.equal(p1Meta.highlightCount, 1);
+
+  const detailAfterHl = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl`, { headers: auth })).json();
+  assert.equal(detailAfterHl.paper.highlights.length, 1);
+  assert.equal(detailAfterHl.paper.highlights[0].color, 'pink');
+
+  const hlDel = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/highlights/${hlId}`, {
+    method: 'DELETE', headers: auth,
+  })).json();
+  assert.equal(hlDel.highlights.length, 0);
+
+  // 4) Remove paper safely moves folder to .trash/ & clears folder assignment; symlink dir rejected 403
+  const fCreated = await (await fetch(`${base}/api/papers/folders`, {
+    method: 'POST', headers: auth, body: JSON.stringify({ name: 'Trash Test', color: 'cyan' }),
+  })).json();
+  await fetch(`${base}/api/papers/2612.11111_removable/folder`, {
+    method: 'PUT', headers: auth, body: JSON.stringify({ folderId: fCreated.folder.id }),
+  });
+
+  const symDelDir = await fetch(`${base}/api/papers/2612.22222_symlink_dir`, {
+    method: 'DELETE', headers: auth,
+  });
+  assert.equal(symDelDir.status, 403);
+  assert.equal(fs.existsSync(extDir), true, 'external symlink target dir must remain untouched');
+
+  const delPaper = await (await fetch(`${base}/api/papers/2612.11111_removable`, {
+    method: 'DELETE', headers: auth,
+  })).json();
+  assert.equal(delPaper.ok, true);
+  assert.match(delPaper.trashedTo, /^\.trash\/\d+_2612\.11111_removable$/);
+  assert.equal(fs.existsSync(p2), false);
+  assert.equal(fs.existsSync(path.join(papersDir, delPaper.trashedTo, 'README.md')), true);
+  assert.equal(delPaper.assignments['2612.11111_removable'], undefined);
+
+  const listAfterDel = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.equal(listAfterDel.papers.some((x) => x.id === '2612.11111_removable'), false);
+});

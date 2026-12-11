@@ -627,6 +627,7 @@
         <div class="paper-rail-tabs">
           <button type="button" class="paper-rail-tab active" data-prail="toc">大纲</button>
           <button type="button" class="paper-rail-tab" data-prail="notes">笔记 <span id="paperNotesDot" class="rail-dot" style="display:none">●</span></button>
+          <button type="button" class="paper-rail-tab" data-prail="highlights">高亮 <span id="paperHighlightsCnt" class="rail-cnt">0</span></button>
           <button type="button" class="paper-rail-tab" data-prail="comments">批注 <span id="paperCommentsCnt" class="rail-cnt">0</span></button>
         </div>
         <nav id="paperToc" class="paper-toc"></nav>
@@ -634,12 +635,16 @@
           <div class="paper-notes-bar">
             <span id="paperNotesStatus" class="paper-notes-status">NOTES.md</span>
             <div style="display:flex;gap:5px">
+              <button id="paperNotesDeleteBtn" type="button" class="p-pill-btn danger" title="删除本篇笔记 (NOTES.md)" style="display:none">删除</button>
               <button id="paperNotesModeBtn" type="button" class="p-pill-btn">预览</button>
               <button id="paperNotesSaveBtn" type="button" class="p-pill-btn primary">保存</button>
             </div>
           </div>
           <textarea id="paperNotesInput" class="paper-notes-input" placeholder="记录你的阅读笔记、方法批判、以及对当前项目的启发… (Ctrl+S 保存)"></textarea>
           <div id="paperNotesPreview" class="paper-notes-preview md-body" style="display:none"></div>
+        </div>
+        <div id="paperHighlightsPane" class="paper-highlights-pane" style="display:none">
+          <div id="paperHighlightsList" class="paper-highlights-list"></div>
         </div>
         <div id="paperCommentsPane" class="paper-comments-pane" style="display:none">
           <form id="paperCommentForm" class="paper-comment-form">
@@ -660,8 +665,26 @@
       </aside>
     </div>
     <div id="paperSelPopover" class="paper-sel-popover" style="display:none">
-      <button id="paperSelCommentBtn" type="button" class="p-pop-btn primary">💬 批注选中</button>
-      <button id="paperSelAskBtn" type="button" class="p-pop-btn">🤖 追问选中</button>
+      <div class="p-hl-dots" role="group" aria-label="高亮颜色">
+        <button type="button" class="p-hl-dot yellow" data-sel-hl="yellow" title="黄色高亮"></button>
+        <button type="button" class="p-hl-dot cyan" data-sel-hl="cyan" title="蓝色高亮"></button>
+        <button type="button" class="p-hl-dot green" data-sel-hl="green" title="绿色高亮"></button>
+        <button type="button" class="p-hl-dot pink" data-sel-hl="pink" title="粉色高亮"></button>
+      </div>
+      <span class="p-pop-sep" aria-hidden="true"></span>
+      <button id="paperSelCommentBtn" type="button" class="p-pop-btn">💬 批注</button>
+      <button id="paperSelAskBtn" type="button" class="p-pop-btn">🤖 追问</button>
+    </div>
+    <div id="paperHlPopover" class="paper-sel-popover" style="display:none">
+      <div class="p-hl-dots" role="group" aria-label="切换高亮颜色">
+        <button type="button" class="p-hl-dot yellow" data-hl-recolor="yellow" title="切换为黄色"></button>
+        <button type="button" class="p-hl-dot cyan" data-hl-recolor="cyan" title="切换为蓝色"></button>
+        <button type="button" class="p-hl-dot green" data-hl-recolor="green" title="切换为绿色"></button>
+        <button type="button" class="p-hl-dot pink" data-hl-recolor="pink" title="切换为粉色"></button>
+      </div>
+      <span class="p-pop-sep" aria-hidden="true"></span>
+      <button id="paperHlToCommentBtn" type="button" class="p-pop-btn">💬 批注</button>
+      <button id="paperHlDeleteBtn" type="button" class="p-pop-btn danger">✕ 移除</button>
     </div>
   </div>
 </section>

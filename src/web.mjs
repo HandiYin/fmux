@@ -1195,6 +1195,12 @@ export function startWebServer({
         sendJson(res, 200, { ok: true, paper }, req);
         return;
       }
+      if (paperDetailMatch && req.method === 'DELETE') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperDetailMatch[1]);
+        sendJson(res, 200, paperLib.removePaper(paperId));
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/api/papers/folders') {
         if (!verifySameOriginWrite(req, res)) return;
         const body = await readJsonBody(req, 16 * 1024);
@@ -1231,6 +1237,44 @@ export function startWebServer({
         const body = await readJsonBody(req, 600 * 1024);
         sendJson(res, 200, paperLib.savePaperNotes(paperId, body.content ?? ''));
         return;
+      }
+      if (paperNotesMatch && req.method === 'DELETE') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperNotesMatch[1]);
+        sendJson(res, 200, paperLib.deletePaperNotes(paperId));
+        return;
+      }
+      const paperHighlightsMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/highlights$/);
+      if (paperHighlightsMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperHighlightsMatch[1]);
+        const body = await readJsonBody(req, 32 * 1024);
+        sendJson(res, 200, paperLib.addPaperHighlight(paperId, {
+          doc: body.doc || 'briefing',
+          text: body.text || '',
+          prefix: body.prefix || '',
+          suffix: body.suffix || '',
+          section: body.section || '',
+          color: body.color || 'yellow',
+          note: body.note || '',
+        }));
+        return;
+      }
+      const paperHighlightItemMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/highlights\/([^/]+)$/);
+      if (paperHighlightItemMatch) {
+        const paperId = safeDecodeParam(paperHighlightItemMatch[1]);
+        const hlId = safeDecodeParam(paperHighlightItemMatch[2]);
+        if (req.method === 'PATCH') {
+          if (!verifySameOriginWrite(req, res)) return;
+          const body = await readJsonBody(req, 32 * 1024);
+          sendJson(res, 200, paperLib.updatePaperHighlight(paperId, hlId, { color: body.color, note: body.note }));
+          return;
+        }
+        if (req.method === 'DELETE') {
+          if (!verifySameOriginWrite(req, res)) return;
+          sendJson(res, 200, paperLib.deletePaperHighlight(paperId, hlId));
+          return;
+        }
       }
       const paperCommentsMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/comments$/);
       if (paperCommentsMatch && req.method === 'POST') {
