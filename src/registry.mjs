@@ -35,6 +35,23 @@ function paneNum(paneId) {
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
 
+export function derivePaneInstanceId(pane, fallbackCreatedAt = 0) {
+  if (!pane || typeof pane !== 'object') return '';
+  const explicit = String(pane.paneInstanceId || '').trim();
+  if (explicit) return explicit;
+  const paneId = String(pane.paneId || pane.key || '').trim();
+  const sessionCreated = Number(pane.sessionCreated || 0);
+  const panePid = Number(pane.panePid || 0);
+  if (paneId && (sessionCreated > 0 || panePid > 0)) {
+    return `${paneId}:${sessionCreated}:${panePid}`;
+  }
+  const createdAt = Number(pane.createdAt || fallbackCreatedAt || 0);
+  if (paneId && createdAt > 0) {
+    return `${paneId}:at:${createdAt}`;
+  }
+  return '';
+}
+
 export function extractActiveSubagents(session) {
   if (!session?.tasks || typeof session.tasks.values !== 'function') return [];
   const out = [];
@@ -195,18 +212,31 @@ export class Registry extends EventEmitter {
     for (const pane of visible) {
       seen.add(pane.paneId);
       let session = this.sessions.get(pane.paneId);
+      const incomingInstanceId = derivePaneInstanceId(pane);
+      if (session && incomingInstanceId && session.paneInstanceId && session.paneInstanceId !== incomingInstanceId) {
+        this.codexBindings.forget(session);
+        this.sessions.delete(pane.paneId);
+        this.emit('removed', session);
+        session = null;
+      }
       const isNew = !session;
       if (isNew) {
+        const now = Date.now();
         session = {
-          key: pane.paneId, unitId: this.unitIds.get(pane.paneId), kind: null, agentPid: null, status: null, statusSince: Date.now(),
+          key: pane.paneId, unitId: this.unitIds.get(pane.paneId),
+          panePid: Number(pane.panePid || 0),
+          sessionCreated: Number(pane.sessionCreated || 0),
+          paneInstanceId: incomingInstanceId || derivePaneInstanceId(pane, now),
+          kind: null, agentPid: null, status: null, statusSince: now,
           note: '', dialog: null, lastText: '', lastPrompt: '', turn: null, transcript: null,
-          tail: null, pending: null, pendingAt: 0, bindingLostAt: 0, agentSeenAt: 0, firstSeenAt: Date.now(),
+          tail: null, pending: null, pendingAt: 0, bindingLostAt: 0, agentSeenAt: 0, firstSeenAt: now,
           stoppedAt: 0, sentAt: 0, model: '', modelFamily: '', effort: '', tasks: new Map(),
           activeSubagentCount: 0, activeSubagents: [],
         };
         this.sessions.set(pane.paneId, session);
       } else {
         session.unitId = this.unitIds.get(pane.paneId) || session.unitId;
+        if (incomingInstanceId && !session.paneInstanceId) session.paneInstanceId = incomingInstanceId;
       }
       toRefresh.push({ session, pane, isNew });
     }
@@ -240,6 +270,11 @@ export class Registry extends EventEmitter {
     s.tmuxSession = pane.sessionName;
     s.windowIndex = pane.windowIndex;
     s.paneIndex = pane.paneIndex;
+    s.panePid = Number(pane.panePid || s.panePid || 0);
+    s.sessionCreated = Number(pane.sessionCreated || s.sessionCreated || 0);
+    if (!s.paneInstanceId) {
+      s.paneInstanceId = derivePaneInstanceId(pane, s.firstSeenAt || 0);
+    }
     s.name = pane.single ? pane.sessionName : `${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
     s.cwd = pane.cwd;
     s.fgCommand = pane.command;

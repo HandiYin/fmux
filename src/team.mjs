@@ -237,6 +237,38 @@ export function extractSessionConversationId(session) {
   return '';
 }
 
+const ephemeralPaneInstanceIds = new WeakMap();
+let ephemeralPaneInstanceSeq = 0;
+
+export function extractSessionPaneInstanceId(session) {
+  if (!session || typeof session !== 'object') return '';
+  const explicit = String(session.paneInstanceId || '').trim();
+  if (explicit) return explicit;
+  const key = String(session.paneId || session.key || '').trim();
+  const sessionCreated = Number(session.sessionCreated || 0);
+  const panePid = Number(session.panePid || 0);
+  if (key && (sessionCreated > 0 || panePid > 0)) {
+    return `${key}:${sessionCreated}:${panePid}`;
+  }
+  const createdAt = Number(session.createdAt || session.firstSeenAt || 0);
+  if (key && createdAt > 0) {
+    return `${key}:at:${createdAt}`;
+  }
+  // In-memory mock session without tmux metadata: bind a unique per-object instance id
+  // so in-place drift on the same object succeeds, while a newly constructed object with
+  // the same bare paneId fails closed.
+  if (key) {
+    let cached = ephemeralPaneInstanceIds.get(session);
+    if (!cached) {
+      ephemeralPaneInstanceSeq += 1;
+      cached = `${key}:ephemeral:${ephemeralPaneInstanceSeq}`;
+      ephemeralPaneInstanceIds.set(session, cached);
+    }
+    return cached;
+  }
+  return '';
+}
+
 export function detectSupervisorDriftSignal({
   session = null,
   turn = null,
@@ -639,13 +671,18 @@ export class TeamCoordinator extends EventEmitter {
     const sProjId = this.projectStore?.resolveForSession?.(session)?.projectId || '';
     if (projectId && sProjId && sProjId !== projectId) return false;
     const sKey = String(session.key || '').trim();
+    const sPaneInstanceId = extractSessionPaneInstanceId(session);
     const sName = String(session.name || '').trim();
     const sTmux = String(session.tmuxSession || '').trim();
     const liveConvId = extractSessionConversationId(session);
     const supRec = team.members?.[team.supervisorId] || null;
-    // Fail-closed: NEVER hijack supervisorId by name/tmux reuse alone (even if old Supervisor is offline).
-    // Only allow migration on stable sessionKey, stable conversationId, or an explicitly authorized handoff/spawn.
-    const keyMatched = Boolean(supRec?.spawnSessionKey && sKey && supRec.spawnSessionKey === sKey);
+    const supPaneInstanceId = String(supRec?.spawnPaneInstanceId || '').trim();
+    // Fail-closed: NEVER hijack supervisorId by name/tmux or bare paneId reuse alone (even if old Supervisor is offline).
+    // Only allow migration on matching sessionKey + paneInstanceId, stable conversationId, or an explicitly authorized handoff/spawn.
+    const keyMatched = Boolean(
+      supRec?.spawnSessionKey && sKey && supRec.spawnSessionKey === sKey
+      && supPaneInstanceId && sPaneInstanceId && supPaneInstanceId === sPaneInstanceId,
+    );
     const convMatched = Boolean(supRec?.conversationId && liveConvId && supRec.conversationId === liveConvId);
     const authorizedPending = Boolean(
       (sid && this.pendingSupervisorNames.has(sid))
@@ -671,6 +708,7 @@ export class TeamCoordinator extends EventEmitter {
           cwd: session.cwd || prevSup.cwd || '',
           conversationId: liveConvId || prevSup.conversationId || '',
           spawnSessionKey: sKey || prevSup.spawnSessionKey || '',
+          spawnPaneInstanceId: sPaneInstanceId || prevSup.spawnPaneInstanceId || '',
           spawnTmuxSession: sTmux || prevSup.spawnTmuxSession || '',
           migratedFromSid: oldSupId,
         };
@@ -700,13 +738,22 @@ export class TeamCoordinator extends EventEmitter {
     if (!oldRec || !live) return false;
     const recKey = String(oldRec.spawnSessionKey || '').trim();
     const liveKey = String(live.key || '').trim();
+    const recPaneInstanceId = String(oldRec.spawnPaneInstanceId || '').trim();
+    const livePaneInstanceId = extractSessionPaneInstanceId(live);
     if (recKey && liveKey && recKey === liveKey) {
-      return true;
+      // Bare paneId reuse is NEVER sufficient: require matching pane instance lifecycle.
+      if (recPaneInstanceId && livePaneInstanceId && recPaneInstanceId === livePaneInstanceId) {
+        return true;
+      }
     }
     if (oldRec.spawnedBy !== 'supervisor') return false;
     if (oldRec.retired) return false;
     const authRebindKey = String(oldRec.authorizedRebindKey || '').trim();
-    if (authRebindKey && liveKey && authRebindKey === liveKey) {
+    const authRebindInstance = String(oldRec.authorizedRebindPaneInstanceId || '').trim();
+    if (
+      authRebindKey && liveKey && authRebindKey === liveKey
+      && (!authRebindInstance || (livePaneInstanceId && authRebindInstance === livePaneInstanceId))
+    ) {
       return true;
     }
     const recConvId = String(oldRec.conversationId || '').trim();
@@ -714,7 +761,27 @@ export class TeamCoordinator extends EventEmitter {
     if (recConvId && liveConvId && recConvId === liveConvId) {
       return true;
     }
-    // Fail-closed: NEVER migrate spawnedBy:'supervisor' across different sessionKeys by tmuxSession+cwd alone!
+    // Fail-closed: NEVER migrate spawnedBy:'supervisor' across different pane instances or by tmuxSession+cwd alone!
+    return false;
+  }
+
+  matchesRetiredMemberInstance(member, live) {
+    if (!member || !live) return false;
+    const recKey = String(member.spawnSessionKey || '').trim();
+    const liveKey = String(live.key || '').trim();
+    const recPaneInstanceId = String(member.spawnPaneInstanceId || '').trim();
+    const livePaneInstanceId = extractSessionPaneInstanceId(live);
+    if (
+      recKey && liveKey && recKey === liveKey
+      && recPaneInstanceId && livePaneInstanceId && recPaneInstanceId === livePaneInstanceId
+    ) {
+      return true;
+    }
+    const recConvId = String(member.conversationId || '').trim();
+    const liveConvId = extractSessionConversationId(live);
+    if (recConvId && liveConvId && recConvId === liveConvId) {
+      return true;
+    }
     return false;
   }
 
@@ -728,12 +795,31 @@ export class TeamCoordinator extends EventEmitter {
     }
     const pid = projectId || team.projectId || '';
     const liveAll = this.liveSessions();
+    const livePaneInstanceId = extractSessionPaneInstanceId(liveSession);
     for (const [oldSid, oldRec] of Object.entries(team.members)) {
       if (!oldRec || oldSid === newSid || oldSid === team.supervisorId || oldRec.isReviewer) continue;
       if (!this.matchesMemberSpawnCredentials(oldRec, liveSession)) continue;
+      // Fail-closed: if target record already exists as user-owned and has conflicting provenance, refuse to overwrite/downgrade.
+      if (existingTarget && existingTarget.spawnedBy === 'user') {
+        const targetInstance = String(existingTarget.spawnPaneInstanceId || '').trim();
+        const oldInstance = String(oldRec.spawnPaneInstanceId || '').trim();
+        const targetConv = String(existingTarget.conversationId || '').trim();
+        const oldConv = String(oldRec.conversationId || '').trim();
+        const provenanceConflict = Boolean(
+          (targetInstance && oldInstance && targetInstance !== oldInstance)
+          || (targetConv && oldConv && targetConv !== oldConv)
+          || (existingTarget.createdAt && oldRec.spawnedAt && Number(existingTarget.createdAt) < Number(oldRec.spawnedAt)),
+        );
+        if (provenanceConflict) continue;
+      }
       const otherOwner = liveAll.find((s) => s && s.key !== liveSession.key && sessionProjectIdentity(s) === oldSid);
       if (otherOwner) continue;
       const liveConvId = extractSessionConversationId(liveSession);
+      const targetTakeover = Boolean(existingTarget?.humanTakeover);
+      const mergedTakeover = targetTakeover || Boolean(oldRec.humanTakeover);
+      const mergedTakeoverAt = targetTakeover
+        ? (Number(existingTarget.humanTakeoverAt || 0) || Number(oldRec.humanTakeoverAt || 0))
+        : Number(oldRec.humanTakeoverAt || 0);
       const migrated = {
         ...oldRec,
         id: newSid,
@@ -742,13 +828,15 @@ export class TeamCoordinator extends EventEmitter {
         cwd: liveSession.cwd || oldRec.cwd || '',
         conversationId: liveConvId || oldRec.conversationId || '',
         spawnedBy: oldRec.spawnedBy,
-        humanTakeover: Boolean(oldRec.humanTakeover),
-        humanTakeoverAt: Number(oldRec.humanTakeoverAt || 0),
+        humanTakeover: mergedTakeover,
+        humanTakeoverAt: mergedTakeoverAt,
+        retirePending: mergedTakeover ? false : Boolean(oldRec.retirePending),
         worktree: oldRec.worktree || '',
         worktreePath: oldRec.worktreePath || '',
         role: oldRec.role || '',
         lastAssignedTaskId: oldRec.lastAssignedTaskId || '',
         spawnSessionKey: liveSession.key || oldRec.spawnSessionKey || '',
+        spawnPaneInstanceId: livePaneInstanceId || oldRec.spawnPaneInstanceId || '',
         spawnTmuxSession: liveSession.tmuxSession || oldRec.spawnTmuxSession || '',
         spawnedAt: oldRec.spawnedAt || 0,
         migratedFromSid: oldSid,
@@ -765,19 +853,24 @@ export class TeamCoordinator extends EventEmitter {
         if (oldTimerEntry) {
           clearTimeout(oldTimerEntry?.timer || oldTimerEntry);
           this.retireTimers.delete(oldTimerKey);
-          const newTimerKey = this.retireTimerKey(pid, newSid);
-          const reason = oldTimerEntry?.reason || '任务完成且无后续待办';
-          const delay = Number.isFinite(Number(oldTimerEntry?.dueAt))
-            ? Math.max(0, Number(oldTimerEntry.dueAt) - Date.now())
-            : this.defaultRetireGraceMs;
-          const timer = setTimeout(() => {
-            this.retireTimers.delete(newTimerKey);
-            this.retireWorker(pid, newSid, { reason, auto: true, actor: 'system' }).catch((err) => {
-              log('info', 'team.auto_retire_skip', { projectId: pid, sid: newSid, message: err.message });
-            });
-          }, delay);
-          timer.unref?.();
-          this.retireTimers.set(newTimerKey, { timer, reason, dueAt: Date.now() + delay });
+          if (!mergedTakeover) {
+            const newTimerKey = this.retireTimerKey(pid, newSid);
+            const reason = oldTimerEntry?.reason || '任务完成且无后续待办';
+            const delay = Number.isFinite(Number(oldTimerEntry?.dueAt))
+              ? Math.max(0, Number(oldTimerEntry.dueAt) - Date.now())
+              : this.defaultRetireGraceMs;
+            const timer = setTimeout(() => {
+              this.retireTimers.delete(newTimerKey);
+              this.retireWorker(pid, newSid, { reason, auto: true, actor: 'system' }).catch((err) => {
+                log('info', 'team.auto_retire_skip', { projectId: pid, sid: newSid, message: err.message });
+              });
+            }, delay);
+            timer.unref?.();
+            this.retireTimers.set(newTimerKey, { timer, reason, dueAt: Date.now() + delay });
+          }
+        }
+        if (mergedTakeover) {
+          this.cancelAutoRetire(pid, newSid);
         }
       }
       if (this.manualModelOverrides.has(oldSid)) {
@@ -1536,6 +1629,7 @@ export class TeamCoordinator extends EventEmitter {
       worktree: '',
       worktreePath: '',
       spawnSessionKey: '',
+      spawnPaneInstanceId: '',
       spawnTmuxSession: '',
       spawnedAt: 0,
       migratedFromSid: '',
@@ -1753,6 +1847,7 @@ export class TeamCoordinator extends EventEmitter {
       humanTakeover: false,
       manualModelOverride: false,
       spawnSessionKey: session.key || '',
+      spawnPaneInstanceId: extractSessionPaneInstanceId(session),
       spawnTmuxSession: session.tmuxSession || '',
     });
     this.pushFeed(team, {
@@ -1844,6 +1939,7 @@ export class TeamCoordinator extends EventEmitter {
         role: 'Supervisor',
         humanTakeover: false,
         spawnSessionKey: live.key || '',
+        spawnPaneInstanceId: extractSessionPaneInstanceId(live),
         spawnTmuxSession: live.tmuxSession || '',
       });
     } finally {
@@ -1998,6 +2094,7 @@ export class TeamCoordinator extends EventEmitter {
       worktree: worktree?.branch || '',
       worktreePath: worktree?.path || '',
       spawnSessionKey: live.key || '',
+      spawnPaneInstanceId: extractSessionPaneInstanceId(live),
       spawnTmuxSession: live.tmuxSession || '',
       spawnedAt: Date.now(),
       retired: false,
@@ -2285,6 +2382,19 @@ export class TeamCoordinator extends EventEmitter {
 
   findVerifiedLiveForMember(team, sid, member, { projectId = '' } = {}) {
     if (!member) return null;
+    if (member.retired) {
+      if (member.spawnSessionKey) {
+        const byKey = this.router?.registry?.sessions?.get?.(member.spawnSessionKey) || null;
+        if (byKey && this.matchesRetiredMemberInstance(member, byKey)) return byKey;
+      }
+      const direct = sid ? this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false, projectId }) : null;
+      if (direct && this.matchesRetiredMemberInstance(member, direct)) return direct;
+      if (member.name) {
+        const byName = this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false, projectId });
+        if (byName && this.matchesRetiredMemberInstance(member, byName)) return byName;
+      }
+      return null;
+    }
     const direct = sid ? this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false, projectId }) : null;
     if (direct) return direct;
     if (member.spawnSessionKey) {
@@ -2298,7 +2408,6 @@ export class TeamCoordinator extends EventEmitter {
         if (
           byNameSid === sid
           || this.matchesMemberSpawnCredentials(member, byName)
-          || (member.retired && member.isReviewer && byName.kind === 'shell')
         ) {
           return byName;
         }
@@ -2325,13 +2434,12 @@ export class TeamCoordinator extends EventEmitter {
         // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
         if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
           const orphan = this.findVerifiedLiveForMember(team, sid, member, { projectId });
-          if (orphan) {
+          if (orphan && this.matchesRetiredMemberInstance(member, orphan)) {
             const orphanSid = sessionProjectIdentity(orphan);
             const activeRecord = orphanSid ? team.members?.[orphanSid] : null;
             const belongsToOtherLive = orphanSid && orphanSid !== sid && (
               orphanSid === team.supervisorId
               || (activeRecord && (!activeRecord.retired || activeRecord.spawnedBy === 'user' || activeRecord.humanTakeover))
-              || (!activeRecord && !member.isReviewer && orphan.kind !== 'shell' && !this.matchesMemberSpawnCredentials(member, orphan))
             );
             if (!belongsToOtherLive && orphan.status !== 'working' && orphan.status !== 'background' && orphan.status !== 'blocked' && runningTasks(orphan).length === 0) {
               this.router.tmux.killSession(orphan.tmuxSession, { key: orphan.key }).catch(() => {});
@@ -2673,6 +2781,7 @@ export class TeamCoordinator extends EventEmitter {
       worktree: retired.worktree || '',
       worktreePath: retired.worktreePath || '',
       spawnSessionKey: live.key || '',
+      spawnPaneInstanceId: extractSessionPaneInstanceId(live),
       spawnTmuxSession: live.tmuxSession || '',
       spawnedAt: retired.spawnedAt || Date.now(),
       lastSummary: retired.lastSummary || '',
@@ -4008,6 +4117,9 @@ export class TeamCoordinator extends EventEmitter {
           isReviewer: true,
           agent: livePrior.kind || agent,
           cwd: livePrior.cwd || project.rootCwd || '~',
+          spawnSessionKey: livePrior.key || '',
+          spawnPaneInstanceId: extractSessionPaneInstanceId(livePrior),
+          spawnTmuxSession: livePrior.tmuxSession || '',
           humanTakeover: false,
           retired: false,
         });
@@ -4025,6 +4137,9 @@ export class TeamCoordinator extends EventEmitter {
             isReviewer: true,
             agent: liveRev.kind || agent,
             cwd: liveRev.cwd || project.rootCwd || '~',
+            spawnSessionKey: liveRev.key || '',
+            spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
+            spawnTmuxSession: liveRev.tmuxSession || '',
             humanTakeover: false,
             retired: false,
           });
@@ -4063,6 +4178,9 @@ export class TeamCoordinator extends EventEmitter {
       isReviewer: true,
       agent: liveRev.kind || agent,
       cwd: liveRev.cwd || project.rootCwd || '~',
+      spawnSessionKey: liveRev.key || '',
+      spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
+      spawnTmuxSession: liveRev.tmuxSession || '',
       humanTakeover: false,
       retired: false,
     });

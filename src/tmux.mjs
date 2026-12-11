@@ -18,7 +18,7 @@ const FIELDS = [
   'session_name', 'window_index', 'window_name', 'pane_index', 'pane_id', 'pane_pid',
   'pane_current_command', 'pane_current_path', 'pane_title', 'session_attached',
   'window_activity', 'pane_in_mode', 'pane_dead', 'session_windows', 'window_panes', 'pane_tty',
-  '@fmux_session_id',
+  '@fmux_session_id', 'session_created',
 ];
 
 // Keys a card button or fmuxctl may send. Anything else is rejected.
@@ -50,13 +50,18 @@ export async function listPanes() {
     if (v.length !== FIELDS.length) continue;
     const p = Object.fromEntries(FIELDS.map((f, i) => [f, v[i]]));
     if (p.pane_dead === '1') continue;
+    const panePid = Number(p.pane_pid) || 0;
+    const sessionCreated = Number(p.session_created) || 0;
+    const paneInstanceId = p.pane_id ? `${p.pane_id}:${sessionCreated}:${panePid}` : '';
     panes.push({
       sessionName: p.session_name,
       windowIndex: Number(p.window_index),
       windowName: p.window_name,
       paneIndex: Number(p.pane_index),
       paneId: p.pane_id,
-      panePid: Number(p.pane_pid),
+      panePid,
+      sessionCreated,
+      paneInstanceId,
       command: p.pane_current_command,
       cwd: p.pane_current_path,
       title: p.pane_title,

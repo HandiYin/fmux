@@ -669,3 +669,337 @@ test('C-05 P0-3 E2E: Registry -> control-api -> web /api/state preserves activeS
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('C-05 R2 P1-1: paneInstanceId distinguishes tmux pane lifecycle, blocks bare paneId reuse while preserving same-instance drift & conversationId recovery', async () => {
+  const tmp = mkTempDir('fmux-p1-1-');
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const { registry, projectStore, project, team, killed } = makeHarness({ tmp, rootCwd });
+  try {
+    // 1) Supervisor: bare paneId reuse across different paneInstanceId MUST NOT hijack supervisorId
+    const lead = makeSession({
+      key: '%3',
+      paneInstanceId: '%3:1700000100:1001',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'session:lead-init',
+      conversationId: 'conv-lead-1',
+    });
+    registry.sessions.set(lead.key, lead);
+    projectStore.assign(lead, project.id);
+    await team.setSupervisor(project.id, lead.key);
+    const tObj = team.getTeam(project.id);
+    assert.equal(tObj.members['session:lead-init'].spawnPaneInstanceId, '%3:1700000100:1001');
+
+    // Same pane instance drifts session:lead-init -> agy:conv-lead-1 (allowed)
+    lead.logicalId = 'agy:conv-lead-1';
+    assert.equal(team.syncSupervisorIdIfDrifted(project.id, tObj, lead, 'agy:conv-lead-1'), true);
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-1');
+    assert.equal(tObj.members['agy:conv-lead-1'].spawnPaneInstanceId, '%3:1700000100:1001');
+
+    // Old tmux pane %3 dies and a NEW tmux pane reuses bare paneId '%3' with a different paneInstanceId
+    registry.sessions.delete('%3');
+    const reusedPaneLead = makeSession({
+      key: '%3',
+      paneInstanceId: '%3:1700000999:2002',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:new-human-conv',
+      conversationId: 'new-human-conv',
+    });
+    registry.sessions.set(reusedPaneLead.key, reusedPaneLead);
+    projectStore.assign(reusedPaneLead, project.id);
+    assert.equal(
+      team.syncSupervisorIdIfDrifted(project.id, tObj, reusedPaneLead, 'agy:new-human-conv'),
+      false,
+      'Reused bare paneId %3 with a different paneInstanceId must NEVER hijack supervisorId',
+    );
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-1');
+
+    // Genuine conversationId recovery on a new pane instance STILL succeeds
+    registry.sessions.delete('%3');
+    const recoveredLead = makeSession({
+      key: '%3',
+      paneInstanceId: '%3:1700001000:3003',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:conv-lead-1-resumed',
+      conversationId: 'conv-lead-1',
+    });
+    registry.sessions.set(recoveredLead.key, recoveredLead);
+    assert.equal(team.syncSupervisorIdIfDrifted(project.id, tObj, recoveredLead, 'agy:conv-lead-1-resumed'), true);
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-1-resumed');
+    assert.equal(tObj.members['agy:conv-lead-1-resumed'].spawnPaneInstanceId, '%3:1700001000:3003');
+
+    // 2) Worker: bare paneId reuse across different paneInstanceId MUST NOT inherit retirable supervisor worker identity
+    const spawned = await team.spawnWorker(project.id, { name: 'w-life', agent: 'agy', cwd: rootCwd });
+    const workerKey = spawned.session.key;
+    const initSid = sessionProjectIdentity(spawned.session);
+    const origInstanceId = tObj.members[initSid].spawnPaneInstanceId;
+    assert.ok(origInstanceId, 'spawnWorker must persist spawnPaneInstanceId');
+
+    // Same pane instance first-time binding (session:init-* -> agy:w-life-1) succeeds
+    spawned.session.logicalId = 'agy:w-life-1';
+    spawned.session.conversationId = 'w-life-1';
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, spawned.session, { projectId: project.id }), true);
+    assert.equal(tObj.members['agy:w-life-1'].spawnPaneInstanceId, origInstanceId);
+
+    // Replace pane with SAME bare paneId (workerKey) but DIFFERENT paneInstanceId & different conversationId
+    registry.sessions.delete(workerKey);
+    const impostorSamePane = makeSession({
+      key: workerKey,
+      paneInstanceId: `${workerKey}:1700009999:9999`,
+      name: 'w-life',
+      tmuxSession: 'w-life',
+      cwd: rootCwd,
+      logicalId: 'agy:human-on-reused-pane',
+      conversationId: 'human-on-reused-pane',
+    });
+    registry.sessions.set(workerKey, impostorSamePane);
+    projectStore.assign(impostorSamePane, project.id);
+    assert.equal(
+      team.syncMemberIdentityIfDrifted(tObj, impostorSamePane, { projectId: project.id }),
+      false,
+      'Reused bare paneId with different paneInstanceId must NOT inherit supervisor worker identity',
+    );
+    await assert.rejects(
+      () => team.retireWorker(project.id, workerKey),
+      (err) => err.status === 403,
+      'retireWorker must fail-closed (403) on new pane instance reusing bare paneId',
+    );
+    assert.equal(killed.some((k) => k.key === workerKey), false);
+
+    // Real conversationId restart recovery on a new pane instance STILL migrates & can be retired
+    registry.sessions.delete(workerKey);
+    const recoveredWorker = makeSession({
+      key: '%55',
+      paneInstanceId: '%55:1700010000:5500',
+      name: 'w-life',
+      tmuxSession: 'w-life',
+      cwd: rootCwd,
+      logicalId: 'agy:w-life-1-resumed',
+      conversationId: 'w-life-1',
+    });
+    registry.sessions.set(recoveredWorker.key, recoveredWorker);
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, recoveredWorker, { projectId: project.id }), true);
+    assert.equal(tObj.members['agy:w-life-1-resumed'].spawnPaneInstanceId, '%55:1700010000:5500');
+    const ret = await team.retireWorker(project.id, '%55');
+    assert.equal(ret.ok, true);
+    assert.equal(killed.some((k) => k.key === '%55'), true);
+
+    // 3) Registry.pollOnce detects replaced paneInstanceId on same paneId and emits removed + added
+    let pollStep = 0;
+    const mockTmux = {
+      listPanes: async () => [{
+        sessionName: 's-reused',
+        windowIndex: 0,
+        windowName: 'shell',
+        paneIndex: 0,
+        paneId: '%3',
+        panePid: pollStep === 0 ? 1111 : 2222,
+        sessionCreated: pollStep === 0 ? 1700000100 : 1700000200,
+        paneInstanceId: pollStep === 0 ? '%3:1700000100:1111' : '%3:1700000200:2222',
+        command: 'bash',
+        cwd: rootCwd,
+        title: '',
+        tty: '/dev/pts/3',
+        clients: 0,
+        activityAt: 1000,
+        inMode: false,
+        single: true,
+        logicalId: null,
+      }],
+      lastClientActivity: async () => 0,
+      capture: async () => '',
+    };
+    const mockProbe = { snapshot: async () => ({}), findAgent: async () => null };
+    const reg = new Registry({ tmux: mockTmux, probe: mockProbe, intervalMs: 60_000 });
+    const events = [];
+    reg.on('added', (s) => events.push(['added', s.paneInstanceId]));
+    reg.on('removed', (s) => events.push(['removed', s.paneInstanceId]));
+    await reg.pollOnce();
+    assert.equal(reg.sessions.get('%3').paneInstanceId, '%3:1700000100:1111');
+    pollStep = 1;
+    await reg.pollOnce();
+    assert.equal(reg.sessions.get('%3').paneInstanceId, '%3:1700000200:2222');
+    assert.deepEqual(events, [
+      ['added', '%3:1700000100:1111'],
+      ['removed', '%3:1700000100:1111'],
+      ['added', '%3:1700000200:2222'],
+    ]);
+    reg.stop?.();
+  } finally {
+    team.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('C-05 R2 P1-2: syncMemberIdentityIfDrifted preserves existing target humanTakeover & cancels/forbids auto-retire timer rescheduling', async () => {
+  const tmp = mkTempDir('fmux-p1-2-');
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const { project, team, killed } = makeHarness({ tmp, rootCwd });
+  try {
+    const { team: tObj } = team.ensureTeam(project.id);
+    const spawned = await team.spawnWorker(project.id, { name: 'w-tk-target', agent: 'agy', cwd: rootCwd });
+    const oldSid = sessionProjectIdentity(spawned.session);
+    assert.equal(tObj.members[oldSid].humanTakeover, false);
+
+    // Arm an imminent auto-retire timer on oldSid
+    const oldTimerKey = team.retireTimerKey(project.id, oldSid);
+    let oldTimerFired = false;
+    const armed = setTimeout(() => { oldTimerFired = true; }, 40);
+    armed.unref?.();
+    team.retireTimers.set(oldTimerKey, { timer: armed, reason: 'auto-retire-before-takeover', dueAt: Date.now() + 40 });
+
+    // Target newSid ALREADY has humanTakeover: true + humanTakeoverAt
+    const takeoverAt = 1700000555666;
+    spawned.session.logicalId = 'agy:w-tk-target-conv';
+    spawned.session.conversationId = 'w-tk-target-conv';
+    tObj.members['agy:w-tk-target-conv'] = {
+      id: 'agy:w-tk-target-conv',
+      name: 'w-tk-target',
+      spawnedBy: 'user',
+      humanTakeover: true,
+      humanTakeoverAt: takeoverAt,
+      retired: false,
+    };
+
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, spawned.session, { projectId: project.id }), true);
+    const migrated = tObj.members['agy:w-tk-target-conv'];
+    assert.ok(migrated);
+    assert.equal(migrated.humanTakeover, true, 'existing target humanTakeover: true must be preserved');
+    assert.equal(migrated.humanTakeoverAt, takeoverAt, 'existing target humanTakeoverAt must be preserved');
+    assert.equal(team.retireTimers.has(oldTimerKey), false, 'old retire timer must be cancelled');
+    assert.equal(
+      team.retireTimers.has(team.retireTimerKey(project.id, 'agy:w-tk-target-conv')),
+      false,
+      'must NOT reschedule auto-retire timer when target has humanTakeover',
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(oldTimerFired, false, 'cancelled timer must never fire');
+    assert.equal(killed.length, 0, 'humanTakeover worker must never be auto-killed');
+    await assert.rejects(
+      () => team.retireWorker(project.id, 'w-tk-target'),
+      (err) => err.status === 409,
+    );
+
+    // Fail-closed provenance conflict: existing user-owned target with conflicting conversationId must NOT be overwritten
+    const spawned2 = await team.spawnWorker(project.id, { name: 'w-conflict', agent: 'agy', cwd: rootCwd });
+    const oldSid2 = sessionProjectIdentity(spawned2.session);
+    tObj.members[oldSid2].conversationId = 'conv-worker-original';
+    spawned2.session.logicalId = 'agy:user-owned-target';
+    spawned2.session.conversationId = 'conv-worker-original';
+    tObj.members['agy:user-owned-target'] = {
+      id: 'agy:user-owned-target',
+      name: 'w-conflict',
+      spawnedBy: 'user',
+      conversationId: 'conv-completely-different-user',
+      humanTakeover: true,
+      humanTakeoverAt: 1700000777888,
+      retired: false,
+    };
+    assert.equal(
+      team.syncMemberIdentityIfDrifted(tObj, spawned2.session, { projectId: project.id }),
+      false,
+      'Conflicting user-owned target record must fail-closed and never be downgraded to supervisor-owned',
+    );
+    assert.equal(tObj.members['agy:user-owned-target'].spawnedBy, 'user');
+    assert.equal(tObj.members['agy:user-owned-target'].humanTakeover, true);
+  } finally {
+    team.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('C-05 R2 P1-3: retired Reviewer cleanup verifies original instance and never kills same-name human idle shell', async () => {
+  const tmp = mkTempDir('fmux-p1-3-');
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const { registry, projectStore, project, team, killed } = makeHarness({ tmp, rootCwd });
+  try {
+    const { team: tObj } = team.ensureTeam(project.id);
+
+    // Retired reviewer persisted credentials
+    tObj.members['agy:rev-old-1'] = {
+      id: 'agy:rev-old-1',
+      name: 'proj-rev-c-01',
+      spawnedBy: 'supervisor',
+      isReviewer: true,
+      retired: true,
+      conversationId: 'rev-old-1',
+      spawnSessionKey: '%41',
+      spawnPaneInstanceId: '%41:1700000100:4101',
+      spawnTmuxSession: 'proj-rev-c-01',
+    };
+
+    // Negative 1: brand-new human idle shell with SAME name (different paneId & paneInstanceId) -> MUST NOT be killed
+    const humanShell = makeSession({
+      key: '%91',
+      paneInstanceId: '%91:1700009999:9101',
+      name: 'proj-rev-c-01',
+      tmuxSession: 'proj-rev-c-01',
+      kind: 'shell',
+      status: 'shell',
+      cwd: rootCwd,
+    });
+    registry.sessions.set(humanShell.key, humanShell);
+    projectStore.assign(humanShell, project.id);
+    team.sweepPendingRetires({ now: Date.now() });
+    assert.equal(
+      killed.some((k) => k.key === '%91' || k.name === 'proj-rev-c-01'),
+      false,
+      'sweepPendingRetires must NEVER kill a newly opened same-name human idle shell',
+    );
+
+    // Negative 2: brand-new human idle shell reusing the EXACT SAME bare paneId %41 but DIFFERENT paneInstanceId -> MUST NOT be killed
+    registry.sessions.delete('%91');
+    const humanShellSamePaneId = makeSession({
+      key: '%41',
+      paneInstanceId: '%41:1700009999:9999',
+      name: 'proj-rev-c-01',
+      tmuxSession: 'proj-rev-c-01',
+      kind: 'shell',
+      status: 'shell',
+      cwd: rootCwd,
+    });
+    registry.sessions.set(humanShellSamePaneId.key, humanShellSamePaneId);
+    projectStore.assign(humanShellSamePaneId, project.id);
+    team.sweepPendingRetires({ now: Date.now() });
+    assert.equal(
+      killed.some((k) => k.key === '%41'),
+      false,
+      'sweepPendingRetires must NEVER kill a new shell instance that merely reused bare paneId %41',
+    );
+
+    // Positive: original retired Reviewer pane (verified by spawnSessionKey + spawnPaneInstanceId) exited to idle shell -> cleanly killed
+    registry.sessions.delete('%41');
+    const originalRevShell = makeSession({
+      key: '%41',
+      paneInstanceId: '%41:1700000100:4101',
+      name: 'proj-rev-c-01',
+      tmuxSession: 'proj-rev-c-01',
+      kind: 'shell',
+      status: 'shell',
+      cwd: rootCwd,
+    });
+    registry.sessions.set(originalRevShell.key, originalRevShell);
+    projectStore.assign(originalRevShell, project.id);
+    team.sweepPendingRetires({ now: Date.now() });
+    assert.equal(
+      killed.some((k) => k.key === '%41'),
+      true,
+      'Verified original retired Reviewer orphan idle shell must be cleaned up',
+    );
+  } finally {
+    team.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -2005,17 +2005,26 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
     killedNames.push(name);
     return origKill(name, opts);
   };
-  const orphanRev = session({ key: '%91', name: 's0-rev-c-09', tmuxSession: 's0-rev-c-09', kind: 'shell', status: 'shell', cwd: repoDir });
-  const idleTmp = session({ key: '%92', name: 'tmp-idle-w', tmuxSession: 'tmp-idle-w', kind: 'agy', status: 'idle', statusSince: Date.now() - 20 * 60 * 1000, cwd: repoDir });
+  const orphanRev = session({ key: '%91', paneInstanceId: '%91:1700000100:9101', name: 's0-rev-c-09', tmuxSession: 's0-rev-c-09', kind: 'shell', status: 'shell', cwd: repoDir });
+  const idleTmp = session({ key: '%92', paneInstanceId: '%92:1700000100:9201', name: 'tmp-idle-w', tmuxSession: 'tmp-idle-w', kind: 'agy', status: 'idle', statusSince: Date.now() - 20 * 60 * 1000, cwd: repoDir });
   h.router.registry.sessions.set(orphanRev.key, orphanRev);
   h.router.registry.sessions.set(idleTmp.key, idleTmp);
   const teamRec = h.router.team.data.teams[pid];
-  teamRec.members['stale-sid-rev'] = { id: 'stale-sid-rev', name: 's0-rev-c-09', spawnedBy: 'supervisor', isReviewer: true, retired: true };
+  teamRec.members['stale-sid-rev'] = {
+    id: 'stale-sid-rev',
+    name: 's0-rev-c-09',
+    spawnedBy: 'supervisor',
+    spawnSessionKey: '%91',
+    spawnPaneInstanceId: '%91:1700000100:9101',
+    isReviewer: true,
+    retired: true,
+  };
   teamRec.members['name:tmp-idle-w'] = {
     id: 'name:tmp-idle-w',
     name: 'tmp-idle-w',
     spawnedBy: 'supervisor',
     spawnSessionKey: '%92',
+    spawnPaneInstanceId: '%92:1700000100:9201',
     spawnTmuxSession: 'tmp-idle-w',
     cwd: repoDir,
     isReviewer: false,
