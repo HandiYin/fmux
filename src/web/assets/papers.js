@@ -496,18 +496,18 @@
     }
 
     const tabDefs = [
-      { id: 'briefing', label: 'BRIEFING', ok: d.briefing?.exists },
-      { id: 'rl101', label: 'RL101 教程', ok: d.rl101?.exists },
-      { id: 'gallery', label: `图库 (${(d.figures || []).length})`, ok: (d.figures || []).length > 0 },
-      { id: 'pdf', label: `PDF (${(d.pdfs || []).length})`, ok: (d.pdfs || []).length > 0 },
+      { id: 'briefing', label: 'BRIEFING', ok: d.briefing?.exists, clickable: true },
+      { id: 'rl101', label: d.rl101?.exists ? 'RL101 教程' : 'RL101 教程 · 待生成', ok: d.rl101?.exists, clickable: true },
+      { id: 'gallery', label: `图库 (${(d.figures || []).length})`, ok: (d.figures || []).length > 0, clickable: (d.figures || []).length > 0 },
+      { id: 'pdf', label: `PDF (${(d.pdfs || []).length})`, ok: (d.pdfs || []).length > 0, clickable: (d.pdfs || []).length > 0 },
     ];
-    if (!tabDefs.some((t) => t.id === pState.docTab && t.ok)) {
+    if (!tabDefs.some((t) => t.id === pState.docTab && t.clickable)) {
       const firstAvail = tabDefs.find((t) => t.ok);
       pState.docTab = firstAvail ? firstAvail.id : 'briefing';
     }
     if (tabsEl) {
       tabsEl.innerHTML = tabDefs.map((t) =>
-        `<button type="button" class="subtab${pState.docTab === t.id ? ' active' : ''}" data-ptab="${t.id}"${t.ok ? '' : ' disabled'}>${esc(t.label)}</button>`,
+        `<button type="button" class="subtab${pState.docTab === t.id ? ' active' : ''}" data-ptab="${t.id}"${t.clickable ? '' : ' disabled'}>${esc(t.label)}</button>`,
       ).join('');
       tabsEl.querySelectorAll('[data-ptab]').forEach((b) => {
         b.onclick = () => switchDocTab(b.dataset.ptab);
@@ -531,7 +531,20 @@
     if (pState.docTab === 'briefing' || pState.docTab === 'rl101') {
       const doc = pState.docTab === 'rl101' ? d.rl101 : d.briefing;
       if (!doc?.exists) {
-        bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文暂无此视图内容。</p></div>';
+        if (pState.docTab === 'rl101') {
+          bodyEl.innerHTML = `
+            <div class="papers-empty-reader">
+              <strong>RL101 第一性原理教程尚未生成</strong>
+              <p style="max-width:460px;margin:10px auto 16px">本篇论文目前仅有 Briefing 速读简报。点击下方按钮将自动拉起精读会话，基于本目录原文生成「最简特例递进推导 + 可运行 Toy Python/PyTorch Demo (.ipynb) + OmniEgoCap 动态 GIF 动画」，落盘至 <code>${esc(m.id)}/rl101/</code>。</p>
+              <button type="button" id="paperEmptyGenRl101Btn" class="btn solid">⚡ 立即生成 RL101 教程与 GIF</button>
+            </div>
+          `;
+          const genBtn = $('paperEmptyGenRl101Btn');
+          if (genBtn) genBtn.onclick = () => openReadDialog({ upgradePaperId: m.id, upgradeTitle: m.title || m.id });
+          if ($('paperToc')) $('paperToc').innerHTML = '<div class="papers-empty">生成 RL101 教程后将显示章节大纲</div>';
+        } else {
+          bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文暂无 Briefing 速读简报。</p></div>';
+        }
       } else {
         const mdHtml = window.FMUX_MD?.renderMarkdown
           ? window.FMUX_MD.renderMarkdown(doc.content || '', 0, {
