@@ -105,6 +105,15 @@ const REVIVE_FRESH_AFTER_MS = 30 * 60 * 1000;
 const REVIVE_FRESH_MAX_BYTES = 500 * 1024;
 const MAX_WATCHDOG_REPEATS = 2;
 const DEFAULT_MAX_AUTO_ROUNDS = 4;
+const SUPERVISOR_DRIFT_COOLDOWN_MS = 30 * 60 * 1000;
+const SUPERVISOR_DRIFT_WRITE_TURN_THRESHOLD = 4;
+const SUPERVISOR_DRIFT_WRITE_WINDOW_MS = 10 * 60 * 1000;
+const SUPERVISOR_DRIFT_WRITE_WINDOW_THRESHOLD = 6;
+const SUPERVISOR_DRIFT_SELF_SUBAGENT_MIN_MS = 2 * 60 * 1000;
+const SUPERVISOR_WRITE_TOOL_RE = /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|patch_file|create_file|Edit|Write|NotebookEdit|MultiEdit)$/i;
+const SAFE_SUBAGENT_TYPE_RE = /^(?:research|image[-_ ]?generator|schedule|cron|timer)$/i;
+const SAFE_SUBAGENT_DESC_RE = /\b(?:research|researcher|image[-_ ]?generator|schedule|cron|timer|patrol|hees|flash|flash_lite)\b|巡检|定时提醒/i;
+const BOOKKEEPING_WRITE_RE = /(?:^|[/\\])(?:\.fmux[/\\]|PROJECT\.md\b|LEDGER\.md\b|TEAM_BOARD\.md\b)/i;
 const RESUMABLE_AGENTS = new Set(['agy', 'claude', 'codex', 'dsh']);
 const DSH_TRANSCRIPT_ID_RE = /[/\\]\.dsh[/\\]sessions[/\\][^/\\]+[/\\]([^/\\]+)[/\\]/;
 
@@ -228,6 +237,67 @@ export function extractSessionConversationId(session) {
   return '';
 }
 
+export function detectSupervisorDriftSignal({
+  session = null,
+  turn = null,
+  now = Date.now(),
+  writeTurnThreshold = SUPERVISOR_DRIFT_WRITE_TURN_THRESHOLD,
+  selfSubagentMinMs = SUPERVISOR_DRIFT_SELF_SUBAGENT_MIN_MS,
+} = {}) {
+  let writeCount = 0;
+  if (Array.isArray(turn?.tools)) {
+    for (const tool of turn.tools) {
+      const name = String(tool?.name || '').trim();
+      if (!name || !SUPERVISOR_WRITE_TOOL_RE.test(name)) continue;
+      const summary = String(tool?.summary || '');
+      if (BOOKKEEPING_WRITE_RE.test(summary)) continue;
+      writeCount += 1;
+    }
+  }
+  if (session) {
+    for (const t of runningTasks(session)) {
+      if (!t || t.kind !== 'subagent') continue;
+      const modelStr = String(t.model || '').trim();
+      if (/\bflash(?:_lite)?\b/i.test(modelStr)) continue;
+      const rawType = String(t.subagentType || t.typeName || '').trim();
+      const descText = [t.role, t.description, t.summary].filter(Boolean).join(' ');
+      if (rawType) {
+        if (SAFE_SUBAGENT_TYPE_RE.test(rawType)) continue;
+      } else {
+        if (SAFE_SUBAGENT_DESC_RE.test(descText)) continue;
+      }
+      const startedAt = Number(t.startedAt || 0);
+      const elapsedMs = startedAt > 0 ? Math.max(0, now - startedAt) : 0;
+      if (elapsedMs >= selfSubagentMinMs) {
+        const label = rawType || t.role || oneLine(t.description || t.shortId || 'self', 40);
+        const mins = Math.max(1, Math.round(elapsedMs / 60000));
+        return {
+          signal: {
+            kind: 'self_subagent',
+            taskId: t.id || '',
+            subagentType: rawType || 'self',
+            role: t.role || '',
+            durationMs: elapsedMs,
+            summary: `子代理「${label}」已连续运行 ${mins} 分钟`,
+          },
+          writeCount,
+        };
+      }
+    }
+  }
+  if (writeCount >= writeTurnThreshold) {
+    return {
+      signal: {
+        kind: 'write_tools',
+        writeCount,
+        summary: `单轮直接执行 ${writeCount} 次代码写入/编辑工具`,
+      },
+      writeCount,
+    };
+  }
+  return { signal: null, writeCount };
+}
+
 export class TeamError extends Error {
   constructor(status, message) {
     super(message);
@@ -286,6 +356,11 @@ function readRecentTurnsSummary(session, count = 2) {
   return cleanText(session.lastText || session.note || '', 1200);
 }
 
+export const DELEGATE_FIRST_REMINDER = [
+  '[DELEGATE-FIRST] Tier 0/1 仅做决策验收与 research/schedule/flash 轻辅助，禁 invoke_subagent(self) 继承 high 写重代码；',
+  '改共享代码/长实验/占 GPU/跨 Handoff 存活任务一律派空闲 Worker 或 `fmuxctl team spawn --worktree`（Handoff 后先核实原 schedule 已停再重挂）。',
+].join('\n');
+
 export function buildSupervisorProtocolPrompt({ project, team, members = [], boardPath = '' } = {}) {
   const pName = project?.name || 'Project';
   const lines = [
@@ -295,7 +370,7 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     '### 核心纪律（详规见全局 AGENTS.md，此处仅列硬门控）',
     `0. **严格项目隔离（严禁跨项目串台）**：你仅负责项目「${pName}」（根目录 \`${project?.rootCwd || '~'}\`）；**严禁读取、引用、修改或通过 \`fmuxctl\` 检视/调度任何其他项目的代码、报告、会话、任务板或实验**（\`fmuxctl\` 底层已强制按项目隔离拦截）。`,
     '1. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
-    '2. **DELEGATE-FIRST & PARALLEL-FIRST**：只做轻量只读摸底、任务拆解、默认并行派发与验收；**禁止亲自下场干重活**（严禁亲自写业务代码或跑耗时构建/训练/全量测试），一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码加 `--worktree`）。',
+    '2. **三层混合分工协议（DELEGATE-FIRST & PARALLEL-FIRST，禁止亲自下场干重活）**：① **Tier 0（Lead 亲自执行）**：人类决策与沟通、任务拆解/验收、只读摸底、GPU 租约管理、极小修（单文件 ≤20 行非核心配置/文档微调）；② **Tier 1（Lead 原生轻辅助，放行并鼓励）**：允许并鼓励用原生 `research` / `image-generator` / `run_workflow` / `schedule`（定时巡检提醒）或显式指定 `flash` 模型的轻辅助子代理；**禁止 Lead 用 `invoke_subagent(self)` 继承 `high` 模型跑多步写代码、重构或长实验**；Handoff 简报须记录在挂的 `schedule` 巡检意图，新主管接棒后须先核实原巡检任务已停止或缺失再重挂防重复；③ **Tier 2（重活一律外包 `fmuxctl team spawn`）**：凡改共享代码、需 `--worktree` 隔离、跑长实验/训练/全量测试、占 GPU、跨引擎或需跨 Handoff 存活的任务，一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码必加 `--worktree`）。',
     '3. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
     '4. **优先共绩（`gongji`）多卡并行训练、单卡拉满硬门控、科学训控与本机内存 60% 熔断**：凡训练、微调、消融/对照、多 seed 或批量评测，**一律默认优先拆成多卡/多作业直接提交到共绩（`gongji`）集群并行跑**（`handi-` 前缀、永久预批免询问无预算上限、**严禁本机单卡串行排队或替用户省卡**），并登记 `fmuxctl gpu register/release --cluster gongji`；落实四项反空转加速纪律：① **单卡 GPU 拉满硬门控**（开训 2–3 分钟内必实测 `nvidia-smi`，目标 **GPU Util ≥ 85% / 力争 90%+ 且显存 70%–85%**；`< 70%` 必先修吞吐：放大 batch、`bf16`、`torch.compile`、`AdamW(fused=True)`、本地 NVMe/内存预缓存+高 `num_workers`/`pin_memory`/`prefetch_factor`、去 `.item()` 同步与异步 eval；小模型吃不满单卡则**同卡并发打包 2–4 个 seed/消融**）；② **默认 `4×5090` DDP 起步**（单卡预计 >20min 且大 batch 友好时禁用 `1×5090` 慢磨，大模型可用火山空闲 `8×A100`）；③ **同波次多假设横向并发 + ASHA 10–15 分钟级早停淘汰**；④ **训练-工程零空档流水线**（提交训练后立即并行写好下游评测/可视化/下阶段代码，禁干等进度条）；同时严守三项训控纪律：① **收敛早停与过程监督**（持续监控 loss/val 曲线并设 Early Stopping，收敛平台化即停训，不傻等超长固定步数）；② **下游中间 ckpt 先行并行**（下游依赖实验及时截取上游中间优质 checkpoint 先行并行推进，不必干等上游训完）；③ **适时动态调整权重配比**（按训练阶段/分项指标动态调整 loss 权重或采样配比）；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
     '5. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
@@ -341,6 +416,7 @@ export function buildWorkerTaskEnvelope({ project, supervisorName = 'Supervisor'
   lines.push(
     '',
     `> 项目隔离：严格限定在项目「${project?.name || ''}」（\`${project?.rootCwd || '~'}\`）内工作，严禁读取、修改或引用其他项目的代码、报告、会话或任务。`,
+    '> 内部并发加速：作为已降档为 `medium` 的执行 Worker，可在任务边界内充分利用原生 `invoke_subagent(Workspace:\'share\')` / `define_subagent` / `run_workflow`（或 Claude `Agent(isolation=\'worktree\')`）做零冷启动并行调研、分片修改与验证。',
     '> 算力与训练规范：若涉及训练/微调/消融/多 seed/批量评测，**默认优先直接上共绩（`gongji`）集群多卡/多作业并行跑**（`handi-` 前缀、免审批无预算上限、不要在本机串行或省卡）：**首要硬门控是把单卡 GPU 拉满**——开训 2–3 分钟内必查 `nvidia-smi`，目标 **GPU Util ≥ 85%（力争 90%+）且显存吃到 70%–85%**，若 `< 70%` 必须先优化 batch/`bf16`/`torch.compile`/fused AdamW/本地 NVMe 预缓存+高 `num_workers`/`prefetch_factor`/去同步卡点/异步 eval（小模型吃不满单卡就**同卡多进程并发打包 2–4 个实验**）；单卡预计 >20min 且大 batch 友好时**默认 `4×5090` DDP 起步**（大模型可用火山空闲 `8×A100`），同波次多假设横向并发 + ASHA 早停淘汰，训练期间并行备好下游评测不干等，并登记 `fmuxctl gpu register/release --cluster gongji`；同时须做到：① **收敛早停与过程监督**（持续监控 loss/val 曲线并设 Early Stopping，平台化即停训，不傻等超长固定步数）；② **中间优质 ckpt 先行并行**（有下游依赖时截取中间优质 checkpoint 让下游先并行跑，不必干等上游训完）；③ **适时动态调整 loss 权重或采样配比**。',
     `> 完成后运行 \`fmuxctl team report${projFlag} --task ${task?.id || 'T-01'} --status done --artifact "<产出路径>" --evidence "<验证结果>" "<简明结论>"\` 回传（需只读协作调 \`fmuxctl team ask${projFlag} <worker> "<问题>"\`；阻塞用 \`--status blocked\`）。`,
   );
@@ -440,6 +516,15 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultOfflinePeerGraceMs = typeof cfgOfflinePeer === 'number' && Number.isFinite(cfgOfflinePeer)
       ? Math.max(0, cfgOfflinePeer)
       : 90 * 1000;
+    const cfgDriftCooldown = router?.cfg?.web?.supervisorDriftCooldownMs;
+    this.supervisorDriftCooldownMs = typeof cfgDriftCooldown === 'number' && Number.isFinite(cfgDriftCooldown)
+      ? Math.max(0, cfgDriftCooldown)
+      : SUPERVISOR_DRIFT_COOLDOWN_MS;
+    const cfgDriftSelfMin = router?.cfg?.web?.supervisorDriftSelfMinMs;
+    this.supervisorDriftSelfMinMs = typeof cfgDriftSelfMin === 'number' && Number.isFinite(cfgDriftSelfMin)
+      ? Math.max(0, cfgDriftSelfMin)
+      : SUPERVISOR_DRIFT_SELF_SUBAGENT_MIN_MS;
+    this.supervisorWriteHistory = new Map(); // projectId -> Array<{ ts, count }>
     this.data = { version: 1, teams: {}, sessionAutoruns: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
@@ -551,18 +636,42 @@ export class TeamCoordinator extends EventEmitter {
     if (sid && sid === team.supervisorId) return true;
     const sProjId = this.projectStore?.resolveForSession?.(session)?.projectId || '';
     if (projectId && sProjId && sProjId !== projectId) return false;
+    const sKey = String(session.key || '').trim();
     const sName = String(session.name || '').trim();
     const sTmux = String(session.tmuxSession || '').trim();
-    const supName = String(team.members?.[team.supervisorId]?.name || '').trim();
-    if (!supName || (supName !== sName && supName !== sTmux)) return false;
+    const supRec = team.members?.[team.supervisorId] || null;
+    const supName = String(supRec?.name || '').trim();
+    const keyMatched = Boolean(supRec?.spawnSessionKey && sKey && supRec.spawnSessionKey === sKey);
+    const tmuxMatched = Boolean(supRec?.spawnTmuxSession && sTmux && supRec.spawnTmuxSession === sTmux);
+    const nameMatched = Boolean(supName && (supName === sName || supName === sTmux));
+    if (!keyMatched && !tmuxMatched && !nameMatched) return false;
     const oldSupLive = this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId });
-    if (oldSupLive && (!sTmux || oldSupLive.tmuxSession !== sTmux)) return false;
+    if (oldSupLive && oldSupLive.key !== session.key && (!sTmux || oldSupLive.tmuxSession !== sTmux)) return false;
     if (sid && sid !== team.supervisorId) {
       const oldSupId = team.supervisorId;
       team.supervisorId = sid;
-      if (team.members?.[oldSupId] && !team.members[sid]) {
-        team.members[sid] = { ...team.members[oldSupId], id: sid, name: session.name || team.members[oldSupId].name };
+      if (team.members?.[oldSupId]) {
+        const prevSup = team.members[oldSupId];
+        const existingTarget = team.members[sid] || {};
+        team.members[sid] = {
+          ...existingTarget,
+          ...prevSup,
+          id: sid,
+          role: 'Supervisor',
+          name: session.name || prevSup.name,
+          agent: session.kind || prevSup.agent || '',
+          cwd: session.cwd || prevSup.cwd || '',
+          conversationId: extractSessionConversationId(session) || prevSup.conversationId || '',
+          spawnSessionKey: sKey || prevSup.spawnSessionKey || '',
+          spawnTmuxSession: sTmux || prevSup.spawnTmuxSession || '',
+          migratedFromSid: oldSupId,
+        };
         delete team.members[oldSupId];
+      }
+      if (this.manualModelOverrides.has(oldSupId)) {
+        this.manualModelOverrides.delete(oldSupId);
+        this.manualModelOverrides.add(sid);
+        this.data.manualModelOverrides = [...this.manualModelOverrides];
       }
       for (const c of team.councils || []) {
         if (!c || (c.status !== 'open' && c.status !== 'escalated')) continue;
@@ -571,9 +680,109 @@ export class TeamCoordinator extends EventEmitter {
           if (session.name) c.leadName = session.name;
         }
       }
-      if (projectId) this.changed(projectId);
+      if (projectId) {
+        this.projectStore?.assign?.(session, projectId);
+        this.changed(projectId);
+      }
     }
     return true;
+  }
+
+  matchesMemberSpawnCredentials(oldRec, live) {
+    if (!oldRec || !live) return false;
+    const recKey = String(oldRec.spawnSessionKey || '').trim();
+    const liveKey = String(live.key || '').trim();
+    if (recKey && liveKey && recKey === liveKey) {
+      return true;
+    }
+    if (oldRec.spawnedBy !== 'supervisor') return false;
+    if (oldRec.retired) return false;
+    const recTmux = String(oldRec.spawnTmuxSession || '').trim();
+    const liveTmux = String(live.tmuxSession || '').trim();
+    if (!recTmux || !liveTmux || recTmux !== liveTmux) return false;
+    const liveCwd = normDir(live.cwd);
+    const recWt = normDir(oldRec.worktreePath);
+    const recCwd = normDir(oldRec.cwd);
+    if (recWt) return Boolean(liveCwd && isSameOrInside(liveCwd, recWt));
+    if (recCwd) return Boolean(liveCwd && liveCwd === recCwd);
+    return false;
+  }
+
+  syncMemberIdentityIfDrifted(team, liveSession, { projectId = '' } = {}) {
+    if (!team || !team.members || !liveSession) return false;
+    const newSid = sessionProjectIdentity(liveSession);
+    if (!newSid || newSid === team.supervisorId) return false;
+    const existingTarget = team.members[newSid];
+    if (existingTarget && (existingTarget.spawnedBy === 'supervisor' || existingTarget.spawnSessionKey || existingTarget.migratedFromSid)) {
+      return false;
+    }
+    const pid = projectId || team.projectId || '';
+    const liveAll = this.liveSessions();
+    for (const [oldSid, oldRec] of Object.entries(team.members)) {
+      if (!oldRec || oldSid === newSid || oldSid === team.supervisorId || oldRec.isReviewer) continue;
+      if (!this.matchesMemberSpawnCredentials(oldRec, liveSession)) continue;
+      const otherOwner = liveAll.find((s) => s && s.key !== liveSession.key && sessionProjectIdentity(s) === oldSid);
+      if (otherOwner) continue;
+      const liveConvId = extractSessionConversationId(liveSession);
+      const migrated = {
+        ...oldRec,
+        id: newSid,
+        name: liveSession.name || liveSession.tmuxSession || oldRec.name,
+        agent: liveSession.kind || oldRec.agent || '',
+        cwd: liveSession.cwd || oldRec.cwd || '',
+        conversationId: liveConvId || oldRec.conversationId || '',
+        spawnedBy: oldRec.spawnedBy,
+        worktree: oldRec.worktree || '',
+        worktreePath: oldRec.worktreePath || '',
+        role: oldRec.role || '',
+        lastAssignedTaskId: oldRec.lastAssignedTaskId || '',
+        spawnSessionKey: liveSession.key || oldRec.spawnSessionKey || '',
+        spawnTmuxSession: liveSession.tmuxSession || oldRec.spawnTmuxSession || '',
+        spawnedAt: oldRec.spawnedAt || 0,
+        migratedFromSid: oldSid,
+      };
+      team.members[newSid] = migrated;
+      delete team.members[oldSid];
+      for (const t of team.tasks || []) {
+        if (t.assigneeId === oldSid) t.assigneeId = newSid;
+        if (t.deliverToId === oldSid) t.deliverToId = newSid;
+      }
+      if (pid) {
+        const oldTimerKey = this.retireTimerKey(pid, oldSid);
+        const oldTimerEntry = this.retireTimers.get(oldTimerKey);
+        if (oldTimerEntry) {
+          clearTimeout(oldTimerEntry?.timer || oldTimerEntry);
+          this.retireTimers.delete(oldTimerKey);
+          const newTimerKey = this.retireTimerKey(pid, newSid);
+          const reason = oldTimerEntry?.reason || '任务完成且无后续待办';
+          const delay = Number.isFinite(Number(oldTimerEntry?.dueAt))
+            ? Math.max(0, Number(oldTimerEntry.dueAt) - Date.now())
+            : this.defaultRetireGraceMs;
+          const timer = setTimeout(() => {
+            this.retireTimers.delete(newTimerKey);
+            this.retireWorker(pid, newSid, { reason, auto: true, actor: 'system' }).catch((err) => {
+              log('info', 'team.auto_retire_skip', { projectId: pid, sid: newSid, message: err.message });
+            });
+          }, delay);
+          timer.unref?.();
+          this.retireTimers.set(newTimerKey, { timer, reason, dueAt: Date.now() + delay });
+        }
+      }
+      if (this.manualModelOverrides.has(oldSid)) {
+        this.manualModelOverrides.delete(oldSid);
+        this.manualModelOverrides.add(newSid);
+        this.data.manualModelOverrides = [...this.manualModelOverrides];
+      }
+      if (pid) {
+        this.projectStore?.assign?.(liveSession, pid);
+        this.changed(pid);
+      } else {
+        this.save();
+      }
+      log('info', 'team.member_identity_migrated', { projectId: pid, from: oldSid, to: newSid, name: migrated.name });
+      return true;
+    }
+    return false;
   }
 
   withCouncilLock(lockKey, fn) {
@@ -874,6 +1083,7 @@ export class TeamCoordinator extends EventEmitter {
           if (!Array.isArray(t.pendingDispatches)) t.pendingDispatches = [];
           if (!Array.isArray(t.deliveredDispatchIds)) t.deliveredDispatchIds = [];
           if (!Array.isArray(t.deferredHandoffEvents)) t.deferredHandoffEvents = [];
+          if (!t.supervisorDrift || typeof t.supervisorDrift !== 'object') t.supervisorDrift = null;
           t.autorun = normalizeAutorunState(t.autorun);
           if (typeof t.reviewerModel !== 'string' || !t.reviewerModel.trim()) t.reviewerModel = DEFAULT_REVIEWER_MODEL;
           if (!Number.isFinite(Number(t.councilMaxRounds)) || Number(t.councilMaxRounds) < 1) t.councilMaxRounds = DEFAULT_COUNCIL_MAX_ROUNDS;
@@ -892,16 +1102,11 @@ export class TeamCoordinator extends EventEmitter {
             if (typeof tk.evidence !== 'string') tk.evidence = '';
             if (!Number.isFinite(Number(tk.unblockedAt))) tk.unblockedAt = 0;
           }
-          // Backfill spawnedBy for legacy team members using spawn feed history (user-created sessions default to 'user').
-          const leadSpawnedNames = new Set(
-            t.feed
-              .filter((ev) => ev?.type === 'spawn' && ev.to && ev.from && ev.from !== 'user')
-              .map((ev) => String(ev.to).trim()),
-          );
+          // Fail-closed: legacy/unknown member records default strictly to 'user' (never infer 'supervisor' by name).
           for (const [sid, m] of Object.entries(t.members)) {
             if (!m || typeof m !== 'object') continue;
             if (m.spawnedBy !== 'supervisor' && m.spawnedBy !== 'user') {
-              m.spawnedBy = (sid !== t.supervisorId && leadSpawnedNames.has(String(m.name || '').trim())) ? 'supervisor' : 'user';
+              m.spawnedBy = 'user';
             }
             if (typeof m.retired !== 'boolean') m.retired = false;
             if (m.manualModelOverride) this.manualModelOverrides.add(sid);
@@ -1017,7 +1222,13 @@ export class TeamCoordinator extends EventEmitter {
       Promise.resolve(this.onWorkerBlocked(session)).catch((err) => log('warn', 'team.blocked', { message: err.message }));
     };
     this.onStatusBound = (session) => {
-      if (!session || (session.status !== 'idle' && session.status !== 'background')) return;
+      if (!session) return;
+      const found = this.resolveTeamForSession(session);
+      if (found) {
+        this.syncSupervisorIdIfDrifted(found.projectId, found.team, session, found.sid);
+        this.syncMemberIdentityIfDrifted(found.team, session, { projectId: found.projectId });
+      }
+      if (session.status !== 'idle' && session.status !== 'background') return;
       Promise.resolve(this.ensureWorkerAgyModelForSession(session)).catch((err) => log('warn', 'team.worker_model_status', { message: err.message }));
       if (session.status === 'idle') {
         this.onSessionIdle(session);
@@ -1025,7 +1236,11 @@ export class TeamCoordinator extends EventEmitter {
     };
     this.onAddedBound = (session) => {
       if (!session) return;
-      this.adoptHandoffEphemeralWorker(session);
+      const found = this.resolveTeamForSession(session);
+      if (found) {
+        this.syncSupervisorIdIfDrifted(found.projectId, found.team, session, found.sid);
+        this.syncMemberIdentityIfDrifted(found.team, session, { projectId: found.projectId });
+      }
       if (session.status !== 'idle' && session.status !== 'background') return;
       Promise.resolve(this.ensureWorkerAgyModelForSession(session)).catch((err) => log('warn', 'team.worker_model_added', { message: err.message }));
     };
@@ -1113,6 +1328,7 @@ export class TeamCoordinator extends EventEmitter {
         nextCouncilSeq: 1,
         nextPropSeq: 1,
         activeProposition: null,
+        supervisorDrift: null,
         tasks: [],
         councils: [],
         ledger: [],
@@ -1274,6 +1490,9 @@ export class TeamCoordinator extends EventEmitter {
       if (team.supervisorId === sid || team.members?.[sid]) {
         return { projectId, team, sid };
       }
+      if (this.syncSupervisorIdIfDrifted(projectId, team, session, sid) || this.syncMemberIdentityIfDrifted(team, session, { projectId })) {
+        return { projectId, team, sid };
+      }
     }
     return null;
   }
@@ -1281,6 +1500,9 @@ export class TeamCoordinator extends EventEmitter {
   ensureMemberRecord(team, session, overrides = {}) {
     const sid = sessionProjectIdentity(session);
     if (!sid) return null;
+    if (!team.members[sid]) {
+      this.syncMemberIdentityIfDrifted(team, session, { projectId: team.projectId || '' });
+    }
     const liveConvId = extractSessionConversationId(session);
     const prev = team.members[sid] || {
       id: sid,
@@ -1300,6 +1522,11 @@ export class TeamCoordinator extends EventEmitter {
       lastDispatchedAt: 0,
       lastReportedAt: 0,
       worktree: '',
+      worktreePath: '',
+      spawnSessionKey: '',
+      spawnTmuxSession: '',
+      spawnedAt: 0,
+      migratedFromSid: '',
     };
     const next = {
       ...prev,
@@ -1509,7 +1736,13 @@ export class TeamCoordinator extends EventEmitter {
     team.supervisorId = sid;
     this.manualModelOverrides.delete(sid);
     this.data.manualModelOverrides = [...this.manualModelOverrides];
-    this.ensureMemberRecord(team, session, { role: 'Supervisor', humanTakeover: false, manualModelOverride: false });
+    this.ensureMemberRecord(team, session, {
+      role: 'Supervisor',
+      humanTakeover: false,
+      manualModelOverride: false,
+      spawnSessionKey: session.key || '',
+      spawnTmuxSession: session.tmuxSession || '',
+    });
     this.pushFeed(team, {
       type: 'supervisor',
       from: 'user',
@@ -1595,7 +1828,12 @@ export class TeamCoordinator extends EventEmitter {
         team.members[prevSupervisorId].role = 'Worker';
       }
       team.supervisorId = sid;
-      this.ensureMemberRecord(team, live, { role: 'Supervisor', humanTakeover: false });
+      this.ensureMemberRecord(team, live, {
+        role: 'Supervisor',
+        humanTakeover: false,
+        spawnSessionKey: live.key || '',
+        spawnTmuxSession: live.tmuxSession || '',
+      });
     } finally {
       this.trackPendingSupervisorName(finalName, false);
     }
@@ -1746,6 +1984,10 @@ export class TeamCoordinator extends EventEmitter {
       agent: live.kind || String(agent || 'codex').trim() || 'codex',
       cwd: live.cwd || targetCwd,
       worktree: worktree?.branch || '',
+      worktreePath: worktree?.path || '',
+      spawnSessionKey: live.key || '',
+      spawnTmuxSession: live.tmuxSession || '',
+      spawnedAt: Date.now(),
       retired: false,
       retiredAt: 0,
       retireReason: '',
@@ -2021,75 +2263,44 @@ export class TeamCoordinator extends EventEmitter {
 
   adoptHandoffEphemeralWorker(session) {
     if (!session || session.kind === 'shell') return false;
-    const m = /^(.+?)-v(\d+)$/i.exec(String(session.name || '').trim());
-    if (!m) return false;
-    const base = m[1];
-    const ver = Number(m[2]);
-    if (!Number.isFinite(ver) || ver < 2) return false;
     const found = this.resolveTeamForSession(session);
     if (!found) return false;
-    const { projectId, team, sid } = found;
-    if (!sid || sid === team.supervisorId) return false;
-    const existing = team.members?.[sid];
-    if (existing && existing.spawnedBy === 'supervisor') return false;
-    const candidateNames = ver > 2 ? [`${base}-v${ver - 1}`, base] : [base];
-    let prevSid = '';
-    let prev = null;
-    for (const targetName of candidateNames) {
-      for (const [k, rec] of Object.entries(team.members || {})) {
-        if (!rec || k === sid || k === team.supervisorId || rec.isReviewer) continue;
-        if (rec.spawnedBy !== 'supervisor') continue;
-        if (rec.name === targetName || k === targetName) {
-          prevSid = k;
-          prev = rec;
-          break;
+    return this.syncMemberIdentityIfDrifted(found.team, session, { projectId: found.projectId });
+  }
+
+  findVerifiedLiveForMember(team, sid, member, { projectId = '' } = {}) {
+    if (!member) return null;
+    const direct = sid ? this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false, projectId }) : null;
+    if (direct) return direct;
+    if (member.spawnSessionKey) {
+      const byKey = this.router?.registry?.sessions?.get?.(member.spawnSessionKey) || null;
+      if (byKey && this.matchesMemberSpawnCredentials(member, byKey)) return byKey;
+    }
+    if (member.name) {
+      const byName = this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false, projectId });
+      if (byName) {
+        const byNameSid = sessionProjectIdentity(byName);
+        if (
+          byNameSid === sid
+          || this.matchesMemberSpawnCredentials(member, byName)
+          || (member.retired && member.isReviewer && byName.kind === 'shell')
+        ) {
+          return byName;
         }
       }
-      if (prev) break;
     }
-    if (!prev) return false;
-    const hasPrevManualOverride = Boolean(prev.manualModelOverride || this.manualModelOverrides.has(prevSid));
-    if (hasPrevManualOverride) {
-      this.manualModelOverrides.add(sid);
-      this.data.manualModelOverrides = [...this.manualModelOverrides];
-    }
-    this.ensureMemberRecord(team, session, {
-      role: prev.role || 'Worker',
-      spawnedBy: 'supervisor',
-      agent: session.kind || prev.agent || 'agy',
-      cwd: session.cwd || prev.cwd || '',
-      worktree: prev.worktree || '',
-      lastAssignedTaskId: prev.lastAssignedTaskId || '',
-      lastSummary: prev.lastSummary || '',
-      manualModelOverride: hasPrevManualOverride,
-      retired: false,
-      retiredAt: 0,
-      retireReason: '',
-    });
-    for (const t of team.tasks || []) {
-      if (t.status === 'done' || t.status === 'cancelled') continue;
-      if (t.assigneeId === prevSid || t.assigneeName === prev.name) {
-        t.assigneeId = sid;
-        t.assigneeName = session.name;
-      }
-    }
-    const prevLive = this.findLiveSessionByIdOrRef(prevSid, { allowFuzzy: false, projectId })
-      || (prev.name ? this.findLiveSessionByIdOrRef(prev.name, { allowFuzzy: false, projectId }) : null);
-    if (!prevLive && !prev.retired) {
-      prev.retired = true;
-      prev.retiredAt = Date.now();
-      prev.retireReason = `已交接给 ${session.name}`;
-    }
-    this.changed(projectId);
-    log('info', 'team.handoff_adopt_ephemeral', { projectId, from: prev.name, to: session.name, sid });
-    return true;
+    return null;
   }
 
   sweepPendingRetires({ now = Date.now() } = {}) {
     this.sweepStaleCouncils({ now });
     this.sweepOfflineCouncilPeers({ now }).catch(() => {});
-    for (const s of this.liveSessions()) {
-      this.adoptHandoffEphemeralWorker(s);
+    const liveAll = this.liveSessions();
+    for (const s of liveAll) {
+      const found = this.resolveTeamForSession(s);
+      if (!found) continue;
+      this.syncSupervisorIdIfDrifted(found.projectId, found.team, s, found.sid);
+      this.syncMemberIdentityIfDrifted(found.team, s, { projectId: found.projectId });
     }
     for (const [projectId, team] of Object.entries(this.data.teams)) {
       if (!team?.members) continue;
@@ -2098,15 +2309,14 @@ export class TeamCoordinator extends EventEmitter {
         if (!member || sid === team.supervisorId || member.humanTakeover) continue;
         // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
         if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
-          const orphan = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
-            || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+          const orphan = this.findVerifiedLiveForMember(team, sid, member, { projectId });
           if (orphan) {
             const orphanSid = sessionProjectIdentity(orphan);
             const activeRecord = orphanSid ? team.members?.[orphanSid] : null;
             const belongsToOtherLive = orphanSid && orphanSid !== sid && (
               orphanSid === team.supervisorId
-              || (activeRecord && (!activeRecord.retired || activeRecord.spawnedBy === 'user'))
-              || (!activeRecord && !member.isReviewer && orphan.kind !== 'shell')
+              || (activeRecord && (!activeRecord.retired || activeRecord.spawnedBy === 'user' || activeRecord.humanTakeover))
+              || (!activeRecord && !member.isReviewer && orphan.kind !== 'shell' && !this.matchesMemberSpawnCredentials(member, orphan))
             );
             if (!belongsToOtherLive && orphan.status !== 'working' && orphan.status !== 'background' && orphan.status !== 'blocked' && runningTasks(orphan).length === 0) {
               this.router.tmux.killSession(orphan.tmuxSession, { key: orphan.key }).catch(() => {});
@@ -2117,8 +2327,7 @@ export class TeamCoordinator extends EventEmitter {
         if (member.spawnedBy !== 'supervisor' || member.retired) continue;
         const closedReviewer = member.isReviewer && !this.isReviewerInOpenCouncil(team, sid, member.name);
         if (member.retirePending || closedReviewer) {
-          const liveChk = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
-            || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+          const liveChk = this.findVerifiedLiveForMember(team, sid, member, { projectId });
           if (!liveChk) {
             member.retired = true;
             member.retiredAt = now;
@@ -2134,8 +2343,7 @@ export class TeamCoordinator extends EventEmitter {
           continue;
         }
         if (this.hasOpenTasksForMember(team, sid, member.name)) continue;
-        const live = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false })
-          || (member.name ? this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false }) : null);
+        const live = this.findVerifiedLiveForMember(team, sid, member, { projectId });
         if (!live) {
           const lastTouch = Math.max(member.updatedAt || 0, member.createdAt || 0, member.lastDispatchedAt || 0);
           if (!lastTouch || (now - lastTouch) > 60_000) {
@@ -2201,7 +2409,7 @@ export class TeamCoordinator extends EventEmitter {
       this.cancelAutoRetire(projectId, sid);
       return false;
     }
-    const live = this.findLiveSessionByIdOrRef(sid, { allowFuzzy: false }) || this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false });
+    const live = this.findVerifiedLiveForMember(team, sid, member, { projectId });
     if (!live) return false;
     if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0) {
       member.retirePending = true;
@@ -2230,17 +2438,28 @@ export class TeamCoordinator extends EventEmitter {
     const { team } = this.ensureTeam(project.id);
     // Strict lookup: NEVER fuzzy-match and accidentally kill a sibling session (e.g. s0-w1 -> s0-w10)!
     let live = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false, projectId: project.id });
-    if (live) this.assertSessionInProject(project.id, live, '回收 Worker');
+    if (live) {
+      this.assertSessionInProject(project.id, live, '回收 Worker');
+      this.syncMemberIdentityIfDrifted(team, live, { projectId: project.id });
+    }
     let sid = live ? sessionProjectIdentity(live) : '';
     let member = sid ? team.members[sid] : null;
-    if (!member) {
+    // Fail-closed: if a live session matched `workerRef`, NEVER borrow an unrelated member record by name!
+    if (!member && !live) {
       const wanted = String(workerRef || '').trim().toLowerCase();
       member = Object.values(team.members || {}).find((m) => m.id === workerRef || String(m.name || '').toLowerCase() === wanted) || null;
       if (member) sid = member.id;
     }
-    if (!live && member?.name) {
-      live = this.findLiveSessionByIdOrRef(member.name, { allowFuzzy: false, projectId: project.id });
-      if (live) this.assertSessionInProject(project.id, live, '回收 Worker');
+    if (!live && member) {
+      const verified = this.findVerifiedLiveForMember(team, sid, member, { projectId: project.id });
+      if (verified) {
+        this.assertSessionInProject(project.id, verified, '回收 Worker');
+        live = verified;
+        if (this.syncMemberIdentityIfDrifted(team, live, { projectId: project.id })) {
+          sid = sessionProjectIdentity(live);
+          member = team.members[sid] || member;
+        }
+      }
     }
     if (!member && !live) {
       const globalMatch = this.findLiveSessionByIdOrRef(workerRef, { allowFuzzy: false });
@@ -2437,6 +2656,10 @@ export class TeamCoordinator extends EventEmitter {
       cwd: live.cwd || targetCwd,
       conversationId: extractSessionConversationId(live) || retired.conversationId || '',
       worktree: retired.worktree || '',
+      worktreePath: retired.worktreePath || '',
+      spawnSessionKey: live.key || '',
+      spawnTmuxSession: live.tmuxSession || '',
+      spawnedAt: retired.spawnedAt || Date.now(),
       lastSummary: retired.lastSummary || '',
       retired: false,
       retiredAt: 0,
@@ -4730,6 +4953,13 @@ export class TeamCoordinator extends EventEmitter {
         }
       }
       if (projectChanged) this.changed(projectId);
+      if (team.supervisorId) {
+        const supLiveForDrift = this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId });
+        if (supLiveForDrift) {
+          this.syncSupervisorIdIfDrifted(projectId, team, supLiveForDrift, sessionProjectIdentity(supLiveForDrift));
+          this.evaluateSupervisorDrift(projectId, team, supLiveForDrift, { now });
+        }
+      }
       if (team.autorun?.state === 'running') {
         const arRes = await this.runAutorunWatchdogForProject(projectId, { now, liveAll }).catch((err) => {
           log('warn', 'team.autorun.watchdog', { projectId, message: err.message });
@@ -4859,8 +5089,68 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
+  evaluateSupervisorDrift(projectId, team, session, { turn = null, now = Date.now() } = {}) {
+    if (!projectId || !team || !session) return null;
+    const { signal: directSignal, writeCount } = detectSupervisorDriftSignal({
+      session,
+      turn,
+      now,
+      selfSubagentMinMs: this.supervisorDriftSelfMinMs,
+    });
+    let signal = directSignal;
+    if (writeCount > 0) {
+      let hist = this.supervisorWriteHistory.get(projectId);
+      if (!hist) {
+        hist = [];
+        this.supervisorWriteHistory.set(projectId, hist);
+      }
+      hist.push({ ts: now, count: writeCount });
+      const cutoff = now - SUPERVISOR_DRIFT_WRITE_WINDOW_MS;
+      while (hist.length && hist[0].ts < cutoff) hist.shift();
+      if (!signal) {
+        const totalWrites = hist.reduce((acc, item) => acc + item.count, 0);
+        if (totalWrites >= SUPERVISOR_DRIFT_WRITE_WINDOW_THRESHOLD) {
+          signal = {
+            kind: 'write_tools',
+            writeCount: totalWrites,
+            summary: `近 10 分钟累计直接执行 ${totalWrites} 次代码写入/编辑工具`,
+          };
+        }
+      }
+    }
+    if (!signal) return null;
+    const prev = team.supervisorDrift;
+    if (prev?.detectedAt && (now - Number(prev.detectedAt)) < this.supervisorDriftCooldownMs) {
+      return null;
+    }
+    team.supervisorDrift = {
+      active: true,
+      kind: signal.kind,
+      detectedAt: now,
+      lastAdvisedAt: prev?.lastAdvisedAt || 0,
+      cooldownUntil: now + this.supervisorDriftCooldownMs,
+      count: (Number(prev?.count) || 0) + 1,
+      summary: cleanText(signal.summary, 180),
+      pendingAdvice: true,
+    };
+    this.changed(projectId);
+    return team.supervisorDrift;
+  }
+
+  consumeSupervisorDriftAdvice(projectId, { now = Date.now() } = {}) {
+    const team = this.data.teams[projectId];
+    if (!team?.supervisorDrift?.pendingAdvice) return '';
+    team.supervisorDrift.pendingAdvice = false;
+    team.supervisorDrift.lastAdvisedAt = now;
+    this.save();
+    const kindLabel = team.supervisorDrift.kind === 'self_subagent' ? '长跑 self 子代理' : '高密度直接改代码';
+    return `💡 [分工建议] 检测到主管近期存在${kindLabel}（${team.supervisorDrift.summary}），建议重活交 \`fmuxctl team spawn --worktree\` 或空闲 Worker 并行推进（非阻塞提示）。`;
+  }
+
   onSupervisorTurnEnd(projectId, team, session, turn) {
     if (!team) return;
+    // Non-blocking advisory drift check (not coupled to openTasks === 0; 30-min cooldown).
+    this.evaluateSupervisorDrift(projectId, team, session, { turn });
     // Auto-clear stale non-council `ask-user` escalation ONLY when a real human message arrived after `esc.ts`
     // (never silently dismiss open human escalations on background worker wakeups!).
     const turnStartedAt = Number(turn?.startedAt || 0);
@@ -4950,6 +5240,7 @@ export class TeamCoordinator extends EventEmitter {
       return;
     }
     const { projectId, team, sid } = found;
+    this.syncMemberIdentityIfDrifted(team, session, { projectId });
     // Keep conversationId/agent/cwd up to date for BOTH Supervisor and Workers (before Supervisor early-return)
     // and persist when changed so teams.json never stays pinned to a stale startup conversation UUID.
     const memberForSync = team.members?.[sid];
@@ -5318,6 +5609,7 @@ export class TeamCoordinator extends EventEmitter {
       })),
       openCouncils,
       openEscalations: (team.escalations || []).filter((e) => !e.resolved).length,
+      supervisorDrift: team.supervisorDrift || null,
     };
   }
 
@@ -5353,9 +5645,11 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
     if (supLive && fallbackText) {
-      const taggedText = (dispatchId && !String(fallbackText).includes(`[DISPATCH_ID: ${dispatchId}]`))
-        ? `[DISPATCH_ID: ${dispatchId}]\n${fallbackText}`
-        : fallbackText;
+      const driftAdvice = isTargetSupervisor ? this.consumeSupervisorDriftAdvice(projectId) : '';
+      const withAdvice = driftAdvice ? `${fallbackText}\n${driftAdvice}` : fallbackText;
+      const taggedText = (dispatchId && !String(withAdvice).includes(`[DISPATCH_ID: ${dispatchId}]`))
+        ? `[DISPATCH_ID: ${dispatchId}]\n${withAdvice}`
+        : withAdvice;
       return this.deliver(supLive, taggedText);
     }
     return { ok: false };
@@ -5564,6 +5858,8 @@ export class TeamCoordinator extends EventEmitter {
       const dispPart = ev.dispatchId ? ` [DISPATCH_ID: ${ev.dispatchId}]` : '';
       lines.push(`- ${tag}${dispPart} @${ev.workerName}${ev.taskId ? ` [${ev.taskId}]` : ''}: ${cleanText(`${ev.summary}${artPart}${eviPart}`, 560)}`);
     }
+    const driftAdvice = this.consumeSupervisorDriftAdvice(projectId);
+    if (driftAdvice) lines.push(driftAdvice);
     await this.deliver(sup, lines.join('\n'));
   }
 
@@ -5582,13 +5878,11 @@ export class TeamCoordinator extends EventEmitter {
       if (!proj?.projectId && this.isSessionExplicitlyDetached(sid)) continue;
       const inTeam = Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
       if (proj?.projectId !== projectId && !inTeam) continue;
-      let meta = team?.members?.[sid] || null;
-      // Reconcile drifted session UUIDs (e.g. across tmux/daemon restarts) by exact unretired member name
-      if (!meta && team?.members && s.name) {
-        const byName = Object.values(team.members).find((m) => m && !m.retired && m.name === s.name);
-        if (byName) meta = byName;
+      if (team) {
+        this.syncSupervisorIdIfDrifted(projectId, team, s, sid);
+        this.syncMemberIdentityIfDrifted(team, s, { projectId });
       }
-      meta = meta || {};
+      const meta = team?.members?.[sid] || {};
       const liveConvId = extractSessionConversationId(s);
       if (team?.members?.[sid]) {
         let metaChanged = false;
@@ -6026,6 +6320,7 @@ export class TeamCoordinator extends EventEmitter {
         autoCouncil: true,
         autoCouncilMode: DEFAULT_AUTO_COUNCIL_MODE,
         activeProposition: null,
+        supervisorDrift: null,
         maxAutoRounds: DEFAULT_MAX_AUTO_ROUNDS,
         reviewerModel: DEFAULT_REVIEWER_MODEL,
         codexReviewerEnabled: this.defaultCodexReviewerEnabled,
@@ -6104,6 +6399,7 @@ export class TeamCoordinator extends EventEmitter {
       autoCouncil: (team.autoCouncilMode || DEFAULT_AUTO_COUNCIL_MODE) !== 'off',
       autoCouncilMode: VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE,
       activeProposition: team.activeProposition || null,
+      supervisorDrift: team.supervisorDrift || null,
       autorun: normalizeAutorunState(team.autorun),
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       reviewerModel: team.reviewerModel || DEFAULT_REVIEWER_MODEL,
@@ -6318,7 +6614,7 @@ export class TeamCoordinator extends EventEmitter {
         summary: `验收未达标退回 executing 返工: ${oneLine(summary, 240)}`,
       });
       const supLive = this.resolveCouncilLead(team, council);
-      const reworkText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL ACCEPT REWORK ${council.id} | R${council.round}/${council.maxRounds}]\n独立验收未通过（AUTORUN 严禁伪造验收通过）。已退回 executing 阶段，请按以下缺陷清单创建返工任务（携带 \`--dispatch-id ${dispatchId}\` 保证幂等）并推进下一波：\n${summary}`;
+      const reworkText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL ACCEPT REWORK ${council.id} | R${council.round}/${council.maxRounds}]\n独立验收未通过（AUTORUN 严禁伪造验收通过）。已退回 executing 阶段，请按以下缺陷清单创建返工任务（携带 \`--dispatch-id ${dispatchId}\` 保证幂等）并推进下一波：\n${summary}\n\n${DELEGATE_FIRST_REMINDER}`;
       this.enqueuePendingDispatchInMemory(team, {
         id: dispatchId,
         kind: 'council_accept_rework',
@@ -6368,7 +6664,7 @@ export class TeamCoordinator extends EventEmitter {
       ts: now,
     });
     const supLive = this.resolveCouncilLead(team, council);
-    const dispatchText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL AUTORUN RESOLVED ${council.id} | 软分歧按 ${autorun.softCouncilPolicy} 放行 | R${council.round}/${council.maxRounds}]\n议题: ${council.topic}\n分歧摘要:\n${summary}\n\n已记录至 LEDGER 与晨报待复核清单。请仅在已授权可逆范围内（实验分支/并行短验证）推进执行；创建/派发下游任务时请携带 \`--dispatch-id ${dispatchId}\` 保证崩溃幂等。`;
+    const dispatchText = `[DISPATCH_ID: ${dispatchId}]\n[COUNCIL AUTORUN RESOLVED ${council.id} | 软分歧按 ${autorun.softCouncilPolicy} 放行 | R${council.round}/${council.maxRounds}]\n议题: ${council.topic}\n分歧摘要:\n${summary}\n\n已记录至 LEDGER 与晨报待复核清单。请仅在已授权可逆范围内（实验分支/并行短验证）推进执行；创建/派发下游任务时请携带 \`--dispatch-id ${dispatchId}\` 保证崩溃幂等。\n\n${DELEGATE_FIRST_REMINDER}`;
     this.enqueuePendingDispatchInMemory(team, {
       id: dispatchId,
       kind: 'council_autorun_resolved',
@@ -6527,7 +6823,7 @@ export class TeamCoordinator extends EventEmitter {
         kind: 'autorun_started',
         workerName: 'user',
         summary: `AUTORUN 已开启: ${oneLine(cleanGoal, 160)}`,
-        fallbackText: `${proto}\n\n请立即按上述 AUTORUN 协议评估当前项目状态并推进第 1 波执行。`,
+        fallbackText: `${proto}\n\n请立即按上述 AUTORUN 协议评估当前项目状态并推进第 1 波执行。\n${DELEGATE_FIRST_REMINDER}`,
       }).catch(() => {});
     }
     return { ok: true, projectId: project.id, autorun: team.autorun, team: this.snapshotProject(project.id) };
@@ -7010,7 +7306,7 @@ export class TeamCoordinator extends EventEmitter {
       kind: 'autorun_nudge',
       workerName: 'autorun',
       summary: `AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}: 项目处于空闲且未收敛，请立即推进下一波或调用 autorun finish 收口`,
-      fallbackText: `[AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}] 检测到项目处于空闲（无在跑 GPU/任务）且尚未收敛（波次 ${autorun.waveCount}/${autorun.maxWaves}）。请立即检查最新进展并启动下一波实验/任务；若已满足收敛条件或达到平台期，请调用 \`fmuxctl team autorun finish --project ${projectId} --outcome converged|plateau --evidence <path> "<晨报摘要>"\` 优雅收口。`,
+      fallbackText: `[AUTORUN NUDGE #${autorun.nudgeCount}/${autorun.maxConsecutiveNudges}] 检测到项目处于空闲（无在跑 GPU/任务）且尚未收敛（波次 ${autorun.waveCount}/${autorun.maxWaves}）。请立即检查最新进展并启动下一波实验/任务；若已满足收敛条件或达到平台期，请调用 \`fmuxctl team autorun finish --project ${projectId} --outcome converged|plateau --evidence <path> "<晨报摘要>"\` 优雅收口。\n${DELEGATE_FIRST_REMINDER}`,
     }).catch(() => {});
     return { action: 'nudged', nudgeCount: autorun.nudgeCount };
   }

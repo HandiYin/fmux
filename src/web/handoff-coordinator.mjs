@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runningTasks } from '../agy-tasks.mjs';
 import { findDialog, looksWorking } from '../screen.mjs';
-import { DEFAULT_WORKER_AGY_EFFORT, hasAgyPromptDraft } from '../team.mjs';
+import { DEFAULT_WORKER_AGY_EFFORT, DELEGATE_FIRST_REMINDER, hasAgyPromptDraft } from '../team.mjs';
 import { log } from '../util.mjs';
 import {
   buildAckRequiredPrompt,
@@ -232,14 +232,20 @@ export class HandoffCoordinator {
       const projectId = rec.projectId || '';
       const project = projectId ? this.projectStore?.get?.(projectId) : null;
       const team = projectId ? this.teamCoordinator?.getTeam?.(projectId) : null;
+      const liveNewForRecovery = this.router?.registry?.sessions?.get?.(rec.newKey)
+        || (rec.newSupervisorId ? this.teamCoordinator?.findLiveSessionByIdOrRef?.(rec.newSupervisorId, { allowFuzzy: false, projectId }) : null)
+        || (rec.newName ? this.teamCoordinator?.findLiveSessionByIdOrRef?.(rec.newName, { allowFuzzy: false, projectId }) : null)
+        || null;
+      if (rec.isSupervisorHandoff && team && liveNewForRecovery) {
+        this.teamCoordinator?.syncSupervisorIdIfDrifted?.(projectId, team, liveNewForRecovery, sessionProjectIdentity(liveNewForRecovery));
+      }
       const currentSupId = team?.supervisorId || '';
+      const liveNewSupId = liveNewForRecovery ? sessionProjectIdentity(liveNewForRecovery) : '';
 
       // Case 1: teams.json ALREADY switched to newSupervisorId (even if crash occurred while handovers.json was still `switching`)
       // -> NEVER roll back to old Supervisor; idempotently complete remaining post-switch steps.
-      if (rec.isSupervisorHandoff && rec.newSupervisorId && currentSupId === rec.newSupervisorId) {
-        const liveNew = this.router?.registry?.sessions?.get?.(rec.newKey)
-          || this.teamCoordinator?.findLiveSessionByIdOrRef?.(rec.newSupervisorId, { allowFuzzy: false, projectId })
-          || null;
+      if (rec.isSupervisorHandoff && rec.newSupervisorId && (currentSupId === rec.newSupervisorId || (liveNewSupId && currentSupId === liveNewSupId))) {
+        const liveNew = liveNewForRecovery;
         const liveOld = this.router?.registry?.sessions?.get?.(rec.oldKey)
           || (rec.expectedOldSupervisorId ? this.teamCoordinator?.findLiveSessionByIdOrRef?.(rec.expectedOldSupervisorId, { allowFuzzy: false, projectId }) : null)
           || null;
@@ -479,6 +485,9 @@ export class HandoffCoordinator {
     const targetProjectId = body.projectId === undefined ? (project?.id || null) : (body.projectId || null);
     const targetProject = targetProjectId ? this.projectStore.get(targetProjectId) : null;
     const existingTeam = targetProject ? this.teamCoordinator.getTeam(targetProject.id) : null;
+    if (targetProject && existingTeam) {
+      this.teamCoordinator.syncSupervisorIdIfDrifted?.(targetProject.id, existingTeam, session, sessionProjectIdentity(session));
+    }
     const isSupervisorHandoff = Boolean(existingTeam && existingTeam.supervisorId === sessionProjectIdentity(session));
 
     if (targetProject?.id && this.isProjectHandingOff(targetProject.id)) {
@@ -533,6 +542,12 @@ export class HandoffCoordinator {
       });
       if (targetProject && isSupervisorHandoff) {
         await this.teamCoordinator.setSupervisor(targetProject.id, launched.liveNew.key, { injectProtocol: false });
+        const freshNew = this.router.registry.sessions.get(launched.liveNew.key) || launched.liveNew;
+        const teamAfter = this.teamCoordinator.getTeam(targetProject.id);
+        if (teamAfter && freshNew) {
+          this.teamCoordinator.syncSupervisorIdIfDrifted?.(targetProject.id, teamAfter, freshNew, sessionProjectIdentity(freshNew));
+          this.projectStore.assign(freshNew, targetProject.id);
+        }
       }
     } finally {
       if (isSupervisorHandoff && launched?.nextName) {
@@ -550,6 +565,14 @@ export class HandoffCoordinator {
       killOld: Boolean(body.killOld),
       archiveOld: body.archiveOld !== false,
     });
+    if (targetProject && isSupervisorHandoff) {
+      const postPollNew = this.router.registry.sessions.get(launched.liveNew.key) || launched.liveNew;
+      const teamPostPoll = this.teamCoordinator.getTeam(targetProject.id);
+      if (teamPostPoll && postPollNew) {
+        this.teamCoordinator.syncSupervisorIdIfDrifted?.(targetProject.id, teamPostPoll, postPollNew, sessionProjectIdentity(postPollNew));
+        this.projectStore.assign(postPollNew, targetProject.id);
+      }
+    }
     this.broadcast({ immediate: true });
     return { created: launched.created, liveNew: launched.liveNew, worktree: launched.worktree, archivedOld, checkpointPath: snap.checkpointPath || '' };
   }
@@ -860,7 +883,14 @@ export class HandoffCoordinator {
         await this.abortInteractiveHandoff(state, 'successor_not_live');
         return;
       }
-      if (state.expectedOldSupervisorId && team.supervisorId !== state.expectedOldSupervisorId) {
+      const liveOld = this.router.registry.sessions.get(state.oldKey) || state.oldSession;
+      if (liveOld) {
+        this.teamCoordinator.syncSupervisorIdIfDrifted?.(projectId, team, liveOld, sessionProjectIdentity(liveOld));
+      }
+      const oldMatches = !state.expectedOldSupervisorId
+        || team.supervisorId === state.expectedOldSupervisorId
+        || Boolean(liveOld && sessionProjectIdentity(liveOld) === team.supervisorId);
+      if (!oldMatches) {
         state.finalized = false;
         await this.abortInteractiveHandoff(state, 'supervisor_drifted_before_switch');
         return;
@@ -877,13 +907,19 @@ export class HandoffCoordinator {
         await this.abortInteractiveHandoff(state, 'set_supervisor_failed');
         return;
       }
+      const latestNew = this.router.registry.sessions.get(state.newKey) || liveNew;
       const afterTeam = this.teamCoordinator.getTeam(projectId);
-      const expectedNewSupId = sessionProjectIdentity(liveNew);
+      if (afterTeam && latestNew) {
+        this.teamCoordinator.syncSupervisorIdIfDrifted?.(projectId, afterTeam, latestNew, sessionProjectIdentity(latestNew));
+        this.projectStore.assign(latestNew, projectId);
+      }
+      const expectedNewSupId = sessionProjectIdentity(latestNew);
       if (!afterTeam || afterTeam.supervisorId !== expectedNewSupId) {
         state.finalized = false;
         await this.abortInteractiveHandoff(state, 'supervisor_switch_verify_failed');
         return;
       }
+      state.liveNew = latestNew;
       state.newSupervisorId = expectedNewSupId;
     }
 
@@ -929,6 +965,18 @@ export class HandoffCoordinator {
         this.persistState(state);
       }
 
+      // Re-sync supervisorId after releaseOldSession's registry.poll() in case liveNew just bound its conversationId.
+      const postPollNew = this.router.registry.sessions.get(state.newKey) || liveNew;
+      if (state.isSupervisorHandoff && projectId && postPollNew) {
+        const teamPostPoll = this.teamCoordinator?.getTeam?.(projectId);
+        if (teamPostPoll) {
+          this.teamCoordinator?.syncSupervisorIdIfDrifted?.(projectId, teamPostPoll, postPollNew, sessionProjectIdentity(postPollNew));
+          this.projectStore?.assign?.(postPollNew, projectId);
+          state.newSupervisorId = teamPostPoll.supervisorId || state.newSupervisorId;
+          state.liveNew = postPollNew;
+        }
+      }
+
       // Step 4: Replay deferred Supervisor events and immediately activate the new Leader!
       state.stage = 'replaying_events';
       this.persistState(state);
@@ -952,9 +1000,10 @@ export class HandoffCoordinator {
         const alreadySent = Boolean(team && typeof this.teamCoordinator?.hasDeliveredDispatch === 'function' && this.teamCoordinator.hasDeliveredDispatch(projectId, activationId));
         if (!alreadySent && typeof this.router?.deliver === 'function') {
           const isAutorun = team?.autorun?.state === 'running';
+          const delegateNote = state.isSupervisorHandoff ? `\n${DELEGATE_FIRST_REMINDER}` : '';
           const activationMsg = isAutorun
-            ? `[DISPATCH_ID: ${activationId}]\n[AUTORUN HANDOFF COMPLETE ${state.id}] 切权已完成且旧主管 \`${state.oldName}\` 已释放。当前项目处于 AUTORUN 模式（目标：${team.autorun.goal || '持续收敛'}，波次 ${team.autorun.waveCount}/${team.autorun.maxWaves}）。请立即基于权威快照继续推进下一波，不要停在 idle！`
-            : `[DISPATCH_ID: ${activationId}]\n[HANDOFF COMPLETE ${state.id}] 原子切权已完成且旧主管 \`${state.oldName}\` 已释放。你现在是项目唯一正式主管，请立即推进待办任务或响应用户。`;
+            ? `[DISPATCH_ID: ${activationId}]\n[AUTORUN HANDOFF COMPLETE ${state.id}] 切权已完成且旧主管 \`${state.oldName}\` 已释放。当前项目处于 AUTORUN 模式（目标：${team.autorun.goal || '持续收敛'}，波次 ${team.autorun.waveCount}/${team.autorun.maxWaves}）。请立即基于权威快照继续推进下一波，不要停在 idle！${delegateNote}`
+            : `[DISPATCH_ID: ${activationId}]\n[HANDOFF COMPLETE ${state.id}] 原子切权已完成且旧主管 \`${state.oldName}\` 已释放。你现在是项目唯一正式主管，请立即推进待办任务或响应用户。${delegateNote}`;
           await this.router.deliver(liveNew, activationMsg).catch(() => {});
           if (projectId && typeof this.teamCoordinator?.markDeliveredDispatch === 'function') {
             this.teamCoordinator.markDeliveredDispatch(projectId, activationId);

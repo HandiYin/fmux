@@ -2008,7 +2008,16 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   h.router.registry.sessions.set(idleTmp.key, idleTmp);
   const teamRec = h.router.team.data.teams[pid];
   teamRec.members['stale-sid-rev'] = { id: 'stale-sid-rev', name: 's0-rev-c-09', spawnedBy: 'supervisor', isReviewer: true, retired: true };
-  teamRec.members['name:tmp-idle-w'] = { id: 'name:tmp-idle-w', name: 'tmp-idle-w', spawnedBy: 'supervisor', isReviewer: false, retired: false };
+  teamRec.members['name:tmp-idle-w'] = {
+    id: 'name:tmp-idle-w',
+    name: 'tmp-idle-w',
+    spawnedBy: 'supervisor',
+    spawnSessionKey: '%92',
+    spawnTmuxSession: 'tmp-idle-w',
+    cwd: repoDir,
+    isReviewer: false,
+    retired: false,
+  };
   h.router.team.defaultRetireGraceMs = 15;
   h.router.team.defaultIdleTmpRetireMs = 60 * 1000;
   h.router.team.sweepPendingRetires({ now: Date.now() });
