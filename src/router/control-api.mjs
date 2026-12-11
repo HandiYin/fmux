@@ -3,6 +3,7 @@ import path from 'node:path';
 import { listTasks, readTaskLog, runningTasks } from '../agy-tasks.mjs';
 import { detectSessionAttention } from '../attention.mjs';
 import { pick } from '../match.mjs';
+import { extractActiveSubagents } from '../registry.mjs';
 import { expandHome } from '../util.mjs';
 import { resolveGitCommonRoot, sessionProjectIdentity } from '../web/projects.mjs';
 
@@ -16,6 +17,16 @@ export function createControlApi(router) {
       teamBadge,
       lastText: s.lastText || '',
     });
+    const activeSubagents = Array.isArray(s.activeSubagents) ? s.activeSubagents : extractActiveSubagents(s);
+    const activeSubagentCount = Number.isFinite(Number(s.activeSubagentCount))
+      ? Number(s.activeSubagentCount)
+      : activeSubagents.length;
+    const allTasks = listTasks(s);
+    const runningTaskList = allTasks.filter((t) => t && t.status === 'running');
+    const finishedTaskList = allTasks.filter((t) => !t || t.status !== 'running');
+    const visibleTasks = runningTaskList.length >= 10
+      ? runningTaskList
+      : [...runningTaskList, ...finishedTaskList.slice(0, 10 - runningTaskList.length)];
     return {
       name: s.name,
       tmuxSession: s.tmuxSession || s.name,
@@ -35,9 +46,14 @@ export function createControlApi(router) {
       effort: s.effort || '',
       attached: router.attachedKey() === s.key,
       runningTasks: Math.max(runningTasks(s).length, s.footerTaskCount || 0),
-      tasks: listTasks(s).slice(0, 10).map((t) => ({
+      activeSubagentCount,
+      activeSubagents,
+      tasks: visibleTasks.map((t) => ({
         id: t.id, shortId: t.shortId, kind: t.kind, status: t.status, description: t.description,
         startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, hasLog: Boolean(t.logFile),
+        subagentType: t.subagentType || '',
+        subagentRole: t.subagentRole || '',
+        subagentModel: t.subagentModel || '',
       })),
       lastPrompt: String(s.lastPrompt || '').slice(0, 300),
       lastText: String(s.lastText || '').slice(0, 600),

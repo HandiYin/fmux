@@ -19,6 +19,7 @@ const SHELLS = new Set(['bash', 'zsh', 'fish', 'sh', 'dash', 'pwsh', 'powershell
 const INTERNAL_SESSION = /^__warm/;
 const CLAUDE_STATUS = { busy: 'working', idle: 'idle', shell: 'idle', waiting: 'blocked' };
 const MAX_TURN_TEXTS = 60;
+const MAX_TURN_TOOL_CALLS = 64;
 
 function cleanTitle(title, sessionName) {
   const t = String(title || '').replace(/^[^\p{L}\p{N}]+/u, '').trim();
@@ -26,7 +27,7 @@ function cleanTitle(title, sessionName) {
 }
 
 function newTurn(session) {
-  return { startedAt: Date.now(), texts: [], tools: 0, lastTool: null, prompt: session.lastPrompt || null, inProgress: false, ended: false };
+  return { startedAt: Date.now(), texts: [], tools: 0, toolCalls: [], lastTool: null, prompt: session.lastPrompt || null, inProgress: false, ended: false };
 }
 
 function paneNum(paneId) {
@@ -452,6 +453,9 @@ export class Registry extends EventEmitter {
         s.turn.thinking = true;
       } else if (ev.type === 'tool') {
         s.turn.tools++;
+        if (!Array.isArray(s.turn.toolCalls)) s.turn.toolCalls = [];
+        s.turn.toolCalls.push({ name: ev.name || 'tool', summary: ev.summary || '' });
+        if (s.turn.toolCalls.length > MAX_TURN_TOOL_CALLS) s.turn.toolCalls.shift();
         s.turn.lastTool = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
       }
     }

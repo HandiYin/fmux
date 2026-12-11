@@ -245,22 +245,24 @@ export function detectSupervisorDriftSignal({
   selfSubagentMinMs = SUPERVISOR_DRIFT_SELF_SUBAGENT_MIN_MS,
 } = {}) {
   let writeCount = 0;
-  if (Array.isArray(turn?.tools)) {
-    for (const tool of turn.tools) {
-      const name = String(tool?.name || '').trim();
-      if (!name || !SUPERVISOR_WRITE_TOOL_RE.test(name)) continue;
-      const summary = String(tool?.summary || '');
-      if (BOOKKEEPING_WRITE_RE.test(summary)) continue;
-      writeCount += 1;
-    }
+  const toolList = Array.isArray(turn?.toolCalls)
+    ? turn.toolCalls
+    : (Array.isArray(turn?.tools) ? turn.tools : []);
+  for (const tool of toolList) {
+    const name = String(tool?.name || '').trim();
+    if (!name || !SUPERVISOR_WRITE_TOOL_RE.test(name)) continue;
+    const summary = String(tool?.summary || '');
+    if (BOOKKEEPING_WRITE_RE.test(summary)) continue;
+    writeCount += 1;
   }
   if (session) {
     for (const t of runningTasks(session)) {
       if (!t || t.kind !== 'subagent') continue;
-      const modelStr = String(t.model || '').trim();
+      const modelStr = String(t.subagentModel || t.model || '').trim();
       if (/\bflash(?:_lite)?\b/i.test(modelStr)) continue;
       const rawType = String(t.subagentType || t.typeName || '').trim();
-      const descText = [t.role, t.description, t.summary].filter(Boolean).join(' ');
+      const roleStr = String(t.subagentRole || t.role || '').trim();
+      const descText = [roleStr, t.description, t.summary].filter(Boolean).join(' ');
       if (rawType) {
         if (SAFE_SUBAGENT_TYPE_RE.test(rawType)) continue;
       } else {
@@ -269,14 +271,14 @@ export function detectSupervisorDriftSignal({
       const startedAt = Number(t.startedAt || 0);
       const elapsedMs = startedAt > 0 ? Math.max(0, now - startedAt) : 0;
       if (elapsedMs >= selfSubagentMinMs) {
-        const label = rawType || t.role || oneLine(t.description || t.shortId || 'self', 40);
+        const label = rawType || roleStr || oneLine(t.description || t.shortId || 'self', 40);
         const mins = Math.max(1, Math.round(elapsedMs / 60000));
         return {
           signal: {
             kind: 'self_subagent',
             taskId: t.id || '',
             subagentType: rawType || 'self',
-            role: t.role || '',
+            role: roleStr,
             durationMs: elapsedMs,
             summary: `子代理「${label}」已连续运行 ${mins} 分钟`,
           },
@@ -639,14 +641,20 @@ export class TeamCoordinator extends EventEmitter {
     const sKey = String(session.key || '').trim();
     const sName = String(session.name || '').trim();
     const sTmux = String(session.tmuxSession || '').trim();
+    const liveConvId = extractSessionConversationId(session);
     const supRec = team.members?.[team.supervisorId] || null;
-    const supName = String(supRec?.name || '').trim();
+    // Fail-closed: NEVER hijack supervisorId by name/tmux reuse alone (even if old Supervisor is offline).
+    // Only allow migration on stable sessionKey, stable conversationId, or an explicitly authorized handoff/spawn.
     const keyMatched = Boolean(supRec?.spawnSessionKey && sKey && supRec.spawnSessionKey === sKey);
-    const tmuxMatched = Boolean(supRec?.spawnTmuxSession && sTmux && supRec.spawnTmuxSession === sTmux);
-    const nameMatched = Boolean(supName && (supName === sName || supName === sTmux));
-    if (!keyMatched && !tmuxMatched && !nameMatched) return false;
+    const convMatched = Boolean(supRec?.conversationId && liveConvId && supRec.conversationId === liveConvId);
+    const authorizedPending = Boolean(
+      (sid && this.pendingSupervisorNames.has(sid))
+      || (sTmux && this.pendingSupervisorNames.has(sTmux))
+      || (sName && this.pendingSupervisorNames.has(sName)),
+    );
+    if (!keyMatched && !convMatched && !authorizedPending) return false;
     const oldSupLive = this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId });
-    if (oldSupLive && oldSupLive.key !== session.key && (!sTmux || oldSupLive.tmuxSession !== sTmux)) return false;
+    if (oldSupLive && oldSupLive.key !== session.key && !convMatched && !authorizedPending) return false;
     if (sid && sid !== team.supervisorId) {
       const oldSupId = team.supervisorId;
       team.supervisorId = sid;
@@ -661,7 +669,7 @@ export class TeamCoordinator extends EventEmitter {
           name: session.name || prevSup.name,
           agent: session.kind || prevSup.agent || '',
           cwd: session.cwd || prevSup.cwd || '',
-          conversationId: extractSessionConversationId(session) || prevSup.conversationId || '',
+          conversationId: liveConvId || prevSup.conversationId || '',
           spawnSessionKey: sKey || prevSup.spawnSessionKey || '',
           spawnTmuxSession: sTmux || prevSup.spawnTmuxSession || '',
           migratedFromSid: oldSupId,
@@ -697,14 +705,16 @@ export class TeamCoordinator extends EventEmitter {
     }
     if (oldRec.spawnedBy !== 'supervisor') return false;
     if (oldRec.retired) return false;
-    const recTmux = String(oldRec.spawnTmuxSession || '').trim();
-    const liveTmux = String(live.tmuxSession || '').trim();
-    if (!recTmux || !liveTmux || recTmux !== liveTmux) return false;
-    const liveCwd = normDir(live.cwd);
-    const recWt = normDir(oldRec.worktreePath);
-    const recCwd = normDir(oldRec.cwd);
-    if (recWt) return Boolean(liveCwd && isSameOrInside(liveCwd, recWt));
-    if (recCwd) return Boolean(liveCwd && liveCwd === recCwd);
+    const authRebindKey = String(oldRec.authorizedRebindKey || '').trim();
+    if (authRebindKey && liveKey && authRebindKey === liveKey) {
+      return true;
+    }
+    const recConvId = String(oldRec.conversationId || '').trim();
+    const liveConvId = extractSessionConversationId(live);
+    if (recConvId && liveConvId && recConvId === liveConvId) {
+      return true;
+    }
+    // Fail-closed: NEVER migrate spawnedBy:'supervisor' across different sessionKeys by tmuxSession+cwd alone!
     return false;
   }
 
@@ -732,6 +742,8 @@ export class TeamCoordinator extends EventEmitter {
         cwd: liveSession.cwd || oldRec.cwd || '',
         conversationId: liveConvId || oldRec.conversationId || '',
         spawnedBy: oldRec.spawnedBy,
+        humanTakeover: Boolean(oldRec.humanTakeover),
+        humanTakeoverAt: Number(oldRec.humanTakeoverAt || 0),
         worktree: oldRec.worktree || '',
         worktreePath: oldRec.worktreePath || '',
         role: oldRec.role || '',
@@ -2013,6 +2025,9 @@ export class TeamCoordinator extends EventEmitter {
       text: `拉起${origin === 'supervisor' ? '临时 ' : ''}Worker ${live.name} (${live.kind}${member.role ? ` · ${member.role}` : ''}${worktree ? ` · worktree:${worktree.branch}` : ''})`,
       sessionKey: live.key,
     });
+    if (origin === 'supervisor') {
+      this.clearSupervisorDrift(project.id, { reason: 'spawn_worker' });
+    }
     this.changed(project.id);
     return { session: live, task, worktree, team: this.snapshotProject(project.id) };
   }
@@ -3508,6 +3523,7 @@ export class TeamCoordinator extends EventEmitter {
       text: `${task.title}${cleanInstr ? ` — ${oneLine(cleanInstr, 120)}` : ''}${revived ? (resumedHistory ? ' (已自动 resume 历史并派发)' : ' (已自动恢复并派发)') : (delivery?.queued ? ' (已排队等待 Worker 空闲)' : '')}`,
       sessionKey: worker.key,
     });
+    this.clearSupervisorDrift(project.id, { reason: 'assign_task' });
     this.changed(project.id);
     return { ok: true, projectId: project.id, task, worker: worker.name, delivery, revived, resumedHistory, pendingDeps };
   }
@@ -5089,8 +5105,35 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
+  refreshSupervisorDriftState(projectId, team, { now = Date.now(), persist = false } = {}) {
+    if (!team?.supervisorDrift || typeof team.supervisorDrift !== 'object') return null;
+    if (team.supervisorDrift.active) {
+      const ttlEnd = Number(team.supervisorDrift.cooldownUntil || 0)
+        || (Number(team.supervisorDrift.detectedAt || 0) + this.supervisorDriftCooldownMs);
+      if (ttlEnd > 0 && now >= ttlEnd) {
+        team.supervisorDrift.active = false;
+        team.supervisorDrift.pendingAdvice = false;
+        team.supervisorDrift.clearedAt = now;
+        team.supervisorDrift.clearReason = 'ttl_expired';
+        if (persist && projectId) this.changed(projectId);
+      }
+    }
+    return team.supervisorDrift;
+  }
+
+  clearSupervisorDrift(projectId, { reason = 'delegated', now = Date.now() } = {}) {
+    const team = this.data.teams[projectId];
+    if (!team?.supervisorDrift?.active) return false;
+    team.supervisorDrift.active = false;
+    team.supervisorDrift.pendingAdvice = false;
+    team.supervisorDrift.clearedAt = now;
+    team.supervisorDrift.clearReason = reason;
+    return true;
+  }
+
   evaluateSupervisorDrift(projectId, team, session, { turn = null, now = Date.now() } = {}) {
     if (!projectId || !team || !session) return null;
+    this.refreshSupervisorDriftState(projectId, team, { now, persist: true });
     const { signal: directSignal, writeCount } = detectSupervisorDriftSignal({
       session,
       turn,
@@ -5609,7 +5652,7 @@ export class TeamCoordinator extends EventEmitter {
       })),
       openCouncils,
       openEscalations: (team.escalations || []).filter((e) => !e.resolved).length,
-      supervisorDrift: team.supervisorDrift || null,
+      supervisorDrift: this.refreshSupervisorDriftState(projectId, team),
     };
   }
 
@@ -6399,7 +6442,7 @@ export class TeamCoordinator extends EventEmitter {
       autoCouncil: (team.autoCouncilMode || DEFAULT_AUTO_COUNCIL_MODE) !== 'off',
       autoCouncilMode: VALID_AUTO_COUNCIL_MODES.has(team.autoCouncilMode) ? team.autoCouncilMode : DEFAULT_AUTO_COUNCIL_MODE,
       activeProposition: team.activeProposition || null,
-      supervisorDrift: team.supervisorDrift || null,
+      supervisorDrift: this.refreshSupervisorDriftState(projectId, team),
       autorun: normalizeAutorunState(team.autorun),
       maxAutoRounds: team.maxAutoRounds || DEFAULT_MAX_AUTO_ROUNDS,
       reviewerModel: team.reviewerModel || DEFAULT_REVIEWER_MODEL,
@@ -6492,6 +6535,7 @@ export class TeamCoordinator extends EventEmitter {
       escalatedCouncilCount,
       pendingEscalationCount,
       taskCounts,
+      supervisorDrift: this.refreshSupervisorDriftState(projectId, team),
       autorun: normalizeAutorunState(team.autorun),
     };
   }

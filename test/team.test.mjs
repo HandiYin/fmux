@@ -1515,6 +1515,9 @@ test('Adversarial review regressions: turn.texts trigger, paneId lookup, commit/
 
   // 5) Realistic Registry `turn_end` with `{ texts: [...] }` (NO `.text`!) opens Plan Council AND captures Reviewer fallback verdict!
   lead.status = 'idle';
+  await fetch(`${base}/api/session/${encodeURIComponent(lead.key)}/queue`, {
+    method: 'POST', headers, body: JSON.stringify({ action: 'clear', all: true }),
+  });
   const liveSend = await (await fetch(`${base}/api/session/${encodeURIComponent(lead.key)}/send`, {
     method: 'POST', headers, body: JSON.stringify({ text: '重构推理引擎并补单测', council: true, immediate: true }),
   })).json();

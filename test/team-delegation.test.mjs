@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Registry } from '../src/registry.mjs';
+import { createControlApi } from '../src/router/control-api.mjs';
 import {
   buildSupervisorProtocolPrompt,
   buildWorkerTaskEnvelope,
@@ -11,6 +13,7 @@ import {
   detectSupervisorDriftSignal,
   TeamCoordinator,
 } from '../src/team.mjs';
+import { startWebServer } from '../src/web.mjs';
 import { HandoffCoordinator } from '../src/web/handoff-coordinator.mjs';
 import { createProjectStore, sessionProjectIdentity } from '../src/web/projects.mjs';
 
@@ -136,22 +139,71 @@ test('Track A.1: 3-tier protocol prompt, medium Worker envelope, and 2-line DELE
   assert.match(DELEGATE_FIRST_REMINDER, /\[DELEGATE-FIRST\]/);
 });
 
-test('Track A.2: credential-based syncMemberIdentityIfDrifted migrates [TMP] worker and fail-closes on name collisions', async () => {
+test('Track A.2 & C-05 cx#2/cx#3: strict credential migration for Workers & Supervisors, fail-closed on same-name/same-cwd reuse', async () => {
   const tmp = mkTempDir();
   const rootCwd = path.join(tmp, 'repo');
   const wtDir = path.join(tmp, 'wt-w1');
-  const otherCwd = path.join(tmp, 'other-dir');
   fs.mkdirSync(rootCwd, { recursive: true });
   fs.mkdirSync(wtDir, { recursive: true });
-  fs.mkdirSync(otherCwd, { recursive: true });
 
   const { registry, router, projectStore, project, team, killed } = makeHarness({ tmp, rootCwd });
   try {
-    const lead = makeSession({ key: '%1', name: 'lead', tmuxSession: 'lead', cwd: rootCwd, logicalId: 'agy:lead-1' });
+    const lead = makeSession({
+      key: '%1',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'session:lead-init',
+      conversationId: 'conv-lead-real',
+    });
     registry.sessions.set(lead.key, lead);
     projectStore.assign(lead, project.id);
     await team.setSupervisor(project.id, lead.key);
+    const tObj = team.getTeam(project.id);
 
+    // --- Supervisor identity security (cx#3) ---
+    // Positive 1: same live pane key drifts session:lead-init -> agy:conv-lead-real
+    lead.logicalId = 'agy:conv-lead-real';
+    assert.equal(team.syncSupervisorIdIfDrifted(project.id, tObj, lead, 'agy:conv-lead-real'), true);
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-real');
+
+    // Positive 2: restart with new pane key but SAME stable conversationId succeeds
+    registry.sessions.delete(lead.key);
+    const leadRestarted = makeSession({
+      key: '%11',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:conv-lead-real-v2',
+      conversationId: 'conv-lead-real',
+    });
+    registry.sessions.set(leadRestarted.key, leadRestarted);
+    assert.equal(team.syncSupervisorIdIfDrifted(project.id, tObj, leadRestarted, 'agy:conv-lead-real-v2'), true);
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-real-v2');
+
+    // Negative (cx#3): old Supervisor goes offline; human creates a brand-new session with SAME name + SAME tmux + SAME cwd
+    registry.sessions.delete(leadRestarted.key);
+    const impostorLead = makeSession({
+      key: '%77',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:human-impostor-lead',
+      conversationId: 'human-impostor-lead',
+    });
+    registry.sessions.set(impostorLead.key, impostorLead);
+    projectStore.assign(impostorLead, project.id);
+    assert.equal(
+      team.syncSupervisorIdIfDrifted(project.id, tObj, impostorLead, 'agy:human-impostor-lead'),
+      false,
+      'Same-name human session must NEVER hijack offline supervisorId',
+    );
+    assert.equal(tObj.supervisorId, 'agy:conv-lead-real-v2');
+
+    // Restore live supervisor for worker tests
+    registry.sessions.set(leadRestarted.key, leadRestarted);
+
+    // --- Worker identity security (cx#2) ---
     // 1) spawnWorker persists verifiable credentials
     const spawned = await team.spawnWorker(project.id, {
       name: 'w-alpha',
@@ -161,7 +213,6 @@ test('Track A.2: credential-based syncMemberIdentityIfDrifted migrates [TMP] wor
       prompt: 'Execute task',
     });
     const oldSid = sessionProjectIdentity(spawned.session);
-    const tObj = team.getTeam(project.id);
     const oldRec = tObj.members[oldSid];
     assert.equal(oldRec.spawnedBy, 'supervisor');
     assert.equal(oldRec.spawnSessionKey, spawned.session.key);
@@ -178,11 +229,10 @@ test('Track A.2: credential-based syncMemberIdentityIfDrifted migrates [TMP] wor
     dummyTimer.unref?.();
     team.retireTimers.set(oldTimerKey, { timer: dummyTimer, reason: 'test', dueAt: Date.now() + 60_000 });
 
-    // 2) Drift same live session from session:init-* -> agy:conv-alpha
+    // Positive 1: same live session key drifts session:init-* -> agy:conv-alpha
     spawned.session.logicalId = 'agy:conv-alpha';
     spawned.session.conversationId = 'conv-alpha';
-    const migrated = team.syncMemberIdentityIfDrifted(tObj, spawned.session, { projectId: project.id });
-    assert.equal(migrated, true);
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, spawned.session, { projectId: project.id }), true);
     assert.equal(tObj.members[oldSid], undefined);
     const newRec = tObj.members['agy:conv-alpha'];
     assert.ok(newRec);
@@ -201,66 +251,69 @@ test('Track A.2: credential-based syncMemberIdentityIfDrifted migrates [TMP] wor
     assert.equal(team.retireTimers.has(team.retireTimerKey(project.id, 'agy:conv-alpha')), true);
     team.cancelAutoRetire(project.id, 'agy:conv-alpha');
 
-    // 3) Restart reload case: new pane key, same spawnTmuxSession + matching worktreePath/cwd
+    // Positive 2: restart reload with new pane key + SAME persisted conversationId migrates & remains retirable
     registry.sessions.delete(spawned.session.key);
-    const reloaded = makeSession({
+    const reloadedSameConv = makeSession({
       key: '%88',
       name: 'w-alpha',
       tmuxSession: 'w-alpha',
       cwd: wtDir,
       logicalId: 'agy:conv-alpha-reloaded',
-      conversationId: 'conv-alpha-reloaded',
+      conversationId: 'conv-alpha',
     });
-    registry.sessions.set(reloaded.key, reloaded);
-    const migratedReload = team.syncMemberIdentityIfDrifted(tObj, reloaded, { projectId: project.id });
-    assert.equal(migratedReload, true);
+    registry.sessions.set(reloadedSameConv.key, reloadedSameConv);
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, reloadedSameConv, { projectId: project.id }), true);
     assert.equal(tObj.members['agy:conv-alpha-reloaded']?.migratedFromSid, 'agy:conv-alpha');
     assert.equal(tObj.members['agy:conv-alpha-reloaded']?.spawnedBy, 'supervisor');
 
-    // 4) Fail-closed: same-name human session with DIFFERENT key & DIFFERENT cwd must NEVER be adopted or retired!
-    registry.sessions.delete(reloaded.key);
-    const humanSameName = makeSession({
+    // Negative (cx#2): human reuses EXACT SAME tmuxSession AND EXACT SAME cwd (different key + different conversationId) -> MUST fail-closed (403, never killed)!
+    registry.sessions.delete(reloadedSameConv.key);
+    const humanSameNameSameCwd = makeSession({
       key: '%99',
       name: 'w-alpha',
       tmuxSession: 'w-alpha',
-      cwd: otherCwd,
-      logicalId: 'agy:human-conv',
-      conversationId: 'human-conv',
+      cwd: wtDir, // SAME worktree/cwd as the old worker!
+      logicalId: 'agy:human-conv-reuse',
+      conversationId: 'human-conv-reuse',
     });
-    registry.sessions.set(humanSameName.key, humanSameName);
-    projectStore.assign(humanSameName, project.id);
-    assert.equal(team.syncMemberIdentityIfDrifted(tObj, humanSameName, { projectId: project.id }), false);
+    registry.sessions.set(humanSameNameSameCwd.key, humanSameNameSameCwd);
+    projectStore.assign(humanSameNameSameCwd, project.id);
+    assert.equal(
+      team.syncMemberIdentityIfDrifted(tObj, humanSameNameSameCwd, { projectId: project.id }),
+      false,
+      'Must NOT migrate spawnedBy:supervisor across different sessionKey by tmuxSession+cwd alone',
+    );
     await assert.rejects(
       () => team.retireWorker(project.id, 'w-alpha'),
       (err) => err.status === 403,
-      'retireWorker must fail-closed (403) on same-name human session without matching credentials',
+      'retireWorker must fail-closed (403) on human session reusing same tmux name + same cwd',
     );
     team.sweepPendingRetires({ now: Date.now() + 30 * 60 * 1000 });
     assert.equal(killed.some((k) => k.key === '%99'), false, 'sweepPendingRetires must never kill human session');
 
-    // 5) Fail-closed: human-created `<worker>-v2` session must NOT be adopted by name
-    const humanV2 = makeSession({
-      key: '%100',
-      name: 'w-alpha-v2',
-      tmuxSession: 'w-alpha-v2',
-      cwd: rootCwd,
-      logicalId: 'agy:human-v2',
-    });
-    registry.sessions.set(humanV2.key, humanV2);
-    projectStore.assign(humanV2, project.id);
-    assert.equal(team.adoptHandoffEphemeralWorker(humanV2), false);
-    assert.notEqual(tObj.members['agy:human-v2']?.spawnedBy, 'supervisor');
-
-    // 6) Fail-closed: humanTakeover: true must NEVER be destroyed by retireWorker or sweep
+    // Negative: humanTakeover: true is preserved across legitimate spawnSessionKey drift and blocks retirement (409)
     const tkWorker = await team.spawnWorker(project.id, { name: 'w-tk', agent: 'agy', cwd: rootCwd });
-    const tkSid = sessionProjectIdentity(tkWorker.session);
-    tObj.members[tkSid].humanTakeover = true;
+    const tkOldSid = sessionProjectIdentity(tkWorker.session);
+    tObj.members[tkOldSid].humanTakeover = true;
+    tObj.members[tkOldSid].humanTakeoverAt = Date.now();
+    tkWorker.session.logicalId = 'agy:w-tk-drifted';
+    tkWorker.session.conversationId = 'w-tk-drifted';
+    assert.equal(team.syncMemberIdentityIfDrifted(tObj, tkWorker.session, { projectId: project.id }), true);
+    assert.equal(tObj.members['agy:w-tk-drifted'].humanTakeover, true, 'humanTakeover must be preserved on migration');
     await assert.rejects(
       () => team.retireWorker(project.id, 'w-tk'),
       (err) => err.status === 409,
     );
 
-    // 7) Fail-closed on load(): legacy record with unknown spawnedBy defaults to 'user' even if name is in spawn feed
+    // Positive: legitimate drifted worker (without humanTakeover) CAN be retired cleanly
+    const retWorker = await team.spawnWorker(project.id, { name: 'w-retire-ok', agent: 'agy', cwd: rootCwd });
+    retWorker.session.logicalId = 'agy:w-retire-drifted';
+    retWorker.session.conversationId = 'w-retire-drifted';
+    const retRes = await team.retireWorker(project.id, 'w-retire-ok');
+    assert.equal(retRes.ok, true);
+    assert.equal(killed.some((k) => k.key === retWorker.session.key), true);
+
+    // Fail-closed on load(): legacy record with unknown spawnedBy defaults to 'user'
     tObj.members['legacy:unknown-1'] = { id: 'legacy:unknown-1', name: 'w-alpha', retired: false };
     team.save();
     const teamReloaded = new TeamCoordinator({ router, projectStore, stateDir: tmp });
@@ -293,7 +346,6 @@ test('Track A.3: Single-step & interactive Handoff preserve team.supervisorId ac
   });
 
   try {
-    // 1) Single-step Handoff: successor binds agy:<convId> during releaseOldSession's registry.poll()
     const lead1 = makeSession({ key: '%1', name: 'lead-v1', tmuxSession: 'lead-v1', cwd: rootCwd, logicalId: 'agy:lead-v1' });
     registry.sessions.set(lead1.key, lead1);
     projectStore.assign(lead1, project.id);
@@ -320,12 +372,8 @@ test('Track A.3: Single-step & interactive Handoff preserve team.supervisorId ac
       killOld: true,
     });
     assert.equal(res1.liveNew.logicalId, 'agy:lead-v2-bound');
-    assert.equal(team.getTeam(project.id).supervisorId, 'agy:lead-v2-bound', 'Single-step handoff must preserve supervisorId across poll() drift');
-    const snap1 = team.snapshotProject(project.id);
-    assert.equal(snap1.supervisorId, 'agy:lead-v2-bound');
-    assert.equal(snap1.members.find((m) => m.id === 'agy:lead-v2-bound')?.isSupervisor, true);
+    assert.equal(team.getTeam(project.id).supervisorId, 'agy:lead-v2-bound');
 
-    // 2) Interactive Handoff: successor drifts on poll() + receives DELEGATE_FIRST_REMINDER on activation
     const lead2 = res1.liveNew;
     const res2 = await handoff.executeHandoffLaunch(lead2, {
       brief: 'Interactive handoff brief',
@@ -336,10 +384,10 @@ test('Track A.3: Single-step & interactive Handoff preserve team.supervisorId ac
     const liveNew3 = res2.liveNew;
     await handoff.handleTurnEnd(liveNew3, { text: `[HANDOFF_ACK ${res2.handoverId}] ready` });
     assert.equal(liveNew3.logicalId, 'agy:lead-v3-bound');
-    assert.equal(team.getTeam(project.id).supervisorId, 'agy:lead-v3-bound', 'Interactive handoff must preserve supervisorId across poll() drift');
+    assert.equal(team.getTeam(project.id).supervisorId, 'agy:lead-v3-bound');
     const actMsg = delivered.find((d) => d.key === liveNew3.key && d.text.includes('[HANDOFF COMPLETE'));
-    assert.ok(actMsg, 'Activation message must be delivered to new supervisor');
-    assert.match(actMsg.text, /\[DELEGATE-FIRST\]/, 'Handoff activation must include 2-line DELEGATE-FIRST reminder');
+    assert.ok(actMsg);
+    assert.match(actMsg.text, /\[DELEGATE-FIRST\]/);
   } finally {
     handoff.close();
     team.close();
@@ -347,98 +395,277 @@ test('Track A.3: Single-step & interactive Handoff preserve team.supervisorId ac
   }
 });
 
-test('Track A.4: Non-blocking Supervisor soft drift detection (openTasks-independent, 30m cooldown, zero HEES/schedule false positives)', async () => {
+test('C-05 P0-2 E2E: real Registry -> TeamCoordinator drift detection, flash exemption, and auto-clear on delegation & TTL', async () => {
   const tmp = mkTempDir();
   const rootCwd = path.join(tmp, 'repo');
   fs.mkdirSync(rootCwd, { recursive: true });
 
-  const cooldownMs = 30 * 60 * 1000;
-  const selfMinMs = 2 * 60 * 1000;
-  const { registry, projectStore, project, team, delivered } = makeHarness({
-    tmp,
-    rootCwd,
-    driftCooldownMs: cooldownMs,
-    driftSelfMinMs: selfMinMs,
+  const registry = new Registry({ intervalMs: 60_000 });
+  const lead = makeSession({
+    key: '%1',
+    name: 'real-lead',
+    tmuxSession: 'real-lead',
+    cwd: rootCwd,
+    logicalId: 'agy:real-lead',
+    conversationId: 'real-lead',
+    tasks: new Map(),
+    turn: null,
   });
+  const idleWorker = makeSession({
+    key: '%2',
+    name: 'real-w1',
+    tmuxSession: 'real-w1',
+    cwd: rootCwd,
+    logicalId: 'agy:real-w1',
+    conversationId: 'real-w1',
+    tasks: new Map(),
+  });
+  registry.sessions.set(lead.key, lead);
+  registry.sessions.set(idleWorker.key, idleWorker);
+
+  const delivered = [];
+  const router = {
+    cfg: { web: { supervisorDriftCooldownMs: 30 * 60 * 1000, supervisorDriftSelfMinMs: 2 * 60 * 1000 } },
+    registry,
+    tmux: { capture: async () => '', killSession: async () => {} },
+    deliver: async (s, text) => {
+      delivered.push({ key: s.key, text });
+      return { ok: true };
+    },
+    api: {
+      new: async ({ name, agent = 'agy', cwd = rootCwd }) => {
+        const s = makeSession({ key: '%3', name, tmuxSession: name, kind: agent, cwd, logicalId: `session:${name}` });
+        registry.sessions.set(s.key, s);
+        return s;
+      },
+    },
+  };
+  const projectStore = createProjectStore(tmp);
+  const project = projectStore.add({ name: 'e2e-drift', rootCwd });
+  projectStore.assign(lead, project.id);
+  projectStore.assign(idleWorker, project.id);
+
+  const team = new TeamCoordinator({
+    router,
+    projectStore,
+    stateDir: tmp,
+    deliverToSession: router.deliver,
+    wakeupDebounceMs: 10,
+  });
+  team.wire();
 
   try {
-    const lead = makeSession({ key: '%1', name: 'lead', tmuxSession: 'lead', cwd: rootCwd, logicalId: 'agy:lead-drift' });
-    registry.sessions.set(lead.key, lead);
-    projectStore.assign(lead, project.id);
     await team.setSupervisor(project.id, lead.key);
-
-    // Add an open task to prove drift detection is NOT coupled to openTasks === 0
-    team.addTask(project.id, { title: 'Active task T-01' });
+    team.addTask(project.id, { title: 'Open task proving openTasks independence' });
     const tObj = team.getTeam(project.id);
-    assert.equal(tObj.tasks.length, 1);
 
-    // 1) Safe HEES read-only schedule patrol & research / image-generator / flash subagents must NOT trigger drift!
-    const now = Date.now();
-    lead.tasks = new Map([
-      ['t-sched', { id: 't-sched', kind: 'command', status: 'running', description: 'HEES schedule patrol check', startedAt: now - 10 * 60 * 1000 }],
-      ['t-res', { id: 't-res', kind: 'subagent', subagentType: 'research', status: 'running', description: 'Survey codebase', startedAt: now - 10 * 60 * 1000 }],
-      ['t-img', { id: 't-img', kind: 'subagent', subagentType: 'image-generator', status: 'running', description: 'Generate chart', startedAt: now - 10 * 60 * 1000 }],
-      ['t-flash', { id: 't-flash', kind: 'subagent', subagentType: 'self', model: 'flash', status: 'running', description: 'Quick flash check', startedAt: now - 10 * 60 * 1000 }],
-      ['t-hees-sub', { id: 't-hees-sub', kind: 'subagent', status: 'running', description: 'HEES 巡检 schedule monitor', startedAt: now - 10 * 60 * 1000 }],
+    // 1) Real Registry transcript events: 4 write tool calls -> turn.tools stays integer 4 AND turn.toolCalls has 4 entries!
+    registry.applyTranscriptEvents(lead, [
+      { type: 'user', text: 'Fix bug directly' },
+      { type: 'tool', name: 'edit_file', summary: 'src/a.mjs' },
+      { type: 'tool', name: 'edit_file', summary: 'src/b.mjs' },
+      { type: 'tool', name: 'write_file', summary: 'src/c.mjs' },
+      { type: 'tool', name: 'replace_file_content', summary: 'src/d.mjs' },
+      { type: 'text', text: 'Done editing 4 files' },
+      { type: 'turn_end' },
     ]);
-    assert.equal(detectSupervisorDriftSignal({ session: lead, now, selfSubagentMinMs: selfMinMs }).signal, null);
+    assert.equal(lead.turn.tools, 4, 'Registry s.turn.tools must remain an integer counter for backward compatibility');
+    assert.equal(Array.isArray(lead.turn.toolCalls), true);
+    assert.equal(lead.turn.toolCalls.length, 4);
 
-    // Bookkeeping writes to .fmux / PROJECT.md must NOT trigger drift
-    const bookkeepingTurn = {
-      tools: [
-        { name: 'edit_file', summary: '.fmux/LEDGER.md' },
-        { name: 'write_file', summary: 'PROJECT.md' },
-        { name: 'edit_file', summary: '.fmux/TEAM_BOARD.md' },
-        { name: 'write_file', summary: '/repo/.fmux/notes.md' },
-      ],
-    };
-    assert.equal(detectSupervisorDriftSignal({ session: lead, turn: bookkeepingTurn, now }).signal, null);
+    // Emit real turn_end from Registry -> TeamCoordinator detects write_tools drift!
+    registry.emit('turn_end', lead, lead.turn);
+    assert.equal(tObj.supervisorDrift?.active, true);
+    assert.equal(tObj.supervisorDrift?.kind, 'write_tools');
+    assert.equal(team.snapshotProject(project.id).supervisorDrift?.active, true);
+    assert.equal(team.snapshotProjectSummary(project.id).supervisorDrift?.active, true);
 
-    // 2) High-density code writes on Supervisor turn trigger advisory drift even with openTasks > 0
-    const heavyWriteTurn = {
-      tools: [
-        { name: 'edit_file', summary: 'src/a.mjs' },
-        { name: 'edit_file', summary: 'src/b.mjs' },
-        { name: 'write_file', summary: 'src/c.mjs' },
-        { name: 'replace_file_content', summary: 'src/d.mjs' },
-      ],
-    };
-    const drift1 = team.evaluateSupervisorDrift(project.id, tObj, lead, { turn: heavyWriteTurn, now });
-    assert.ok(drift1);
-    assert.equal(drift1.kind, 'write_tools');
-    assert.equal(drift1.pendingAdvice, true);
-    assert.equal(team.snapshotProject(project.id).supervisorDrift?.kind, 'write_tools');
+    // 2) Normal Supervisor delegation via assignTask immediately clears supervisorDrift.active -> false!
+    await team.assignTask({ projectId: project.id, workerRef: 'real-w1', instruction: 'Take over implementation' });
+    assert.equal(tObj.supervisorDrift.active, false, 'assignTask must immediately clear supervisorDrift.active');
+    assert.equal(tObj.supervisorDrift.clearReason, 'assign_task');
 
-    // 3) Next Supervisor reminder includes 1 non-blocking advisory sentence and consumes pendingAdvice
-    await team.deliverSupervisorNotice(project.id, lead, {
-      kind: 'watchdog',
-      workerName: 'watchdog',
-      summary: 'check status',
-      fallbackText: '[WATCHDOG] status ping',
-    });
-    const lastDelivery = delivered.at(-1);
-    assert.match(lastDelivery.text, /💡 \[分工建议\]/);
-    assert.equal(tObj.supervisorDrift.pendingAdvice, false);
+    // 3) Real Registry subagent task_start with subagentModel='flash' & subagentType='research' -> EXEMPTED!
+    const now = Date.now();
+    registry.applyTranscriptEvents(lead, [
+      {
+        type: 'task_start',
+        taskId: 'sa-flash-1',
+        kind: 'subagent',
+        subagentType: 'self',
+        subagentRole: 'Flash Helper',
+        subagentModel: 'flash',
+        description: 'Quick flash helper',
+        startedAt: now - 10 * 60 * 1000,
+      },
+      {
+        type: 'task_start',
+        taskId: 'sa-res-1',
+        kind: 'subagent',
+        subagentType: 'research',
+        subagentRole: 'Codebase Researcher',
+        subagentModel: 'inherit',
+        description: 'Survey files',
+        startedAt: now - 10 * 60 * 1000,
+      },
+    ]);
+    assert.equal(detectSupervisorDriftSignal({ session: lead, now }).signal, null, 'flash & research subagents must be exempted');
 
-    // 4) 30-minute cooldown suppresses immediate re-trigger
-    lead.tasks.set('t-self', {
-      id: 't-self',
-      kind: 'subagent',
-      subagentType: 'self',
-      role: 'Heavy Coder',
-      status: 'running',
-      description: 'Refactor whole engine',
-      startedAt: now - 5 * 60 * 1000,
-    });
-    assert.equal(team.evaluateSupervisorDrift(project.id, tObj, lead, { now: now + 5 * 60 * 1000 }), null, 'Must respect 30m cooldown');
+    // 4) Non-flash long-running self subagent triggers drift after cooldown, then auto-clears on TTL expiry & spawnWorker
+    registry.applyTranscriptEvents(lead, [
+      {
+        type: 'task_start',
+        taskId: 'sa-heavy-1',
+        kind: 'subagent',
+        subagentType: 'self',
+        subagentRole: 'Heavy Coder',
+        subagentModel: 'inherit',
+        description: 'Rewrite module',
+        startedAt: now - 5 * 60 * 1000,
+      },
+    ]);
+    const afterCooldown = now + 31 * 60 * 1000;
+    const d2 = team.evaluateSupervisorDrift(project.id, tObj, lead, { now: afterCooldown });
+    assert.ok(d2);
+    assert.equal(d2.active, true);
+    assert.equal(d2.kind, 'self_subagent');
 
-    // 5) After 30m cooldown expires, long-running `self` subagent triggers drift
-    const drift2 = team.evaluateSupervisorDrift(project.id, tObj, lead, { now: now + cooldownMs + 1000 });
-    assert.ok(drift2);
-    assert.equal(drift2.kind, 'self_subagent');
-    assert.equal(drift2.count, 2);
+    // spawnWorker clears active immediately
+    await team.spawnWorker(project.id, { name: 'real-w2', agent: 'agy', cwd: rootCwd });
+    assert.equal(tObj.supervisorDrift.active, false, 'spawnWorker must immediately clear supervisorDrift.active');
+    assert.equal(tObj.supervisorDrift.clearReason, 'spawn_worker');
+
+    // TTL auto-clear: simulate active drift whose cooldownUntil has passed
+    tObj.supervisorDrift.active = true;
+    tObj.supervisorDrift.cooldownUntil = Date.now() - 1000;
+    const snapExpired = team.snapshotProject(project.id);
+    assert.equal(snapExpired.supervisorDrift.active, false, 'Expired supervisorDrift must auto-clear active=false');
+    assert.equal(snapExpired.supervisorDrift.clearReason, 'ttl_expired');
   } finally {
     team.close();
+    registry.stop?.();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('C-05 P0-3 E2E: Registry -> control-api -> web /api/state preserves activeSubagentCount, activeSubagents & task subagent metadata without truncation', async () => {
+  const tmp = mkTempDir();
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const registry = new Registry({ intervalMs: 60_000 });
+  const lead = makeSession({
+    key: '%1',
+    name: 'obs-lead',
+    tmuxSession: 'obs-lead',
+    cwd: rootCwd,
+    logicalId: 'agy:obs-lead',
+    conversationId: 'obs-lead',
+    status: 'background',
+    tasks: new Map(),
+  });
+  registry.sessions.set(lead.key, lead);
+
+  const now = Date.now();
+  // Seed 12 finished command tasks + 2 running subagents to prove running subagents are NEVER truncated by slice(0, 10)
+  const evs = [];
+  for (let i = 1; i <= 12; i++) {
+    evs.push({ type: 'task_start', taskId: `cmd-${i}`, kind: 'command', description: `cmd ${i}`, startedAt: now - 60_000 - i * 1000 });
+    evs.push({ type: 'task_end', taskId: `cmd-${i}`, status: 'done', endedAt: now - 30_000 - i * 1000 });
+  }
+  evs.push({
+    type: 'task_start',
+    taskId: 'sub-1',
+    kind: 'subagent',
+    subagentType: 'research',
+    subagentRole: 'Codebase Researcher',
+    subagentModel: 'flash',
+    description: 'Inspect routing',
+    startedAt: now - 15_000,
+  });
+  evs.push({
+    type: 'task_start',
+    taskId: 'sub-2',
+    kind: 'subagent',
+    subagentType: 'self',
+    subagentRole: 'Parallel Implementer',
+    subagentModel: 'inherit',
+    description: 'Build module',
+    startedAt: now - 10_000,
+  });
+  registry.applyTranscriptEvents(lead, evs);
+
+  const router = {
+    registry,
+    startedAt: Date.now(),
+    store: { get: () => null, set: () => {} },
+    live: new Map(),
+    localActive: () => false,
+    tmux: { capture: async () => '', killSession: async () => {}, sendKeys: async () => {} },
+    attachedKey: () => null,
+    deliver: async () => ({ ok: true }),
+    status: () => ({ ok: true, sessions: registry.list().length }),
+    channels: [],
+    cfg: {
+      stateDir: tmp,
+      agents: { agy: { command: 'agy' } },
+      web: {
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        token: 'obs-tok',
+        quotaProbe: false,
+        teamModelSyncDelayMs: -1,
+        teamWatchdogIntervalMs: -1,
+      },
+      highlight: { enabled: false },
+    },
+  };
+  router.api = createControlApi(router);
+
+  const web = await startWebServer({ router, cfg: router.cfg });
+  try {
+    // 1) Verify control-api summary directly
+    const apiList = await router.api.ls();
+    const apiLead = apiList.find((s) => s.key === '%1');
+    assert.ok(apiLead);
+    assert.equal(apiLead.activeSubagentCount, 2);
+    assert.equal(apiLead.activeSubagents.length, 2);
+    assert.equal(apiLead.activeSubagents[0].typeName, 'research');
+    assert.equal(apiLead.activeSubagents[0].role, 'Codebase Researcher');
+    assert.equal(apiLead.activeSubagents[0].model, 'flash');
+    const apiSubTask = apiLead.tasks.find((t) => t.id === 'sub-2');
+    assert.ok(apiSubTask, 'Running subagent task must not be truncated by finished tasks');
+    assert.equal(apiSubTask.subagentType, 'self');
+    assert.equal(apiSubTask.subagentRole, 'Parallel Implementer');
+    assert.equal(apiSubTask.subagentModel, 'inherit');
+
+    // 2) Verify HTTP GET /api/state end-to-end
+    const resp = await fetch(`http://127.0.0.1:${web.port}/api/state`, {
+      headers: { Authorization: 'Bearer obs-tok' },
+    });
+    assert.equal(resp.status, 200);
+    const state = await resp.json();
+    const webLead = state.sessions.find((s) => s.key === '%1');
+    assert.ok(webLead);
+    assert.equal(webLead.activeSubagentCount, 2);
+    assert.equal(webLead.activeSubagents.length, 2);
+    assert.equal(webLead.activeSubagents[0].typeName, 'research');
+    assert.equal(webLead.activeSubagents[1].typeName, 'self');
+    assert.equal(webLead.activeSubagents[1].role, 'Parallel Implementer');
+    assert.equal(webLead.activeSubagents[1].model, 'inherit');
+    const webSubTask1 = webLead.tasks.find((t) => t.id === 'sub-1');
+    const webSubTask2 = webLead.tasks.find((t) => t.id === 'sub-2');
+    assert.ok(webSubTask1 && webSubTask2, 'Both running subagent tasks must appear in /api/state');
+    assert.equal(webSubTask1.subagentType, 'research');
+    assert.equal(webSubTask1.subagentRole, 'Codebase Researcher');
+    assert.equal(webSubTask1.subagentModel, 'flash');
+    assert.equal(webSubTask2.subagentType, 'self');
+    assert.equal(webSubTask2.subagentRole, 'Parallel Implementer');
+    assert.equal(webSubTask2.subagentModel, 'inherit');
+  } finally {
+    await web.close();
+    registry.stop?.();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -380,10 +380,21 @@ export function startWebServer({
             description: String(t.description || '').slice(0, 140),
             startedAt: t.startedAt || 0,
             hasLog: Boolean(t.logFile || t.hasLog),
+            subagentType: t.subagentType || '',
+            subagentRole: t.subagentRole || '',
+            subagentModel: t.subagentModel || '',
           }))
         : [];
+      const activeSubagents = Array.isArray(s.activeSubagents)
+        ? s.activeSubagents
+        : (Array.isArray(live.activeSubagents) ? live.activeSubagents : []);
+      const activeSubagentCount = Number.isFinite(Number(s.activeSubagentCount))
+        ? Number(s.activeSubagentCount)
+        : activeSubagents.length;
       return {
         ...s,
+        activeSubagents,
+        activeSubagentCount,
         tasks: runningOnlyTasks,
         hidden: isHidden,
         isBtwBranch,
