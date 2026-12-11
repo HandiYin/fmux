@@ -259,8 +259,15 @@
     tocEl.innerHTML = `<div class="paper-toc-list">${links}</div>`;
     tocEl.querySelectorAll('.paper-toc-item').forEach((b) => {
       b.onclick = () => {
+        const body = $('paperReaderBody');
         const target = document.getElementById(b.dataset.sec);
-        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (!body || !target) return;
+        tocEl.querySelectorAll('.paper-toc-item').forEach((x) => x.classList.toggle('active', x === b));
+        const bRect = body.getBoundingClientRect();
+        const tRect = target.getBoundingClientRect();
+        const nextTop = Math.max(0, body.scrollTop + (tRect.top - bRect.top) - 16);
+        if (typeof body.scrollTo === 'function') body.scrollTo({ top: nextTop, behavior: 'smooth' });
+        else body.scrollTop = nextTop;
       };
     });
   }
@@ -856,6 +863,24 @@
     if ($('paperReaderBody')) {
       $('paperReaderBody').addEventListener('mouseup', () => setTimeout(handleBodySelectionUp, 10));
       $('paperReaderBody').addEventListener('scroll', hideSelectionPopover);
+      // Intercept in-document #anchor links so they only scroll #paperReaderBody and never shift outer viewport!
+      $('paperReaderBody').addEventListener('click', (e) => {
+        const a = e.target?.closest?.('a[href^="#"]');
+        if (!a) return;
+        const rawHref = a.getAttribute('href') || '';
+        const id = decodeURIComponent(rawHref.slice(1));
+        if (!id) return;
+        const body = $('paperReaderBody');
+        const target = document.getElementById(id);
+        if (body && target && body.contains(target)) {
+          e.preventDefault();
+          const bRect = body.getBoundingClientRect();
+          const tRect = target.getBoundingClientRect();
+          const nextTop = Math.max(0, body.scrollTop + (tRect.top - bRect.top) - 16);
+          if (typeof body.scrollTo === 'function') body.scrollTo({ top: nextTop, behavior: 'smooth' });
+          else body.scrollTop = nextTop;
+        }
+      });
     }
     if ($('paperSelCommentBtn')) {
       $('paperSelCommentBtn').onclick = () => {
@@ -991,6 +1016,7 @@
   }
 
   function onEnter() {
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, 0);
     loadList({ keepSelection: true });
   }
 

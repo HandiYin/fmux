@@ -3821,9 +3821,12 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
 .papers-view {
   flex: 1;
   min-height: 0;
+  position: relative;
+  z-index: 1;
   display: grid;
   grid-template-columns: 310px minmax(0, 1fr);
   overflow: hidden;
+  overflow: clip;
   background: var(--bg);
 }
 .papers-sidebar {
@@ -3952,6 +3955,8 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
+  overflow: clip;
 }
 .paper-reader-head {
   padding: 12px 20px 10px;
@@ -3990,11 +3995,13 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   min-height: 0;
   display: flex;
   overflow: hidden;
+  overflow: clip;
 }
 .paper-reader-body {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 20px 28px 40px;
 }
 .paper-article {
@@ -4042,7 +4049,8 @@ dialog.dir-picker-dialog { width: min(600px, 94vw); max-height: 82vh; }
   border-left: 2px solid transparent;
   line-height: 1.35;
 }
-.paper-toc-item:hover {
+.paper-toc-item:hover,
+.paper-toc-item.active {
   color: var(--cyan);
   border-left-color: var(--cyan);
 }
