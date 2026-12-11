@@ -353,7 +353,12 @@ function applyAllHighlights() {
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const nextOpts = opts ? { ...opts } : {};
+  const method = String(nextOpts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    nextOpts.headers = { 'X-Fmux-Request': '1', ...(nextOpts.headers || {}) };
+  }
+  const res = await fetch(path, nextOpts);
   if (res.status === 401) { location.reload(); throw new Error('unauthorized'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -369,20 +374,21 @@ function orderedSessions() {
 }
 function selectedSession() { return state.sessions.find((s) => s.key === state.selectedKey) || null; }
 
-const MODE_ORDER = { sessions: 0, gpu: 1 };
+const MODE_ORDER = { sessions: 0, gpu: 1, papers: 2 };
 const SUBTAB_ORDER = { chat: 0, tasks: 1, term: 2 };
 const CLUSTER_ORDER = { all: 0, local: 1, hetao: 2, gongji: 3, volc: 4 };
 
 function setMode(mode) {
-  const nextMode = mode === 'gpu' ? 'gpu' : 'sessions';
+  const nextMode = mode === 'gpu' ? 'gpu' : (mode === 'papers' ? 'papers' : 'sessions');
   const prev = state.mode;
   const changed = prev !== nextMode;
   state.mode = nextMode;
   document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === nextMode));
   $('viewSessions').style.display = nextMode === 'sessions' ? 'grid' : 'none';
   $('viewGpu').style.display = nextMode === 'gpu' ? 'flex' : 'none';
+  if ($('viewPapers')) $('viewPapers').style.display = nextMode === 'papers' ? 'grid' : 'none';
 
-  const targetEl = nextMode === 'sessions' ? $('viewSessions') : $('viewGpu');
+  const targetEl = nextMode === 'sessions' ? $('viewSessions') : (nextMode === 'gpu' ? $('viewGpu') : $('viewPapers'));
 
   if (changed) state.viewEntryAnim = true;
   if (nextMode === 'sessions') {
@@ -393,6 +399,9 @@ function setMode(mode) {
   if (nextMode === 'gpu') {
     renderGpu();
     requestAnimationFrame(() => syncSubtabGlider($('gpuClusterTabs'), true));
+  }
+  if (nextMode === 'papers') {
+    window.FMUX_PAPERS?.onEnter();
   }
   state.viewEntryAnim = false;
 
@@ -3800,6 +3809,7 @@ $('panel')?.addEventListener('click', handleRichMediaClick);
 $('fileModalBody')?.addEventListener('click', handleRichMediaClick);
 $('btwList')?.addEventListener('click', handleRichMediaClick);
 $('projCtxPreview')?.addEventListener('click', handleRichMediaClick);
+$('viewPapers')?.addEventListener('click', handleRichMediaClick);
 
 // ---- Smart Sticky-Scroll + ResizeObserver + Floating Jump-to-Bottom (from chat-demo MessageList.tsx) ----
 const chatScroll = { sticky: true, lastTop: 0, observer: null };
@@ -5021,5 +5031,20 @@ const projectWs = typeof window.initProjectWorkspace === 'function' ? window.ini
     else state.sessions = [...state.sessions, sess];
   },
 }) : null;
+window.FMUX_PAPERS?.init({
+  state,
+  $,
+  api,
+  esc,
+  setMode,
+  selectSessionKey,
+  registerRecentlyCreated: (sess) => {
+    if (!sess?.key) return;
+    state.recentlyCreated.set(sess.key, { session: sess, until: Date.now() + 5000 });
+    const idx = state.sessions.findIndex((x) => x.key === sess.key);
+    if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...sess };
+    else state.sessions = [...state.sessions, sess];
+  },
+});
 window.PRTSVoice?.init();
 connectSSE();

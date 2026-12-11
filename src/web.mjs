@@ -22,6 +22,7 @@ import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from
 import { HandoffCoordinator } from './web/handoff-coordinator.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
+import { createPaperLibrary, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_PAPERS_DIR, PaperError } from './web/papers.mjs';
 import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
@@ -37,6 +38,7 @@ const STATIC_ASSETS = new Map([
   ['/assets/wallpaper.js', { file: path.join(WEB_DIR, 'assets', 'wallpaper.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/voice.js', { file: path.join(WEB_DIR, 'assets', 'voice.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/projects.js', { file: path.join(WEB_DIR, 'assets', 'projects.js'), mime: 'application/javascript; charset=utf-8' }],
+  ['/assets/papers.js', { file: path.join(WEB_DIR, 'assets', 'papers.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/app.js', { file: path.join(WEB_DIR, 'assets', 'app.js'), mime: 'application/javascript; charset=utf-8' }],
 ]);
 
@@ -191,6 +193,12 @@ export function startWebServer({
   });
 
   const wallpaperStore = createWallpaperStore(cfg.stateDir);
+  const paperLib = createPaperLibrary({
+    papersDir: webCfg.papersDir || process.env.FMUX_PAPERS_DIR || DEFAULT_PAPERS_DIR,
+  });
+  const papersMaxUploadBytes = Number(webCfg.papersMaxUploadBytes) > 0
+    ? Number(webCfg.papersMaxUploadBytes)
+    : DEFAULT_MAX_UPLOAD_BYTES;
   const sseClients = new Set();
 
   let pushTimer = null;
@@ -514,6 +522,100 @@ export function startWebServer({
       return true;
     }
     return safeEqual(bearer, token) || safeEqual(cookieToken, token);
+  }
+
+  function verifySameOriginWrite(req, res) {
+    const expectedHost = String(req.headers.host || '').trim().toLowerCase();
+    const origin = String(req.headers.origin || '').trim();
+    if (origin) {
+      if (origin.toLowerCase() === 'null') {
+        sendJson(res, 403, { error: 'forbidden: Origin: null is not allowed for write requests' });
+        return false;
+      }
+      let parsedOrigin;
+      try { parsedOrigin = new URL(origin); } catch {
+        sendJson(res, 403, { error: 'forbidden: invalid Origin header' });
+        return false;
+      }
+      if (expectedHost && parsedOrigin.host.toLowerCase() !== expectedHost) {
+        sendJson(res, 403, { error: 'forbidden: cross-origin write request rejected' });
+        return false;
+      }
+    } else {
+      const referer = String(req.headers.referer || '').trim();
+      if (referer) {
+        let parsedRef;
+        try { parsedRef = new URL(referer); } catch {
+          sendJson(res, 403, { error: 'forbidden: invalid Referer header' });
+          return false;
+        }
+        if (expectedHost && parsedRef.host.toLowerCase() !== expectedHost) {
+          sendJson(res, 403, { error: 'forbidden: cross-origin Referer rejected' });
+          return false;
+        }
+      }
+    }
+    const authHeader = String(req.headers.authorization || '').trim();
+    const hasBearer = /^Bearer\s+\S+/i.test(authHeader);
+    if (!hasBearer) {
+      const xReq = String(req.headers['x-fmux-request'] || '').trim();
+      if (xReq !== '1') {
+        sendJson(res, 403, { error: 'forbidden: missing X-Fmux-Request: 1 header for cookie-authenticated write' });
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function servePaperAsset(req, res, asset) {
+    const baseHeaders = {
+      'Content-Type': asset.mime,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      ...(asset.isSvg ? { 'Content-Security-Policy': "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'" } : {}),
+    };
+    const total = asset.size;
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': String(total) });
+      res.end();
+      return;
+    }
+    const rangeHdr = String(req.headers.range || '').trim();
+    if (rangeHdr && /^bytes=/i.test(rangeHdr) && total > 0) {
+      const m = rangeHdr.match(/^bytes=(\d*)-(\d*)$/i);
+      if (!m) {
+        res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      let start = m[1] === '' ? 0 : Number(m[1]);
+      let end = m[2] === '' ? total - 1 : Number(m[2]);
+      if (m[1] === '' && m[2] !== '') {
+        const suffix = Number(m[2]);
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      end = Math.min(end, total - 1);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': String(end - start + 1),
+      });
+      const stream = fs.createReadStream(asset.realPath, { start, end });
+      stream.on('error', () => { if (!res.writableEnded) res.end(); });
+      stream.pipe(res);
+      return;
+    }
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': String(total) });
+    const stream = fs.createReadStream(asset.realPath);
+    stream.on('error', () => { if (!res.writableEnded) res.end(); });
+    stream.pipe(res);
   }
 
   function authorize(req, url, res) {
@@ -998,6 +1100,99 @@ export function startWebServer({
       }
       if (req.method === 'POST' && url.pathname === '/api/gpu/release') {
         sendJson(res, 200, gpuRegistry.release(await readJsonBody(req)));
+        return;
+      }
+
+      // ---- Paper Reading Library APIs (03 // PAPERS) ----
+      if (req.method === 'GET' && url.pathname === '/api/papers') {
+        const q = url.searchParams.get('q') || '';
+        const list = paperLib.listPapers({ q });
+        sendJson(res, 200, { ok: true, ...list }, req);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/papers/upload') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const filename = url.searchParams.get('name') || 'paper.pdf';
+        const out = await paperLib.streamUploadPdf(req, filename, { maxBytes: papersMaxUploadBytes });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/papers/read') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const body = await readJsonBody(req, 64 * 1024);
+        const prep = paperLib.prepareReadSession({
+          sourceType: body.sourceType || 'arxiv',
+          source: body.source || '',
+          mode: body.mode || 'briefing',
+          focus: body.focus || '',
+          paperId: body.paperId || '',
+        });
+        const agent = ['agy', 'claude', 'codex', 'dsh'].includes(String(body.agent || '').trim())
+          ? String(body.agent).trim()
+          : 'agy';
+        const defaultModel = agent === 'agy' ? teamCoordinator.defaultWorkerAgyModel({ cwd: prep.cwd }) : '';
+        const defaultEffort = agent === 'agy'
+          ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+          : teamCoordinator.defaultNonLeadEffort({ agent });
+        const created = await router.api.new({
+          name: prep.sessionName,
+          agent,
+          cwd: prep.cwd,
+          prompt: prep.prompt,
+          resume: 'new',
+          model: defaultModel,
+          effort: defaultEffort,
+          yolo: true,
+          attach: false,
+        });
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, mode: prep.mode, session: created });
+        return;
+      }
+      const paperAssetMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/asset$/);
+      if (paperAssetMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+        const paperId = safeDecodeParam(paperAssetMatch[1]);
+        const relPath = url.searchParams.get('path') || '';
+        const asset = paperLib.resolvePaperAsset(paperId, relPath);
+        servePaperAsset(req, res, asset);
+        return;
+      }
+      const paperFollowupMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/followup$/);
+      if (paperFollowupMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperFollowupMatch[1]);
+        const body = await readJsonBody(req, 64 * 1024);
+        const prep = paperLib.prepareFollowupSession(paperId, {
+          doc: body.doc || 'briefing',
+          question: body.question || '',
+        });
+        const agent = ['agy', 'claude', 'codex', 'dsh'].includes(String(body.agent || '').trim())
+          ? String(body.agent).trim()
+          : 'agy';
+        const defaultModel = agent === 'agy' ? teamCoordinator.defaultWorkerAgyModel({ cwd: prep.cwd }) : '';
+        const defaultEffort = agent === 'agy'
+          ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
+          : teamCoordinator.defaultNonLeadEffort({ agent });
+        const created = await router.api.new({
+          name: prep.sessionName,
+          agent,
+          cwd: prep.cwd,
+          prompt: prep.prompt,
+          resume: 'new',
+          model: defaultModel,
+          effort: defaultEffort,
+          yolo: true,
+          attach: false,
+        });
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, session: created });
+        return;
+      }
+      const paperDetailMatch = url.pathname.match(/^\/api\/papers\/([^/]+)$/);
+      if (paperDetailMatch && req.method === 'GET') {
+        const paperId = safeDecodeParam(paperDetailMatch[1]);
+        const paper = paperLib.getPaper(paperId);
+        sendJson(res, 200, { ok: true, paper }, req);
         return;
       }
 
@@ -1869,7 +2064,7 @@ export function startWebServer({
 
       sendJson(res, 404, { error: 'not found' });
     } catch (err) {
-      if (err instanceof ProjectError || err instanceof TeamError) {
+      if (err instanceof ProjectError || err instanceof TeamError || err instanceof PaperError) {
         if (!res.headersSent) sendJson(res, err.status, { error: err.message });
         return;
       }

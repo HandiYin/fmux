@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { startWebServer } from '../src/web.mjs';
+import { harness } from './helpers.mjs';
+
+function makeEnv(t, { papersMaxUploadBytes = 64 * 1024 } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-papers-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const papersDir = path.join(tmp, 'papers');
+  const outsideDir = path.join(tmp, 'outside');
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(papersDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  // Paper 1: full Briefing + RL101 + figures + SVG + GIF + PDF
+  const p1 = path.join(papersDir, '2611.18562_pear_rurl');
+  fs.mkdirSync(path.join(p1, 'figures'), { recursive: true });
+  fs.mkdirSync(path.join(p1, 'rl101', 'animations'), { recursive: true });
+  fs.writeFileSync(path.join(p1, 'README.md'), [
+    '# PEAR: Parallel Exploration & Async RL',
+    '',
+    '> **Takeaway**: Decouples rollout from gradient updates with score-centering.',
+    '',
+    '## Overview',
+    '![Fig 1](./figures/fig1.png)',
+    '![Evil Traversal](../../outside/secret.png)',
+    '[Diagram](./figures/diag.svg)',
+    '',
+    '## Experiments',
+    'All ablations pass.',
+  ].join('\n'));
+  fs.writeFileSync(path.join(p1, 'rl101', 'RL101_Tutorial.md'), [
+    '# PEAR RL101 Tutorial',
+    '',
+    '## Step 1: Toy Policy',
+    '![Demo GIF](./animations/demo1.gif)',
+  ].join('\n'));
+  fs.writeFileSync(path.join(p1, 'figures', 'fig1.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(path.join(p1, 'figures', 'diag.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><text>hi</text></svg>');
+  fs.writeFileSync(path.join(p1, 'rl101', 'animations', 'demo1.gif'), Buffer.from('GIF89a\x01\x00\x01\x00'));
+  fs.writeFileSync(path.join(p1, 'PEAR_2611.18562.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
+
+  // External secret file & symlink inside p1/figures/
+  const secretFile = path.join(outsideDir, 'secret.png');
+  fs.writeFileSync(secretFile, 'OUTSIDE_SECRET_BYTES');
+  fs.symlinkSync(secretFile, path.join(p1, 'figures', 'escape_link.png'));
+
+  // Valid feishu manifest inside papersDir
+  fs.writeFileSync(path.join(papersDir, 'feishu_wiki_manifest.json'), JSON.stringify({
+    nodes: {
+      '2611.18562_pear_rurl': { url: 'https://example.feishu.cn/wiki/PEAR123', title: 'PEAR' },
+    },
+  }));
+
+  // Non-paper junk folder (no README, no RL101, no PDF) -> must be ignored
+  fs.mkdirSync(path.join(papersDir, 'junk_pack'), { recursive: true });
+  fs.writeFileSync(path.join(papersDir, 'junk_pack', 'notes.txt'), 'not a paper');
+
+  const h = harness({ sessions: [] });
+  const launchedCalls = [];
+  h.router.api.new = async (opts) => {
+    launchedCalls.push(opts);
+    return { key: `%${90 + launchedCalls.length}`, name: opts.name || 'paper-sess', kind: opts.agent || 'agy', cwd: opts.cwd };
+  };
+  h.cfg.stateDir = stateDir;
+  h.cfg.web = {
+    enabled: true,
+    host: '127.0.0.1',
+    port: 0,
+    token: 'paper-tok',
+    quotaProbe: false,
+    papersDir,
+    papersMaxUploadBytes,
+  };
+  h.cfg.highlight = { enabled: false };
+
+  return { tmp, papersDir, outsideDir, stateDir, p1, secretFile, h, launchedCalls };
+}
+
+test('03 // PAPERS end-to-end: STATIC_ASSETS /assets/papers.js 200, UI HTML, live DOM briefing/rl101 rendering with sandboxed asset URLs, and asset boundary enforcement', async (t) => {
+  const { h, papersDir } = makeEnv(t);
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok' };
+
+  // 1) STATIC_ASSETS serves /assets/papers.js with 200 & application/javascript
+  const jsRes = await fetch(`${base}/assets/papers.js`, { headers: auth });
+  assert.equal(jsRes.status, 200);
+  assert.match(jsRes.headers.get('content-type') || '', /application\/javascript/i);
+  const papersJsSrc = await jsRes.text();
+  assert.doesNotThrow(() => new vm.Script(papersJsSrc, { filename: 'papers.js' }));
+
+  // 2) GET / includes /assets/papers.js, data-mode="papers", #viewPapers, #readPaperDialog
+  const htmlRes = await fetch(`${base}/`, { headers: auth });
+  assert.equal(htmlRes.status, 200);
+  const html = await htmlRes.text();
+  assert.ok(html.includes('src="/assets/papers.js"'));
+  assert.ok(html.includes('data-mode="papers"'));
+  assert.ok(html.includes('id="viewPapers"'));
+  assert.ok(html.includes('id="readPaperDialog"'));
+
+  // 3) GET /api/papers scans valid paper & skips junk_pack
+  const listRes = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.equal(listRes.ok, true);
+  assert.equal(listRes.papers.length, 1);
+  assert.equal(listRes.papers[0].id, '2611.18562_pear_rurl');
+  assert.equal(listRes.papers[0].arxivId, '2611.18562');
+  assert.equal(listRes.papers[0].hasBriefing, true);
+  assert.equal(listRes.papers[0].hasRl101, true);
+  assert.equal(listRes.papers[0].gifCount, 1);
+  assert.equal(listRes.papers[0].feishuUrl, 'https://example.feishu.cn/wiki/PEAR123');
+
+  // 4) Execute real markdown.js + papers.js against live HTTP API to verify click PAPERS -> select -> render Briefing & RL101
+  const markdownJsSrc = fs.readFileSync(path.resolve('src/web/assets/markdown.js'), 'utf8');
+  const els = new Map();
+  const makeEl = (id = '') => ({
+    id,
+    style: {},
+    dataset: {},
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    scrollTop: 0,
+    querySelectorAll: () => [],
+    replaceChildren: () => {},
+    showModal: () => {},
+    close: () => {},
+    classList: { toggle: () => {} },
+  });
+  for (const id of [
+    'navPaperCnt', 'papersList', 'papersCountBadge', 'paperReaderHead', 'paperReaderBody',
+    'paperToc', 'paperDetailTitle', 'paperDetailMeta', 'paperDocTabs', 'paperDetailActions',
+  ]) {
+    els.set(id, makeEl(id));
+  }
+  const win = {
+    katex: null,
+    document: {
+      getElementById: (id) => els.get(id) || null,
+      querySelectorAll: () => [],
+    },
+  };
+  const ctxObj = vm.createContext({
+    window: win,
+    document: win.document,
+    encodeURIComponent,
+    decodeURIComponent,
+    URL,
+    Date,
+    Number,
+    String,
+    Array,
+    Set,
+    Map,
+    Math,
+    console,
+  });
+  vm.runInContext(markdownJsSrc, ctxObj);
+  vm.runInContext(papersJsSrc, ctxObj);
+
+  win.FMUX_PAPERS.init({
+    state: { agents: ['agy', 'codex'] },
+    $: (id) => els.get(id) || null,
+    api: async (p, opts) => {
+      const r = await fetch(`${base}${p}`, { ...(opts || {}), headers: { ...auth, ...(opts?.headers || {}) } });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      return data;
+    },
+  });
+  await win.FMUX_PAPERS.loadList({ keepSelection: false });
+  // Briefing rendered
+  const briefHtml = els.get('paperReaderBody').innerHTML;
+  assert.ok(briefHtml.includes('/api/papers/2611.18562_pear_rurl/asset?path=figures%2Ffig1.png'), 'briefing img must use sandboxed paper asset URL');
+  assert.ok(!briefHtml.includes('/api/file'), 'briefing must NEVER leak generic /api/file URL');
+  assert.ok(!briefHtml.includes('data-file-path'), 'briefing must NOT attach data-file-path');
+  assert.ok(!briefHtml.includes('md-file-link'), 'briefing must NOT attach md-file-link');
+  assert.ok(!/<img[^>]*secret\.png/i.test(briefHtml), 'escaping traversal image must not render as <img>');
+  assert.ok(!/<a[^>]*secret\.png/i.test(briefHtml), 'escaping traversal link must not render as <a>');
+
+  // Switch to RL101 -> ./animations/demo1.gif resolves under rl101/animations/demo1.gif!
+  win.FMUX_PAPERS.switchDocTab('rl101');
+  const rlHtml = els.get('paperReaderBody').innerHTML;
+  assert.ok(rlHtml.includes('/api/papers/2611.18562_pear_rurl/asset?path=rl101%2Fanimations%2Fdemo1.gif'), 'RL101 GIF must resolve against rl101/ docSubdir');
+  assert.ok(!rlHtml.includes('/api/file'));
+
+  // 5) Asset endpoint: valid image/GIF/SVG/PDF(Range) 200/206 + traversal & external symlink 400/403
+  const pngRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/asset?path=figures/fig1.png`, { headers: auth });
+  assert.equal(pngRes.status, 200);
+  assert.equal(pngRes.headers.get('content-type'), 'image/png');
+  assert.equal(pngRes.headers.get('x-content-type-options'), 'nosniff');
+
+  const gifRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/asset?path=rl101/animations/demo1.gif`, { headers: auth });
+  assert.equal(gifRes.status, 200);
+  assert.equal(gifRes.headers.get('content-type'), 'image/gif');
+
+  const svgRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/asset?path=figures/diag.svg`, { headers: auth });
+  assert.equal(svgRes.status, 200);
+  assert.match(svgRes.headers.get('content-security-policy') || '', /sandbox/i);
+
+  const pdfRangeRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/asset?path=PEAR_2611.18562.pdf`, {
+    headers: { ...auth, Range: 'bytes=0-4' },
+  });
+  assert.equal(pdfRangeRes.status, 206);
+  assert.equal(await pdfRangeRes.text(), '%PDF-');
+
+  // Traversal & external symlink must fail with 403/400 and leak zero bytes
+  for (const badPath of ['../../outside/secret.png', '/etc/passwd', 'figures/escape_link.png']) {
+    const badRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/asset?path=${encodeURIComponent(badPath)}`, { headers: auth });
+    assert.ok(badRes.status === 400 || badRes.status === 403, `expected 400/403 for ${badPath}, got ${badRes.status}`);
+    const body = await badRes.text();
+    assert.ok(!body.includes('OUTSIDE_SECRET_BYTES'), `must not leak secret for ${badPath}`);
+  }
+  assert.ok(fs.existsSync(papersDir));
+});
+
+test('03 // PAPERS security fixtures: external README/manifest symlinks & FIFO never leak or block; external _inbox symlink upload rejected with zero external writes', async (t) => {
+  const { h, papersDir, outsideDir } = makeEnv(t);
+
+  // Fixture 1: Paper with README.md symlink pointing outside papersDir
+  const outsideReadme = path.join(outsideDir, 'external_secret.md');
+  fs.writeFileSync(outsideReadme, '# TOP_SECRET_EXTERNAL_TITLE\n\nSecret body must never appear.\n');
+  const pSym = path.join(papersDir, 'sym_paper');
+  fs.mkdirSync(pSym, { recursive: true });
+  fs.symlinkSync(outsideReadme, path.join(pSym, 'README.md'));
+  fs.writeFileSync(path.join(pSym, 'dummy.pdf'), '%PDF-1.7\n%%EOF\n');
+
+  // Fixture 2: External feishu_wiki_manifest.json symlink
+  const outsideManifest = path.join(outsideDir, 'ext_manifest.json');
+  fs.writeFileSync(outsideManifest, JSON.stringify({
+    nodes: { '2611.18562_pear_rurl': { url: 'https://evil.example/leaked-manifest' } },
+  }));
+  fs.unlinkSync(path.join(papersDir, 'feishu_wiki_manifest.json'));
+  fs.symlinkSync(outsideManifest, path.join(papersDir, 'feishu_wiki_manifest.json'));
+
+  // Fixture 3: Paper with mkfifo named pipe as README.md (must NOT block open/read!)
+  const pFifo = path.join(papersDir, 'fifo_paper');
+  fs.mkdirSync(pFifo, { recursive: true });
+  execFileSync('mkfifo', [path.join(pFifo, 'README.md')]);
+  fs.writeFileSync(path.join(pFifo, 'dummy.pdf'), '%PDF-1.7\n%%EOF\n');
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok' };
+
+  // List & Detail must complete quickly without blocking on FIFO and leak zero external titles/body/manifest
+  const t0 = Date.now();
+  const listRes = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.ok(Date.now() - t0 < 3000, 'listPapers must not block on FIFO');
+  const listStr = JSON.stringify(listRes);
+  assert.ok(!listStr.includes('TOP_SECRET_EXTERNAL_TITLE'), 'external symlink README title must not leak in list');
+  assert.ok(!listStr.includes('evil.example/leaked-manifest'), 'external symlink manifest must not be read');
+
+  const symDetail = await (await fetch(`${base}/api/papers/sym_paper`, { headers: auth })).json();
+  assert.equal(symDetail.paper.briefing.exists, false);
+  assert.ok(!JSON.stringify(symDetail).includes('TOP_SECRET_EXTERNAL_TITLE'));
+
+  const fifoDetail = await (await fetch(`${base}/api/papers/fifo_paper`, { headers: auth })).json();
+  assert.equal(fifoDetail.paper.briefing.exists, false);
+
+  // Fixture 4: External _inbox symlink -> upload must return 403 and external dir must remain completely untouched
+  const outsideInbox = path.join(outsideDir, 'ext_inbox');
+  fs.mkdirSync(outsideInbox, { recursive: true });
+  fs.symlinkSync(outsideInbox, path.join(papersDir, '_inbox'));
+
+  const upRes = await fetch(`${base}/api/papers/upload?name=evil.pdf`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/pdf' },
+    body: Buffer.from('%PDF-1.7\nhello\n%%EOF\n'),
+  });
+  assert.equal(upRes.status, 403);
+  assert.deepEqual(fs.readdirSync(outsideInbox), [], 'external _inbox target must have zero new files');
+});
+
+test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecretPath & session launch (attach:false + locked RL101 dir)', async (t) => {
+  const { h, papersDir, outsideDir, launchedCalls } = makeEnv(t, { papersMaxUploadBytes: 1024 });
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok' };
+  const cookie = 'fmux_token=paper-tok';
+
+  // 1) Cross-port CSRF / Origin checks on POST /api/papers/*
+  const crossPortRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: 'http://127.0.0.1:8888', 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'arxiv', source: '2510.25889' }),
+  });
+  assert.equal(crossPortRes.status, 403, 'cross-port same-IP Origin must be rejected 403');
+
+  const nullOriginRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: 'null', 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'arxiv', source: '2510.25889' }),
+  });
+  assert.equal(nullOriginRes.status, 403, 'Origin: null must be rejected 403');
+
+  const noHeaderCookieRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'arxiv', source: '2510.25889' }),
+  });
+  assert.equal(noHeaderCookieRes.status, 403, 'cookie-only write without X-Fmux-Request: 1 must be rejected 403');
+
+  // 2) Streaming PDF upload: invalid magic -> 400 (zero tmp left); oversize -> 413 (zero tmp left); valid -> 200
+  const badMagicRes = await fetch(`${base}/api/papers/upload?name=fake.pdf`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: base, 'X-Fmux-Request': '1', 'Content-Type': 'application/pdf' },
+    body: Buffer.from('NOT_A_PDF_DATA_12345'),
+  });
+  assert.equal(badMagicRes.status, 400);
+  const inboxDir = path.join(papersDir, '_inbox');
+  assert.deepEqual(fs.readdirSync(inboxDir).filter((n) => n.startsWith('.tmp-')), []);
+
+  const bigRes = await fetch(`${base}/api/papers/upload?name=huge.pdf`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/pdf' },
+    body: Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(2048, 0x41)]),
+  });
+  assert.equal(bigRes.status, 413);
+  assert.deepEqual(fs.readdirSync(inboxDir).filter((n) => n.startsWith('.tmp-')), []);
+
+  const okUpRes = await fetch(`${base}/api/papers/upload?name=my%20paper.pdf`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: base, 'X-Fmux-Request': '1', 'Content-Type': 'application/pdf' },
+    body: Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'),
+  });
+  assert.equal(okUpRes.status, 200);
+  const upData = await okUpRes.json();
+  assert.equal(upData.ok, true);
+  assert.ok(upData.inboxRelPath.startsWith('_inbox/'));
+
+  // 3) Local blocked secret path (.env) rejected 403 via isBlockedSecretPath
+  const dotEnv = path.join(outsideDir, '.env');
+  fs.writeFileSync(dotEnv, 'SECRET=123\n');
+  const secRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'local', source: dotEnv }),
+  });
+  assert.equal(secRes.status, 403);
+
+  // 4) Valid arXiv read (claude -> effort:medium), uploaded PDF read, RL101 upgrade (locked paperId dir), and followup all launch with attach:false
+  const readArxiv = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { Cookie: cookie, Origin: base, 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'arxiv', source: 'https://arxiv.org/abs/2510.25889', mode: 'briefing', agent: 'claude' }),
+  });
+  assert.equal(readArxiv.status, 200);
+  assert.equal(launchedCalls.at(-1).attach, false);
+  assert.equal(launchedCalls.at(-1).effort, 'medium');
+  assert.match(launchedCalls.at(-1).prompt, /2510\.25889/);
+
+  const readUp = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceType: 'upload', source: upData.inboxRelPath, mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(readUp.status, 200);
+  assert.equal(launchedCalls.at(-1).attach, false);
+
+  const upgradeRl = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paperId: '2611.18562_pear_rurl', mode: 'rl101', agent: 'codex' }),
+  });
+  assert.equal(upgradeRl.status, 200);
+  assert.equal(launchedCalls.at(-1).attach, false);
+  assert.ok(launchedCalls.at(-1).prompt.includes('2611.18562_pear_rurl/rl101/RL101_Tutorial.md'), 'RL101 upgrade must lock existing paper directory');
+
+  const followRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/followup`, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ doc: 'rl101', question: 'Explain score centering', agent: 'codex' }),
+  });
+  assert.equal(followRes.status, 200);
+  assert.equal(launchedCalls.at(-1).attach, false);
+  assert.match(launchedCalls.at(-1).prompt, /Explain score centering/);
+});

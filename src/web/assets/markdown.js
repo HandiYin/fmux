@@ -71,11 +71,20 @@ function fileApiUrl(pathStr, cwd = '') {
   return `/api/file?${q}`;
 }
 
-function classifyUrl(rawUrl, { cwd = '', isImage = false } = {}) {
+function classifyUrl(rawUrl, { cwd = '', isImage = false, resolveLocalUrl = null } = {}) {
   const s = String(rawUrl || '').trim();
   if (!s) return null;
   if (/^file:\/\//i.test(s) || LOCAL_ROOT_RE.test(s)) {
     const { clean, lineStart, lineEnd } = stripLineFrag(s);
+    if (typeof resolveLocalUrl === 'function') {
+      const scoped = resolveLocalUrl(clean, { isImage, cwd });
+      if (!scoped) return null;
+      return {
+        kind: 'scoped-asset',
+        href: scoped,
+        isImg: isImage || IMAGE_EXT_RE.test(clean),
+      };
+    }
     return {
       kind: 'file',
       href: fileApiUrl(clean, cwd),
@@ -100,6 +109,18 @@ function classifyUrl(rawUrl, { cwd = '', isImage = false } = {}) {
   if (s.startsWith('#')) {
     return { kind: 'anchor', href: s };
   }
+  // Scoped local resolver takes precedence for relative paths (e.g. Papers Tab asset sandbox)
+  if (typeof resolveLocalUrl === 'function' && !/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith('//')) {
+    const { clean } = stripLineFrag(s);
+    if (!clean || clean.startsWith('/api/')) return null;
+    const scoped = resolveLocalUrl(clean, { isImage, cwd });
+    if (!scoped) return null;
+    return {
+      kind: 'scoped-asset',
+      href: scoped,
+      isImg: isImage || IMAGE_EXT_RE.test(clean),
+    };
+  }
   // Relative file path when rendering with a known session/file cwd (e.g. docs/webmux.zh.md or ./plot.png)
   if (cwd && !/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith('//')) {
     const { clean, lineStart, lineEnd } = stripLineFrag(s);
@@ -123,6 +144,10 @@ function classifyUrl(rawUrl, { cwd = '', isImage = false } = {}) {
 }
 
 function buildLinkHtml(labelHtml, info) {
+  if (info.kind === 'scoped-asset') {
+    const icon = info.isImg ? '🖼' : '📄';
+    return `<a class="md-link md-paper-asset-link" href="${esc(info.href)}" target="_blank" rel="noopener noreferrer"><span class="md-link-ico">${icon}</span>${labelHtml}</a>`;
+  }
   if (info.kind === 'file') {
     const icon = info.isImg ? '🖼' : info.isMedia ? '▶' : '📄';
     const lAttr = info.lineStart ? ` data-line-start="${info.lineStart}" data-line-end="${info.lineEnd || info.lineStart}"` : '';
@@ -170,6 +195,7 @@ function isTableSep(line) {
 
 function renderMarkdown(raw, depth = 0, opts = {}) {
   const cwd = opts?.cwd || '';
+  const resolveLocalUrl = typeof opts?.resolveLocalUrl === 'function' ? opts.resolveLocalUrl : null;
   const src = String(raw || '').replace(/\r\n/g, '\n').replace(/[\u0000\u0001]/g, '');
   const blocks = [];
   const stashBlock = (html) => { const id = blocks.length; blocks.push(html); return `\u0000BLOCK_${id}\u0000`; };
@@ -252,12 +278,12 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
       .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
         const rawAlt = restoreRaw(alt);
         const rawUrl = restoreRaw(url);
-        const info = classifyUrl(rawUrl, { cwd, isImage: true });
+        const info = classifyUrl(rawUrl, { cwd, isImage: true, resolveLocalUrl });
         return info ? stashIn(buildImageHtml(rawAlt, info), restoreRaw(m)) : m;
       })
       .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
         const rawUrl = restoreRaw(url);
-        const info = classifyUrl(rawUrl, { cwd });
+        const info = classifyUrl(rawUrl, { cwd, resolveLocalUrl });
         if (!info) return m;
         const inner = esc(label).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
         return stashIn(buildLinkHtml(inner, info), restoreRaw(m));
@@ -267,7 +293,7 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
         let url = restoreRaw(rawUrl);
         let trail = '';
         while (/[.,;:!?。，；！？]$/.test(url)) { trail = url.slice(-1) + trail; url = url.slice(0, -1); }
-        const info = classifyUrl(url, { cwd });
+        const info = classifyUrl(url, { cwd, resolveLocalUrl });
         if (!info) return m;
         return `${lead}${stashIn(buildLinkHtml(esc(url), info), url)}${trail}`;
       });

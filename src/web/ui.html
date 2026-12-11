@@ -45,6 +45,7 @@
   <nav class="mode-nav">
     <button class="mode-btn active" data-mode="sessions"><span><b class="num">01</b>SESSIONS<b id="navAttnCnt" class="m-cnt attn" style="display:none" title="待你授权 / 回复 / 接入的会话数">0</b></span></button>
     <button class="mode-btn" data-mode="gpu"><span><b class="num">02</b>GPU<b id="navGpuCnt" class="m-cnt" style="display:none">0</b></span></button>
+    <button class="mode-btn" data-mode="papers"><span><b class="num">03</b>PAPERS<b id="navPaperCnt" class="m-cnt" style="display:none">0</b></span></button>
   </nav>
 
   <div class="header-right">
@@ -569,6 +570,130 @@
   </div>
 </section>
 
+<!-- 03 // PAPER READING WORKBENCH -->
+<section id="viewPapers" class="papers-view" style="display:none">
+  <aside class="papers-sidebar">
+    <div class="papers-side-head">
+      <div class="papers-side-title">
+        <span class="gpu-title">03 // PAPERS</span>
+        <span id="papersCountBadge" class="u-chip">0</span>
+      </div>
+      <div class="papers-side-actions">
+        <button id="papersRefreshBtn" type="button" class="btn xs ghost" title="重新扫描本地论文库">SYNC</button>
+        <button id="papersAddBtn" type="button" class="btn xs solid" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ READ PAPER</button>
+      </div>
+    </div>
+    <div class="papers-search-wrap">
+      <input id="papersSearch" type="search" placeholder="搜索标题、arXiv ID、关键词…" autocomplete="off" />
+      <div class="papers-filters">
+        <button type="button" class="btn xs ghost active" data-pfilter="all">ALL</button>
+        <button type="button" class="btn xs ghost" data-pfilter="rl101">RL101</button>
+        <button type="button" class="btn xs ghost" data-pfilter="gif">GIF</button>
+        <button type="button" class="btn xs ghost" data-pfilter="pdf">PDF</button>
+      </div>
+    </div>
+    <div id="papersList" class="papers-list"></div>
+  </aside>
+
+  <div class="papers-main">
+    <div id="paperReaderHead" class="paper-reader-head" style="display:none">
+      <div class="paper-head-top">
+        <h2 id="paperDetailTitle" class="paper-detail-title"></h2>
+        <div id="paperDetailActions" class="paper-detail-actions"></div>
+      </div>
+      <div class="paper-head-bar">
+        <div id="paperDetailMeta" class="paper-detail-meta"></div>
+        <div id="paperDocTabs" class="subtabs paper-doc-tabs"></div>
+      </div>
+    </div>
+    <div class="paper-reader-split">
+      <div id="paperReaderBody" class="paper-reader-body"></div>
+      <nav id="paperToc" class="paper-toc" style="display:none"></nav>
+    </div>
+  </div>
+</section>
+
+<!-- Modal: Submit Paper for Reading -->
+<dialog id="readPaperDialog" class="handoff-dialog">
+  <div class="modal-stripe"></div>
+  <form id="readPaperForm" class="modal-body">
+    <h3 id="readPaperDlgTitle" style="margin:0 0 6px;font-size:16px">📖 READ PAPER // 提交论文精读任务</h3>
+    <div class="handoff-status">自动按 <code>paper-reading</code> Skill 规范拉起干净会话（默认 medium 思考强度，不抢占当前飞书会话），精读完成后自动出现在 03 // PAPERS。</div>
+    <div id="readPaperSourceSection">
+      <div class="handoff-row">
+        <div class="field" style="flex:0.8">
+          <label>来源类型</label>
+          <select id="readPaperSourceType">
+            <option value="arxiv">arXiv ID / 链接</option>
+            <option value="upload">上传本地 PDF (≤30MB)</option>
+            <option value="local">服务器本地路径</option>
+          </select>
+        </div>
+        <div id="readPaperTextWrap" class="field" style="flex:1.6">
+          <label>arXiv 链接 / ID 或文件路径</label>
+          <input id="readPaperSource" placeholder="2510.25889 或 https://arxiv.org/abs/2510.25889" autocomplete="off" />
+        </div>
+        <div id="readPaperFileWrap" class="field" style="flex:1.6;display:none">
+          <label>选择 PDF 文件（流式直传至 _inbox/）</label>
+          <input id="readPaperFile" type="file" accept=".pdf,application/pdf" />
+        </div>
+      </div>
+    </div>
+    <div class="handoff-row">
+      <div class="field" style="flex:1.2">
+        <label>精读模式</label>
+        <select id="readPaperMode">
+          <option value="briefing">briefing — 速读简报 + OmniEgoCap 图解 + Supp 推导（默认）</option>
+          <option value="rl101">rl101 — 第一性原理递进教程 + Toy Demo + GIF 动画</option>
+        </select>
+      </div>
+      <div class="field" style="flex:0.8">
+        <label>Agent</label>
+        <select id="readPaperAgent"></select>
+      </div>
+    </div>
+    <div class="field">
+      <label>特别关注点（可选）</label>
+      <input id="readPaperFocus" placeholder="例如：重点拆解异步 RL 的梯度滞后补偿与消融实验" autocomplete="off" />
+    </div>
+    <p id="readPaperErr" class="proj-dlg-err" style="display:none"></p>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="this.closest('dialog').close()">CANCEL</button>
+      <button id="readPaperSubmitBtn" type="submit" class="btn solid">LAUNCH READING ↪</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modal: Paper Follow-up Question -->
+<dialog id="paperFollowupDialog" class="handoff-dialog">
+  <div class="modal-stripe"></div>
+  <form id="paperFollowupForm" class="modal-body">
+    <h3 id="paperFollowupTitle" style="margin:0 0 6px;font-size:16px">💬 追问论文</h3>
+    <div class="handoff-row">
+      <div class="field" style="flex:1">
+        <label>优先参考文档</label>
+        <select id="paperFollowupDoc">
+          <option value="briefing">Briefing (README.md)</option>
+          <option value="rl101">RL101 教程 (RL101_Tutorial.md)</option>
+        </select>
+      </div>
+      <div class="field" style="flex:1">
+        <label>Agent</label>
+        <select id="paperFollowupAgent"></select>
+      </div>
+    </div>
+    <div class="field">
+      <label>你的问题</label>
+      <textarea id="paperFollowupQuestion" rows="4" required placeholder="例如：这个 loss 和我们手部融合里的接触损失有什么本质区别？"></textarea>
+    </div>
+    <p id="paperFollowupErr" class="proj-dlg-err" style="display:none"></p>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="this.closest('dialog').close()">CANCEL</button>
+      <button id="paperFollowupSubmitBtn" type="submit" class="btn solid">START FOLLOW-UP ↪</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Modal: Deploy New Session (Always tmux + full yolo permissions) -->
 <dialog id="newDialog" class="deploy-dialog">
   <div class="modal-stripe"></div>
@@ -1075,6 +1200,7 @@
 <script src="/assets/wallpaper.js"></script>
 <script src="/assets/voice.js"></script>
 <script src="/assets/projects.js"></script>
+<script src="/assets/papers.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>
