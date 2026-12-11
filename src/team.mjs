@@ -4089,7 +4089,7 @@ export class TeamCoordinator extends EventEmitter {
     for (const r of this.councilReviewerList(council)) {
       if (!r?.id) continue;
       const member = team.members?.[r.id];
-      if (!member || member.spawnedBy !== 'supervisor') continue;
+      if (!member || member.spawnedBy !== 'supervisor' || member.humanTakeover) continue;
       this.maybeScheduleAutoRetire(projectId, r.id, { reason, graceMs });
     }
   }
@@ -4105,47 +4105,55 @@ export class TeamCoordinator extends EventEmitter {
     leadName = 'Supervisor',
   }) {
     // 1) Reuse Plan Reviewer in Acceptance phase (live or retired-resumable) to preserve codebase context!
+    // Never reuse, deliver to, overwrite, or schedule retirement for a human-taken-over Reviewer.
     if (priorReviewerId) {
-      const livePrior = this.findLiveSessionByIdOrRef(priorReviewerId, { allowFuzzy: false });
-      if (livePrior && livePrior.kind !== 'shell' && (!agent || livePrior.kind === agent)) {
-        const sid = sessionProjectIdentity(livePrior);
-        this.cancelAutoRetire(project.id, sid);
-        await this.deliver(livePrior, revPrompt);
-        this.ensureMemberRecord(team, livePrior, {
-          role: `Reviewer (${councilId})`,
-          spawnedBy: 'supervisor',
-          isReviewer: true,
-          agent: livePrior.kind || agent,
-          cwd: livePrior.cwd || project.rootCwd || '~',
-          spawnSessionKey: livePrior.key || '',
-          spawnPaneInstanceId: extractSessionPaneInstanceId(livePrior),
-          spawnTmuxSession: livePrior.tmuxSession || '',
-          humanTakeover: false,
-          retired: false,
-        });
-        return { session: livePrior, sid, reused: true };
-      }
-      const retiredRec = team.members?.[priorReviewerId];
-      if (retiredRec?.retired && retiredRec.conversationId && (!agent || String(retiredRec.agent || '').toLowerCase() === agent)) {
-        try {
-          const rev = await this.reviveWorker(project.id, priorReviewerId, { prompt: revPrompt, actor: leadName, force: true });
-          const liveRev = rev.session;
-          const sid = sessionProjectIdentity(liveRev);
-          this.ensureMemberRecord(team, liveRev, {
+      const priorMember = team.members?.[priorReviewerId];
+      const livePrior = priorMember?.humanTakeover
+        ? null
+        : this.findLiveSessionByIdOrRef(priorReviewerId, { allowFuzzy: false, projectId: project.id });
+      const liveSid = livePrior ? sessionProjectIdentity(livePrior) : '';
+      const liveMember = liveSid ? team.members?.[liveSid] : null;
+      const isTakenOver = Boolean(priorMember?.humanTakeover || liveMember?.humanTakeover);
+      if (!isTakenOver) {
+        if (livePrior && livePrior.kind !== 'shell' && (!agent || livePrior.kind === agent)) {
+          this.cancelAutoRetire(project.id, liveSid);
+          await this.deliver(livePrior, revPrompt);
+          this.ensureMemberRecord(team, livePrior, {
             role: `Reviewer (${councilId})`,
             spawnedBy: 'supervisor',
             isReviewer: true,
-            agent: liveRev.kind || agent,
-            cwd: liveRev.cwd || project.rootCwd || '~',
-            spawnSessionKey: liveRev.key || '',
-            spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
-            spawnTmuxSession: liveRev.tmuxSession || '',
+            agent: livePrior.kind || agent,
+            cwd: livePrior.cwd || project.rootCwd || '~',
+            spawnSessionKey: livePrior.key || '',
+            spawnPaneInstanceId: extractSessionPaneInstanceId(livePrior),
+            spawnTmuxSession: livePrior.tmuxSession || '',
             humanTakeover: false,
             retired: false,
           });
-          return { session: liveRev, sid, reused: true };
-        } catch (err) {
-          log('warn', 'team.reviewer_reuse_fallback', { projectId: project.id, priorReviewerId, message: err.message });
+          return { session: livePrior, sid: liveSid, reused: true };
+        }
+        const retiredRec = team.members?.[priorReviewerId];
+        if (retiredRec?.retired && !retiredRec.humanTakeover && retiredRec.conversationId && (!agent || String(retiredRec.agent || '').toLowerCase() === agent)) {
+          try {
+            const rev = await this.reviveWorker(project.id, priorReviewerId, { prompt: revPrompt, actor: leadName, force: true });
+            const liveRev = rev.session;
+            const sid = sessionProjectIdentity(liveRev);
+            this.ensureMemberRecord(team, liveRev, {
+              role: `Reviewer (${councilId})`,
+              spawnedBy: 'supervisor',
+              isReviewer: true,
+              agent: liveRev.kind || agent,
+              cwd: liveRev.cwd || project.rootCwd || '~',
+              spawnSessionKey: liveRev.key || '',
+              spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
+              spawnTmuxSession: liveRev.tmuxSession || '',
+              humanTakeover: false,
+              retired: false,
+            });
+            return { session: liveRev, sid, reused: true };
+          } catch (err) {
+            log('warn', 'team.reviewer_reuse_fallback', { projectId: project.id, priorReviewerId, message: err.message });
+          }
         }
       }
     }

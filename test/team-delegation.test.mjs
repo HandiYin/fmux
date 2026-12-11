@@ -1003,3 +1003,132 @@ test('C-05 R2 P1-3: retired Reviewer cleanup verifies original instance and neve
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('C-05 R3 P1: acceptance reviewer reuse respects humanTakeover (plan -> accept -> retire)', async () => {
+  const tmp = mkTempDir('fmux-c05-r3-takeover-');
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const { registry, projectStore, project, team, killed, delivered } = makeHarness({ tmp, rootCwd });
+  try {
+    const lead = makeSession({
+      key: '%1',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:lead-c05-r3',
+      conversationId: 'lead-c05-r3',
+    });
+    registry.sessions.set(lead.key, lead);
+    projectStore.assign(lead, project.id);
+    await team.setSupervisor(project.id, lead.key);
+    const tObj = team.getTeam(project.id);
+
+    // --- Negative case: human takes over still-live Plan Reviewer between plan and acceptance ---
+    const negPlan = await team.openCouncil(project.id, {
+      topic: 'Neg: plan review before takeover',
+      brief: 'Plan brief',
+      phase: 'plan',
+      propositionId: 'P-C05-NEG',
+    });
+    const negPlanRevSid = negPlan.council.reviewerId;
+    const negPlanRevKey = negPlan.council.reviewerKey;
+    const negPlanRevName = negPlan.council.reviewerName;
+    assert.ok(negPlanRevSid && negPlanRevKey);
+
+    await team.decideCouncil(project.id, negPlan.council.id, { decision: 'approve', note: 'plan approved' });
+
+    // Human takes over the still-live Plan Reviewer before acceptance opens
+    const takeoverAt = 1700000123456;
+    team.setHumanTakeover(project.id, negPlanRevSid, true);
+    tObj.members[negPlanRevSid].humanTakeoverAt = takeoverAt;
+    assert.equal(tObj.members[negPlanRevSid].humanTakeover, true);
+
+    const deliveredCountBeforeNegAccept = delivered.length;
+    const negAccept = await team.openCouncil(project.id, {
+      topic: 'Neg: acceptance review must spawn fresh reviewer',
+      brief: 'Acceptance brief',
+      phase: 'accept',
+      propositionId: 'P-C05-NEG',
+    });
+
+    assert.equal(negAccept.council.reusedReviewer, false, 'Must NOT reuse a human-taken-over Plan Reviewer');
+    assert.notEqual(negAccept.council.reviewerId, negPlanRevSid, 'Acceptance must use an independent fresh Reviewer');
+    assert.notEqual(negAccept.council.reviewerKey, negPlanRevKey);
+
+    const deliveriesDuringNegAccept = delivered.slice(deliveredCountBeforeNegAccept);
+    assert.equal(
+      deliveriesDuringNegAccept.some((d) => d.key === negPlanRevKey || d.name === negPlanRevName),
+      false,
+      'Must NOT deliver acceptance review prompt to human-taken-over Plan Reviewer',
+    );
+    assert.equal(tObj.members[negPlanRevSid].humanTakeover, true, 'humanTakeover must remain true');
+    assert.equal(tObj.members[negPlanRevSid].humanTakeoverAt, takeoverAt, 'humanTakeoverAt must remain unchanged');
+    assert.equal(tObj.members[negPlanRevSid].retired, false);
+
+    // Close acceptance council and wait past retireGraceMs (25ms) + run sweep
+    const negAcceptRevKey = negAccept.council.reviewerKey;
+    await team.decideCouncil(project.id, negAccept.council.id, { decision: 'approve', note: 'accept approved' });
+    await new Promise((r) => setTimeout(r, 80));
+    team.sweepPendingRetires({ now: Date.now() + 60_000 });
+
+    assert.equal(
+      killed.some((k) => k.key === negPlanRevKey || k.name === negPlanRevName),
+      false,
+      'Must NEVER kill human-taken-over Plan Reviewer after council ends',
+    );
+    assert.equal(registry.sessions.has(negPlanRevKey), true, 'Human-taken-over Plan Reviewer must remain live');
+    assert.equal(tObj.members[negPlanRevSid].humanTakeover, true);
+    assert.equal(tObj.members[negPlanRevSid].humanTakeoverAt, takeoverAt);
+    assert.equal(
+      killed.some((k) => k.key === negAcceptRevKey),
+      true,
+      'Fresh independent Acceptance Reviewer must be auto-retired after council ends',
+    );
+
+    // --- Positive case: non-taken-over Plan Reviewer is reused in acceptance and retired afterwards ---
+    const posPlan = await team.openCouncil(project.id, {
+      topic: 'Pos: plan review without takeover',
+      brief: 'Plan brief pos',
+      phase: 'plan',
+      propositionId: 'P-C05-POS',
+    });
+    const posPlanRevSid = posPlan.council.reviewerId;
+    const posPlanRevKey = posPlan.council.reviewerKey;
+    assert.equal(tObj.members[posPlanRevSid].humanTakeover, false);
+
+    await team.decideCouncil(project.id, posPlan.council.id, { decision: 'approve', note: 'plan approved' });
+
+    const deliveredCountBeforePosAccept = delivered.length;
+    const posAccept = await team.openCouncil(project.id, {
+      topic: 'Pos: acceptance review reuses plan reviewer',
+      brief: 'Acceptance brief pos',
+      phase: 'accept',
+      propositionId: 'P-C05-POS',
+    });
+
+    assert.equal(posAccept.council.reusedReviewer, true, 'Non-taken-over Plan Reviewer must be reused');
+    assert.equal(posAccept.council.reviewerId, posPlanRevSid);
+    assert.equal(posAccept.council.reviewerKey, posPlanRevKey);
+
+    const deliveriesDuringPosAccept = delivered.slice(deliveredCountBeforePosAccept);
+    assert.equal(
+      deliveriesDuringPosAccept.some((d) => d.key === posPlanRevKey),
+      true,
+      'Reused Plan Reviewer must receive acceptance review prompt',
+    );
+
+    await team.decideCouncil(project.id, posAccept.council.id, { decision: 'approve', note: 'accept approved' });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(
+      killed.some((k) => k.key === posPlanRevKey),
+      true,
+      'Reused non-taken-over Plan Reviewer must be auto-retired after acceptance council ends',
+    );
+    assert.equal(tObj.members[posPlanRevSid].retired, true);
+  } finally {
+    team.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
