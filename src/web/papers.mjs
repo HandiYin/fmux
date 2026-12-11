@@ -127,6 +127,32 @@ function statBoundedRegularFile(baseRealDir, targetPath) {
   return { realPath: real, size: st.size, mtimeMs: st.mtimeMs };
 }
 
+// Fast O(1) PDF completeness guard (checks %PDF- magic header and %%EOF trailer in tail 4KB; zero SHA256).
+// Prevents in-progress / truncated curl downloads from appearing in 03 // PAPERS and breaking the PDF viewer.
+function isCompletePdfFile(realPath, size = 0) {
+  if (!realPath || size < 10) return false;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0);
+  let fd;
+  try {
+    fd = fs.openSync(realPath, openFlags);
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || fst.size < 10) return false;
+    const head = Buffer.allocUnsafe(5);
+    if (fs.readSync(fd, head, 0, 5, 0) < 5) return false;
+    if (head.toString('ascii') !== '%PDF-') return false;
+    const tailLen = Math.min(fst.size, 4096);
+    const tail = Buffer.allocUnsafe(tailLen);
+    const n = fs.readSync(fd, tail, 0, tailLen, fst.size - tailLen);
+    return tail.subarray(0, n).includes('%%EOF');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 // Atomic regular-file writer strictly bounded inside baseRealDir (rejects symlink target via lstatSync).
 function writeBoundedRegularFile(baseRealDir, filename, content, { maxBytes = MAX_NOTES_BYTES } = {}) {
   const safeFile = path.basename(String(filename || '').trim());
@@ -669,7 +695,8 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
 
     const briefingHead = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_HEAD_BYTES });
     const rl101Head = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'rl101', 'RL101_Tutorial.md'), { maxBytes: MAX_HEAD_BYTES });
-    const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']));
+    const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']))
+      .filter((p) => isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size));
     const rootScripts = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.py', '.sh']));
     const figures = scanBoundedSubdirFiles(paperRealDir, 'figures', IMAGE_EXTS);
     const animations = scanBoundedSubdirFiles(paperRealDir, 'rl101/animations', IMAGE_EXTS);
@@ -754,7 +781,12 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       const meta = inspectPaperDir(rootReal, ent.name, manifest, libMeta);
       if (meta) items.push(meta);
     }
-    items.sort((a, b) => (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id));
+    items.sort((a, b) => {
+      const aDone = (a.hasBriefing || a.hasRl101) ? 1 : 0;
+      const bDone = (b.hasBriefing || b.hasRl101) ? 1 : 0;
+      if (aDone !== bDone) return bDone - aDone;
+      return (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id);
+    });
     const cleanQ = String(q || '').trim().toLowerCase();
     const filtered = cleanQ
       ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost} ${p.sourceUrl}`.toLowerCase().includes(cleanQ))
@@ -793,12 +825,14 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
         url: paperAssetUrl(id, f.relPath),
       });
     }
-    const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf'])).map((p) => ({
-      name: p.name,
-      relPath: p.relPath,
-      size: p.size,
-      url: paperAssetUrl(id, p.relPath),
-    }));
+    const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']))
+      .filter((p) => isCompletePdfFile(path.join(paperRealDir, p.relPath), p.size))
+      .map((p) => ({
+        name: p.name,
+        relPath: p.relPath,
+        size: p.size,
+        url: paperAssetUrl(id, p.relPath),
+      }));
     const notebooks = scanBoundedSubdirFiles(paperRealDir, 'rl101', new Set(['.ipynb', '.py'])).map((n) => ({
       name: n.name,
       relPath: n.relPath,
@@ -1250,11 +1284,16 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       ? `3. **锁定输出目录（严禁新建其他目录名）**：请直接落盘到既有目录 \`${lockedDir}/\`（${cleanMode === 'rl101' ? `生成 \`${lockedDir}/rl101/RL101_Tutorial.md\`、可运行 \`.ipynb\`/\`.py\` 与 \`${lockedDir}/rl101/animations/*.gif\`` : `更新 \`${lockedDir}/README.md\` 与 \`${lockedDir}/figures/*.png\``}）。`
       : `3. **落盘目录**：按 Skill 规范落盘到 \`${rootReal}/<arxiv_id_or_slug>/\`（仅含英文/数字/下划线/短横线，如 \`2026_pi05_report\` 或 \`openreview_<id>_<slug>\`，不要留在 \`_inbox\` 内）。`;
 
+    const downloadGuard = [
+      '   - **防卡死与下载提速要求**：下载外部网页/arXiv/GitHub/PDF 前，先检测本机代理 `127.0.0.1:7897`（如 `(exec 3<>/dev/tcp/127.0.0.1/7897) 2>/dev/null && export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897`，可比直连提速 50×+）；所有 `curl` 必须带 `--connect-timeout 15 --max-time 120` 严禁无超时挂死；大文件先下载到 `/tmp/` 或 `.part` 临时文件，下载完成后再原子 `mv` 入目标目录（避免半成品 PDF 提前暴露在 03 // PAPERS）。',
+    ];
+
     const prompt = [
       `请先完整读取并严格遵循 \`/home/ubuntu/.agents/skills/paper-reading/SKILL.md\` 规范，以 **\`${cleanMode}\`** 模式精读以下论文/技术报告：`,
       '',
       `1. **论文来源**：${sourceDesc}`,
       ...(sourceDirective ? [`   - **抓取与解析要求**：${sourceDirective}`] : []),
+      ...((stype === 'url' || stype === 'web' || stype === 'arxiv') && !lockedDir ? downloadGuard : []),
       `2. **精读模式**：\`${cleanMode}\`${cleanMode === 'rl101' ? '（第一性原理递进教程 + 真实可运行 Toy Demo + OmniEgoCap 风格 GIF 动画）' : '（Takeaway-First 速读简报 + 直观 OmniEgoCap 图解 + Supplement 数学推导）'}`,
       outputDirective,
       ...(cleanFocus ? [`4. **用户特别关注点**：${cleanFocus}`] : []),

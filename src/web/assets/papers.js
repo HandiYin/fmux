@@ -103,6 +103,7 @@
   function renderPaperCardHtml(p) {
     const active = p.id === pState.selectedId ? ' active' : '';
     const badges = [
+      (!p.hasBriefing && !p.hasRl101) ? '<span class="p-dot-tag brief">PDF</span>' : '',
       p.hasRl101 ? '<span class="p-dot-tag rl101">RL101</span>' : '',
       p.gifCount > 0 ? `<span class="p-dot-tag gif">GIF</span>` : '',
       (p.hasNotes || p.commentCount > 0) ? `<span class="p-dot-tag notes">📝${p.commentCount ? ` ${p.commentCount}` : ''}</span>` : '',
@@ -753,7 +754,8 @@
           await selectPaper(pState.selectedId);
         }
       } else if (pState.papers.length && !pState.selectedId) {
-        await selectPaper(pState.papers[0].id);
+        const preferred = pState.papers.find((p) => p.hasBriefing || p.hasRl101) || pState.papers[0];
+        await selectPaper(preferred.id);
       } else if (!pState.papers.length) {
         pState.selectedId = '';
         pState.detail = null;

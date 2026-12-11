@@ -510,6 +510,20 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
   const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
 
   // 1) Non-arXiv paper metadata surfaces sourceUrl & sourceHost, and is searchable by domain
+  // Also verify truncated/in-progress PDF-only folders are hidden until complete, and completed briefings sort ahead of standalone PDFs
+  const truncatedDir = path.join(papersDir, '2612.99999_downloading');
+  fs.mkdirSync(truncatedDir, { recursive: true });
+  fs.writeFileSync(path.join(truncatedDir, 'paper.pdf'), '%PDF-1.7\npartial stream without eof marker');
+
+  const completePdfOnlyDir = path.join(papersDir, '2612.88888_pdf_only');
+  fs.mkdirSync(completePdfOnlyDir, { recursive: true });
+  fs.writeFileSync(path.join(completePdfOnlyDir, 'paper.pdf'), '%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+
+  const allList = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.equal(allList.papers.some((p) => p.id === '2612.99999_downloading'), false, 'truncated in-progress PDF folder must be excluded');
+  assert.equal(allList.papers.some((p) => p.id === '2612.88888_pdf_only'), true, 'complete standalone PDF folder should still be listed');
+  assert.equal(allList.papers.at(-1).id, '2612.88888_pdf_only', 'standalone PDF-only folder must sort after completed briefings');
+
   const listByHost = await (await fetch(`${base}/api/papers?q=physicalintelligence`, { headers: auth })).json();
   assert.equal(listByHost.papers.length, 1);
   assert.equal(listByHost.papers[0].id, '2026_pi05_blog');
