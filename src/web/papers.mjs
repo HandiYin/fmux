@@ -455,15 +455,15 @@ function extractMarkdownSummary(text = '', fallbackTitle = '') {
     const line = rawLine.trim();
     if (!line) continue;
     if (!title && /^#\s+/.test(line)) {
-      title = line.replace(/^#\s+/, '').replace(/\*\*/g, '').trim().slice(0, 180);
+      title = line.replace(/^#\s+/, '').replace(/[`*]/g, '').trim().slice(0, 180);
       continue;
     }
     if (!takeaway && /^>\s*\*\*Takeaway\*\*/i.test(line)) {
-      takeaway = line.replace(/^>\s*\*\*Takeaway\*\*\s*[:：]?\s*/i, '').replace(/\*\*/g, '').trim().slice(0, 220);
+      takeaway = line.replace(/^>\s*\*\*Takeaway\*\*\s*[:：]?\s*/i, '').replace(/[`*]/g, '').trim().slice(0, 220);
       continue;
     }
     if (!takeaway && /^>\s+/.test(line) && !/^>\s*\[!/.test(line)) {
-      const candidate = line.replace(/^>\s+/, '').replace(/\*\*/g, '').trim();
+      const candidate = line.replace(/^>\s+/, '').replace(/[`*]/g, '').trim();
       if (candidate.length >= 16) takeaway = candidate.slice(0, 220);
     }
     if (title && takeaway) break;

@@ -237,6 +237,45 @@
     });
   }
 
+  function extractCleanHeadingText(h) {
+    if (!h) return '';
+    if (typeof h.cloneNode === 'function') {
+      const clone = h.cloneNode(true);
+      if (typeof clone.querySelectorAll === 'function') {
+        clone.querySelectorAll('.katex-mathml, annotation').forEach((n) => n.remove());
+      }
+      return String(clone.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    return String(h.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function scrollToPaperTarget(body, target, { behavior = 'smooth' } = {}) {
+    if (!body || !target || typeof body.getBoundingClientRect !== 'function' || typeof target.getBoundingClientRect !== 'function') return;
+    const align = (beh) => {
+      const bRect = body.getBoundingClientRect();
+      const tRect = target.getBoundingClientRect();
+      const nextTop = Math.max(0, body.scrollTop + (tRect.top - bRect.top) - 24);
+      if (typeof body.scrollTo === 'function') body.scrollTo({ top: nextTop, behavior: beh });
+      else body.scrollTop = nextTop;
+    };
+    align(behavior);
+    // If any image above the target is still loading, re-align cleanly once it finishes decoding
+    const pendingImgs = typeof body.querySelectorAll === 'function'
+      ? [...body.querySelectorAll('img')].filter((im) => !im.complete)
+      : [];
+    if (pendingImgs.length) {
+      let remaining = pendingImgs.length;
+      const onImgSettled = () => {
+        remaining -= 1;
+        if (remaining <= 0) align('auto');
+      };
+      for (const im of pendingImgs) {
+        im.addEventListener('load', onImgSettled, { once: true });
+        im.addEventListener('error', onImgSettled, { once: true });
+      }
+    }
+  }
+
   function buildToc(bodyEl) {
     const tocEl = $('paperToc');
     if (!tocEl || !bodyEl) return;
@@ -249,7 +288,7 @@
       const hid = `paper-sec-${idx}`;
       h.id = hid;
       const lvl = h.tagName === 'H3' ? ' lvl-3' : '';
-      return `<button type="button" class="paper-toc-item${lvl}" data-sec="${hid}">${esc(h.textContent || '')}</button>`;
+      return `<button type="button" class="paper-toc-item${lvl}" data-sec="${hid}">${esc(extractCleanHeadingText(h))}</button>`;
     }).join('');
     tocEl.innerHTML = `<div class="paper-toc-list">${links}</div>`;
     tocEl.querySelectorAll('.paper-toc-item').forEach((b) => {
@@ -258,11 +297,7 @@
         const target = document.getElementById(b.dataset.sec);
         if (!body || !target) return;
         tocEl.querySelectorAll('.paper-toc-item').forEach((x) => x.classList.toggle('active', x === b));
-        const bRect = body.getBoundingClientRect();
-        const tRect = target.getBoundingClientRect();
-        const nextTop = Math.max(0, body.scrollTop + (tRect.top - bRect.top) - 16);
-        if (typeof body.scrollTo === 'function') body.scrollTo({ top: nextTop, behavior: 'smooth' });
-        else body.scrollTop = nextTop;
+        scrollToPaperTarget(body, target, { behavior: 'smooth' });
       };
     });
   }
@@ -284,7 +319,7 @@
     const bTop = body.getBoundingClientRect().top;
     let activeId = headings[0].id;
     for (const h of headings) {
-      if (typeof h.getBoundingClientRect === 'function' && h.getBoundingClientRect().top - bTop <= 90) activeId = h.id;
+      if (typeof h.getBoundingClientRect === 'function' && h.getBoundingClientRect().top - bTop <= 48) activeId = h.id;
       else break;
     }
     tocEl.querySelectorAll('.paper-toc-item').forEach((item) => {
@@ -606,14 +641,21 @@
         const modeTag = pState.docTab === 'rl101' ? 'RL101 TUTORIAL' : 'PAPER BRIEFING';
         bodyEl.innerHTML = `
           <div class="paper-canvas">
-            <header class="paper-hero">
+            <div class="paper-hero">
               <div class="paper-hero-kicker">${modeTag} · UPDATED ${esc(fmtDateShort(m.updatedAt))}</div>
               <h1 class="paper-hero-title">${esc(m.title || m.id)}</h1>
               <div class="paper-hero-meta">${heroBadges}</div>
-            </header>
+            </div>
             <article class="paper-article md-body">${truncNotice}${mdHtml}</article>
           </div>
         `;
+        // Load local paper figures eagerly so TOC anchor jumps never suffer lazy-image layout shift
+        if (typeof bodyEl.querySelectorAll === 'function') {
+          bodyEl.querySelectorAll('img.md-img').forEach((im) => {
+            im.loading = 'eager';
+            im.decoding = 'async';
+          });
+        }
         buildToc(bodyEl);
         bodyEl.scrollTop = 0;
         syncScrollSpy();
@@ -1004,11 +1046,7 @@
         const target = document.getElementById(id);
         if (body && target && body.contains(target)) {
           e.preventDefault();
-          const bRect = body.getBoundingClientRect();
-          const tRect = target.getBoundingClientRect();
-          const nextTop = Math.max(0, body.scrollTop + (tRect.top - bRect.top) - 16);
-          if (typeof body.scrollTo === 'function') body.scrollTo({ top: nextTop, behavior: 'smooth' });
-          else body.scrollTop = nextTop;
+          scrollToPaperTarget(body, target, { behavior: 'smooth' });
         }
       });
     }
