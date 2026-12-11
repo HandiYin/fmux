@@ -61,7 +61,59 @@ function classifyBackgroundKind(description, logFile) {
   return 'command';
 }
 
-function parseGenericTasks(d) {
+const PENDING_SUBAGENT_TTL_MS = 5 * 60 * 1000;
+const MAX_PENDING_SUBAGENTS = 32;
+
+function isInvokeSubagentTool(name) {
+  return name === 'invoke_subagent' || String(name || '').endsWith(':invoke_subagent');
+}
+
+function isManageSubagentsTool(name) {
+  return name === 'manage_subagents' || String(name || '').endsWith(':manage_subagents');
+}
+
+function extractInvokeSubagentMeta(tc) {
+  const rawArgs = tc?.args || tc?.arguments || {};
+  const args = {};
+  for (const [k, v] of Object.entries(rawArgs)) args[k] = unwrapArg(v);
+  return {
+    typeName: oneLine(String(args.TypeName ?? args.typeName ?? ''), 48),
+    role: oneLine(String(args.Role ?? args.role ?? ''), 80),
+    model: oneLine(String(args.Model ?? args.model ?? ''), 64),
+    promptPreview: oneLine(String(args.Prompt ?? args.prompt ?? ''), 120),
+    callId: String(tc?.id || tc?.call_id || tc?.tool_call_id || ''),
+    wallAt: Date.now(),
+  };
+}
+
+function consumePendingSubagent(pending, d) {
+  if (!Array.isArray(pending) || !pending.length) return null;
+  const now = Date.now();
+  while (pending.length && now - pending[0].wallAt > PENDING_SUBAGENT_TTL_MS) {
+    pending.shift();
+  }
+  if (!pending.length) return null;
+  const callId = String(d?.tool_call_id || d?.call_id || '');
+  if (callId) {
+    const idx = pending.findIndex((item) => item.callId && item.callId === callId);
+    if (idx >= 0) return pending.splice(idx, 1)[0];
+  }
+  return pending.shift() || null;
+}
+
+function formatSubagentDescription(meta, taskId) {
+  const typeName = meta?.typeName || '';
+  const role = meta?.role || '';
+  const promptPreview = meta?.promptPreview || '';
+  if (typeName && role) return oneLine(`[${typeName}] ${role}`, 140);
+  if (role) return oneLine(role, 140);
+  if (typeName && promptPreview) return oneLine(`[${typeName}] ${promptPreview}`, 140);
+  if (typeName) return oneLine(`[${typeName}] Subagent ${taskId.slice(0, 8)}`, 140);
+  if (promptPreview) return oneLine(promptPreview, 140);
+  return `Subagent ${taskId.slice(0, 8)}`;
+}
+
+function parseGenericTasks(d, pendingSubagents = null) {
   const content = String(d.content || '');
   const ts = Date.parse(d.created_at) || Date.now();
   const events = [];
@@ -88,12 +140,17 @@ function parseGenericTasks(d) {
     const logMatch = content.match(/"logAbsoluteUri"\s*:\s*"file:\/\/([^"]+)"/);
     if (idMatch) {
       const taskId = idMatch[1];
+      const meta = consumePendingSubagent(pendingSubagents, d);
       events.push({
         type: 'task_start',
         taskId,
         shortId: `sub-${taskId.slice(0, 6)}`,
         kind: 'subagent',
-        description: `Subagent ${taskId.slice(0, 8)}`,
+        description: formatSubagentDescription(meta, taskId),
+        subagentType: meta?.typeName || '',
+        subagentRole: meta?.role || '',
+        subagentModel: meta?.model || '',
+        promptPreview: meta?.promptPreview || '',
         logFile: logMatch ? logMatch[1] : '',
         startedAt: ts,
       });
@@ -175,58 +232,88 @@ function parseSystemMessage(d) {
   return [];
 }
 
-// Adapter for Antigravity CLI (`agy`) transcript_full.jsonl / transcript.jsonl lines.
-export function agyAdapter(d) {
-  if (!d || typeof d !== 'object') return [];
-  if (d.type === 'USER_INPUT') {
-    const text = extractUserRequest(d.content);
-    return text ? [{ type: 'user', text }] : [];
-  }
-  if (d.type === 'PLANNER_RESPONSE') {
-    const out = [];
-    if (d.model) out.push({ type: 'model', model: d.model });
-    const inTok = Number(d.input_tokens) || 0;
-    const cacheReadTok = Number(d.cache_read_tokens) || 0;
-    const outTok = Number(d.output_tokens) || 0;
-    if (inTok > 0 || cacheReadTok > 0) {
-      // Verified on live agy transcript_full.jsonl: input_tokens is uncached delta, separate from cache_read_tokens.
-      out.push({
-        type: 'usage',
-        engine: 'agy',
-        model: d.model || '',
-        contextTokens: inTok + cacheReadTok,
-        inputTokens: inTok,
-        cacheReadTokens: cacheReadTok,
-        outputTokens: outTok,
-      });
+// Adapter factory for Antigravity CLI (`agy`) transcript_full.jsonl / transcript.jsonl lines.
+// Each instance maintains its own pending `invoke_subagent` metadata queue so concurrent sessions never cross-talk.
+export function createAgyAdapter() {
+  const pendingSubagents = [];
+
+  return function adapt(d) {
+    if (!d || typeof d !== 'object') return [];
+    if (d.type === 'USER_INPUT') {
+      pendingSubagents.length = 0;
+      const text = extractUserRequest(d.content);
+      return text ? [{ type: 'user', text }] : [];
     }
-    if (typeof d.thinking === 'string' && d.thinking.trim()) {
-      out.push({ type: 'thinking', text: d.thinking.trim() });
-    }
-    const tools = Array.isArray(d.tool_calls) ? d.tool_calls : [];
-    for (const tc of tools) {
-      out.push({ type: 'tool', name: tc.name, summary: agyToolSummary(tc.name, tc.args || tc.arguments) });
-      // Detect explicit task kill via manage_task.
-      if (tc.name === 'manage_task') {
-        const action = unwrapArg((tc.args || tc.arguments)?.Action);
-        const taskId = unwrapArg((tc.args || tc.arguments)?.TaskId);
-        if (action === 'kill' && taskId) {
-          out.push({ type: 'task_end', taskId, status: 'killed', summary: '已终止', endedAt: Date.parse(d.created_at) || Date.now() });
+    if (d.type === 'PLANNER_RESPONSE') {
+      const out = [];
+      if (d.model) out.push({ type: 'model', model: d.model });
+      const inTok = Number(d.input_tokens) || 0;
+      const cacheReadTok = Number(d.cache_read_tokens) || 0;
+      const outTok = Number(d.output_tokens) || 0;
+      if (inTok > 0 || cacheReadTok > 0) {
+        // Verified on live agy transcript_full.jsonl: input_tokens is uncached delta, separate from cache_read_tokens.
+        out.push({
+          type: 'usage',
+          engine: 'agy',
+          model: d.model || '',
+          contextTokens: inTok + cacheReadTok,
+          inputTokens: inTok,
+          cacheReadTokens: cacheReadTok,
+          outputTokens: outTok,
+        });
+      }
+      if (typeof d.thinking === 'string' && d.thinking.trim()) {
+        out.push({ type: 'thinking', text: d.thinking.trim() });
+      }
+      const tools = Array.isArray(d.tool_calls) ? d.tool_calls : [];
+      for (const tc of tools) {
+        out.push({ type: 'tool', name: tc.name, summary: agyToolSummary(tc.name, tc.args || tc.arguments) });
+        if (isInvokeSubagentTool(tc.name)) {
+          pendingSubagents.push(extractInvokeSubagentMeta(tc));
+          if (pendingSubagents.length > MAX_PENDING_SUBAGENTS) pendingSubagents.shift();
+        }
+        // Detect explicit task kill via manage_task.
+        if (tc.name === 'manage_task') {
+          const action = unwrapArg((tc.args || tc.arguments)?.Action);
+          const taskId = unwrapArg((tc.args || tc.arguments)?.TaskId);
+          if (action === 'kill' && taskId) {
+            out.push({ type: 'task_end', taskId, status: 'killed', summary: '已终止', endedAt: Date.parse(d.created_at) || Date.now() });
+          }
+        }
+        // Detect explicit subagent kill via manage_subagents.
+        if (isManageSubagentsTool(tc.name)) {
+          const raw = tc.args || tc.arguments || {};
+          const action = unwrapArg(raw.Action);
+          const ids = unwrapArg(raw.ConversationIds);
+          if (action === 'kill' && Array.isArray(ids)) {
+            const endedAt = Date.parse(d.created_at) || Date.now();
+            for (const id of ids) {
+              if (typeof id === 'string' && id) {
+                out.push({ type: 'task_end', taskId: id, status: 'killed', summary: '已终止', endedAt });
+              }
+            }
+          }
         }
       }
+      if (typeof d.content === 'string' && d.content.trim()) {
+        out.push({ type: 'text', text: d.content.trim() });
+      }
+      if (d.status === 'DONE' && tools.length === 0) {
+        out.push({ type: 'turn_end' });
+      }
+      return out;
     }
-    if (typeof d.content === 'string' && d.content.trim()) {
-      out.push({ type: 'text', text: d.content.trim() });
+    if (d.type === 'GENERIC') return parseGenericTasks(d, pendingSubagents);
+    if (d.type === 'SYSTEM_MESSAGE') {
+      const evs = parseSystemMessage(d);
+      if (evs.some((ev) => ev.type === 'tasks_reset')) pendingSubagents.length = 0;
+      return evs;
     }
-    if (d.status === 'DONE' && tools.length === 0) {
-      out.push({ type: 'turn_end' });
-    }
-    return out;
-  }
-  if (d.type === 'GENERIC') return parseGenericTasks(d);
-  if (d.type === 'SYSTEM_MESSAGE') return parseSystemMessage(d);
-  return [];
+    return [];
+  };
 }
+
+export const agyAdapter = createAgyAdapter();
 
 // Subagent conversations always start with a SYSTEM_MESSAGE prompt rather than a USER_INPUT.
 // Cache classification per transcript path so repeated polls avoid redundant disk reads.

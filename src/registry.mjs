@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyPresenceConversationId, hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
+import { agyPresenceConversationId, createAgyAdapter, hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
 import { applyTaskEvent, convIdFromTranscript, runningTasks, seedTasksFromTranscript, taskNote } from './agy-tasks.mjs';
 import { CodexBindingStore } from './codex-bindings.mjs';
 import { pick } from './match.mjs';
@@ -32,6 +32,30 @@ function newTurn(session) {
 function paneNum(paneId) {
   const m = String(paneId || '').match(/^%(\d+)$/);
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+export function extractActiveSubagents(session) {
+  if (!session?.tasks || typeof session.tasks.values !== 'function') return [];
+  const out = [];
+  for (const t of session.tasks.values()) {
+    if (!t || t.status !== 'running' || t.kind !== 'subagent') continue;
+    out.push({
+      id: t.id,
+      typeName: t.subagentType || '',
+      role: t.subagentRole || '',
+      model: t.subagentModel || '',
+      startedAt: t.startedAt || 0,
+    });
+  }
+  out.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  return out;
+}
+
+function syncSubagentMetrics(s) {
+  const activeSubagents = extractActiveSubagents(s);
+  s.activeSubagents = activeSubagents;
+  s.activeSubagentCount = activeSubagents.length;
+  return activeSubagents;
 }
 
 // Watches every tmux pane and emits:
@@ -177,6 +201,7 @@ export class Registry extends EventEmitter {
           note: '', dialog: null, lastText: '', lastPrompt: '', turn: null, transcript: null,
           tail: null, pending: null, pendingAt: 0, bindingLostAt: 0, agentSeenAt: 0, firstSeenAt: Date.now(),
           stoppedAt: 0, sentAt: 0, model: '', modelFamily: '', effort: '', tasks: new Map(),
+          activeSubagentCount: 0, activeSubagents: [],
         };
         this.sessions.set(pane.paneId, session);
       } else {
@@ -203,7 +228,7 @@ export class Registry extends EventEmitter {
       this.sessions.delete(key);
       this.emit('removed', session);
     }
-    const signature = this.list().map((s) => [s.key, s.unitId, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), Math.max(runningTasks(s).length, s.footerTaskCount || 0), s.tasks.size].join('\u0001')).join('\u0002');
+    const signature = this.list().map((s) => [s.key, s.unitId, s.name, s.kind, s.status, s.model, s.effort, s.note, s.title, s.lastText.slice(0, 80), Math.max(runningTasks(s).length, s.footerTaskCount || 0), s.tasks.size, s.activeSubagentCount || 0].join('\u0001')).join('\u0002');
     if (signature !== this.signature) {
       this.signature = signature;
       this.emit('changed');
@@ -243,6 +268,8 @@ export class Registry extends EventEmitter {
       s.modelFamily = '';
       s.effort = '';
       s.tasks = new Map();
+      s.activeSubagentCount = 0;
+      s.activeSubagents = [];
       if (!exitedMidTurnToShell) s.turn = null;
       s.lastActivityAt = 0;
       s.sentAt = 0;
@@ -284,7 +311,10 @@ export class Registry extends EventEmitter {
           reconciled = true;
         }
       }
-      if (reconciled) this.emit('task_update', s, { type: 'task_reconcile' });
+      if (reconciled) {
+        syncSubagentMetrics(s);
+        this.emit('task_update', s, { type: 'task_reconcile' });
+      }
     }
     // 1) Startup grace right after WebMUX/router delivers a prompt (prevents READY->RUNNING->READY dip).
     const activeSinceStop = !s.stoppedAt || (s.lastActivityAt && s.lastActivityAt > s.stoppedAt + 3000);
@@ -368,7 +398,19 @@ export class Registry extends EventEmitter {
       }
       if (ev.type === 'task_start' || ev.type === 'task_tick' || ev.type === 'task_end' || ev.type === 'tasks_reset') {
         const ownerId = s.kind === 'agy' ? convIdFromTranscript(s.transcript) : '';
-        if (applyTaskEvent(s.tasks, ev, { ownerId })) this.emit('task_update', s, ev);
+        if (applyTaskEvent(s.tasks, ev, { ownerId })) {
+          if (ev.type === 'task_start' && ev.kind === 'subagent') {
+            const task = s.tasks.get(ev.taskId);
+            if (task) {
+              if (ev.subagentType) task.subagentType = ev.subagentType;
+              if (ev.subagentRole) task.subagentRole = ev.subagentRole;
+              if (ev.subagentModel) task.subagentModel = ev.subagentModel;
+              if (ev.promptPreview) task.promptPreview = ev.promptPreview;
+            }
+          }
+          syncSubagentMetrics(s);
+          this.emit('task_update', s, ev);
+        }
         continue;
       }
       if (ev.type === 'usage') {
@@ -477,6 +519,8 @@ export class Registry extends EventEmitter {
           s.lastPrompt = '';
           s.turn = null;
           s.tasks = new Map();
+      s.activeSubagentCount = 0;
+      s.activeSubagents = [];
         }
       }
       // Codex replaces its title with only a spinner/cwd while working or "Action Required" while
@@ -497,6 +541,8 @@ export class Registry extends EventEmitter {
       s.lastPrompt = '';
       s.turn = null;
       s.tasks = new Map();
+      s.activeSubagentCount = 0;
+      s.activeSubagents = [];
     }
     s.bindingLostAt = 0;
     let born = 0;
@@ -508,7 +554,8 @@ export class Registry extends EventEmitter {
     // A file created after we started watching this pane or agent holds nothing we should skip.
     const fromStart = born > 0 && born >= (s.agentSeenAt || s.firstSeenAt) - 2000;
     s.transcript = file;
-    s.tail = new Tail(file, adapters[kind], { fromStart });
+    const adapter = kind === 'agy' ? createAgyAdapter() : adapters[kind];
+    s.tail = new Tail(file, adapter, { fromStart });
     if (!fromStart) {
       const last = lastExchange(file, adapters[kind]);
       s.lastText = last.text || s.lastText;
@@ -533,8 +580,28 @@ export class Registry extends EventEmitter {
         // ignore stat errors
       }
       if (kind === 'agy') {
-        const seeded = seedTasksFromTranscript(file, adapters.agy);
+        const seedAdapter = createAgyAdapter();
+        const subMeta = new Map();
+        const seeded = seedTasksFromTranscript(file, (row) => {
+          const evs = seedAdapter(row);
+          for (const ev of evs) {
+            if (ev.type === 'task_start' && ev.kind === 'subagent' && ev.taskId) {
+              subMeta.set(ev.taskId, {
+                subagentType: ev.subagentType || '',
+                subagentRole: ev.subagentRole || '',
+                subagentModel: ev.subagentModel || '',
+                promptPreview: ev.promptPreview || '',
+              });
+            }
+          }
+          return evs;
+        });
+        for (const [id, sub] of subMeta) {
+          const task = seeded.tasks.get(id);
+          if (task) Object.assign(task, sub);
+        }
         s.tasks = seeded.tasks;
+        syncSubagentMetrics(s);
         if (seeded.model) s.model = seeded.model;
       }
     }

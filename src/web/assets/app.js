@@ -681,6 +681,154 @@ if ($('statAttnCell')) {
   };
 }
 
+function formatSubagentElapsed(startedAt, now = Date.now()) {
+  const ts = Number(startedAt) || 0;
+  if (!ts) return '';
+  const sec = Math.max(0, Math.floor((now - ts) / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+}
+
+function getSessionSubagentInfo(s) {
+  if (!s) return { count: 0, list: [] };
+  const rawList = Array.isArray(s.activeSubagents)
+    ? s.activeSubagents
+    : (Array.isArray(s.tasks)
+      ? s.tasks
+        .filter((t) => t && t.status === 'running' && t.kind === 'subagent')
+        .map((t) => ({
+          id: t.id,
+          typeName: t.subagentType || '',
+          role: t.subagentRole || t.description || t.shortId || '',
+          model: t.subagentModel || '',
+          startedAt: t.startedAt || 0,
+        }))
+      : []);
+  const count = typeof s.activeSubagentCount === 'number'
+    ? Math.max(0, s.activeSubagentCount)
+    : rawList.length;
+  return { count, list: rawList };
+}
+
+function formatSubagentTooltip(list, count, now = Date.now()) {
+  const items = Array.isArray(list) ? list : [];
+  const total = Math.max(Number(count) || 0, items.length);
+  if (!total) return '';
+  if (!items.length) return `运行中 Subagent (${total})`;
+  const lines = items.map((sub) => {
+    const typePart = sub.typeName ? `[${sub.typeName}]` : '';
+    const rolePart = sub.role || (sub.id ? `Subagent ${String(sub.id).slice(0, 8)}` : 'Subagent');
+    const modelPart = sub.model && sub.model !== 'inherit' ? `(${sub.model})` : (sub.model === 'inherit' ? '(inherit)' : '');
+    const head = [typePart, rolePart, modelPart].filter(Boolean).join(' ');
+    const elapsed = formatSubagentElapsed(sub.startedAt, now);
+    return elapsed ? `${head} · ${elapsed}` : head;
+  });
+  return `运行中 Subagent (${total}):\n${lines.join('\n')}`;
+}
+
+function formatSupervisorDriftTooltip(drift) {
+  if (!drift?.active) return '';
+  const reason = drift.reason || drift.summary || drift.message || '';
+  const suggestion = drift.suggestion || drift.advice || drift.hint || '';
+  return [
+    '主管行为偏离提醒',
+    reason ? `原因：${reason}` : '',
+    suggestion ? `建议：${suggestion}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+function patchRosterBadges(list, sessions) {
+  if (!list) return;
+  const byKey = new Map((sessions || []).map((s) => [s.key, s]));
+  const now = Date.now();
+  list.querySelectorAll('.unit-card[data-key]').forEach((card) => {
+    const s = byKey.get(card.dataset.key);
+    const { count, list: subList } = getSessionSubagentInfo(s);
+    const stEl = card.querySelector('.u-st');
+    const host = stEl?.parentElement || card.querySelector('.u-top');
+    let subEl = card.querySelector('.u-sub');
+    if (count > 0 && host) {
+      if (!subEl) {
+        subEl = document.createElement('span');
+        subEl.className = 'u-chip u-sub';
+        host.insertBefore(subEl, stEl || null);
+      }
+      const nextTxt = `SUB·${count}`;
+      const nextTip = formatSubagentTooltip(subList, count, now);
+      if (subEl.style.display !== '') subEl.style.display = '';
+      if (subEl.textContent !== nextTxt) subEl.textContent = nextTxt;
+      if (subEl.title !== nextTip) subEl.title = nextTip;
+    } else if (subEl) {
+      subEl.style.display = 'none';
+    }
+  });
+  list.querySelectorAll('.proj-group[data-pid]').forEach((grp) => {
+    const pid = grp.dataset.pid;
+    const drift = (state.teams || {})[pid]?.supervisorDrift || null;
+    const head = grp.querySelector('.proj-head');
+    const pills = head?.querySelector('.proj-pills') || null;
+    let driftEl = head?.querySelector('.proj-drift-badge') || null;
+    if (drift?.active && head) {
+      if (!driftEl) {
+        driftEl = document.createElement('span');
+        driftEl.className = 'proj-pill proj-drift-badge';
+        head.insertBefore(driftEl, pills);
+      }
+      const nextTip = formatSupervisorDriftTooltip(drift);
+      if (driftEl.style.display !== '') driftEl.style.display = '';
+      if (driftEl.textContent !== '~DRIFT') driftEl.textContent = '~DRIFT';
+      if (driftEl.title !== nextTip) driftEl.title = nextTip;
+    } else if (driftEl) {
+      driftEl.style.display = 'none';
+    }
+  });
+}
+
+function syncWorkspaceSubagentBadge(s) {
+  const wsStEl = $('wsStatus');
+  const titleRow = wsStEl?.parentElement;
+  if (!titleRow) return;
+  let badge = $('wsSubagentBadge');
+  const { count, list: subList } = getSessionSubagentInfo(s);
+  if (count > 0) {
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = 'wsSubagentBadge';
+      badge.className = 'u-chip ws-sub-badge';
+      wsStEl.insertAdjacentElement('afterend', badge);
+    }
+    const nextTxt = `SUB·${count}`;
+    const nextTip = formatSubagentTooltip(subList, count);
+    if (badge.style.display !== '') badge.style.display = '';
+    if (badge.textContent !== nextTxt) badge.textContent = nextTxt;
+    if (badge.title !== nextTip) badge.title = nextTip;
+  } else if (badge) {
+    badge.style.display = 'none';
+  }
+}
+
+function syncProjectHubDriftBadge(projId) {
+  const teamTitle = $('projTeamCard')?.querySelector('.proj-team-title');
+  if (!teamTitle) return;
+  const drift = projId ? ((state.teams || {})[projId]?.supervisorDrift || null) : null;
+  let badge = $('projTeamDriftBadge');
+  if (drift?.active) {
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = 'projTeamDriftBadge';
+      badge.className = 'u-chip proj-drift-badge';
+      teamTitle.appendChild(badge);
+    }
+    const nextTip = formatSupervisorDriftTooltip(drift);
+    if (badge.style.display !== '') badge.style.display = '';
+    if (badge.textContent !== '~DRIFT') badge.textContent = '~DRIFT';
+    if (badge.title !== nextTip) badge.title = nextTip;
+  } else if (badge) {
+    badge.style.display = 'none';
+  }
+}
+
 function renderSessions() {
   renderHeader();
   const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
@@ -739,6 +887,7 @@ function renderSessions() {
   }
   if (typeof projectWs !== 'undefined' && projectWs?.renderRoster) {
     projectWs.renderRoster(list, sessions, hiddenSessions);
+    patchRosterBadges(list, sessions);
     return;
   }
 
@@ -791,6 +940,7 @@ function renderSessions() {
     const tipText = [s.name, stText, attnNote, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
     if (card.title !== tipText) card.title = tipText;
   });
+  patchRosterBadges(list, sessions);
   if (total) state.rosterSeeded = true;
 }
 
@@ -1958,6 +2108,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     $('hlBar').style.display = 'none';
     $('cornerBg').style.display = 'none';
     projectWs?.renderProjectHub();
+    syncProjectHubDriftBadge(state.selectedProjectId);
     syncHeaderRestoreNeed?.();
     return;
   }
@@ -2024,6 +2175,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     wsStEl.onclick = null;
   }
   const shortModel = String(s.model || '').replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '');
+  syncWorkspaceSubagentBadge(s);
   $('wsModel').textContent = shortModel;
   $('wsModel').title = s.model || '';
   $('wsModel').style.display = shortModel ? '' : 'none';

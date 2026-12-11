@@ -5182,3 +5182,50 @@ mark.paper-hl.pulse { animation: paperHlPulse 0.95s ease-out 1; }
   line-height: 1.45;
   color: var(--muted);
 }
+
+/* Subagent & Supervisor Drift Light Badges */
+.u-chip.u-sub,
+.u-chip.ws-sub-badge {
+  color: var(--cyan);
+  border-color: color-mix(in srgb, var(--cyan) 42%, var(--line));
+  background: color-mix(in srgb, var(--cyan) 10%, transparent);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 0 4px;
+  line-height: 15px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.u-chip.ws-sub-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  line-height: 16px;
+}
+.unit-card.active .u-chip.u-sub {
+  color: #7dd3fc;
+  border-color: rgba(125, 211, 252, 0.45);
+  background: rgba(14, 165, 233, 0.18);
+}
+html.sidebar-collapsed .u-sub { display: none !important; }
+
+.proj-pill.proj-drift-badge,
+.u-chip.proj-drift-badge {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 42%, var(--line));
+  background: color-mix(in srgb, var(--amber) 11%, transparent);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 0 4px;
+  line-height: 15px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  cursor: help;
+}
+.u-chip.proj-drift-badge {
+  font-size: 9px;
+  padding: 1px 5px;
+  line-height: 16px;
+}
