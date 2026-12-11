@@ -579,8 +579,9 @@
         <span id="papersCountBadge" class="u-chip">0</span>
       </div>
       <div class="papers-side-actions">
+        <button id="papersNewFolderBtn" type="button" class="btn xs ghost" title="新建论文文件夹">+ 文件夹</button>
         <button id="papersRefreshBtn" type="button" class="btn xs ghost" title="重新扫描本地论文库">SYNC</button>
-        <button id="papersAddBtn" type="button" class="btn xs solid" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ READ PAPER</button>
+        <button id="papersAddBtn" type="button" class="btn xs solid" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ READ</button>
       </div>
     </div>
     <div class="papers-search-wrap">
@@ -589,7 +590,7 @@
         <button type="button" class="btn xs ghost active" data-pfilter="all">ALL</button>
         <button type="button" class="btn xs ghost" data-pfilter="rl101">RL101</button>
         <button type="button" class="btn xs ghost" data-pfilter="gif">GIF</button>
-        <button type="button" class="btn xs ghost" data-pfilter="pdf">PDF</button>
+        <button type="button" class="btn xs ghost" data-pfilter="notes">有笔记</button>
       </div>
     </div>
     <div id="papersList" class="papers-list"></div>
@@ -608,7 +609,45 @@
     </div>
     <div class="paper-reader-split">
       <div id="paperReaderBody" class="paper-reader-body"></div>
-      <nav id="paperToc" class="paper-toc" style="display:none"></nav>
+      <aside id="paperSideRail" class="paper-side-rail" style="display:none">
+        <div class="paper-rail-tabs">
+          <button type="button" class="paper-rail-tab active" data-prail="toc">大纲</button>
+          <button type="button" class="paper-rail-tab" data-prail="notes">笔记 <span id="paperNotesDot" class="rail-dot" style="display:none">●</span></button>
+          <button type="button" class="paper-rail-tab" data-prail="comments">批注 <span id="paperCommentsCnt" class="rail-cnt">0</span></button>
+        </div>
+        <nav id="paperToc" class="paper-toc"></nav>
+        <div id="paperNotesPane" class="paper-notes-pane" style="display:none">
+          <div class="paper-notes-bar">
+            <span id="paperNotesStatus" class="paper-notes-status">NOTES.md</span>
+            <div style="display:flex;gap:4px">
+              <button id="paperNotesModeBtn" type="button" class="btn xs ghost">预览</button>
+              <button id="paperNotesSaveBtn" type="button" class="btn xs solid">保存</button>
+            </div>
+          </div>
+          <textarea id="paperNotesInput" class="paper-notes-input" placeholder="在这里写你的 Markdown 阅读笔记、方法批判、以及对自己项目的启发… (Ctrl+S 保存)"></textarea>
+          <div id="paperNotesPreview" class="paper-notes-preview md-body" style="display:none"></div>
+        </div>
+        <div id="paperCommentsPane" class="paper-comments-pane" style="display:none">
+          <form id="paperCommentForm" class="paper-comment-form">
+            <div id="paperCommentQuoteBox" class="paper-cmt-quote-draft" style="display:none">
+              <div class="paper-cmt-quote-head">
+                <span id="paperCommentSecLabel"></span>
+                <button id="paperCommentClearQuote" type="button" class="btn xs ghost">✕</button>
+              </div>
+              <blockquote id="paperCommentQuoteText"></blockquote>
+            </div>
+            <textarea id="paperCommentInput" rows="3" required placeholder="输入批注或评论…（可在左侧正文划词选中段落直接批注）"></textarea>
+            <div style="display:flex;justify-content:flex-end;gap:6px">
+              <button id="paperCommentSubmitBtn" type="submit" class="btn xs solid">添加批注</button>
+            </div>
+          </form>
+          <div id="paperCommentsList" class="paper-comments-list"></div>
+        </div>
+      </aside>
+    </div>
+    <div id="paperSelPopover" class="paper-sel-popover" style="display:none">
+      <button id="paperSelCommentBtn" type="button" class="btn xs solid">💬 批注选中</button>
+      <button id="paperSelAskBtn" type="button" class="btn xs ghost">🤖 追问选中</button>
     </div>
   </div>
 </section>

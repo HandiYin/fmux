@@ -1,15 +1,33 @@
-// WebMUX 03 // PAPERS — Paper Reading Workbench Module
+// WebMUX 03 // PAPERS — Paper Reading Workbench (Folders + Notes + Comments + Sandboxed Reader)
 (function initPaperReadingModule() {
   let ctx = null;
+  const FOLDER_COLORS = {
+    cyan: 'var(--cyan, #22d3ee)',
+    violet: 'var(--violet, #8b5cf6)',
+    green: 'var(--green, #10b981)',
+    amber: 'var(--amber, #f59e0b)',
+    rose: '#f43f5e',
+    blue: '#3b82f6',
+    slate: '#94a3b8',
+  };
+
   const pState = {
     papers: [],
+    folders: [],
+    assignments: {},
+    collapsedFolders: new Set(),
     papersDir: '',
     loading: false,
-    filter: 'all', // all | rl101 | gif | pdf
+    filter: 'all', // all | rl101 | gif | notes
     query: '',
     selectedId: '',
     detail: null,
     docTab: 'briefing', // briefing | rl101 | gallery | pdf
+    railTab: 'toc', // toc | notes | comments
+    notesPreview: false,
+    notesDirty: false,
+    draftQuote: '',
+    draftSection: '',
     pdfIdx: 0,
     readUpgradePaperId: '',
   };
@@ -42,9 +60,6 @@
     return `${v}B`;
   }
 
-  // Strictly normalize a relative markdown path against a paper's docSubdir ('' or 'rl101')
-  // and map to the server-enforced sandbox endpoint `/api/papers/:id/asset?path=...`.
-  // Returns null for any path attempting to escape the paper root (blocks fallback to /api/file).
   function resolvePaperAssetUrl(paperId, docSubdir, rawPath) {
     const s = String(rawPath || '').trim().replace(/\\/g, '/');
     if (!s || s.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(s) || s.includes('\0')) return null;
@@ -54,15 +69,14 @@
     for (const seg of relParts) {
       if (!seg || seg === '.') continue;
       if (seg === '..') {
-        if (!stack.length) return null; // escapes paper root -> reject!
+        if (!stack.length) return null;
         stack.pop();
       } else {
         stack.push(seg);
       }
     }
     if (!stack.length) return null;
-    const relToRoot = stack.join('/');
-    return `/api/papers/${encodeURIComponent(paperId)}/asset?path=${encodeURIComponent(relToRoot)}`;
+    return `/api/papers/${encodeURIComponent(paperId)}/asset?path=${encodeURIComponent(stack.join('/'))}`;
   }
 
   function filteredPapers() {
@@ -70,7 +84,7 @@
     return pState.papers.filter((p) => {
       if (pState.filter === 'rl101' && !p.hasRl101) return false;
       if (pState.filter === 'gif' && !(p.gifCount > 0)) return false;
-      if (pState.filter === 'pdf' && !(p.pdfCount > 0)) return false;
+      if (pState.filter === 'notes' && !(p.hasNotes || p.commentCount > 0)) return false;
       if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId}`.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -84,6 +98,29 @@
     badge.style.display = n > 0 ? '' : 'none';
   }
 
+  function renderPaperCardHtml(p) {
+    const active = p.id === pState.selectedId ? ' active' : '';
+    const noteBadge = (p.hasNotes || p.commentCount > 0)
+      ? `<span class="p-tag notes" title="笔记 / 批注">📝${p.commentCount ? ` ${p.commentCount}` : ''}</span>`
+      : '';
+    const badges = [
+      p.hasBriefing ? '<span class="p-tag brief">BRIEF</span>' : '',
+      p.hasRl101 ? '<span class="p-tag rl101">RL101</span>' : '',
+      p.gifCount > 0 ? `<span class="p-tag gif">GIF×${p.gifCount}</span>` : '',
+      noteBadge,
+      p.feishuUrl ? '<span class="p-tag feishu">飞书</span>' : '',
+    ].filter(Boolean).join('');
+    return `<button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}">
+      <div class="paper-card-top">
+        <span class="paper-card-id">${esc(p.arxivId || p.id)}</span>
+        <span class="paper-card-date">${esc(fmtDateShort(p.updatedAt))}</span>
+      </div>
+      <div class="paper-card-title">${esc(p.title || p.id)}</div>
+      ${p.takeaway ? `<div class="paper-card-sub">${esc(p.takeaway)}</div>` : ''}
+      <div class="paper-card-tags">${badges}</div>
+    </button>`;
+  }
+
   function renderList() {
     const listEl = $('papersList');
     const cntEl = $('papersCountBadge');
@@ -93,30 +130,115 @@
     if (!items.length) {
       listEl.innerHTML = pState.loading
         ? '<div class="papers-empty">正在扫描论文库…</div>'
-        : '<div class="papers-empty">暂未找到匹配的论文。<br/>点击右上角 <strong>+ READ PAPER</strong> 即可输入 arXiv 链接或上传 PDF 开始精读。</div>';
+        : '<div class="papers-empty">暂未找到匹配的论文。<br/>点击右上角 <strong>+ READ</strong> 即可输入 arXiv 链接或上传 PDF 开始精读。</div>';
       return;
     }
-    listEl.innerHTML = items.map((p) => {
-      const active = p.id === pState.selectedId ? ' active' : '';
-      const badges = [
-        p.hasBriefing ? '<span class="p-tag brief">BRIEF</span>' : '',
-        p.hasRl101 ? '<span class="p-tag rl101">RL101</span>' : '',
-        p.gifCount > 0 ? `<span class="p-tag gif">GIF×${p.gifCount}</span>` : '',
-        p.pdfCount > 0 ? '<span class="p-tag pdf">PDF</span>' : '',
-        p.feishuUrl ? '<span class="p-tag feishu">飞书</span>' : '',
-      ].filter(Boolean).join('');
-      return `<button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}">
-        <div class="paper-card-top">
-          <span class="paper-card-id">${esc(p.arxivId || p.id)}</span>
-          <span class="paper-card-date">${esc(fmtDateShort(p.updatedAt))}</span>
-        </div>
-        <div class="paper-card-title">${esc(p.title || p.id)}</div>
-        ${p.takeaway ? `<div class="paper-card-sub">${esc(p.takeaway)}</div>` : ''}
-        <div class="paper-card-tags">${badges}</div>
-      </button>`;
-    }).join('');
+
+    const hasFolders = Array.isArray(pState.folders) && pState.folders.length > 0;
+    if (!hasFolders) {
+      listEl.innerHTML = items.map(renderPaperCardHtml).join('');
+    } else {
+      const byFolder = new Map();
+      for (const f of pState.folders) byFolder.set(f.id, []);
+      const ungrouped = [];
+      for (const p of items) {
+        const fid = p.folderId || pState.assignments?.[p.id] || '';
+        if (fid && byFolder.has(fid)) byFolder.get(fid).push(p);
+        else ungrouped.push(p);
+      }
+
+      const chunks = [];
+      const qActive = Boolean(pState.query.trim());
+      for (const f of pState.folders) {
+        const fp = byFolder.get(f.id) || [];
+        if (qActive && !fp.length) continue;
+        const collapsed = !qActive && pState.collapsedFolders.has(f.id);
+        const dotColor = FOLDER_COLORS[f.color] || FOLDER_COLORS.cyan;
+        chunks.push(`<div class="paper-folder-group${collapsed ? ' collapsed' : ''}" data-fid="${esc(f.id)}">
+          <div class="paper-folder-head">
+            <button type="button" class="paper-folder-toggle" data-ftoggle="${esc(f.id)}">
+              <span class="pf-caret">${collapsed ? '▸' : '▾'}</span>
+              <span class="pf-dot" style="background:${dotColor}"></span>
+              <span class="pf-name">${esc(f.name)}</span>
+              <span class="pf-cnt">${fp.length}</span>
+            </button>
+            <div class="pf-acts">
+              <button type="button" class="pf-act-btn" data-frename="${esc(f.id)}" title="重命名文件夹">✎</button>
+              <button type="button" class="pf-act-btn" data-fdel="${esc(f.id)}" title="删除文件夹（论文保留并移至未分类）">✕</button>
+            </div>
+          </div>
+          <div class="paper-folder-items" style="${collapsed ? 'display:none' : ''}">
+            ${fp.length ? fp.map(renderPaperCardHtml).join('') : '<div class="paper-folder-empty">空文件夹 · 可在论文顶栏移入</div>'}
+          </div>
+        </div>`);
+      }
+      if (ungrouped.length) {
+        const collapsed = !qActive && pState.collapsedFolders.has('__ungrouped__');
+        chunks.push(`<div class="paper-folder-group${collapsed ? ' collapsed' : ''}" data-fid="__ungrouped__">
+          <div class="paper-folder-head">
+            <button type="button" class="paper-folder-toggle" data-ftoggle="__ungrouped__">
+              <span class="pf-caret">${collapsed ? '▸' : '▾'}</span>
+              <span class="pf-dot" style="background:var(--muted)"></span>
+              <span class="pf-name">未分类</span>
+              <span class="pf-cnt">${ungrouped.length}</span>
+            </button>
+          </div>
+          <div class="paper-folder-items" style="${collapsed ? 'display:none' : ''}">
+            ${ungrouped.map(renderPaperCardHtml).join('')}
+          </div>
+        </div>`);
+      }
+      listEl.innerHTML = chunks.join('');
+    }
+
     listEl.querySelectorAll('.paper-card').forEach((btn) => {
       btn.onclick = () => selectPaper(btn.dataset.paperId);
+    });
+    listEl.querySelectorAll('[data-ftoggle]').forEach((btn) => {
+      btn.onclick = () => {
+        const fid = btn.dataset.ftoggle;
+        if (pState.collapsedFolders.has(fid)) pState.collapsedFolders.delete(fid);
+        else pState.collapsedFolders.add(fid);
+        renderList();
+      };
+    });
+    listEl.querySelectorAll('[data-frename]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const fid = btn.dataset.frename;
+        const cur = pState.folders.find((x) => x.id === fid);
+        const nextName = window.prompt('重命名文件夹：', cur?.name || '');
+        if (!nextName || !nextName.trim()) return;
+        try {
+          const res = await ctx.api(`/api/papers/folders/${encodeURIComponent(fid)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: nextName.trim() }),
+          });
+          pState.folders = res.folders || pState.folders;
+          renderList();
+          renderDetail();
+        } catch (err) { alert(err.message); }
+      };
+    });
+    listEl.querySelectorAll('[data-fdel]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const fid = btn.dataset.fdel;
+        const cur = pState.folders.find((x) => x.id === fid);
+        if (!window.confirm(`删除文件夹「${cur?.name || fid}」？\n（文件夹内的论文不会被删除，将回到“未分类”。）`)) return;
+        try {
+          const res = await ctx.api(`/api/papers/folders/${encodeURIComponent(fid)}`, { method: 'DELETE' });
+          pState.folders = res.folders || [];
+          pState.assignments = res.assignments || {};
+          for (const p of pState.papers) {
+            if (p.folderId === fid) p.folderId = '';
+          }
+          if (pState.detail?.meta?.folderId === fid) pState.detail.meta.folderId = '';
+          renderList();
+          renderDetail();
+        } catch (err) { alert(err.message); }
+      };
     });
   }
 
@@ -125,18 +247,16 @@
     if (!tocEl || !bodyEl) return;
     const headings = [...bodyEl.querySelectorAll('h2, h3')];
     if (!headings.length) {
-      tocEl.style.display = 'none';
-      tocEl.innerHTML = '';
+      tocEl.innerHTML = '<div class="papers-empty">当前视图无章节大纲</div>';
       return;
     }
-    tocEl.style.display = '';
     const links = headings.map((h, idx) => {
       const hid = `paper-sec-${idx}`;
       h.id = hid;
       const lvl = h.tagName === 'H3' ? ' lvl-3' : '';
       return `<button type="button" class="paper-toc-item${lvl}" data-sec="${hid}">${esc(h.textContent || '')}</button>`;
     }).join('');
-    tocEl.innerHTML = `<div class="paper-toc-title">OUTLINE // 大纲</div><div class="paper-toc-list">${links}</div>`;
+    tocEl.innerHTML = `<div class="paper-toc-list">${links}</div>`;
     tocEl.querySelectorAll('.paper-toc-item').forEach((b) => {
       b.onclick = () => {
         const target = document.getElementById(b.dataset.sec);
@@ -145,22 +265,188 @@
     });
   }
 
+  function switchRailTab(tab) {
+    pState.railTab = tab;
+    const rail = $('paperSideRail');
+    if (!rail) return;
+    rail.querySelectorAll('[data-prail]').forEach((b) => b.classList.toggle('active', b.dataset.prail === tab));
+    if ($('paperToc')) $('paperToc').style.display = tab === 'toc' ? '' : 'none';
+    if ($('paperNotesPane')) $('paperNotesPane').style.display = tab === 'notes' ? 'flex' : 'none';
+    if ($('paperCommentsPane')) $('paperCommentsPane').style.display = tab === 'comments' ? 'flex' : 'none';
+    if (tab === 'notes') renderNotesPane();
+    if (tab === 'comments') renderCommentsPane();
+  }
+
+  function renderNotesPane() {
+    const d = pState.detail;
+    const input = $('paperNotesInput');
+    const prev = $('paperNotesPreview');
+    const modeBtn = $('paperNotesModeBtn');
+    const statusEl = $('paperNotesStatus');
+    const dotEl = $('paperNotesDot');
+    if (!d || !input || !prev) return;
+    const content = d.notes?.content || '';
+    if (!pState.notesDirty && input.value !== content) {
+      input.value = content;
+    }
+    if (dotEl) dotEl.style.display = content.trim() ? '' : 'none';
+    if (statusEl) {
+      statusEl.textContent = pState.notesDirty
+        ? 'NOTES.md · 未保存'
+        : (d.notes?.updatedAt ? `已保存 ${fmtDateShort(d.notes.updatedAt)}` : 'NOTES.md');
+    }
+    if (modeBtn) modeBtn.textContent = pState.notesPreview ? '编辑' : '预览';
+    if (pState.notesPreview) {
+      input.style.display = 'none';
+      prev.style.display = '';
+      prev.innerHTML = content.trim()
+        ? (window.FMUX_MD?.renderMarkdown ? window.FMUX_MD.renderMarkdown(content, 0, {}) : `<pre>${esc(content)}</pre>`)
+        : '<div class="papers-empty">还没有笔记，点「编辑」开始记录。</div>';
+    } else {
+      input.style.display = '';
+      prev.style.display = 'none';
+    }
+  }
+
+  async function saveCurrentNotes() {
+    const d = pState.detail;
+    const input = $('paperNotesInput');
+    if (!d?.meta?.id || !input) return;
+    const btn = $('paperNotesSaveBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+      const res = await ctx.api(`/api/papers/${encodeURIComponent(d.meta.id)}/notes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: input.value }),
+      });
+      d.notes = res.notes;
+      pState.notesDirty = false;
+      const item = pState.papers.find((x) => x.id === d.meta.id);
+      if (item) item.hasNotes = Boolean(res.notes?.exists);
+      renderNotesPane();
+      renderList();
+    } catch (err) {
+      alert(`保存笔记失败：${err.message}`);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+    }
+  }
+
+  function syncDraftQuoteUi() {
+    const box = $('paperCommentQuoteBox');
+    const secEl = $('paperCommentSecLabel');
+    const qEl = $('paperCommentQuoteText');
+    if (!box) return;
+    if (pState.draftQuote || pState.draftSection) {
+      box.style.display = '';
+      if (secEl) secEl.textContent = pState.draftSection ? `§ ${pState.draftSection}` : '选中段落';
+      if (qEl) qEl.textContent = pState.draftQuote || '';
+    } else {
+      box.style.display = 'none';
+    }
+  }
+
+  function renderCommentsPane() {
+    const d = pState.detail;
+    const listEl = $('paperCommentsList');
+    const cntEl = $('paperCommentsCnt');
+    if (!d || !listEl) return;
+    const comments = Array.isArray(d.comments) ? d.comments : [];
+    const openCnt = comments.filter((c) => !c.resolved).length;
+    if (cntEl) cntEl.textContent = String(openCnt || comments.length);
+    syncDraftQuoteUi();
+    if (!comments.length) {
+      listEl.innerHTML = '<div class="papers-empty">暂无批注。<br/>可在正文划词选中任意段落，点「💬 批注选中」添加行内引文批注。</div>';
+      return;
+    }
+    listEl.innerHTML = [...comments].reverse().map((c) => `
+      <div class="paper-cmt-card${c.resolved ? ' resolved' : ''}" data-cid="${esc(c.id)}">
+        <div class="paper-cmt-head">
+          <span class="paper-cmt-sec">${esc(c.section ? `§ ${c.section}` : '整篇批注')}</span>
+          <span class="paper-cmt-time">${esc(fmtDateShort(c.createdAt))}</span>
+        </div>
+        ${c.quote ? `<blockquote class="paper-cmt-quote">${esc(c.quote)}</blockquote>` : ''}
+        <div class="paper-cmt-text">${esc(c.text)}</div>
+        <div class="paper-cmt-foot">
+          <button type="button" class="btn xs ghost" data-cmt-ask="${esc(c.id)}" title="把这段引文与批注直接发给 Agent 追问">🤖 追问</button>
+          <button type="button" class="btn xs ghost" data-cmt-res="${esc(c.id)}">${c.resolved ? '重开' : '✓ 解决'}</button>
+          <button type="button" class="btn xs ghost" data-cmt-del="${esc(c.id)}">删除</button>
+        </div>
+      </div>
+    `).join('');
+
+    listEl.querySelectorAll('[data-cmt-ask]').forEach((b) => {
+      b.onclick = () => {
+        const c = comments.find((x) => x.id === b.dataset.cmtAsk);
+        if (!c) return;
+        const prefill = [
+          c.section ? `关于章节「${c.section}」：` : '',
+          c.quote ? `> ${c.quote}` : '',
+          c.text,
+        ].filter(Boolean).join('\n\n');
+        openFollowupDialog(d, prefill);
+      };
+    });
+    listEl.querySelectorAll('[data-cmt-res]').forEach((b) => {
+      b.onclick = async () => {
+        const cid = b.dataset.cmtRes;
+        const c = comments.find((x) => x.id === cid);
+        if (!c) return;
+        try {
+          const res = await ctx.api(`/api/papers/${encodeURIComponent(d.meta.id)}/comments/${encodeURIComponent(cid)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ resolved: !c.resolved }),
+          });
+          d.comments = res.comments || [];
+          syncPaperCommentCounts(d.meta.id, d.comments);
+          renderCommentsPane();
+          renderList();
+        } catch (err) { alert(err.message); }
+      };
+    });
+    listEl.querySelectorAll('[data-cmt-del]').forEach((b) => {
+      b.onclick = async () => {
+        const cid = b.dataset.cmtDel;
+        try {
+          const res = await ctx.api(`/api/papers/${encodeURIComponent(d.meta.id)}/comments/${encodeURIComponent(cid)}`, {
+            method: 'DELETE',
+          });
+          d.comments = res.comments || [];
+          syncPaperCommentCounts(d.meta.id, d.comments);
+          renderCommentsPane();
+          renderList();
+        } catch (err) { alert(err.message); }
+      };
+    });
+  }
+
+  function syncPaperCommentCounts(paperId, comments) {
+    const item = pState.papers.find((x) => x.id === paperId);
+    if (item) {
+      item.commentCount = comments.length;
+      item.unresolvedCommentCount = comments.filter((c) => !c.resolved).length;
+    }
+  }
+
   function renderDetail() {
     const headEl = $('paperReaderHead');
     const bodyEl = $('paperReaderBody');
-    const tocEl = $('paperToc');
+    const railEl = $('paperSideRail');
     if (!headEl || !bodyEl) return;
 
     const d = pState.detail;
     if (!d) {
       headEl.style.display = 'none';
-      if (tocEl) tocEl.style.display = 'none';
-      bodyEl.innerHTML = '<div class="papers-empty-reader"><strong>03 // PAPER READING WORKBENCH</strong><p>从左侧选择一篇已精读的论文，或点击 <strong>+ READ PAPER</strong> 提交新的 arXiv / PDF。</p></div>';
+      if (railEl) railEl.style.display = 'none';
+      bodyEl.innerHTML = '<div class="papers-empty-reader"><strong>03 // PAPER READING WORKBENCH</strong><p>从左侧选择一篇已精读的论文，或点击 <strong>+ READ</strong> 提交新的 arXiv / PDF。</p></div>';
       return;
     }
 
     const m = d.meta;
     headEl.style.display = '';
+    if (railEl) railEl.style.display = 'flex';
     const titleEl = $('paperDetailTitle');
     const metaEl = $('paperDetailMeta');
     const tabsEl = $('paperDocTabs');
@@ -168,7 +454,13 @@
 
     if (titleEl) titleEl.textContent = m.title || m.id;
     if (metaEl) {
+      const curFid = m.folderId || pState.assignments?.[m.id] || '';
+      const folderOpts = [
+        `<option value="">📂 未分类</option>`,
+        ...(pState.folders || []).map((f) => `<option value="${esc(f.id)}"${f.id === curFid ? ' selected' : ''}>📂 ${esc(f.name)}</option>`),
+      ].join('');
       const links = [
+        `<select id="paperFolderSelect" class="paper-folder-select" title="移动到文件夹">${folderOpts}</select>`,
         `<span class="u-chip">${esc(m.id)}</span>`,
         m.arxivUrl ? `<a class="u-chip paper-ext-link" href="${esc(m.arxivUrl)}" target="_blank" rel="noopener noreferrer">arXiv:${esc(m.arxivId)} ↗</a>` : '',
         m.feishuUrl ? `<a class="u-chip paper-ext-link feishu" href="${esc(m.feishuUrl)}" target="_blank" rel="noopener noreferrer">飞书 Wiki ↗</a>` : '',
@@ -176,6 +468,24 @@
         m.gifCount ? `<span class="u-chip">${m.gifCount} GIF</span>` : '',
       ].filter(Boolean).join('');
       metaEl.innerHTML = links;
+      const fSel = $('paperFolderSelect');
+      if (fSel) {
+        fSel.onchange = async () => {
+          const nextFid = fSel.value || '';
+          try {
+            const res = await ctx.api(`/api/papers/${encodeURIComponent(m.id)}/folder`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ folderId: nextFid }),
+            });
+            pState.assignments = res.assignments || pState.assignments;
+            m.folderId = nextFid;
+            const item = pState.papers.find((x) => x.id === m.id);
+            if (item) item.folderId = nextFid;
+            renderList();
+          } catch (err) { alert(err.message); }
+        };
+      }
     }
 
     const tabDefs = [
@@ -200,10 +510,13 @@
     if (actionsEl) {
       actionsEl.innerHTML = [
         !d.rl101?.exists ? '<button type="button" id="paperUpgradeRl101Btn" class="btn xs btn-lead" title="基于当前论文目录生成 RL101 第一性原理教程、Toy Demo 与 GIF 动画">⚡ 生成 RL101</button>' : '',
+        '<button type="button" id="paperOpenNotesBtn" class="btn xs ghost" title="打开右侧笔记与批注栏">📝 笔记/批注</button>',
         '<button type="button" id="paperFollowupBtn" class="btn xs ghost" title="带入当前论文上下文开启新会话追问">💬 追问</button>',
       ].filter(Boolean).join('');
       const upBtn = $('paperUpgradeRl101Btn');
       if (upBtn) upBtn.onclick = () => openReadDialog({ upgradePaperId: m.id, upgradeTitle: m.title || m.id });
+      const noteBtn = $('paperOpenNotesBtn');
+      if (noteBtn) noteBtn.onclick = () => switchRailTab(pState.railTab === 'notes' ? 'comments' : 'notes');
       const askBtn = $('paperFollowupBtn');
       if (askBtn) askBtn.onclick = () => openFollowupDialog(d);
     }
@@ -211,66 +524,59 @@
     if (pState.docTab === 'briefing' || pState.docTab === 'rl101') {
       const doc = pState.docTab === 'rl101' ? d.rl101 : d.briefing;
       if (!doc?.exists) {
-        if (tocEl) tocEl.style.display = 'none';
         bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文暂无此视图内容。</p></div>';
-        return;
+      } else {
+        const mdHtml = window.FMUX_MD?.renderMarkdown
+          ? window.FMUX_MD.renderMarkdown(doc.content || '', 0, {
+            resolveLocalUrl: (rawUrl) => resolvePaperAssetUrl(m.id, doc.docSubdir || '', rawUrl),
+          })
+          : `<pre>${esc(doc.content || '')}</pre>`;
+        const truncNotice = doc.truncated ? '<div class="paper-trunc-note">⚠️ 文档超过 2MB 上限，已截断显示前部内容。</div>' : '';
+        bodyEl.innerHTML = `<article class="paper-article md-body">${truncNotice}${mdHtml}</article>`;
+        buildToc(bodyEl);
+        bodyEl.scrollTop = 0;
       }
-      const mdHtml = window.FMUX_MD?.renderMarkdown
-        ? window.FMUX_MD.renderMarkdown(doc.content || '', 0, {
-          resolveLocalUrl: (rawUrl) => resolvePaperAssetUrl(m.id, doc.docSubdir || '', rawUrl),
-        })
-        : `<pre>${esc(doc.content || '')}</pre>`;
-      const truncNotice = doc.truncated ? '<div class="paper-trunc-note">⚠️ 文档超过 2MB 上限，已截断显示前部内容。</div>' : '';
-      bodyEl.innerHTML = `<article class="paper-article md-body">${truncNotice}${mdHtml}</article>`;
-      buildToc(bodyEl);
-      bodyEl.scrollTop = 0;
-      return;
-    }
-
-    if (tocEl) tocEl.style.display = 'none';
-
-    if (pState.docTab === 'gallery') {
+    } else if (pState.docTab === 'gallery') {
       const figs = d.figures || [];
-      if (!figs.length) {
-        bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文暂无配图或 GIF 动画。</p></div>';
-        return;
-      }
-      bodyEl.innerHTML = `<div class="paper-gallery">${figs.map((f) => `
-        <figure class="paper-gal-card">
-          <img class="clickable-img" src="${esc(f.url)}" data-img-src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" title="点击放大预览" />
-          <figcaption><span>${esc(f.name)}</span><span class="p-tag ${f.kind === 'gif' ? 'gif' : 'brief'}">${f.kind === 'gif' ? 'GIF' : 'FIG'}</span></figcaption>
-        </figure>
-      `).join('')}</div>`;
-      return;
-    }
-
-    if (pState.docTab === 'pdf') {
+      bodyEl.innerHTML = figs.length
+        ? `<div class="paper-gallery">${figs.map((f) => `
+          <figure class="paper-gal-card">
+            <img class="clickable-img" src="${esc(f.url)}" data-img-src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" title="点击放大预览" />
+            <figcaption><span>${esc(f.name)}</span><span class="p-tag ${f.kind === 'gif' ? 'gif' : 'brief'}">${f.kind === 'gif' ? 'GIF' : 'FIG'}</span></figcaption>
+          </figure>
+        `).join('')}</div>`
+        : '<div class="papers-empty-reader"><p>该论文暂无配图或 GIF 动画。</p></div>';
+    } else if (pState.docTab === 'pdf') {
       const pdfs = d.pdfs || [];
       if (!pdfs.length) {
         bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文目录暂无原论文 PDF。</p></div>';
-        return;
-      }
-      const curPdf = pdfs[Math.min(pState.pdfIdx, pdfs.length - 1)];
-      const picker = pdfs.length > 1
-        ? `<div class="paper-pdf-bar">${pdfs.map((p, i) => `<button type="button" class="btn xs ${i === pState.pdfIdx ? 'solid' : 'ghost'}" data-pdf-idx="${i}">${esc(p.name)}</button>`).join('')}</div>`
-        : '';
-      bodyEl.innerHTML = `
-        <div class="paper-pdf-wrap">
-          <div class="paper-pdf-bar">
-            <span>${esc(curPdf.name)} (${fmtBytes(curPdf.size)})</span>
-            <a class="btn xs ghost" href="${esc(curPdf.url)}" target="_blank" rel="noopener noreferrer">新标签打开 PDF ↗</a>
+      } else {
+        const curPdf = pdfs[Math.min(pState.pdfIdx, pdfs.length - 1)];
+        const picker = pdfs.length > 1
+          ? `<div class="paper-pdf-bar">${pdfs.map((p, i) => `<button type="button" class="btn xs ${i === pState.pdfIdx ? 'solid' : 'ghost'}" data-pdf-idx="${i}">${esc(p.name)}</button>`).join('')}</div>`
+          : '';
+        bodyEl.innerHTML = `
+          <div class="paper-pdf-wrap">
+            <div class="paper-pdf-bar">
+              <span>${esc(curPdf.name)} (${fmtBytes(curPdf.size)})</span>
+              <a class="btn xs ghost" href="${esc(curPdf.url)}" target="_blank" rel="noopener noreferrer">新标签打开 PDF ↗</a>
+            </div>
+            ${picker}
+            <iframe class="paper-pdf-frame" src="${esc(curPdf.url)}" title="${esc(curPdf.name)}"></iframe>
           </div>
-          ${picker}
-          <iframe class="paper-pdf-frame" src="${esc(curPdf.url)}" title="${esc(curPdf.name)}"></iframe>
-        </div>
-      `;
-      bodyEl.querySelectorAll('[data-pdf-idx]').forEach((b) => {
-        b.onclick = () => {
-          pState.pdfIdx = Number(b.dataset.pdfIdx) || 0;
-          renderDetail();
-        };
-      });
+        `;
+        bodyEl.querySelectorAll('[data-pdf-idx]').forEach((b) => {
+          b.onclick = () => {
+            pState.pdfIdx = Number(b.dataset.pdfIdx) || 0;
+            renderDetail();
+          };
+        });
+      }
     }
+
+    renderNotesPane();
+    renderCommentsPane();
+    switchRailTab(pState.railTab);
   }
 
   function switchDocTab(tab) {
@@ -282,6 +588,10 @@
     if (!paperId) return;
     pState.selectedId = paperId;
     pState.pdfIdx = 0;
+    pState.notesDirty = false;
+    pState.draftQuote = '';
+    pState.draftSection = '';
+    hideSelectionPopover();
     renderList();
     const bodyEl = $('paperReaderBody');
     if (bodyEl) bodyEl.innerHTML = '<div class="papers-empty-reader">正在加载论文…</div>';
@@ -302,6 +612,8 @@
     try {
       const res = await ctx.api('/api/papers');
       pState.papers = Array.isArray(res.papers) ? res.papers : [];
+      pState.folders = Array.isArray(res.folders) ? res.folders : [];
+      pState.assignments = (res.assignments && typeof res.assignments === 'object') ? res.assignments : {};
       pState.papersDir = res.papersDir || '';
       pState.loading = false;
       updateNavCount();
@@ -322,6 +634,53 @@
       const listEl = $('papersList');
       if (listEl) listEl.innerHTML = `<div class="papers-empty">加载论文库失败：${esc(err.message)}</div>`;
     }
+  }
+
+  function findNearestHeading(node) {
+    const body = $('paperReaderBody');
+    if (!body || !node) return '';
+    let cur = node.nodeType === 1 ? node : node.parentElement;
+    while (cur && cur !== body) {
+      if (/^H[1-4]$/.test(cur.tagName)) return (cur.textContent || '').trim();
+      let prev = cur.previousElementSibling;
+      while (prev) {
+        if (/^H[1-4]$/.test(prev.tagName)) return (prev.textContent || '').trim();
+        prev = prev.previousElementSibling;
+      }
+      cur = cur.parentElement;
+    }
+    return '';
+  }
+
+  function hideSelectionPopover() {
+    const pop = $('paperSelPopover');
+    if (pop) pop.style.display = 'none';
+  }
+
+  function handleBodySelectionUp() {
+    const body = $('paperReaderBody');
+    const pop = $('paperSelPopover');
+    if (!body || !pop || !pState.detail || typeof window.getSelection !== 'function') return;
+    const sel = window.getSelection();
+    const text = String(sel?.toString() || '').trim();
+    if (!text || text.length < 2 || !sel.rangeCount) {
+      hideSelectionPopover();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!body.contains(range.commonAncestorContainer)) {
+      hideSelectionPopover();
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const mainEl = body.closest('.papers-main');
+    if (!mainEl) return;
+    const mRect = mainEl.getBoundingClientRect();
+    pop.dataset.quote = text.slice(0, 600);
+    pop.dataset.section = findNearestHeading(range.startContainer);
+    pop.style.left = `${Math.max(12, Math.min(mRect.width - 210, rect.left - mRect.left))}px`;
+    pop.style.top = `${Math.max(8, rect.top - mRect.top - 38)}px`;
+    pop.style.display = 'flex';
   }
 
   function openReadDialog({ upgradePaperId = '', upgradeTitle = '' } = {}) {
@@ -371,11 +730,11 @@
     }
   }
 
-  function openFollowupDialog(detail) {
+  function openFollowupDialog(detail, prefill = '') {
     const dlg = $('paperFollowupDialog');
     if (!dlg || !detail?.meta?.id) return;
     $('paperFollowupTitle').textContent = `💬 追问论文 // ${detail.meta.title || detail.meta.id}`;
-    $('paperFollowupQuestion').value = '';
+    $('paperFollowupQuestion').value = prefill || '';
     $('paperFollowupErr').style.display = 'none';
     const docSel = $('paperFollowupDoc');
     if (docSel) {
@@ -405,9 +764,120 @@
         renderList();
       };
     });
+    document.querySelectorAll('[data-prail]').forEach((btn) => {
+      btn.onclick = () => switchRailTab(btn.dataset.prail);
+    });
     if ($('papersRefreshBtn')) $('papersRefreshBtn').onclick = () => loadList({ keepSelection: true });
     if ($('papersAddBtn')) $('papersAddBtn').onclick = () => openReadDialog();
+    if ($('papersNewFolderBtn')) {
+      $('papersNewFolderBtn').onclick = async () => {
+        const name = window.prompt('新建论文文件夹名称（例如：专题四：触觉与灵巧手）：', '');
+        if (!name || !name.trim()) return;
+        const colors = ['cyan', 'violet', 'green', 'amber', 'rose', 'blue'];
+        const color = colors[pState.folders.length % colors.length];
+        try {
+          const res = await ctx.api('/api/papers/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: name.trim(), color }),
+          });
+          pState.folders = res.folders || pState.folders;
+          renderList();
+          renderDetail();
+        } catch (err) { alert(err.message); }
+      };
+    }
     if ($('readPaperSourceType')) $('readPaperSourceType').onchange = syncReadSourceUi;
+
+    if ($('paperNotesInput')) {
+      $('paperNotesInput').oninput = () => {
+        pState.notesDirty = true;
+        if ($('paperNotesStatus')) $('paperNotesStatus').textContent = 'NOTES.md · 未保存';
+      };
+      $('paperNotesInput').onkeydown = (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveCurrentNotes();
+        }
+      };
+    }
+    if ($('paperNotesSaveBtn')) $('paperNotesSaveBtn').onclick = saveCurrentNotes;
+    if ($('paperNotesModeBtn')) {
+      $('paperNotesModeBtn').onclick = () => {
+        pState.notesPreview = !pState.notesPreview;
+        if (pState.notesPreview && pState.detail) {
+          pState.detail.notes = { ...(pState.detail.notes || {}), content: $('paperNotesInput')?.value || '' };
+        }
+        renderNotesPane();
+      };
+    }
+    if ($('paperCommentClearQuote')) {
+      $('paperCommentClearQuote').onclick = () => {
+        pState.draftQuote = '';
+        pState.draftSection = '';
+        syncDraftQuoteUi();
+      };
+    }
+    if ($('paperCommentForm')) {
+      $('paperCommentForm').onsubmit = async (e) => {
+        e.preventDefault();
+        const paperId = pState.detail?.meta?.id;
+        const input = $('paperCommentInput');
+        if (!paperId || !input) return;
+        const text = input.value.trim();
+        if (!text) return;
+        const btn = $('paperCommentSubmitBtn');
+        if (btn) btn.disabled = true;
+        try {
+          const res = await ctx.api(`/api/papers/${encodeURIComponent(paperId)}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              section: pState.draftSection,
+              quote: pState.draftQuote,
+              text,
+            }),
+          });
+          pState.detail.comments = res.comments || [];
+          syncPaperCommentCounts(paperId, pState.detail.comments);
+          input.value = '';
+          pState.draftQuote = '';
+          pState.draftSection = '';
+          renderCommentsPane();
+          renderList();
+        } catch (err) {
+          alert(`添加批注失败：${err.message}`);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      };
+    }
+
+    if ($('paperReaderBody')) {
+      $('paperReaderBody').addEventListener('mouseup', () => setTimeout(handleBodySelectionUp, 10));
+      $('paperReaderBody').addEventListener('scroll', hideSelectionPopover);
+    }
+    if ($('paperSelCommentBtn')) {
+      $('paperSelCommentBtn').onclick = () => {
+        const pop = $('paperSelPopover');
+        pState.draftQuote = pop?.dataset?.quote || '';
+        pState.draftSection = pop?.dataset?.section || '';
+        hideSelectionPopover();
+        switchRailTab('comments');
+        syncDraftQuoteUi();
+        $('paperCommentInput')?.focus();
+      };
+    }
+    if ($('paperSelAskBtn')) {
+      $('paperSelAskBtn').onclick = () => {
+        const pop = $('paperSelPopover');
+        const quote = pop?.dataset?.quote || '';
+        const sec = pop?.dataset?.section || '';
+        hideSelectionPopover();
+        const prefill = `${sec ? `关于章节「${sec}」：\n` : ''}> ${quote}\n\n请详细解释这段内容：`;
+        if (pState.detail) openFollowupDialog(pState.detail, prefill);
+      };
+    }
 
     if ($('readPaperForm')) {
       $('readPaperForm').onsubmit = async (e) => {
@@ -511,9 +981,10 @@
   function init(nextCtx) {
     ctx = nextCtx;
     bindEvents();
-    // Lightweight initial count fetch so the topbar `03 PAPERS` badge shows immediately
     ctx.api('/api/papers').then((res) => {
       pState.papers = Array.isArray(res.papers) ? res.papers : [];
+      pState.folders = Array.isArray(res.folders) ? res.folders : [];
+      pState.assignments = (res.assignments && typeof res.assignments === 'object') ? res.assignments : {};
       pState.papersDir = res.papersDir || '';
       updateNavCount();
     }).catch(() => {});
@@ -529,6 +1000,7 @@
     loadList,
     selectPaper,
     switchDocTab,
+    switchRailTab,
     openReadDialog,
     resolvePaperAssetUrl,
     _state: pState,

@@ -1195,6 +1195,71 @@ export function startWebServer({
         sendJson(res, 200, { ok: true, paper }, req);
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/api/papers/folders') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        sendJson(res, 200, paperLib.createFolder({ name: body.name, color: body.color }));
+        return;
+      }
+      const paperFolderItemMatch = url.pathname.match(/^\/api\/papers\/folders\/([^/]+)$/);
+      if (paperFolderItemMatch) {
+        const fid = safeDecodeParam(paperFolderItemMatch[1]);
+        if (req.method === 'PATCH') {
+          if (!verifySameOriginWrite(req, res)) return;
+          const body = await readJsonBody(req, 16 * 1024);
+          sendJson(res, 200, paperLib.updateFolder(fid, { name: body.name, color: body.color }));
+          return;
+        }
+        if (req.method === 'DELETE') {
+          if (!verifySameOriginWrite(req, res)) return;
+          sendJson(res, 200, paperLib.deleteFolder(fid));
+          return;
+        }
+      }
+      const paperAssignFolderMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/folder$/);
+      if (paperAssignFolderMatch && req.method === 'PUT') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperAssignFolderMatch[1]);
+        const body = await readJsonBody(req, 16 * 1024);
+        sendJson(res, 200, paperLib.assignPaperFolder(paperId, body.folderId || ''));
+        return;
+      }
+      const paperNotesMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/notes$/);
+      if (paperNotesMatch && req.method === 'PUT') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperNotesMatch[1]);
+        const body = await readJsonBody(req, 600 * 1024);
+        sendJson(res, 200, paperLib.savePaperNotes(paperId, body.content ?? ''));
+        return;
+      }
+      const paperCommentsMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/comments$/);
+      if (paperCommentsMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const paperId = safeDecodeParam(paperCommentsMatch[1]);
+        const body = await readJsonBody(req, 32 * 1024);
+        sendJson(res, 200, paperLib.addPaperComment(paperId, {
+          section: body.section || '',
+          quote: body.quote || '',
+          text: body.text || '',
+        }));
+        return;
+      }
+      const paperCommentItemMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/comments\/([^/]+)$/);
+      if (paperCommentItemMatch) {
+        const paperId = safeDecodeParam(paperCommentItemMatch[1]);
+        const cid = safeDecodeParam(paperCommentItemMatch[2]);
+        if (req.method === 'PATCH') {
+          if (!verifySameOriginWrite(req, res)) return;
+          const body = await readJsonBody(req, 32 * 1024);
+          sendJson(res, 200, paperLib.updatePaperComment(paperId, cid, { text: body.text, resolved: body.resolved }));
+          return;
+        }
+        if (req.method === 'DELETE') {
+          if (!verifySameOriginWrite(req, res)) return;
+          sendJson(res, 200, paperLib.deletePaperComment(paperId, cid));
+          return;
+        }
+      }
 
       // ---- Project-Based Multi-Session Management APIs ----
       if (req.method === 'GET' && url.pathname === '/api/projects') {

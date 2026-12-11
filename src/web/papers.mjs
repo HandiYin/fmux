@@ -11,6 +11,14 @@ export const DEFAULT_MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
 export const MAX_MD_BYTES = 2 * 1024 * 1024;
 export const MAX_HEAD_BYTES = 6144;
 export const MAX_MANIFEST_BYTES = 512 * 1024;
+export const MAX_NOTES_BYTES = 512 * 1024;
+export const MAX_COMMENTS_BYTES = 512 * 1024;
+export const FOLDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NON_PAPER_DIR_RE = /(?:^|[_-])(?:print_pack|export_pack|exports|scripts|archive_pack|__pycache__)$/i;
+const VALID_FOLDER_COLORS = new Set(['cyan', 'violet', 'green', 'amber', 'rose', 'blue', 'slate']);
+const LIBRARY_META_FILE = '.fmux-library.json';
+const NOTES_FILE = 'NOTES.md';
+const COMMENTS_FILE = '.fmux-comments.json';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif']);
 const ASSET_MIME = {
@@ -117,6 +125,48 @@ function statBoundedRegularFile(baseRealDir, targetPath) {
   }
   if (!st.isFile()) return null;
   return { realPath: real, size: st.size, mtimeMs: st.mtimeMs };
+}
+
+// Atomic regular-file writer strictly bounded inside baseRealDir (rejects symlink target via lstatSync).
+function writeBoundedRegularFile(baseRealDir, filename, content, { maxBytes = MAX_NOTES_BYTES } = {}) {
+  const safeFile = path.basename(String(filename || '').trim());
+  if (!safeFile || safeFile === '.' || safeFile === '..' || safeFile.includes('/') || safeFile.includes('\\')) {
+    throw httpError(400, '非法的文件名');
+  }
+  const text = String(content ?? '');
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength > maxBytes) {
+    throw httpError(413, `内容超过大小上限 (${Math.round(maxBytes / 1024)}KB)`);
+  }
+  const targetPath = path.join(baseRealDir, safeFile);
+  try {
+    const lst = fs.lstatSync(targetPath);
+    if (lst.isSymbolicLink()) {
+      throw httpError(403, `拒绝写入符号链接文件: ${safeFile}`);
+    }
+    if (!lst.isFile()) {
+      throw httpError(400, `目标不是普通文件: ${safeFile}`);
+    }
+  } catch (err) {
+    if (err.status) throw err;
+    if (err.code !== 'ENOENT') throw httpError(400, `无法访问目标文件: ${err.message}`);
+  }
+  const tmpPath = path.join(baseRealDir, `.tmp-${safeFile}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  let fd;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
+    fs.writeFileSync(fd, buf);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, targetPath);
+    const st = fs.statSync(targetPath);
+    return { realPath: targetPath, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+  } catch (err) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    if (err.status) throw err;
+    throw httpError(500, `保存文件失败: ${err.message}`);
+  }
 }
 
 // Strictly validate that <rootReal>/_inbox is a real directory inside rootReal (never an external symlink).
@@ -317,8 +367,67 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     return { id, paperRealDir: real, dirMtimeMs: st.mtimeMs };
   }
 
-  function inspectPaperDir(rootReal, id, manifest) {
-    if (!PAPER_ID_RE.test(id) || id === '_inbox') return null;
+  function readLibraryMeta(rootReal) {
+    const empty = { version: 1, folders: [], assignments: {} };
+    if (!rootReal) return empty;
+    const raw = readBoundedRegularFile(rootReal, path.join(rootReal, LIBRARY_META_FILE), { maxBytes: MAX_MANIFEST_BYTES });
+    if (!raw) return empty;
+    try {
+      const parsed = JSON.parse(raw.content);
+      const folders = Array.isArray(parsed?.folders)
+        ? parsed.folders
+          .filter((f) => f && typeof f === 'object' && FOLDER_ID_RE.test(String(f.id || '')))
+          .map((f, idx) => ({
+            id: String(f.id),
+            name: String(f.name || f.id).trim().slice(0, 80) || String(f.id),
+            color: VALID_FOLDER_COLORS.has(f.color) ? f.color : 'cyan',
+            order: Number.isFinite(Number(f.order)) ? Number(f.order) : idx,
+          }))
+          .sort((a, b) => a.order - b.order)
+        : [];
+      const validIds = new Set(folders.map((f) => f.id));
+      const assignments = {};
+      if (parsed?.assignments && typeof parsed.assignments === 'object') {
+        for (const [pid, fid] of Object.entries(parsed.assignments)) {
+          if (PAPER_ID_RE.test(pid) && validIds.has(String(fid || ''))) {
+            assignments[pid] = String(fid);
+          }
+        }
+      }
+      return { version: 1, folders, assignments };
+    } catch {
+      return empty;
+    }
+  }
+
+  function writeLibraryMeta(rootReal, meta) {
+    writeBoundedRegularFile(rootReal, LIBRARY_META_FILE, JSON.stringify(meta, null, 2) + '\n', { maxBytes: MAX_MANIFEST_BYTES });
+  }
+
+  function readPaperCommentsList(paperRealDir) {
+    const raw = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, COMMENTS_FILE), { maxBytes: MAX_COMMENTS_BYTES });
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw.content);
+      const list = Array.isArray(parsed?.comments) ? parsed.comments : (Array.isArray(parsed) ? parsed : []);
+      return list
+        .filter((c) => c && typeof c === 'object' && c.id && c.text)
+        .map((c) => ({
+          id: String(c.id),
+          section: String(c.section || '').slice(0, 140),
+          quote: String(c.quote || '').slice(0, 600),
+          text: String(c.text || '').slice(0, 4000),
+          resolved: Boolean(c.resolved),
+          createdAt: Number(c.createdAt || 0),
+          updatedAt: Number(c.updatedAt || c.createdAt || 0),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  function inspectPaperDir(rootReal, id, manifest, libMeta = null) {
+    if (!PAPER_ID_RE.test(id) || id === '_inbox' || NON_PAPER_DIR_RE.test(id)) return null;
     let paperRealDir;
     let dirStat;
     try {
@@ -333,12 +442,20 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     const briefingHead = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_HEAD_BYTES });
     const rl101Head = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'rl101', 'RL101_Tutorial.md'), { maxBytes: MAX_HEAD_BYTES });
     const pdfs = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.pdf']));
+    const rootScripts = scanBoundedSubdirFiles(paperRealDir, '', new Set(['.py', '.sh']));
     const figures = scanBoundedSubdirFiles(paperRealDir, 'figures', IMAGE_EXTS);
     const animations = scanBoundedSubdirFiles(paperRealDir, 'rl101/animations', IMAGE_EXTS);
     const rl101Figs = scanBoundedSubdirFiles(paperRealDir, 'rl101/figures', IMAGE_EXTS);
     const notebooks = scanBoundedSubdirFiles(paperRealDir, 'rl101', new Set(['.ipynb', '.py']));
 
-    if (!briefingHead && !rl101Head && pdfs.length === 0) return null;
+    if (!briefingHead && !rl101Head) {
+      // Without README.md or RL101_Tutorial.md, exclude bulk PDF packs / utility script folders (e.g. rua_print_pack)
+      if (pdfs.length === 0 || pdfs.length >= 4 || rootScripts.length > 0) return null;
+    }
+
+    const notesStat = statBoundedRegularFile(paperRealDir, path.join(paperRealDir, NOTES_FILE));
+    const comments = readPaperCommentsList(paperRealDir);
+    const unresolvedCommentCount = comments.filter((c) => !c.resolved).length;
 
     const primaryText = briefingHead?.content || rl101Head?.content || '';
     const { title, takeaway, arxivFromText } = extractMarkdownSummary(primaryText, id);
@@ -350,6 +467,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     const mtimes = [
       briefingHead?.mtimeMs || 0,
       rl101Head?.mtimeMs || 0,
+      notesStat?.mtimeMs || 0,
       ...pdfs.map((p) => p.mtimeMs),
       ...allVisuals.map((f) => f.mtimeMs),
     ].filter((n) => n > 0);
@@ -362,8 +480,12 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       arxivId,
       arxivUrl: arxivId ? `https://arxiv.org/abs/${arxivId}` : '',
       feishuUrl: findFeishuUrl(manifest, id, arxivId),
+      folderId: libMeta?.assignments?.[id] || '',
       hasBriefing: Boolean(briefingHead),
       hasRl101: Boolean(rl101Head),
+      hasNotes: Boolean(notesStat && notesStat.size > 0),
+      commentCount: comments.length,
+      unresolvedCommentCount,
       figureCount,
       gifCount,
       pdfCount: pdfs.length,
@@ -374,18 +496,19 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
 
   function listPapers({ q = '' } = {}) {
     const rootReal = resolveRootReal();
-    if (!rootReal) return { papersDir: configuredDir, papers: [] };
+    if (!rootReal) return { papersDir: configuredDir, folders: [], assignments: {}, papers: [] };
     const manifest = loadFeishuManifest(rootReal);
+    const libMeta = readLibraryMeta(rootReal);
     let entries;
     try {
       entries = fs.readdirSync(rootReal, { withFileTypes: true });
     } catch {
-      return { papersDir: rootReal, papers: [] };
+      return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, papers: [] };
     }
     const items = [];
     for (const ent of entries) {
       if (!ent || ent.name.startsWith('.') || ent.name === '_inbox') continue;
-      const meta = inspectPaperDir(rootReal, ent.name, manifest);
+      const meta = inspectPaperDir(rootReal, ent.name, manifest, libMeta);
       if (meta) items.push(meta);
     }
     items.sort((a, b) => (b.updatedAt - a.updatedAt) || a.id.localeCompare(b.id));
@@ -393,7 +516,7 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     const filtered = cleanQ
       ? items.filter((p) => `${p.id} ${p.title} ${p.takeaway} ${p.arxivId}`.toLowerCase().includes(cleanQ))
       : items;
-    return { papersDir: rootReal, papers: filtered };
+    return { papersDir: rootReal, folders: libMeta.folders, assignments: libMeta.assignments, papers: filtered };
   }
 
   function getPaper(paperId) {
@@ -401,11 +524,14 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     if (!rootReal) throw httpError(404, '论文目录不存在');
     const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
     const manifest = loadFeishuManifest(rootReal);
-    const meta = inspectPaperDir(rootReal, id, manifest);
+    const libMeta = readLibraryMeta(rootReal);
+    const meta = inspectPaperDir(rootReal, id, manifest, libMeta);
     if (!meta) throw httpError(404, `找不到有效论文产物: ${id}`);
 
     const briefingFile = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'README.md'), { maxBytes: MAX_MD_BYTES });
     const rl101File = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, 'rl101', 'RL101_Tutorial.md'), { maxBytes: MAX_MD_BYTES });
+    const notesFile = readBoundedRegularFile(paperRealDir, path.join(paperRealDir, NOTES_FILE), { maxBytes: MAX_NOTES_BYTES });
+    const comments = readPaperCommentsList(paperRealDir);
     const figuresRaw = [
       ...scanBoundedSubdirFiles(paperRealDir, 'figures', IMAGE_EXTS),
       ...scanBoundedSubdirFiles(paperRealDir, 'rl101/figures', IMAGE_EXTS),
@@ -445,10 +571,152 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       rl101: rl101File
         ? { exists: true, relPath: 'rl101/RL101_Tutorial.md', docSubdir: 'rl101', truncated: rl101File.truncated, content: rl101File.content }
         : { exists: false, relPath: 'rl101/RL101_Tutorial.md', docSubdir: 'rl101', truncated: false, content: '' },
+      notes: notesFile
+        ? { exists: true, content: notesFile.content, updatedAt: Math.round(notesFile.mtimeMs) }
+        : { exists: false, content: '', updatedAt: 0 },
+      comments,
       figures,
       pdfs,
       notebooks,
     };
+  }
+
+  function createFolder({ name = '', color = 'cyan' } = {}) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const cleanName = String(name || '').trim().slice(0, 80);
+    if (!cleanName) throw httpError(400, '文件夹名称不能为空');
+    const meta = readLibraryMeta(rootReal);
+    const id = `fld_${crypto.randomBytes(4).toString('hex')}`;
+    const folder = {
+      id,
+      name: cleanName,
+      color: VALID_FOLDER_COLORS.has(color) ? color : 'cyan',
+      order: meta.folders.length,
+    };
+    meta.folders.push(folder);
+    writeLibraryMeta(rootReal, meta);
+    return { ok: true, folder, folders: meta.folders, assignments: meta.assignments };
+  }
+
+  function updateFolder(folderId, { name, color } = {}) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const fid = String(folderId || '').trim();
+    if (!FOLDER_ID_RE.test(fid)) throw httpError(400, '无效的文件夹 ID');
+    const meta = readLibraryMeta(rootReal);
+    const folder = meta.folders.find((f) => f.id === fid);
+    if (!folder) throw httpError(404, `找不到文件夹: ${fid}`);
+    if (name !== undefined) {
+      const cleanName = String(name || '').trim().slice(0, 80);
+      if (!cleanName) throw httpError(400, '文件夹名称不能为空');
+      folder.name = cleanName;
+    }
+    if (color !== undefined && VALID_FOLDER_COLORS.has(color)) {
+      folder.color = color;
+    }
+    writeLibraryMeta(rootReal, meta);
+    return { ok: true, folder, folders: meta.folders, assignments: meta.assignments };
+  }
+
+  function deleteFolder(folderId) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const fid = String(folderId || '').trim();
+    if (!FOLDER_ID_RE.test(fid)) throw httpError(400, '无效的文件夹 ID');
+    const meta = readLibraryMeta(rootReal);
+    const idx = meta.folders.findIndex((f) => f.id === fid);
+    if (idx < 0) throw httpError(404, `找不到文件夹: ${fid}`);
+    meta.folders.splice(idx, 1);
+    for (const [pid, assigned] of Object.entries(meta.assignments)) {
+      if (assigned === fid) delete meta.assignments[pid];
+    }
+    writeLibraryMeta(rootReal, meta);
+    return { ok: true, folders: meta.folders, assignments: meta.assignments };
+  }
+
+  function assignPaperFolder(paperId, folderId = '') {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id } = resolvePaperRealDir(rootReal, paperId);
+    const meta = readLibraryMeta(rootReal);
+    const fid = String(folderId || '').trim();
+    if (!fid) {
+      delete meta.assignments[id];
+    } else {
+      if (!meta.folders.some((f) => f.id === fid)) {
+        throw httpError(404, `找不到目标文件夹: ${fid}`);
+      }
+      meta.assignments[id] = fid;
+    }
+    writeLibraryMeta(rootReal, meta);
+    return { ok: true, paperId: id, folderId: meta.assignments[id] || '', folders: meta.folders, assignments: meta.assignments };
+  }
+
+  function savePaperNotes(paperId, content = '') {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
+    const saved = writeBoundedRegularFile(paperRealDir, NOTES_FILE, String(content ?? ''), { maxBytes: MAX_NOTES_BYTES });
+    return {
+      ok: true,
+      paperId: id,
+      notes: { exists: saved.size > 0, content: String(content ?? ''), updatedAt: saved.mtimeMs },
+    };
+  }
+
+  function addPaperComment(paperId, { section = '', quote = '', text = '' } = {}) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
+    const cleanText = String(text || '').trim().slice(0, 4000);
+    if (!cleanText) throw httpError(400, '评论内容不能为空');
+    const comments = readPaperCommentsList(paperRealDir);
+    const now = Date.now();
+    const comment = {
+      id: `cmt_${crypto.randomBytes(4).toString('hex')}`,
+      section: String(section || '').trim().slice(0, 140),
+      quote: String(quote || '').trim().slice(0, 600),
+      text: cleanText,
+      resolved: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    comments.push(comment);
+    writeBoundedRegularFile(paperRealDir, COMMENTS_FILE, JSON.stringify({ version: 1, comments }, null, 2) + '\n', { maxBytes: MAX_COMMENTS_BYTES });
+    return { ok: true, paperId: id, comment, comments };
+  }
+
+  function updatePaperComment(paperId, commentId, { text, resolved } = {}) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
+    const comments = readPaperCommentsList(paperRealDir);
+    const target = comments.find((c) => c.id === String(commentId || '').trim());
+    if (!target) throw httpError(404, `找不到评论: ${commentId}`);
+    if (text !== undefined) {
+      const cleanText = String(text || '').trim().slice(0, 4000);
+      if (!cleanText) throw httpError(400, '评论内容不能为空');
+      target.text = cleanText;
+    }
+    if (resolved !== undefined) {
+      target.resolved = Boolean(resolved);
+    }
+    target.updatedAt = Date.now();
+    writeBoundedRegularFile(paperRealDir, COMMENTS_FILE, JSON.stringify({ version: 1, comments }, null, 2) + '\n', { maxBytes: MAX_COMMENTS_BYTES });
+    return { ok: true, paperId: id, comment: target, comments };
+  }
+
+  function deletePaperComment(paperId, commentId) {
+    const rootReal = resolveRootReal();
+    if (!rootReal) throw httpError(404, '论文目录不存在');
+    const { id, paperRealDir } = resolvePaperRealDir(rootReal, paperId);
+    const comments = readPaperCommentsList(paperRealDir);
+    const idx = comments.findIndex((c) => c.id === String(commentId || '').trim());
+    if (idx < 0) throw httpError(404, `找不到评论: ${commentId}`);
+    comments.splice(idx, 1);
+    writeBoundedRegularFile(paperRealDir, COMMENTS_FILE, JSON.stringify({ version: 1, comments }, null, 2) + '\n', { maxBytes: MAX_COMMENTS_BYTES });
+    return { ok: true, paperId: id, comments };
   }
 
   function resolvePaperAsset(paperId, rawRelPath) {
@@ -780,5 +1048,13 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
     validateInboxPdfSource,
     prepareReadSession,
     prepareFollowupSession,
+    createFolder,
+    updateFolder,
+    deleteFolder,
+    assignPaperFolder,
+    savePaperNotes,
+    addPaperComment,
+    updatePaperComment,
+    deletePaperComment,
   };
 }

@@ -129,6 +129,7 @@ test('03 // PAPERS end-to-end: STATIC_ASSETS /assets/papers.js 200, UI HTML, liv
     innerHTML: '',
     scrollTop: 0,
     querySelectorAll: () => [],
+    addEventListener: () => {},
     replaceChildren: () => {},
     showModal: () => {},
     close: () => {},
@@ -384,4 +385,108 @@ test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecr
   assert.equal(followRes.status, 200);
   assert.equal(launchedCalls.at(-1).attach, false);
   assert.match(launchedCalls.at(-1).prompt, /Explain score centering/);
+});
+
+test('03 // PAPERS folders, notes, comments, rua_print_pack exclusion, symlink write guards & CSRF protection', async (t) => {
+  const { h, papersDir, outsideDir, p1 } = makeEnv(t);
+
+  // Add a rua_print_pack bulk PDF directory (must be excluded from papers list!)
+  const printPack = path.join(papersDir, 'rua_print_pack');
+  fs.mkdirSync(printPack, { recursive: true });
+  for (let i = 1; i <= 5; i++) {
+    fs.writeFileSync(path.join(printPack, `0${i}_pack.pdf`), '%PDF-1.7\n%%EOF\n');
+  }
+  fs.writeFileSync(path.join(printPack, 'md_to_print_pdf.py'), 'print("pack")\n');
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
+  const cookie = 'fmux_token=paper-tok';
+
+  // 1) rua_print_pack is excluded from GET /api/papers
+  const list0 = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.equal(list0.papers.some((p) => p.id === 'rua_print_pack'), false, 'rua_print_pack must be excluded');
+  assert.equal(list0.papers.length, 1);
+
+  // 2) Cross-port CSRF rejected on folder/notes/comments writes
+  for (const [method, endpoint, body] of [
+    ['POST', '/api/papers/folders', { name: 'Evil' }],
+    ['PUT', '/api/papers/2611.18562_pear_rurl/notes', { content: 'bad' }],
+    ['POST', '/api/papers/2611.18562_pear_rurl/comments', { text: 'bad' }],
+  ]) {
+    const r = await fetch(`${base}${endpoint}`, {
+      method,
+      headers: { Cookie: cookie, Origin: 'http://127.0.0.1:8888', 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(r.status, 403, `cross-port CSRF must be blocked on ${method} ${endpoint}`);
+  }
+
+  // 3) Folders CRUD + assignPaperFolder
+  const fCreated = await (await fetch(`${base}/api/papers/folders`, {
+    method: 'POST', headers: auth, body: JSON.stringify({ name: 'RUA 专题', color: 'cyan' }),
+  })).json();
+  assert.equal(fCreated.ok, true);
+  const fid = fCreated.folder.id;
+
+  const assigned = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/folder`, {
+    method: 'PUT', headers: auth, body: JSON.stringify({ folderId: fid }),
+  })).json();
+  assert.equal(assigned.ok, true);
+  assert.equal(assigned.folderId, fid);
+
+  const renamed = await (await fetch(`${base}/api/papers/folders/${fid}`, {
+    method: 'PATCH', headers: auth, body: JSON.stringify({ name: 'RUA 核心论文' }),
+  })).json();
+  assert.equal(renamed.folder.name, 'RUA 核心论文');
+
+  // 4) Per-paper Notes (NOTES.md) + Comments (.fmux-comments.json) CRUD
+  const nSaved = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/notes`, {
+    method: 'PUT', headers: auth, body: JSON.stringify({ content: '## My Note\nScore-centering looks very clean.' }),
+  })).json();
+  assert.equal(nSaved.ok, true);
+  assert.equal(nSaved.notes.exists, true);
+  assert.ok(fs.existsSync(path.join(p1, 'NOTES.md')));
+
+  const cAdded = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/comments`, {
+    method: 'POST', headers: auth, body: JSON.stringify({ section: 'Overview', quote: 'score-centering', text: 'Try this in S0 training' }),
+  })).json();
+  assert.equal(cAdded.ok, true);
+  assert.equal(cAdded.comments.length, 1);
+  const cid = cAdded.comment.id;
+
+  const cResolved = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/comments/${cid}`, {
+    method: 'PATCH', headers: auth, body: JSON.stringify({ resolved: true }),
+  })).json();
+  assert.equal(cResolved.comment.resolved, true);
+
+  // Verify GET /api/papers and GET /api/papers/:id reflect folder, notes & comments
+  const list1 = await (await fetch(`${base}/api/papers`, { headers: auth })).json();
+  assert.equal(list1.folders.length, 1);
+  assert.equal(list1.papers[0].folderId, fid);
+  assert.equal(list1.papers[0].hasNotes, true);
+  assert.equal(list1.papers[0].commentCount, 1);
+  assert.equal(list1.papers[0].unresolvedCommentCount, 0);
+
+  const detail1 = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl`, { headers: auth })).json();
+  assert.match(detail1.paper.notes.content, /Score-centering/);
+  assert.equal(detail1.paper.comments.length, 1);
+
+  // Delete comment & folder cleanly
+  const cDel = await (await fetch(`${base}/api/papers/2611.18562_pear_rurl/comments/${cid}`, { method: 'DELETE', headers: auth })).json();
+  assert.equal(cDel.comments.length, 0);
+  const fDel = await (await fetch(`${base}/api/papers/folders/${fid}`, { method: 'DELETE', headers: auth })).json();
+  assert.equal(fDel.folders.length, 0);
+
+  // 5) Symlink write guard: external symlink NOTES.md must be rejected 403 and external target untouched
+  const extNote = path.join(outsideDir, 'outside_note.md');
+  fs.writeFileSync(extNote, 'UNMODIFIED');
+  fs.unlinkSync(path.join(p1, 'NOTES.md'));
+  fs.symlinkSync(extNote, path.join(p1, 'NOTES.md'));
+  const symNoteRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/notes`, {
+    method: 'PUT', headers: auth, body: JSON.stringify({ content: 'OVERWRITE_ATTEMPT' }),
+  });
+  assert.equal(symNoteRes.status, 403);
+  assert.equal(fs.readFileSync(extNote, 'utf8'), 'UNMODIFIED');
 });
