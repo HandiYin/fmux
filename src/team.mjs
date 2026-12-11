@@ -2749,6 +2749,17 @@ export class TeamCoordinator extends EventEmitter {
     this.projectStore.assign(live, project.id);
     const oldSid = retired.id;
     const newSid = sessionProjectIdentity(live);
+    // Re-read latest humanTakeover state AFTER await router.api.new() so concurrent takeover is never clobbered.
+    const latestOldRec = oldSid ? team.members?.[oldSid] : null;
+    const latestNewRec = newSid ? team.members?.[newSid] : null;
+    const takeoverSource = (latestNewRec?.humanTakeover && latestNewRec)
+      || (latestOldRec?.humanTakeover && latestOldRec)
+      || (retired.humanTakeover && retired)
+      || null;
+    const preservedHumanTakeover = Boolean(takeoverSource);
+    const preservedHumanTakeoverAt = preservedHumanTakeover
+      ? (takeoverSource.humanTakeoverAt || latestNewRec?.humanTakeoverAt || latestOldRec?.humanTakeoverAt || retired.humanTakeoverAt || 0)
+      : 0;
     if (oldSid && newSid && oldSid !== newSid) {
       delete team.members[oldSid];
       if (this.manualModelOverrides.has(oldSid)) {
@@ -2788,10 +2799,15 @@ export class TeamCoordinator extends EventEmitter {
       retired: false,
       retiredAt: 0,
       retireReason: '',
-      humanTakeover: false,
+      humanTakeover: preservedHumanTakeover,
+      humanTakeoverAt: preservedHumanTakeoverAt,
       lastAssignedTaskId: task?.id || retired.lastAssignedTaskId || '',
       lastDispatchedAt: finalPrompt ? Date.now() : (retired.lastDispatchedAt || 0),
     });
+    if (preservedHumanTakeover) {
+      this.cancelAutoRetire(project.id, newSid);
+      if (oldSid && oldSid !== newSid) this.cancelAutoRetire(project.id, oldSid);
+    }
     if (task) {
       task.assigneeId = newSid;
       task.assigneeName = live.name;
@@ -4118,41 +4134,74 @@ export class TeamCoordinator extends EventEmitter {
         if (livePrior && livePrior.kind !== 'shell' && (!agent || livePrior.kind === agent)) {
           this.cancelAutoRetire(project.id, liveSid);
           await this.deliver(livePrior, revPrompt);
-          this.ensureMemberRecord(team, livePrior, {
-            role: `Reviewer (${councilId})`,
-            spawnedBy: 'supervisor',
-            isReviewer: true,
-            agent: livePrior.kind || agent,
-            cwd: livePrior.cwd || project.rootCwd || '~',
-            spawnSessionKey: livePrior.key || '',
-            spawnPaneInstanceId: extractSessionPaneInstanceId(livePrior),
-            spawnTmuxSession: livePrior.tmuxSession || '',
-            humanTakeover: false,
-            retired: false,
-          });
-          return { session: livePrior, sid: liveSid, reused: true };
-        }
-        const retiredRec = team.members?.[priorReviewerId];
-        if (retiredRec?.retired && !retiredRec.humanTakeover && retiredRec.conversationId && (!agent || String(retiredRec.agent || '').toLowerCase() === agent)) {
-          try {
-            const rev = await this.reviveWorker(project.id, priorReviewerId, { prompt: revPrompt, actor: leadName, force: true });
-            const liveRev = rev.session;
-            const sid = sessionProjectIdentity(liveRev);
-            this.ensureMemberRecord(team, liveRev, {
+          // Re-read latest humanTakeover state AFTER await deliver() to close async TOCTOU window.
+          const refreshedLiveSid = sessionProjectIdentity(livePrior) || liveSid;
+          const latestLiveRec = refreshedLiveSid ? team.members?.[refreshedLiveSid] : null;
+          const latestOrigLiveRec = (liveSid && liveSid !== refreshedLiveSid) ? team.members?.[liveSid] : null;
+          const latestPriorRec = priorReviewerId ? team.members?.[priorReviewerId] : null;
+          const takenOverAfterDeliver = Boolean(
+            latestLiveRec?.humanTakeover
+            || latestOrigLiveRec?.humanTakeover
+            || latestPriorRec?.humanTakeover
+          );
+          if (!takenOverAfterDeliver) {
+            this.ensureMemberRecord(team, livePrior, {
               role: `Reviewer (${councilId})`,
               spawnedBy: 'supervisor',
               isReviewer: true,
-              agent: liveRev.kind || agent,
-              cwd: liveRev.cwd || project.rootCwd || '~',
-              spawnSessionKey: liveRev.key || '',
-              spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
-              spawnTmuxSession: liveRev.tmuxSession || '',
+              agent: livePrior.kind || agent,
+              cwd: livePrior.cwd || project.rootCwd || '~',
+              spawnSessionKey: livePrior.key || '',
+              spawnPaneInstanceId: extractSessionPaneInstanceId(livePrior),
+              spawnTmuxSession: livePrior.tmuxSession || '',
               humanTakeover: false,
               retired: false,
             });
-            return { session: liveRev, sid, reused: true };
-          } catch (err) {
-            log('warn', 'team.reviewer_reuse_fallback', { projectId: project.id, priorReviewerId, message: err.message });
+            return { session: livePrior, sid: refreshedLiveSid, reused: true };
+          }
+          log('info', 'team.reviewer_reuse_takeover_fallback', {
+            projectId: project.id,
+            councilId,
+            priorReviewerId,
+            sid: refreshedLiveSid,
+            phase: 'deliver',
+          });
+        } else {
+          const retiredRec = team.members?.[priorReviewerId];
+          if (retiredRec?.retired && !retiredRec.humanTakeover && retiredRec.conversationId && (!agent || String(retiredRec.agent || '').toLowerCase() === agent)) {
+            try {
+              const rev = await this.reviveWorker(project.id, priorReviewerId, { prompt: revPrompt, actor: leadName, force: true });
+              const liveRev = rev.session;
+              const sid = sessionProjectIdentity(liveRev);
+              // Re-read latest humanTakeover state AFTER await reviveWorker() to close async TOCTOU window.
+              const latestSidRec = sid ? team.members?.[sid] : null;
+              const latestPriorRec = priorReviewerId ? team.members?.[priorReviewerId] : null;
+              const takenOverAfterRevive = Boolean(latestSidRec?.humanTakeover || latestPriorRec?.humanTakeover);
+              if (!takenOverAfterRevive) {
+                this.ensureMemberRecord(team, liveRev, {
+                  role: `Reviewer (${councilId})`,
+                  spawnedBy: 'supervisor',
+                  isReviewer: true,
+                  agent: liveRev.kind || agent,
+                  cwd: liveRev.cwd || project.rootCwd || '~',
+                  spawnSessionKey: liveRev.key || '',
+                  spawnPaneInstanceId: extractSessionPaneInstanceId(liveRev),
+                  spawnTmuxSession: liveRev.tmuxSession || '',
+                  humanTakeover: false,
+                  retired: false,
+                });
+                return { session: liveRev, sid, reused: true };
+              }
+              log('info', 'team.reviewer_reuse_takeover_fallback', {
+                projectId: project.id,
+                councilId,
+                priorReviewerId,
+                sid,
+                phase: 'revive',
+              });
+            } catch (err) {
+              log('warn', 'team.reviewer_reuse_fallback', { projectId: project.id, priorReviewerId, message: err.message });
+            }
           }
         }
       }

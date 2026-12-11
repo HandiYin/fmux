@@ -1132,3 +1132,182 @@ test('C-05 R3 P1: acceptance reviewer reuse respects humanTakeover (plan -> acce
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('C-05 R4 P1: async TOCTOU takeover during acceptance reviewer deliver & reviveWorker preserves lock/timestamp and falls back to fresh reviewer', async () => {
+  const mkDeferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const tmp = mkTempDir('fmux-c05-r4-toctou-');
+  const rootCwd = path.join(tmp, 'repo');
+  fs.mkdirSync(rootCwd, { recursive: true });
+
+  const { registry, router, projectStore, project, team, killed } = makeHarness({ tmp, rootCwd });
+  try {
+    const lead = makeSession({
+      key: '%1',
+      name: 'lead',
+      tmuxSession: 'lead',
+      cwd: rootCwd,
+      logicalId: 'agy:lead-c05-r4',
+      conversationId: 'lead-c05-r4',
+    });
+    registry.sessions.set(lead.key, lead);
+    projectStore.assign(lead, project.id);
+    await team.setSupervisor(project.id, lead.key);
+    const tObj = team.getTeam(project.id);
+
+    // --- Path 1: Live reuse — human takes over while awaiting deliver(livePrior, revPrompt) ---
+    const livePlan = await team.openCouncil(project.id, {
+      topic: 'R4 Path 1: plan review (live reuse TOCTOU)',
+      brief: 'Plan brief path 1',
+      phase: 'plan',
+      propositionId: 'P-C05-R4-LIVE',
+    });
+    const livePlanRevSid = livePlan.council.reviewerId;
+    const livePlanRevKey = livePlan.council.reviewerKey;
+    const livePlanRevName = livePlan.council.reviewerName;
+    assert.ok(livePlanRevSid && livePlanRevKey);
+
+    await team.decideCouncil(project.id, livePlan.council.id, { decision: 'approve', note: 'plan approved' });
+
+    const deliverEntered = mkDeferred();
+    const deliverGate = mkDeferred();
+    const origDeliver = team.deliver.bind(team);
+    team.deliver = async (sess, text) => {
+      if (sess?.key === livePlanRevKey) {
+        deliverEntered.resolve();
+        await deliverGate.promise;
+      }
+      return origDeliver(sess, text);
+    };
+
+    const liveAcceptPromise = team.openCouncil(project.id, {
+      topic: 'R4 Path 1: acceptance review',
+      brief: 'Acceptance brief path 1',
+      phase: 'accept',
+      propositionId: 'P-C05-R4-LIVE',
+    });
+
+    await deliverEntered.promise;
+    const liveTakeoverAt = 1700000888111;
+    await team.setHumanTakeover(project.id, livePlanRevSid, true);
+    tObj.members[livePlanRevSid].humanTakeoverAt = liveTakeoverAt;
+    deliverGate.resolve();
+
+    const liveAccept = await liveAcceptPromise;
+    team.deliver = origDeliver;
+
+    assert.equal(liveAccept.council.reusedReviewer, false, 'Must fall back to fresh Reviewer when taken over during deliver()');
+    assert.notEqual(liveAccept.council.reviewerId, livePlanRevSid);
+    assert.notEqual(liveAccept.council.reviewerKey, livePlanRevKey);
+    assert.equal(tObj.members[livePlanRevSid].humanTakeover, true, 'Original Reviewer humanTakeover must remain true');
+    assert.equal(tObj.members[livePlanRevSid].humanTakeoverAt, liveTakeoverAt, 'Original Reviewer humanTakeoverAt must be preserved');
+    assert.equal(tObj.members[livePlanRevSid].retired, false);
+
+    const liveAcceptFreshKey = liveAccept.council.reviewerKey;
+    await team.decideCouncil(project.id, liveAccept.council.id, { decision: 'approve', note: 'accept approved' });
+    await new Promise((r) => setTimeout(r, 80));
+    team.sweepPendingRetires({ now: Date.now() + 60_000 });
+
+    assert.equal(
+      killed.some((k) => k.key === livePlanRevKey || k.name === livePlanRevName),
+      false,
+      'Taken-over Plan Reviewer must NEVER be killed after acceptance council closes',
+    );
+    assert.equal(registry.sessions.has(livePlanRevKey), true, 'Taken-over Plan Reviewer must remain live');
+    assert.equal(tObj.members[livePlanRevSid].humanTakeover, true);
+    assert.equal(tObj.members[livePlanRevSid].humanTakeoverAt, liveTakeoverAt);
+    assert.equal(
+      killed.some((k) => k.key === liveAcceptFreshKey),
+      true,
+      'Independent fresh Acceptance Reviewer must be auto-retired',
+    );
+
+    // --- Path 2: Retired restore — human takes over while awaiting reviveWorker() ---
+    const retPlan = await team.openCouncil(project.id, {
+      topic: 'R4 Path 2: plan review (retired revive TOCTOU)',
+      brief: 'Plan brief path 2',
+      phase: 'plan',
+      propositionId: 'P-C05-R4-RETIRED',
+    });
+    const retPlanRevSid = retPlan.council.reviewerId;
+    const retPlanRevKey = retPlan.council.reviewerKey;
+    const retPlanSess = registry.sessions.get(retPlanRevKey);
+    retPlanSess.conversationId = 'conv-plan-rev-r4';
+    tObj.members[retPlanRevSid].conversationId = 'conv-plan-rev-r4';
+
+    await team.decideCouncil(project.id, retPlan.council.id, { decision: 'approve', note: 'plan approved' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(tObj.members[retPlanRevSid].retired, true, 'Plan Reviewer must be retired before Path 2 revive');
+    assert.equal(registry.sessions.has(retPlanRevKey), false);
+
+    const reviveEntered = mkDeferred();
+    const reviveGate = mkDeferred();
+    let revivedSess = null;
+    const origApiNew = router.api.new;
+    router.api.new = async (opts) => {
+      if (opts?.resume && opts.resume !== 'new') {
+        reviveEntered.resolve();
+        await reviveGate.promise;
+        revivedSess = await origApiNew(opts);
+        return revivedSess;
+      }
+      return origApiNew(opts);
+    };
+
+    const retAcceptPromise = team.openCouncil(project.id, {
+      topic: 'R4 Path 2: acceptance review',
+      brief: 'Acceptance brief path 2',
+      phase: 'accept',
+      propositionId: 'P-C05-R4-RETIRED',
+    });
+
+    await reviveEntered.promise;
+    const reviveTakeoverAt = 1700000999222;
+    await team.setHumanTakeover(project.id, retPlanRevSid, true);
+    tObj.members[retPlanRevSid].humanTakeoverAt = reviveTakeoverAt;
+    reviveGate.resolve();
+
+    const retAccept = await retAcceptPromise;
+    router.api.new = origApiNew;
+
+    assert.ok(revivedSess, 'reviveWorker must have spawned the resumed session');
+    const revivedSid = sessionProjectIdentity(revivedSess);
+    assert.equal(retAccept.council.reusedReviewer, false, 'Must fall back to fresh Reviewer when taken over during reviveWorker()');
+    assert.notEqual(retAccept.council.reviewerId, revivedSid);
+    assert.notEqual(retAccept.council.reviewerId, retPlanRevSid);
+    assert.notEqual(retAccept.council.reviewerKey, revivedSess.key);
+    assert.equal(tObj.members[revivedSid]?.humanTakeover, true, 'Revived Reviewer humanTakeover must be preserved');
+    assert.equal(tObj.members[revivedSid]?.humanTakeoverAt, reviveTakeoverAt, 'Revived Reviewer humanTakeoverAt must be preserved');
+    assert.equal(tObj.members[revivedSid]?.retired, false);
+
+    const retAcceptFreshKey = retAccept.council.reviewerKey;
+    await team.decideCouncil(project.id, retAccept.council.id, { decision: 'approve', note: 'accept approved' });
+    await new Promise((r) => setTimeout(r, 80));
+    team.sweepPendingRetires({ now: Date.now() + 60_000 });
+
+    assert.equal(
+      killed.some((k) => k.key === revivedSess.key),
+      false,
+      'Taken-over revived Plan Reviewer must NEVER be killed after acceptance council closes',
+    );
+    assert.equal(registry.sessions.has(revivedSess.key), true, 'Taken-over revived Plan Reviewer must remain live');
+    assert.equal(tObj.members[revivedSid]?.humanTakeover, true);
+    assert.equal(tObj.members[revivedSid]?.humanTakeoverAt, reviveTakeoverAt);
+    assert.equal(
+      killed.some((k) => k.key === retAcceptFreshKey),
+      true,
+      'Independent fresh Acceptance Reviewer must be auto-retired',
+    );
+  } finally {
+    team.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
