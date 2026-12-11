@@ -572,25 +572,32 @@
 
 <!-- 03 // PAPER READING WORKBENCH -->
 <section id="viewPapers" class="papers-view" style="display:none">
-  <aside class="papers-sidebar">
+  <aside id="papersSidebar" class="papers-sidebar">
     <div class="papers-side-head">
       <div class="papers-side-title">
-        <span class="gpu-title">03 // PAPERS</span>
-        <span id="papersCountBadge" class="u-chip">0</span>
+        <span class="papers-kicker">LIBRARY</span>
+        <span id="papersCountBadge" class="papers-cnt-pill">0</span>
       </div>
       <div class="papers-side-actions">
-        <button id="papersNewFolderBtn" type="button" class="btn xs ghost" title="新建论文文件夹">+ 文件夹</button>
-        <button id="papersRefreshBtn" type="button" class="btn xs ghost" title="重新扫描本地论文库">SYNC</button>
-        <button id="papersAddBtn" type="button" class="btn xs solid" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ READ</button>
+        <button id="papersNewFolderBtn" type="button" class="p-ico-btn" title="新建论文文件夹" aria-label="新建文件夹">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 4a1.5 1.5 0 0 1 1.5-1.5h3.2l1.4 1.5H13a1.5 1.5 0 0 1 1.5 1.5v6.5A1.5 1.5 0 0 1 13 13.5H3A1.5 1.5 0 0 1 1.5 12V4z"/><path d="M8 7v4M6 9h4"/></svg>
+        </button>
+        <button id="papersRefreshBtn" type="button" class="p-ico-btn" title="重新扫描本地论文库" aria-label="刷新列表">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+        </button>
+        <button id="papersAddBtn" type="button" class="p-add-btn" title="提交 arXiv 链接或上传 PDF 启动精读会话">+ 精读</button>
       </div>
     </div>
     <div class="papers-search-wrap">
-      <input id="papersSearch" type="search" placeholder="搜索标题、arXiv ID、关键词…" autocomplete="off" />
+      <div class="papers-search-box">
+        <svg class="ps-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>
+        <input id="papersSearch" type="search" placeholder="搜索论文、arXiv ID…" autocomplete="off" />
+      </div>
       <div class="papers-filters">
-        <button type="button" class="btn xs ghost active" data-pfilter="all">ALL</button>
-        <button type="button" class="btn xs ghost" data-pfilter="rl101">RL101</button>
-        <button type="button" class="btn xs ghost" data-pfilter="gif">GIF</button>
-        <button type="button" class="btn xs ghost" data-pfilter="notes">有笔记</button>
+        <button type="button" class="p-flt-pill active" data-pfilter="all">全部</button>
+        <button type="button" class="p-flt-pill" data-pfilter="rl101">RL101</button>
+        <button type="button" class="p-flt-pill" data-pfilter="gif">动图</button>
+        <button type="button" class="p-flt-pill" data-pfilter="notes">笔记</button>
       </div>
     </div>
     <div id="papersList" class="papers-list"></div>
@@ -598,14 +605,21 @@
 
   <div class="papers-main">
     <div id="paperReaderHead" class="paper-reader-head" style="display:none">
-      <div class="paper-head-top">
-        <h2 id="paperDetailTitle" class="paper-detail-title"></h2>
+      <div class="paper-util-left">
+        <button id="papersSidebarToggle" type="button" class="p-ico-btn" title="收起 / 展开左侧论文列表" aria-label="切换左栏">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M5.5 2.5v11"/></svg>
+        </button>
+        <div id="paperDocTabs" class="paper-seg-tabs"></div>
+      </div>
+      <div class="paper-util-right">
+        <div id="paperDetailMeta" class="paper-util-meta"></div>
         <div id="paperDetailActions" class="paper-detail-actions"></div>
+        <button id="papersRailToggle" type="button" class="p-ico-btn" title="收起 / 展开右侧大纲与笔记栏" aria-label="切换右栏">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M10.5 2.5v11"/></svg>
+        </button>
       </div>
-      <div class="paper-head-bar">
-        <div id="paperDetailMeta" class="paper-detail-meta"></div>
-        <div id="paperDocTabs" class="subtabs paper-doc-tabs"></div>
-      </div>
+      <div class="paper-read-progress" aria-hidden="true"><span id="paperProgressFill"></span></div>
+      <h2 id="paperDetailTitle" class="sr-only"></h2>
     </div>
     <div class="paper-reader-split">
       <div id="paperReaderBody" class="paper-reader-body"></div>
@@ -619,12 +633,12 @@
         <div id="paperNotesPane" class="paper-notes-pane" style="display:none">
           <div class="paper-notes-bar">
             <span id="paperNotesStatus" class="paper-notes-status">NOTES.md</span>
-            <div style="display:flex;gap:4px">
-              <button id="paperNotesModeBtn" type="button" class="btn xs ghost">预览</button>
-              <button id="paperNotesSaveBtn" type="button" class="btn xs solid">保存</button>
+            <div style="display:flex;gap:5px">
+              <button id="paperNotesModeBtn" type="button" class="p-pill-btn">预览</button>
+              <button id="paperNotesSaveBtn" type="button" class="p-pill-btn primary">保存</button>
             </div>
           </div>
-          <textarea id="paperNotesInput" class="paper-notes-input" placeholder="在这里写你的 Markdown 阅读笔记、方法批判、以及对自己项目的启发… (Ctrl+S 保存)"></textarea>
+          <textarea id="paperNotesInput" class="paper-notes-input" placeholder="记录你的阅读笔记、方法批判、以及对当前项目的启发… (Ctrl+S 保存)"></textarea>
           <div id="paperNotesPreview" class="paper-notes-preview md-body" style="display:none"></div>
         </div>
         <div id="paperCommentsPane" class="paper-comments-pane" style="display:none">
@@ -632,13 +646,13 @@
             <div id="paperCommentQuoteBox" class="paper-cmt-quote-draft" style="display:none">
               <div class="paper-cmt-quote-head">
                 <span id="paperCommentSecLabel"></span>
-                <button id="paperCommentClearQuote" type="button" class="btn xs ghost">✕</button>
+                <button id="paperCommentClearQuote" type="button" class="p-ico-btn xs">✕</button>
               </div>
               <blockquote id="paperCommentQuoteText"></blockquote>
             </div>
-            <textarea id="paperCommentInput" rows="3" required placeholder="输入批注或评论…（可在左侧正文划词选中段落直接批注）"></textarea>
+            <textarea id="paperCommentInput" rows="3" required placeholder="写下批注或疑问…（可在正文划词选中段落直接批注）"></textarea>
             <div style="display:flex;justify-content:flex-end;gap:6px">
-              <button id="paperCommentSubmitBtn" type="submit" class="btn xs solid">添加批注</button>
+              <button id="paperCommentSubmitBtn" type="submit" class="p-pill-btn primary">添加批注</button>
             </div>
           </form>
           <div id="paperCommentsList" class="paper-comments-list"></div>
@@ -646,8 +660,8 @@
       </aside>
     </div>
     <div id="paperSelPopover" class="paper-sel-popover" style="display:none">
-      <button id="paperSelCommentBtn" type="button" class="btn xs solid">💬 批注选中</button>
-      <button id="paperSelAskBtn" type="button" class="btn xs ghost">🤖 追问选中</button>
+      <button id="paperSelCommentBtn" type="button" class="p-pop-btn primary">💬 批注选中</button>
+      <button id="paperSelAskBtn" type="button" class="p-pop-btn">🤖 追问选中</button>
     </div>
   </div>
 </section>

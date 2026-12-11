@@ -24,6 +24,8 @@
     detail: null,
     docTab: 'briefing', // briefing | rl101 | gallery | pdf
     railTab: 'toc', // toc | notes | comments
+    sidebarCollapsed: false,
+    railCollapsed: false,
     notesPreview: false,
     notesDirty: false,
     draftQuote: '',
@@ -100,24 +102,17 @@
 
   function renderPaperCardHtml(p) {
     const active = p.id === pState.selectedId ? ' active' : '';
-    const noteBadge = (p.hasNotes || p.commentCount > 0)
-      ? `<span class="p-tag notes" title="笔记 / 批注">📝${p.commentCount ? ` ${p.commentCount}` : ''}</span>`
-      : '';
     const badges = [
-      p.hasBriefing ? '<span class="p-tag brief">BRIEF</span>' : '',
-      p.hasRl101 ? '<span class="p-tag rl101">RL101</span>' : '',
-      p.gifCount > 0 ? `<span class="p-tag gif">GIF×${p.gifCount}</span>` : '',
-      noteBadge,
-      p.feishuUrl ? '<span class="p-tag feishu">飞书</span>' : '',
+      p.hasRl101 ? '<span class="p-dot-tag rl101">RL101</span>' : '',
+      p.gifCount > 0 ? `<span class="p-dot-tag gif">GIF</span>` : '',
+      (p.hasNotes || p.commentCount > 0) ? `<span class="p-dot-tag notes">📝${p.commentCount ? ` ${p.commentCount}` : ''}</span>` : '',
     ].filter(Boolean).join('');
-    return `<button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}">
-      <div class="paper-card-top">
-        <span class="paper-card-id">${esc(p.arxivId || p.id)}</span>
-        <span class="paper-card-date">${esc(fmtDateShort(p.updatedAt))}</span>
-      </div>
+    return `<button type="button" class="paper-card${active}" data-paper-id="${esc(p.id)}" title="${esc(p.takeaway || p.title || p.id)}">
       <div class="paper-card-title">${esc(p.title || p.id)}</div>
-      ${p.takeaway ? `<div class="paper-card-sub">${esc(p.takeaway)}</div>` : ''}
-      <div class="paper-card-tags">${badges}</div>
+      <div class="paper-card-meta-row">
+        <span class="paper-card-id">${esc(p.arxivId || p.id)}</span>
+        <span class="paper-card-tags">${badges}</span>
+      </div>
     </button>`;
   }
 
@@ -272,16 +267,59 @@
     });
   }
 
-  function switchRailTab(tab) {
+  function syncScrollSpy() {
+    const body = $('paperReaderBody');
+    if (!body) return;
+    const fill = $('paperProgressFill');
+    if (fill) {
+      const maxScroll = Math.max(1, (body.scrollHeight || 0) - (body.clientHeight || 0));
+      const pct = Math.min(100, Math.max(0, ((body.scrollTop || 0) / maxScroll) * 100));
+      fill.style.width = `${pct.toFixed(1)}%`;
+    }
+    const tocEl = $('paperToc');
+    if (!tocEl || pState.railTab !== 'toc') return;
+    if (typeof body.getBoundingClientRect !== 'function') return;
+    const headings = [...body.querySelectorAll('h2[id], h3[id]')];
+    if (!headings.length) return;
+    const bTop = body.getBoundingClientRect().top;
+    let activeId = headings[0].id;
+    for (const h of headings) {
+      if (typeof h.getBoundingClientRect === 'function' && h.getBoundingClientRect().top - bTop <= 90) activeId = h.id;
+      else break;
+    }
+    tocEl.querySelectorAll('.paper-toc-item').forEach((item) => {
+      item.classList.toggle('active', item.dataset.sec === activeId);
+    });
+  }
+
+  function syncLayoutCollapse() {
+    const view = $('viewPapers');
+    if (view) view.classList.toggle('sidebar-collapsed', pState.sidebarCollapsed);
+    const rail = $('paperSideRail');
+    if (rail && pState.detail) {
+      rail.style.display = pState.railCollapsed ? 'none' : 'flex';
+      rail.classList.toggle('wide', pState.railTab !== 'toc');
+    }
+    const sbBtn = $('papersSidebarToggle');
+    if (sbBtn) sbBtn.classList.toggle('active', !pState.sidebarCollapsed);
+    const rlBtn = $('papersRailToggle');
+    if (rlBtn) rlBtn.classList.toggle('active', !pState.railCollapsed);
+  }
+
+  function switchRailTab(tab, { preserveCollapse = false } = {}) {
     pState.railTab = tab;
+    if (!preserveCollapse) pState.railCollapsed = false;
     const rail = $('paperSideRail');
     if (!rail) return;
+    rail.style.display = pState.railCollapsed ? 'none' : 'flex';
+    rail.classList.toggle('wide', tab !== 'toc');
     rail.querySelectorAll('[data-prail]').forEach((b) => b.classList.toggle('active', b.dataset.prail === tab));
     if ($('paperToc')) $('paperToc').style.display = tab === 'toc' ? '' : 'none';
     if ($('paperNotesPane')) $('paperNotesPane').style.display = tab === 'notes' ? 'flex' : 'none';
     if ($('paperCommentsPane')) $('paperCommentsPane').style.display = tab === 'comments' ? 'flex' : 'none';
     if (tab === 'notes') renderNotesPane();
     if (tab === 'comments') renderCommentsPane();
+    syncLayoutCollapse();
   }
 
   function renderNotesPane() {
@@ -453,28 +491,23 @@
 
     const m = d.meta;
     headEl.style.display = '';
-    if (railEl) railEl.style.display = 'flex';
+    if (railEl) {
+      railEl.style.display = pState.railCollapsed ? 'none' : 'flex';
+      railEl.classList.toggle('wide', pState.railTab !== 'toc');
+    }
     const titleEl = $('paperDetailTitle');
     const metaEl = $('paperDetailMeta');
     const tabsEl = $('paperDocTabs');
     const actionsEl = $('paperDetailActions');
 
     if (titleEl) titleEl.textContent = m.title || m.id;
+    const curFid = m.folderId || pState.assignments?.[m.id] || '';
     if (metaEl) {
-      const curFid = m.folderId || pState.assignments?.[m.id] || '';
       const folderOpts = [
-        `<option value="">📂 未分类</option>`,
-        ...(pState.folders || []).map((f) => `<option value="${esc(f.id)}"${f.id === curFid ? ' selected' : ''}>📂 ${esc(f.name)}</option>`),
+        `<option value="">未分类</option>`,
+        ...(pState.folders || []).map((f) => `<option value="${esc(f.id)}"${f.id === curFid ? ' selected' : ''}>${esc(f.name)}</option>`),
       ].join('');
-      const links = [
-        `<select id="paperFolderSelect" class="paper-folder-select" title="移动到文件夹">${folderOpts}</select>`,
-        `<span class="u-chip">${esc(m.id)}</span>`,
-        m.arxivUrl ? `<a class="u-chip paper-ext-link" href="${esc(m.arxivUrl)}" target="_blank" rel="noopener noreferrer">arXiv:${esc(m.arxivId)} ↗</a>` : '',
-        m.feishuUrl ? `<a class="u-chip paper-ext-link feishu" href="${esc(m.feishuUrl)}" target="_blank" rel="noopener noreferrer">飞书 Wiki ↗</a>` : '',
-        m.figureCount ? `<span class="u-chip">${m.figureCount} 图</span>` : '',
-        m.gifCount ? `<span class="u-chip">${m.gifCount} GIF</span>` : '',
-      ].filter(Boolean).join('');
-      metaEl.innerHTML = links;
+      metaEl.innerHTML = `<select id="paperFolderSelect" class="paper-folder-select" title="所属文件夹">${folderOpts}</select>`;
       const fSel = $('paperFolderSelect');
       if (fSel) {
         fSel.onchange = async () => {
@@ -496,10 +529,10 @@
     }
 
     const tabDefs = [
-      { id: 'briefing', label: 'BRIEFING', ok: d.briefing?.exists, clickable: true },
-      { id: 'rl101', label: d.rl101?.exists ? 'RL101 教程' : 'RL101 教程 · 待生成', ok: d.rl101?.exists, clickable: true },
-      { id: 'gallery', label: `图库 (${(d.figures || []).length})`, ok: (d.figures || []).length > 0, clickable: (d.figures || []).length > 0 },
-      { id: 'pdf', label: `PDF (${(d.pdfs || []).length})`, ok: (d.pdfs || []).length > 0, clickable: (d.pdfs || []).length > 0 },
+      { id: 'briefing', label: 'Briefing', ok: d.briefing?.exists, clickable: true },
+      { id: 'rl101', label: d.rl101?.exists ? 'RL101 教程' : 'RL101 · 待生成', ok: d.rl101?.exists, clickable: true },
+      { id: 'gallery', label: `图库${(d.figures || []).length ? ` · ${d.figures.length}` : ''}`, ok: (d.figures || []).length > 0, clickable: (d.figures || []).length > 0 },
+      { id: 'pdf', label: `原文 PDF`, ok: (d.pdfs || []).length > 0, clickable: (d.pdfs || []).length > 0 },
     ];
     if (!tabDefs.some((t) => t.id === pState.docTab && t.clickable)) {
       const firstAvail = tabDefs.find((t) => t.ok);
@@ -507,7 +540,7 @@
     }
     if (tabsEl) {
       tabsEl.innerHTML = tabDefs.map((t) =>
-        `<button type="button" class="subtab${pState.docTab === t.id ? ' active' : ''}" data-ptab="${t.id}"${t.clickable ? '' : ' disabled'}>${esc(t.label)}</button>`,
+        `<button type="button" class="paper-seg-btn${pState.docTab === t.id ? ' active' : ''}" data-ptab="${t.id}"${t.clickable ? '' : ' disabled'}>${esc(t.label)}</button>`,
       ).join('');
       tabsEl.querySelectorAll('[data-ptab]').forEach((b) => {
         b.onclick = () => switchDocTab(b.dataset.ptab);
@@ -516,9 +549,9 @@
 
     if (actionsEl) {
       actionsEl.innerHTML = [
-        !d.rl101?.exists ? '<button type="button" id="paperUpgradeRl101Btn" class="btn xs btn-lead" title="基于当前论文目录生成 RL101 第一性原理教程、Toy Demo 与 GIF 动画">⚡ 生成 RL101</button>' : '',
-        '<button type="button" id="paperOpenNotesBtn" class="btn xs ghost" title="打开右侧笔记与批注栏">📝 笔记/批注</button>',
-        '<button type="button" id="paperFollowupBtn" class="btn xs ghost" title="带入当前论文上下文开启新会话追问">💬 追问</button>',
+        !d.rl101?.exists ? '<button type="button" id="paperUpgradeRl101Btn" class="p-pill-btn accent" title="基于当前论文生成 RL101 教程与 GIF 动画">⚡ 生成 RL101</button>' : '',
+        '<button type="button" id="paperOpenNotesBtn" class="p-pill-btn" title="打开右侧笔记与批注栏">笔记</button>',
+        '<button type="button" id="paperFollowupBtn" class="p-pill-btn" title="带入当前论文上下文开启新会话追问">追问</button>',
       ].filter(Boolean).join('');
       const upBtn = $('paperUpgradeRl101Btn');
       if (upBtn) upBtn.onclick = () => openReadDialog({ upgradePaperId: m.id, upgradeTitle: m.title || m.id });
@@ -528,15 +561,28 @@
       if (askBtn) askBtn.onclick = () => openFollowupDialog(d);
     }
 
+    // Editorial Hero Header rendered inside the scrollable paper canvas for Briefing / RL101
+    const curFolder = (pState.folders || []).find((f) => f.id === curFid);
+    const heroBadges = [
+      curFolder ? `<span class="hero-pill folder"><i style="background:${FOLDER_COLORS[curFolder.color] || FOLDER_COLORS.cyan}"></i>${esc(curFolder.name)}</span>` : '',
+      m.arxivUrl ? `<a class="hero-pill link" href="${esc(m.arxivUrl)}" target="_blank" rel="noopener noreferrer">arXiv:${esc(m.arxivId)} ↗</a>` : `<span class="hero-pill mono">${esc(m.id)}</span>`,
+      m.feishuUrl ? `<a class="hero-pill link" href="${esc(m.feishuUrl)}" target="_blank" rel="noopener noreferrer">飞书 Wiki ↗</a>` : '',
+      m.figureCount ? `<span class="hero-pill subtle">${m.figureCount} Figures</span>` : '',
+      m.gifCount ? `<span class="hero-pill subtle">${m.gifCount} GIFs</span>` : '',
+    ].filter(Boolean).join('');
+
     if (pState.docTab === 'briefing' || pState.docTab === 'rl101') {
       const doc = pState.docTab === 'rl101' ? d.rl101 : d.briefing;
       if (!doc?.exists) {
         if (pState.docTab === 'rl101') {
           bodyEl.innerHTML = `
-            <div class="papers-empty-reader">
-              <strong>RL101 第一性原理教程尚未生成</strong>
-              <p style="max-width:460px;margin:10px auto 16px">本篇论文目前仅有 Briefing 速读简报。点击下方按钮将自动拉起精读会话，基于本目录原文生成「最简特例递进推导 + 可运行 Toy Python/PyTorch Demo (.ipynb) + OmniEgoCap 动态 GIF 动画」，落盘至 <code>${esc(m.id)}/rl101/</code>。</p>
-              <button type="button" id="paperEmptyGenRl101Btn" class="btn solid">⚡ 立即生成 RL101 教程与 GIF</button>
+            <div class="paper-canvas">
+              <div class="paper-empty-card">
+                <div class="paper-empty-badge">RL101 · FIRST-PRINCIPLES TUTORIAL</div>
+                <h3>本篇尚未生成 RL101 深度教程</h3>
+                <p>一键拉起精读会话，基于本论文原文生成「最简特例递进推导 + 可运行 Toy Python/PyTorch Demo (.ipynb) + OmniEgoCap 动态 GIF 动画」，自动落盘至 <code>${esc(m.id)}/rl101/</code>。</p>
+                <button type="button" id="paperEmptyGenRl101Btn" class="p-add-btn lg">⚡ 立即生成 RL101 教程与 GIF</button>
+              </div>
             </div>
           `;
           const genBtn = $('paperEmptyGenRl101Btn');
@@ -546,25 +592,41 @@
           bodyEl.innerHTML = '<div class="papers-empty-reader"><p>该论文暂无 Briefing 速读简报。</p></div>';
         }
       } else {
+        // Strip leading H1 if it duplicates the Editorial Hero title so the page never shows two giant H1 titles!
+        const rawMd = String(doc.content || '');
+        const strippedMd = rawMd.replace(/^\s*#\s+[^\n]+\n+/, '');
         const mdHtml = window.FMUX_MD?.renderMarkdown
-          ? window.FMUX_MD.renderMarkdown(doc.content || '', 0, {
+          ? window.FMUX_MD.renderMarkdown(strippedMd, 0, {
             resolveLocalUrl: (rawUrl) => resolvePaperAssetUrl(m.id, doc.docSubdir || '', rawUrl),
           })
-          : `<pre>${esc(doc.content || '')}</pre>`;
+          : `<pre>${esc(strippedMd)}</pre>`;
         const truncNotice = doc.truncated ? '<div class="paper-trunc-note">⚠️ 文档超过 2MB 上限，已截断显示前部内容。</div>' : '';
-        bodyEl.innerHTML = `<article class="paper-article md-body">${truncNotice}${mdHtml}</article>`;
+        const modeTag = pState.docTab === 'rl101' ? 'RL101 TUTORIAL' : 'PAPER BRIEFING';
+        bodyEl.innerHTML = `
+          <div class="paper-canvas">
+            <header class="paper-hero">
+              <div class="paper-hero-kicker">${modeTag} · UPDATED ${esc(fmtDateShort(m.updatedAt))}</div>
+              <h1 class="paper-hero-title">${esc(m.title || m.id)}</h1>
+              <div class="paper-hero-meta">${heroBadges}</div>
+            </header>
+            <article class="paper-article md-body">${truncNotice}${mdHtml}</article>
+          </div>
+        `;
         buildToc(bodyEl);
         bodyEl.scrollTop = 0;
+        syncScrollSpy();
       }
     } else if (pState.docTab === 'gallery') {
       const figs = d.figures || [];
       bodyEl.innerHTML = figs.length
-        ? `<div class="paper-gallery">${figs.map((f) => `
+        ? `<div class="paper-canvas wide"><div class="paper-gallery">${figs.map((f) => `
           <figure class="paper-gal-card">
-            <img class="clickable-img" src="${esc(f.url)}" data-img-src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" title="点击放大预览" />
-            <figcaption><span>${esc(f.name)}</span><span class="p-tag ${f.kind === 'gif' ? 'gif' : 'brief'}">${f.kind === 'gif' ? 'GIF' : 'FIG'}</span></figcaption>
+            <div class="paper-gal-stage">
+              <img class="clickable-img" src="${esc(f.url)}" data-img-src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" title="点击放大预览" />
+            </div>
+            <figcaption><span>${esc(f.name)}</span><span class="p-dot-tag ${f.kind === 'gif' ? 'gif' : 'brief'}">${f.kind === 'gif' ? 'GIF' : 'FIG'}</span></figcaption>
           </figure>
-        `).join('')}</div>`
+        `).join('')}</div></div>`
         : '<div class="papers-empty-reader"><p>该论文暂无配图或 GIF 动画。</p></div>';
     } else if (pState.docTab === 'pdf') {
       const pdfs = d.pdfs || [];
@@ -594,9 +656,13 @@
       }
     }
 
+    if (pState.docTab !== 'briefing' && pState.docTab !== 'rl101' && $('paperProgressFill')) {
+      $('paperProgressFill').style.width = '0%';
+    }
+
     renderNotesPane();
     renderCommentsPane();
-    switchRailTab(pState.railTab);
+    switchRailTab(pState.railTab, { preserveCollapse: true });
   }
 
   function switchDocTab(tab) {
@@ -789,6 +855,18 @@
     });
     if ($('papersRefreshBtn')) $('papersRefreshBtn').onclick = () => loadList({ keepSelection: true });
     if ($('papersAddBtn')) $('papersAddBtn').onclick = () => openReadDialog();
+    if ($('papersSidebarToggle')) {
+      $('papersSidebarToggle').onclick = () => {
+        pState.sidebarCollapsed = !pState.sidebarCollapsed;
+        syncLayoutCollapse();
+      };
+    }
+    if ($('papersRailToggle')) {
+      $('papersRailToggle').onclick = () => {
+        pState.railCollapsed = !pState.railCollapsed;
+        syncLayoutCollapse();
+      };
+    }
     if ($('papersNewFolderBtn')) {
       $('papersNewFolderBtn').onclick = async () => {
         const name = window.prompt('新建论文文件夹名称（例如：专题四：触觉与灵巧手）：', '');
@@ -875,7 +953,10 @@
 
     if ($('paperReaderBody')) {
       $('paperReaderBody').addEventListener('mouseup', () => setTimeout(handleBodySelectionUp, 10));
-      $('paperReaderBody').addEventListener('scroll', hideSelectionPopover);
+      $('paperReaderBody').addEventListener('scroll', () => {
+        hideSelectionPopover();
+        syncScrollSpy();
+      });
       // Intercept in-document #anchor links so they only scroll #paperReaderBody and never shift outer viewport!
       $('paperReaderBody').addEventListener('click', (e) => {
         const a = e.target?.closest?.('a[href^="#"]');
