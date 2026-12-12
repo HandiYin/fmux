@@ -1546,6 +1546,16 @@ export function startWebServer({
           sendJson(res, 200, out);
           return;
         }
+        if (sub === 'retire-idle' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await teamCoordinator.retireIdleWorkers(projId, {
+            includeTakeover: body.includeTakeover !== false,
+            actor: body.actor || 'user',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, out);
+          return;
+        }
         if (sub === 'revive' && req.method === 'POST') {
           const body = await readJsonBody(req, 512 * 1024);
           const out = await teamCoordinator.reviveWorker(projId, body.workerRef || body.sessionRef || '', {
@@ -1951,28 +1961,35 @@ export function startWebServer({
           if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
           if (effort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
 
-          if (model) {
-            await router.tmux.sendText(session.key, `/model ${model}`, { keys: true });
-            if (session.kind === 'codex') {
-              session.modelFamily = model;
+          if (session.kind === 'codex') {
+            const targetModel = model
+              || session.modelFamily
+              || String(session.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim();
+            if (!targetModel) {
+              return sendJson(res, 400, { error: 'Codex 切换思考档位需先确定当前模型' });
+            }
+            const cmd = effort ? `/model ${targetModel} ${effort}` : `/model ${targetModel}`;
+            await router.tmux.sendText(session.key, cmd, { keys: true });
+            session.modelFamily = targetModel;
+            if (effort) {
+              session.effort = effort;
+            } else if (model) {
               const inferred = inferEffortFromModel(model);
               if (inferred) session.effort = inferred;
-              session.model = formatCodexModelDisplay(session.modelFamily, effort || session.effort);
-            } else {
+            }
+            session.model = formatCodexModelDisplay(session.modelFamily, session.effort);
+          } else {
+            if (model) {
+              await router.tmux.sendText(session.key, `/model ${model}`, { keys: true });
               session.model = model;
               const inferred = inferEffortFromModel(model);
               if (inferred) session.effort = inferred;
             }
-          }
-          const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
-          if (effort && !modelAlreadyHasEffort) {
-            if (model) await new Promise((r) => setTimeout(r, 420));
-            await router.tmux.sendText(session.key, `/effort ${effort}`, { keys: true });
-            session.effort = effort;
-            if (session.kind === 'codex' && (session.modelFamily || session.model)) {
-              const fam = session.modelFamily || String(session.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim();
-              session.modelFamily = fam;
-              session.model = formatCodexModelDisplay(fam, effort);
+            const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
+            if (effort && !modelAlreadyHasEffort) {
+              if (model) await new Promise((r) => setTimeout(r, 420));
+              await router.tmux.sendText(session.key, `/effort ${effort}`, { keys: true });
+              session.effort = effort;
             }
           }
           router.touchAttached(session);

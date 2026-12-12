@@ -300,3 +300,96 @@ test('T-13.3: control-api send from Lead/Agent does not trigger humanTakeover or
   assert.equal(h.team.retireTimers.has(timerKey), false, 'Human send must cancel auto-retire timer');
   assert.equal(team.members[workerSid].retirePending, false, 'Human send must clear retirePending');
 });
+
+test('T-16: retireIdleWorkers retires idle temporary workers (including humanTakeover when includeTakeover=true) while strictly preserving working, open-task, supervisor, and human sessions', async (t) => {
+  const h = makeHarness(t, {
+    initialPanes: [
+      pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 }),
+      pane({ paneId: '%2', sessionName: 'human-sess', clients: 0 }),
+    ],
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const humanSess = h.registry.list().find((s) => s.tmuxSession === 'human-sess');
+  assert.ok(lead && humanSess);
+
+  const proj = h.projectStore.add({ name: 'RetireIdleProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.projectStore.assign(humanSess, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  // Spawn 4 temporary workers by supervisor (pass empty prompt for idle workers so no open task is created)
+  const wIdle = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-idle',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const wTakeover = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-takeover',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const wWorking = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-working',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const wOpenTask = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-open-task',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+
+  const team = h.team.getTeam(proj.id);
+  const sidTakeover = sessionProjectIdentity(wTakeover);
+  team.members[sidTakeover].humanTakeover = true;
+  team.members[sidTakeover].humanTakeoverAt = Date.now();
+
+  // Ensure idle workers are idle, and mark wWorking as busy (with active TUI screen so registry.poll() keeps it working)
+  h.registry.sessions.get(wIdle.key).status = 'idle';
+  h.registry.sessions.get(wTakeover.key).status = 'idle';
+  h.tmux.screens.set(wWorking.paneId, '⠋ Thinking... (esc to cancel)');
+  h.registry.sessions.get(wWorking.key).status = 'working';
+  h.registry.sessions.get(wOpenTask.key).status = 'idle';
+  // Give wOpenTask an open task
+  h.team.addTask(proj.id, {
+    title: 'Pending task',
+    assignee: wOpenTask.key,
+    status: 'in_progress',
+  });
+
+  // 1) includeTakeover=false: only tmp-idle should be retired.
+  const r1 = await h.team.retireIdleWorkers(proj.id, { includeTakeover: false, actor: 'user' });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(r1.retired, ['tmp-idle']);
+  assert.ok(r1.skipped.some((s) => s.name === 'tmp-takeover' && s.reason === 'human_takeover'));
+  assert.ok(r1.skipped.some((s) => s.name === 'tmp-working' && s.reason.startsWith('busy:')));
+  assert.ok(r1.skipped.some((s) => s.name === 'tmp-open-task' && s.reason === 'has_open_tasks'));
+  assert.equal(h.registry.sessions.has(wIdle.key), false);
+  assert.equal(h.registry.sessions.has(wTakeover.key), true);
+  assert.equal(h.registry.sessions.has(wWorking.key), true);
+  assert.equal(h.registry.sessions.has(wOpenTask.key), true);
+  assert.equal(h.registry.sessions.has(lead.key), true);
+  assert.equal(h.registry.sessions.has(humanSess.key), true);
+
+  // 2) includeTakeover=true: tmp-takeover should now be retired, while working/open-task/lead/human remain untouched.
+  const r2 = await h.team.retireIdleWorkers(proj.id, { includeTakeover: true, actor: 'user' });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(r2.retired, ['tmp-takeover']);
+  assert.equal(h.registry.sessions.has(wTakeover.key), false);
+  assert.equal(h.registry.sessions.has(wWorking.key), true, 'working worker must be preserved');
+  assert.equal(h.registry.sessions.has(wOpenTask.key), true, 'worker with open task must be preserved');
+  assert.equal(h.registry.sessions.has(lead.key), true, 'supervisor must be preserved');
+  assert.equal(h.registry.sessions.has(humanSess.key), true, 'human-created session must be preserved');
+  assert.equal(h.tmux.killed.includes('human-sess'), false);
+  assert.equal(h.tmux.killed.includes('lead-main'), false);
+});

@@ -126,7 +126,15 @@ export const adapters = {
         }
         return [];
       }
-      if (p.type === 'task_complete') return [{ type: 'turn_end', durationMs: Number(p.duration_ms) || undefined }];
+      if (p.type === 'task_complete') {
+        const errMsg = typeof p.error === 'string' ? p.error.trim() : String(p.error?.message || '').trim();
+        const turnEnd = { type: 'turn_end', durationMs: Number(p.duration_ms) || undefined };
+        return errMsg ? [{ type: 'text', text: `⚠️ Codex Error: ${errMsg}` }, turnEnd] : [turnEnd];
+      }
+      if (p.type === 'error') {
+        const errMsg = typeof p.message === 'string' ? p.message.trim() : String(p.error?.message || p.error || '').trim();
+        return errMsg ? [{ type: 'text', text: `⚠️ Codex Error: ${errMsg}` }] : [];
+      }
       if (p.type === 'user_message' && p.message?.trim()) return [{ type: 'user', text: p.message.trim() }];
       // Paginated-history Codex writes UserMessage items instead of user_message events.
       if (p.type === 'item_completed' && p.item?.type === 'UserMessage') {

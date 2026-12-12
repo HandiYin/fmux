@@ -2664,6 +2664,59 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
+  async retireIdleWorkers(projectId, { includeTakeover = false, actor = 'user' } = {}) {
+    const project = this.resolveProject({ projectRef: projectId });
+    const { team } = this.ensureTeam(project.id);
+    const retired = [];
+    const skipped = [];
+    const entries = Object.entries(team.members || {});
+    for (const [sid, member] of entries) {
+      if (!member || member.retired || sid === team.supervisorId) continue;
+      // Strict isolation: NEVER touch human-created sessions!
+      if (member.spawnedBy !== 'supervisor') continue;
+      if (this.hasOpenTasksForMember(team, sid, member.name)) {
+        skipped.push({ id: sid, name: member.name, reason: 'has_open_tasks' });
+        continue;
+      }
+      if (!includeTakeover && member.humanTakeover) {
+        skipped.push({ id: sid, name: member.name, reason: 'human_takeover' });
+        continue;
+      }
+      const live = this.findVerifiedLiveForMember(team, sid, member, { projectId: project.id });
+      if (!live) {
+        skipped.push({ id: sid, name: member.name, reason: 'offline' });
+        continue;
+      }
+      const busy = live.status === 'working'
+        || live.status === 'background'
+        || live.status === 'blocked'
+        || runningTasks(live).length > 0
+        || (live.runningTasks || 0) > 0;
+      if (busy) {
+        skipped.push({ id: sid, name: member.name, reason: `busy:${live.status || 'running'}` });
+        continue;
+      }
+      try {
+        const res = await this.retireWorker(project.id, sid, {
+          reason: '用户一键回收空闲临时 Worker（历史已保留可随时 resume）',
+          force: Boolean(includeTakeover),
+          actor,
+        });
+        if (res?.ok) retired.push(res.worker || member.name);
+        else skipped.push({ id: sid, name: member.name, reason: res?.skipped || 'skipped' });
+      } catch (err) {
+        skipped.push({ id: sid, name: member.name, reason: err?.message || String(err) });
+      }
+    }
+    return {
+      ok: true,
+      projectId: project.id,
+      retired,
+      skipped,
+      team: this.snapshotProject(project.id),
+    };
+  }
+
   async reviveWorker(projectId, workerRef, { prompt = '', task = null, actor = 'Supervisor', force = false } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
@@ -6173,6 +6226,7 @@ export class TeamCoordinator extends EventEmitter {
         activeTaskId: activeTask?.id || '',
         activeTaskTitle: activeTask?.title || '',
         activeTaskStatus: activeTask?.status || '',
+        runningTasks: runningTasks(s).length || Number(s.runningTasks) || 0,
         lastText: cleanText(s.lastText || s.note || '', 180),
       });
     }

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { inferEffortFromModel } from '../src/agy.mjs';
 import { formatCodexModelDisplay, listCodexModels, listCodexModelsLive, parseCodexArgs, parseCodexStatusBar, readCodexDefaults } from '../src/codex.mjs';
 import { Registry } from '../src/registry.mjs';
-import { adapters, lastExchange } from '../src/transcript.mjs';
+import { adapters, lastExchange, lastTurns, Tail } from '../src/transcript.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { fakeTmux, harness, pane, session } from './helpers.mjs';
 
@@ -322,6 +322,63 @@ test('adapters.codex and lastExchange parse turn_context and session_meta model/
   assert.equal(last.prompt, 'check model');
 });
 
+test('adapters.codex, lastExchange, lastTurns, and Tail preserve task_complete.error and event_msg error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-err-'));
+  const file = path.join(dir, 'rollout-err.jsonl');
+
+  const taskCompleteErr = {
+    type: 'event_msg',
+    payload: {
+      type: 'task_complete',
+      last_agent_message: null,
+      duration_ms: 1234,
+      error: {
+        message: 'Your access token could not be refreshed...',
+        codex_error_info: 'unauthorized',
+      },
+    },
+  };
+  assert.deepEqual(adapters.codex(taskCompleteErr), [
+    { type: 'text', text: '⚠️ Codex Error: Your access token could not be refreshed...' },
+    { type: 'turn_end', durationMs: 1234 },
+  ]);
+
+  const eventErr = {
+    type: 'event_msg',
+    payload: {
+      type: 'error',
+      message: 'Rate limit exceeded',
+    },
+  };
+  assert.deepEqual(adapters.codex(eventErr), [
+    { type: 'text', text: '⚠️ Codex Error: Rate limit exceeded' },
+  ]);
+
+  const rows = [
+    { type: 'event_msg', payload: { type: 'user_message', message: 'run check' } },
+    eventErr,
+    taskCompleteErr,
+  ];
+  fs.writeFileSync(file, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+
+  const ex = lastExchange(file, adapters.codex);
+  assert.equal(ex.prompt, 'run check');
+  assert.equal(ex.text, '⚠️ Codex Error: Your access token could not be refreshed...');
+
+  const turns = lastTurns(file, adapters.codex);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].done, true);
+  assert.deepEqual(turns[0].texts, [
+    '⚠️ Codex Error: Rate limit exceeded',
+    '⚠️ Codex Error: Your access token could not be refreshed...',
+  ]);
+
+  const tail = new Tail(file, adapters.codex, { fromStart: true });
+  const streamed = tail.read();
+  assert.ok(streamed.some((ev) => ev.type === 'text' && ev.text.includes('Your access token could not be refreshed')));
+  assert.ok(streamed.some((ev) => ev.type === 'turn_end' && ev.durationMs === 1234));
+});
+
 test('Registry resolves codex model from defaults/args fallback, turn_context, and live TUI footer', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-reg-'));
   const rollout = path.join(dir, 'rollout-1.jsonl');
@@ -392,8 +449,8 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(sw.modelFamily, 'gpt-6-luna');
     assert.equal(sw.effort, 'high');
     assert.equal(sw.model, 'gpt-6-luna · high');
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6-luna'));
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/effort high'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6-luna high'));
+    assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
 
     // Also verify `persistent` reasoning effort passes end-to-end through POST /api/session/:key/model.
     h.tmux.screens.set('%1', '›\n  gpt-6.3-astra persistent · 96% left · ~/fmux');
@@ -406,8 +463,36 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(swPersist.modelFamily, 'gpt-6.3-astra');
     assert.equal(swPersist.effort, 'persistent');
     assert.equal(swPersist.model, 'gpt-6.3-astra · persistent');
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra'));
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/effort persistent'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra persistent'));
+    assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
+
+    // Switching effort only must auto-fill current modelFamily into atomic `/model <fam> <effort>`.
+    h.tmux.screens.set('%1', '›\n  gpt-6.3-astra medium · 96% left · ~/fmux');
+    const swEffortOnly = await (await fetch(`${base}/api/session/%251/model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ effort: 'medium' }),
+    })).json();
+    assert.equal(swEffortOnly.ok, true);
+    assert.equal(swEffortOnly.modelFamily, 'gpt-6.3-astra');
+    assert.equal(swEffortOnly.effort, 'medium');
+    assert.equal(swEffortOnly.model, 'gpt-6.3-astra · medium');
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra medium'));
+    assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
+
+    // Effort-only when current model is unknown must return 400 without sending tmux commands.
+    s.model = '';
+    s.modelFamily = '';
+    const sentBefore = h.tmux.sent.length;
+    const swNoModelRes = await fetch(`${base}/api/session/%251/model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ effort: 'high' }),
+    });
+    assert.equal(swNoModelRes.status, 400);
+    const swNoModel = await swNoModelRes.json();
+    assert.match(swNoModel.error || '', /确定当前模型/);
+    assert.equal(h.tmux.sent.length, sentBefore);
   } finally {
     await web.close();
   }

@@ -3172,6 +3172,54 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (councilBtn) councilBtn.style.display = team.supervisorId ? '' : 'none';
     if (toggleBtn) toggleBtn.style.display = team.supervisorId ? '' : 'none';
     if (autoChip) autoChip.style.display = team.supervisorId ? '' : 'none';
+
+    // One-click retire button for idle ephemeral workers in Project Hub team bar
+    const liveByKey = new Map((activeSessions || []).map((s) => [s.key, s]));
+    const idleEphemeral = (Array.isArray(team.members) ? team.members : []).filter((m) => {
+      if (!m || m.isSupervisor) return false;
+      if (!(m.ephemeral || m.spawnedBy === 'supervisor')) return false;
+      const live = liveByKey.get(m.key);
+      const st = live?.status || m.status || '';
+      const rt = Number(live?.runningTasks ?? m.runningTasks ?? 0) || 0;
+      return st === 'idle' && !m.activeTaskId && rt === 0;
+    });
+    let retireIdleBtn = $('projTeamRetireIdle');
+    if (!retireIdleBtn && workerBtn?.parentElement) {
+      retireIdleBtn = document.createElement('button');
+      retireIdleBtn.id = 'projTeamRetireIdle';
+      retireIdleBtn.type = 'button';
+      retireIdleBtn.className = 'btn xs ghost';
+      retireIdleBtn.style.display = 'none';
+      workerBtn.insertAdjacentElement('afterend', retireIdleBtn);
+    }
+    if (retireIdleBtn) {
+      if (idleEphemeral.length > 0) {
+        retireIdleBtn.style.display = '';
+        retireIdleBtn.textContent = `🧹 回收空闲 (${idleEphemeral.length})`;
+        const names = idleEphemeral.map((m) => m.name).join('、');
+        retireIdleBtn.title = `一键回收 ${idleEphemeral.length} 个空闲临时 Worker（${names}）；历史已保留可随时 resume，绝不触碰人类创建会话`;
+        retireIdleBtn.onclick = async () => {
+          if (!confirm(`确认回收 ${idleEphemeral.length} 个空闲临时 Worker（${names}）？\n历史已保留可随时 resume，绝不触碰人类创建会话。`)) return;
+          retireIdleBtn.disabled = true;
+          try {
+            const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/retire-idle`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ includeTakeover: true }),
+            });
+            if (res.team) state.teams = { ...(state.teams || {}), [projId]: res.team };
+            renderProjectHub();
+          } catch (err) {
+            alert(err.message);
+          } finally {
+            retireIdleBtn.disabled = false;
+          }
+        };
+      } else {
+        retireIdleBtn.style.display = 'none';
+        retireIdleBtn.onclick = null;
+      }
+    }
     if (tasksPane) tasksPane.style.display = teamTab === 'tasks' ? '' : 'none';
     if (councilPane) councilPane.style.display = teamTab === 'council' ? '' : 'none';
     if (ledgerPane) ledgerPane.style.display = teamTab === 'ledger' ? '' : 'none';
