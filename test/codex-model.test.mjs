@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { formatCodexModelDisplay, listCodexModels, parseCodexArgs, parseCodexStatusBar, readCodexDefaults } from '../src/codex.mjs';
+import { inferEffortFromModel } from '../src/agy.mjs';
+import { formatCodexModelDisplay, listCodexModels, listCodexModelsLive, parseCodexArgs, parseCodexStatusBar, readCodexDefaults } from '../src/codex.mjs';
 import { Registry } from '../src/registry.mjs';
 import { adapters, lastExchange } from '../src/transcript.mjs';
 import { startWebServer } from '../src/web.mjs';
@@ -34,6 +35,14 @@ test('parseCodexStatusBar parses real Codex TUI footers and rejects prose false 
     {
       screen: '›\n\x1b[2m  gpt-6.2-astra high · ~/fmux          ? for shortcuts\x1b[0m',
       expect: { family: 'gpt-6.2-astra', effort: 'high', display: 'gpt-6.2-astra · high', fast: false },
+    },
+    {
+      screen: '›\n  gpt-6.3-astra persistent · 95% left · ~/fmux',
+      expect: { family: 'gpt-6.3-astra', effort: 'persistent', display: 'gpt-6.3-astra · persistent', fast: false },
+    },
+    {
+      screen: '›\n  gpt-6.3-astra · persistent · ~/fmux',
+      expect: { family: 'gpt-6.3-astra', effort: 'persistent', display: 'gpt-6.3-astra · persistent', fast: false },
     },
   ];
   for (const tc of cases) {
@@ -83,8 +92,9 @@ test('readCodexDefaults parses top-level keys only and ignores sub-tables and co
   });
 });
 
-test('listCodexModels merges config.toml default and models_cache.json with deduplication and ordering', () => {
+test('listCodexModels filters hidden models, avoids pinning stale config.toml defaults, and falls back when cache is missing', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-models-'));
+  // config.toml references a stale/retired model not present in models_cache.json
   fs.writeFileSync(path.join(dir, 'config.toml'), 'model = "gpt-6.2-astra"\nmodel_reasoning_effort = "xhigh"\n');
   fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify({
     models: [
@@ -97,16 +107,24 @@ test('listCodexModels merges config.toml default and models_cache.json with dedu
         supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
       },
       {
-        slug: 'gpt-6-luna',
-        display_name: 'GPT-6-Luna',
+        slug: 'gpt-6.3-astra',
+        display_name: 'GPT-6.3-Astra',
         visibility: 'list',
         priority: 2,
         default_reasoning_level: 'medium',
-        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }],
+        supported_reasoning_levels: [
+          { effort: 'low' },
+          { effort: 'medium' },
+          { effort: 'high' },
+          { effort: 'xhigh' },
+          { effort: 'max' },
+          { effort: 'ultra' },
+          { effort: 'persistent' },
+        ],
       },
       {
-        slug: 'gpt-6-luna',
-        display_name: 'GPT-6-Luna Duplicate',
+        slug: 'gpt-6.3-astra',
+        display_name: 'GPT-6.3-Astra Duplicate',
         visibility: 'list',
         priority: 99,
         default_reasoning_level: 'low',
@@ -120,18 +138,43 @@ test('listCodexModels merges config.toml default and models_cache.json with dedu
         default_reasoning_level: 'medium',
         supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }],
       },
+      {
+        slug: 'codex-auto-review',
+        display_name: 'Codex Auto Review',
+        hidden: true,
+        priority: 5,
+        default_reasoning_level: 'medium',
+        supported_reasoning_levels: [{ effort: 'medium' }],
+      },
     ],
   }));
 
+  // 1) Default call filters visibility='hide' & hidden=true, does NOT inject stale gpt-6.2-astra,
+  //    and promotes the first visible model by priority to isDefault:true.
   const models = listCodexModels({ codexHome: dir, force: true });
-  assert.deepEqual(models.map((m) => m.slug), ['gpt-6.2-astra', 'gpt-6-luna', 'gpt-5.6-luna', 'gpt-reserve']);
+  assert.deepEqual(models.map((m) => m.slug), ['gpt-6.3-astra', 'gpt-5.6-luna']);
   assert.equal(models[0].isDefault, true);
-  assert.equal(models[0].defaultEffort, 'xhigh');
-  assert.deepEqual(models[1].efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
-  assert.deepEqual(models[2].efforts, ['low', 'high', 'ultra']);
-  assert.equal(models[3].visibility, 'hide');
+  assert.equal(models[0].defaultEffort, 'medium');
+  assert.deepEqual(models[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  assert.equal(models[1].isDefault, false);
+  assert.deepEqual(models[1].efforts, ['low', 'high', 'ultra']);
 
-  // Graceful fallback when models_cache.json is missing.
+  // 2) includeHidden=true returns hidden models after visible ones.
+  const withHidden = listCodexModels({ codexHome: dir, force: true, includeHidden: true });
+  assert.deepEqual(withHidden.map((m) => m.slug), ['gpt-6.3-astra', 'gpt-5.6-luna', 'gpt-reserve', 'codex-auto-review']);
+  assert.equal(withHidden[2].visibility, 'hide');
+  assert.equal(withHidden[3].visibility, 'hide');
+
+  // 3) When config.toml defaults.model IS present in models_cache.json (even if hidden), keep and pin it.
+  const matchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-match-'));
+  fs.writeFileSync(path.join(matchDir, 'config.toml'), 'model = "gpt-5.6-luna"\nmodel_reasoning_effort = "ultra"\n');
+  fs.writeFileSync(path.join(matchDir, 'models_cache.json'), fs.readFileSync(path.join(dir, 'models_cache.json')));
+  const matched = listCodexModels({ codexHome: matchDir, force: true });
+  assert.deepEqual(matched.map((m) => m.slug), ['gpt-5.6-luna', 'gpt-6.3-astra']);
+  assert.equal(matched[0].isDefault, true);
+  assert.equal(matched[0].defaultEffort, 'ultra');
+
+  // 4) Graceful fallback when models_cache.json is missing: use config.toml defaults.model.
   const noCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-nocache-'));
   fs.writeFileSync(path.join(noCacheDir, 'config.toml'), 'model = "gpt-6.2-astra"\nmodel_reasoning_effort = "high"\n');
   const fallback = listCodexModels({ codexHome: noCacheDir, force: true });
@@ -139,6 +182,112 @@ test('listCodexModels merges config.toml default and models_cache.json with dedu
   assert.equal(fallback[0].slug, 'gpt-6.2-astra');
   assert.equal(fallback[0].defaultEffort, 'high');
   assert.equal(fallback[0].isDefault, true);
+});
+
+test('listCodexModelsLive probes on force or newer auth.json, skips probe on fresh cache, and falls back smoothly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-live-'));
+  fs.writeFileSync(path.join(dir, 'config.toml'), 'model = "gpt-retired"\nmodel_reasoning_effort = "xhigh"\n');
+  const cachePath = path.join(dir, 'models_cache.json');
+  const authPath = path.join(dir, 'auth.json');
+  fs.writeFileSync(cachePath, JSON.stringify({
+    models: [
+      {
+        slug: 'gpt-cached',
+        display_name: 'GPT-Cached',
+        visibility: 'list',
+        priority: 1,
+        default_reasoning_level: 'medium',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+      },
+    ],
+  }));
+  fs.writeFileSync(authPath, '{"tokens":{}}');
+
+  // Make auth.json OLDER than models_cache.json: normal non-force call must NOT invoke probeFn.
+  const tOld = new Date(Date.now() - 60_000);
+  const tMid = new Date(Date.now() - 30_000);
+  const tNew = new Date(Date.now() - 5_000);
+  fs.utimesSync(authPath, tOld, tOld);
+  fs.utimesSync(cachePath, tMid, tMid);
+
+  let probeCalls = 0;
+  const fakeLivePayload = [
+    {
+      id: 'gpt-6.3-astra',
+      model: 'gpt-6.3-astra',
+      displayName: 'GPT-6.3-Astra',
+      hidden: false,
+      isDefault: true,
+      defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: [
+        { reasoningEffort: 'low' },
+        { reasoningEffort: 'medium' },
+        { reasoningEffort: 'high' },
+        { reasoningEffort: 'persistent' },
+      ],
+    },
+    {
+      id: 'gpt-hidden-internal',
+      model: 'gpt-hidden-internal',
+      displayName: 'Hidden Internal',
+      hidden: true,
+      isDefault: false,
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    },
+  ];
+
+  const cachedRes = await listCodexModelsLive({
+    codexHome: dir,
+    force: false,
+    probeFn: async () => {
+      probeCalls += 1;
+      return fakeLivePayload;
+    },
+  });
+  assert.equal(probeCalls, 0);
+  assert.deepEqual(cachedRes.map((m) => m.slug), ['gpt-cached']);
+
+  // force=true must invoke probeFn, filter hidden models, and ignore stale config.toml default.
+  const forcedRes = await listCodexModelsLive({
+    codexHome: dir,
+    force: true,
+    probeFn: async () => {
+      probeCalls += 1;
+      return fakeLivePayload;
+    },
+  });
+  assert.equal(probeCalls, 1);
+  assert.deepEqual(forcedRes.map((m) => m.slug), ['gpt-6.3-astra']);
+  assert.equal(forcedRes[0].isDefault, true);
+  assert.equal(forcedRes[0].defaultEffort, 'medium');
+  assert.deepEqual(forcedRes[0].efforts, ['low', 'medium', 'high', 'persistent']);
+
+  // auth.json newer than models_cache.json must invoke probeFn even with force=false.
+  fs.utimesSync(authPath, tNew, tNew);
+  const authTriggered = await listCodexModelsLive({
+    codexHome: dir,
+    force: false,
+    probeFn: async () => {
+      probeCalls += 1;
+      return fakeLivePayload;
+    },
+  });
+  assert.equal(probeCalls, 2);
+  assert.deepEqual(authTriggered.map((m) => m.slug), ['gpt-6.3-astra']);
+
+  // When probeFn fails/throws, smoothly fall back to synchronous listCodexModels.
+  const fallbackRes = await listCodexModelsLive({
+    codexHome: dir,
+    force: true,
+    probeFn: async () => {
+      probeCalls += 1;
+      throw new Error('app-server unavailable');
+    },
+  });
+  assert.equal(probeCalls, 3);
+  assert.deepEqual(fallbackRes.map((m) => m.slug), ['gpt-cached']);
+  assert.equal(fallbackRes[0].isDefault, true);
 });
 
 test('parseCodexArgs extracts --model and model_reasoning_effort from process cmdline', () => {
@@ -158,16 +307,17 @@ test('adapters.codex and lastExchange parse turn_context and session_meta model/
   const rows = [
     { type: 'session_meta', payload: { id: 'abc', cwd: '/home/ubuntu/fmux', model: 'gpt-6-luna' } },
     { type: 'event_msg', payload: { type: 'user_message', message: 'check model' } },
-    { type: 'turn_context', payload: { model: 'gpt-6.2-astra', effort: 'xhigh' } },
+    { type: 'turn_context', payload: { model: 'gpt-6.3-astra', effort: 'persistent' } },
     { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'all good' }] } },
   ];
   assert.deepEqual(adapters.codex(rows[0]), [{ type: 'model', model: 'gpt-6-luna', effort: '' }]);
-  assert.deepEqual(adapters.codex(rows[2]), [{ type: 'model', model: 'gpt-6.2-astra', effort: 'xhigh' }]);
+  assert.deepEqual(adapters.codex(rows[2]), [{ type: 'model', model: 'gpt-6.3-astra', effort: 'persistent' }]);
+  assert.equal(inferEffortFromModel('gpt-6.3-astra · persistent'), 'persistent');
 
   fs.writeFileSync(file, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
   const last = lastExchange(file, adapters.codex);
-  assert.equal(last.model, 'gpt-6.2-astra');
-  assert.equal(last.effort, 'xhigh');
+  assert.equal(last.model, 'gpt-6.3-astra');
+  assert.equal(last.effort, 'persistent');
   assert.equal(last.text, 'all good');
   assert.equal(last.prompt, 'check model');
 });
@@ -244,6 +394,20 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(sw.model, 'gpt-6-luna · high');
     assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6-luna'));
     assert.ok(h.tmux.sent.some(([, txt]) => txt === '/effort high'));
+
+    // Also verify `persistent` reasoning effort passes end-to-end through POST /api/session/:key/model.
+    h.tmux.screens.set('%1', '›\n  gpt-6.3-astra persistent · 96% left · ~/fmux');
+    const swPersist = await (await fetch(`${base}/api/session/%251/model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: 'gpt-6.3-astra', effort: 'persistent' }),
+    })).json();
+    assert.equal(swPersist.ok, true);
+    assert.equal(swPersist.modelFamily, 'gpt-6.3-astra');
+    assert.equal(swPersist.effort, 'persistent');
+    assert.equal(swPersist.model, 'gpt-6.3-astra · persistent');
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/effort persistent'));
   } finally {
     await web.close();
   }

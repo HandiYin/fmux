@@ -72,7 +72,7 @@ async function createSessionOnce(router, {
   if (cleanModel && !/^[A-Za-z0-9._:/-]+$/.test(cleanModel)) {
     throw new Error(`无效的模型标识：${cleanModel}`);
   }
-  if (cleanEffort && !/^(low|medium|high|xhigh|max)$/.test(cleanEffort)) {
+  if (cleanEffort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(cleanEffort)) {
     throw new Error(`无效的思考档位：${cleanEffort}`);
   }
   let template;

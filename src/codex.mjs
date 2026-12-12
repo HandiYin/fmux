@@ -1,9 +1,10 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultCodexHome } from './agent-files.mjs';
 
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
-const EFFORT_TOKEN_RE = /^(minimal|low|medium|high|xhigh|max|ultra)$/i;
+const EFFORT_TOKEN_RE = /^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
 const DEFAULT_CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const FALLBACK_CODEX_MODELS = [
   { slug: 'gpt-5-codex', displayName: 'GPT-5-Codex', visibility: 'list', efforts: [...DEFAULT_CODEX_EFFORTS], defaultEffort: 'medium', isDefault: false },
@@ -82,7 +83,7 @@ export function parseCodexStatusBar(screen) {
     if (segments.length < 2) continue;
 
     const head = segments[0];
-    const headMatch = head.match(/^([a-z0-9][a-z0-9._-]{1,48})(?:\s+\(?(minimal|low|medium|high|xhigh|max|ultra)\)?)?$/i);
+    const headMatch = head.match(/^([a-z0-9][a-z0-9._-]{1,48})(?:\s+\(?(minimal|low|medium|high|xhigh|max|ultra|persistent)\)?)?$/i);
     if (!headMatch) continue;
 
     const family = headMatch[1];
@@ -193,7 +194,10 @@ function normalizeEfforts(list, extra = '') {
   const out = [];
   const seen = new Set();
   for (const item of list || []) {
-    const val = String(typeof item === 'string' ? item : item?.effort || '').trim().toLowerCase();
+    const raw = typeof item === 'string'
+      ? item
+      : (item?.effort || item?.reasoningEffort || item?.reasoning_effort || '');
+    const val = String(raw).trim().toLowerCase();
     if (!val || seen.has(val)) continue;
     seen.add(val);
     out.push(val);
@@ -204,64 +208,62 @@ function normalizeEfforts(list, extra = '') {
 }
 
 const codexModelsCache = new Map();
+const codexLiveModelsCache = new Map();
+const LIVE_MODELS_CACHE_TTL_MS = 60 * 1000;
 
-function fileSig(file) {
+function fileStatInfo(file) {
   try {
     const st = fs.statSync(file);
-    return `${st.mtimeMs}:${st.size}`;
+    return { exists: true, mtimeMs: st.mtimeMs, sig: `${st.mtimeMs}:${st.size}` };
   } catch {
-    return 'missing';
+    return { exists: false, mtimeMs: 0, sig: 'missing' };
   }
 }
 
-// Merge ~/.codex/config.toml defaults + ~/.codex/models_cache.json into a clean catalog.
-export function listCodexModels({ codexHome = defaultCodexHome(), force = false } = {}) {
-  const configPath = path.join(codexHome, 'config.toml');
-  const cachePath = path.join(codexHome, 'models_cache.json');
-  const sig = `${fileSig(configPath)}|${fileSig(cachePath)}`;
-  if (!force) {
-    const hit = codexModelsCache.get(codexHome);
-    if (hit && hit.sig === sig) return hit.models;
-  }
-
-  const defaults = readCodexDefaults({ codexHome });
-  const defaultSlugLower = defaults.model ? defaults.model.toLowerCase() : '';
+function buildCodexModelCatalog(rawModels, { defaults, includeHidden = false, preserveRawDefault = false } = {}) {
+  const defaultSlugLower = defaults?.model ? defaults.model.toLowerCase() : '';
+  const hasRawModels = Array.isArray(rawModels) && rawModels.length > 0;
+  const seenSlugs = new Set();
   const bySlug = new Map();
 
-  let rawModels = [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    if (Array.isArray(parsed?.models)) rawModels = parsed.models;
-  } catch {
-    // models_cache.json absent or unreadable; fall back gracefully below
-  }
+  if (hasRawModels) {
+    rawModels.forEach((m, idx) => {
+      const slug = String(m?.slug || m?.id || m?.model || '').trim();
+      if (!slug) return;
+      const key = slug.toLowerCase();
+      if (seenSlugs.has(key)) return;
+      seenSlugs.add(key);
 
-  for (const m of rawModels) {
-    const slug = String(m?.slug || '').trim();
-    if (!slug) continue;
-    const key = slug.toLowerCase();
-    if (bySlug.has(key)) continue;
-    const isDefault = Boolean(defaultSlugLower && key === defaultSlugLower);
-    const efforts = normalizeEfforts(
-      m.supported_reasoning_levels,
-      isDefault ? defaults.effort : '',
-    );
-    const defaultEffort = (isDefault && defaults.effort)
-      || String(m.default_reasoning_level || m.defaultEffort || '').trim().toLowerCase()
-      || efforts[0]
-      || 'medium';
-    bySlug.set(key, {
-      slug,
-      displayName: String(m.display_name || m.displayName || slug).trim(),
-      visibility: String(m.visibility || 'list').trim().toLowerCase(),
-      efforts: efforts.length ? efforts : [...DEFAULT_CODEX_EFFORTS],
-      defaultEffort,
-      isDefault,
-      _priority: Number.isFinite(Number(m.priority)) ? Number(m.priority) : 999,
+      const rawVis = m?.visibility !== undefined && m?.visibility !== null && String(m.visibility).trim() !== ''
+        ? String(m.visibility).trim().toLowerCase()
+        : (m?.hidden === true ? 'hide' : 'list');
+      const isHidden = rawVis === 'hide' || m?.hidden === true;
+      const matchesConfigDefault = Boolean(defaultSlugLower && key === defaultSlugLower);
+      if (isHidden && !includeHidden && !matchesConfigDefault) return;
+
+      const efforts = normalizeEfforts(
+        m.supported_reasoning_levels || m.supportedReasoningEfforts || m.efforts,
+        matchesConfigDefault ? defaults.effort : '',
+      );
+      const defaultEffort = (matchesConfigDefault && defaults.effort)
+        || String(m.default_reasoning_level || m.defaultReasoningEffort || m.defaultEffort || '').trim().toLowerCase()
+        || efforts[0]
+        || 'medium';
+      bySlug.set(key, {
+        slug,
+        displayName: String(m.display_name || m.displayName || slug).trim(),
+        visibility: isHidden ? 'hide' : rawVis,
+        efforts: efforts.length ? efforts : [...DEFAULT_CODEX_EFFORTS],
+        defaultEffort,
+        isDefault: matchesConfigDefault,
+        _rawDefault: Boolean(preserveRawDefault && m?.isDefault === true),
+        _priority: Number.isFinite(Number(m.priority)) ? Number(m.priority) : idx,
+      });
     });
   }
 
-  if (defaults.model && !bySlug.has(defaultSlugLower)) {
+  // Only fall back to config.toml defaults.model when no real model catalog was available.
+  if (!hasRawModels && defaults?.model && !bySlug.has(defaultSlugLower)) {
     bySlug.set(defaultSlugLower, {
       slug: defaults.model,
       displayName: defaults.model,
@@ -269,13 +271,19 @@ export function listCodexModels({ codexHome = defaultCodexHome(), force = false 
       efforts: normalizeEfforts(DEFAULT_CODEX_EFFORTS, defaults.effort),
       defaultEffort: defaults.effort || 'medium',
       isDefault: true,
+      _rawDefault: false,
       _priority: -1,
     });
   }
 
   let list = [...bySlug.values()];
   if (!list.length) {
-    list = FALLBACK_CODEX_MODELS.map((m, idx) => ({ ...m, efforts: [...m.efforts], _priority: idx }));
+    list = FALLBACK_CODEX_MODELS.map((m, idx) => ({ ...m, efforts: [...m.efforts], _rawDefault: false, _priority: idx }));
+  }
+
+  if (preserveRawDefault && !list.some((m) => m.isDefault)) {
+    const rawDef = list.find((m) => m._rawDefault);
+    if (rawDef) rawDef.isDefault = true;
   }
 
   list.sort((a, b) => {
@@ -287,9 +295,179 @@ export function listCodexModels({ codexHome = defaultCodexHome(), force = false 
     return a.slug.localeCompare(b.slug);
   });
 
-  const result = list.map(({ _priority, ...rest }) => rest);
-  codexModelsCache.set(codexHome, { sig, models: result });
+  if (list.length && !list.some((m) => m.isDefault)) {
+    list[0].isDefault = true;
+  }
+
+  return list.map(({ _priority, _rawDefault, ...rest }) => rest);
+}
+
+// Merge ~/.codex/config.toml defaults + ~/.codex/models_cache.json into a clean catalog.
+export function listCodexModels({ codexHome = defaultCodexHome(), force = false, includeHidden = false } = {}) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const cachePath = path.join(codexHome, 'models_cache.json');
+  const cacheKey = `${codexHome}|${includeHidden ? '1' : '0'}`;
+  const sig = `${fileStatInfo(configPath).sig}|${fileStatInfo(cachePath).sig}`;
+  if (!force) {
+    const hit = codexModelsCache.get(cacheKey);
+    if (hit && hit.sig === sig) return hit.models;
+  }
+
+  const defaults = readCodexDefaults({ codexHome });
+
+  let rawModels = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (Array.isArray(parsed?.models)) rawModels = parsed.models;
+  } catch {
+    // models_cache.json absent or unreadable; fall back gracefully below
+  }
+
+  const result = buildCodexModelCatalog(rawModels, { defaults, includeHidden, preserveRawDefault: false });
+  codexModelsCache.set(cacheKey, { sig, models: result });
   return result;
+}
+
+// Probe live account-visible Codex models via `codex app-server` stdio JSON-RPC (`initialize` -> `model/list`).
+export function probeCodexModelsAppServer({ timeoutMs = 5000, codexHome = '' } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let child = null;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (child && !child.killed) {
+        try {
+          child.kill();
+        } catch {
+          // ignore kill errors
+        }
+      }
+      resolve(val);
+    };
+
+    try {
+      const env = {
+        ...process.env,
+        PATH: `${process.env.HOME || ''}/.local/bin:${process.env.PATH || ''}`,
+        ...(codexHome ? { CODEX_HOME: codexHome } : {}),
+      };
+      child = spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], env });
+    } catch {
+      finish(null);
+      return;
+    }
+
+    timer = setTimeout(() => finish(null), Math.max(500, Number(timeoutMs) || 5000));
+    timer.unref?.();
+
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let msg;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (msg?.id === 1) {
+          if (msg.error) {
+            finish(null);
+            return;
+          }
+          try {
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} })}\n`);
+          } catch {
+            finish(null);
+            return;
+          }
+        } else if (msg?.id === 2) {
+          const data = msg?.result?.data;
+          finish(Array.isArray(data) ? data : null);
+          return;
+        }
+      }
+    });
+
+    child.on('error', () => finish(null));
+    child.on('exit', () => finish(null));
+    child.stdin.on('error', () => {});
+
+    try {
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { clientInfo: { name: 'fmux', version: '0.1.0' } },
+      })}\n`);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+// Live-aware Codex model catalog:
+// - Uses `probeFn` (default: `codex app-server` `model/list`) when `force=true`,
+//   when `models_cache.json` is missing, or when `auth.json` is newer than `models_cache.json`.
+// - Smoothly falls back to synchronous `listCodexModels` if probing fails.
+// - Fast synchronous cache path for normal requests so no subprocess is spawned on every call.
+export async function listCodexModelsLive({
+  codexHome = defaultCodexHome(),
+  force = false,
+  includeHidden = false,
+  probeFn = probeCodexModelsAppServer,
+} = {}) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const cachePath = path.join(codexHome, 'models_cache.json');
+  const authPath = path.join(codexHome, 'auth.json');
+
+  const configStat = fileStatInfo(configPath);
+  const cacheStat = fileStatInfo(cachePath);
+  const authStat = fileStatInfo(authPath);
+
+  const authNewerThanCache = authStat.exists && (!cacheStat.exists || authStat.mtimeMs > cacheStat.mtimeMs);
+  const needsLiveProbe = Boolean(force || !cacheStat.exists || authNewerThanCache);
+
+  if (!needsLiveProbe) {
+    return listCodexModels({ codexHome, force: false, includeHidden });
+  }
+
+  const cacheKey = `${codexHome}|${includeHidden ? '1' : '0'}`;
+  const liveSig = `${authStat.sig}|${configStat.sig}|${cacheStat.sig}`;
+  if (!force && probeFn === probeCodexModelsAppServer) {
+    const hit = codexLiveModelsCache.get(cacheKey);
+    if (hit && hit.sig === liveSig && Date.now() - hit.at < LIVE_MODELS_CACHE_TTL_MS) {
+      return hit.models;
+    }
+  }
+
+  try {
+    const probed = await probeFn({ codexHome });
+    if (Array.isArray(probed) && probed.length > 0) {
+      const defaults = readCodexDefaults({ codexHome });
+      const result = buildCodexModelCatalog(probed, { defaults, includeHidden, preserveRawDefault: true });
+      if (probeFn === probeCodexModelsAppServer) {
+        codexLiveModelsCache.set(cacheKey, { sig: liveSig, at: Date.now(), models: result });
+      }
+      return result;
+    }
+  } catch {
+    // fall back to synchronous disk cache below
+  }
+
+  return listCodexModels({ codexHome, force, includeHidden });
 }
 
 // Parse `--model` / `-m` and `-c model_reasoning_effort=...` from a codex process command line.

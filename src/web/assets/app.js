@@ -1949,7 +1949,7 @@ function resolveCurrentCodexModel(s) {
   const codexList = state.modelCatalog?.codex || [];
   if (!codexList.length || !s) return null;
   const fam = String(s.modelFamily || '').trim().toLowerCase();
-  const raw = String(s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '').trim().toLowerCase();
+  const raw = String(s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim().toLowerCase();
   const target = fam || raw;
   if (!target) return null;
   return codexList.find((m) => String(m.slug || '').toLowerCase() === target || String(m.displayName || '').toLowerCase() === target) || null;
@@ -1968,9 +1968,9 @@ function renderModelBar(s) {
 
   const agyFam = s.kind === 'agy' ? resolveCurrentAgyFamily(s) : null;
   const codexModel = s.kind === 'codex' ? resolveCurrentCodexModel(s) : null;
-  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra)\)?\s*$/i)?.[1] || '').toLowerCase();
+  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra|persistent)\)?\s*$/i)?.[1] || '').toLowerCase();
   const curEffort = String(s.effort || inferredEff).toLowerCase();
-  const displayModel = agyFam?.family || codexModel?.slug || s.modelFamily || (s.model ? s.model.replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '') : '') || `${(KIND_LABEL[s.kind] || s.kind).toUpperCase()} MODEL`;
+  const displayModel = agyFam?.family || codexModel?.slug || s.modelFamily || (s.model ? s.model.replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '') : '') || `${(KIND_LABEL[s.kind] || s.kind).toUpperCase()} MODEL`;
   if ($('modelPickText').textContent !== displayModel) $('modelPickText').textContent = displayModel;
 
   const supportsEffort = s.kind === 'agy' || s.kind === 'dsh' || s.kind === 'claude' || s.kind === 'codex';
@@ -2030,9 +2030,9 @@ async function openModelDialog(forceRefresh = false) {
   listEl.innerHTML = '<div class="empty" style="padding:18px">LOADING MODELS…</div>';
   if (!$('modelDialog').open) $('modelDialog').showModal();
   const cat = await ensureModelCatalog(forceRefresh);
-  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra)\)?\s*$/i)?.[1] || '').toLowerCase();
+  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra|persistent)\)?\s*$/i)?.[1] || '').toLowerCase();
   const curEffort = String(s.effort || inferredEff).toLowerCase();
-  const EFF_LABEL = { low: 'LOW', medium: 'MED', high: 'HIGH', xhigh: 'XHIGH', max: 'MAX', ultra: 'ULTRA' };
+  const EFF_LABEL = { minimal: 'MIN', low: 'LOW', medium: 'MED', high: 'HIGH', xhigh: 'XHIGH', max: 'MAX', ultra: 'ULTRA', persistent: 'PERSIST' };
 
   if (s.kind === 'agy') {
     const curFam = resolveCurrentAgyFamily(s)?.family || '';
@@ -2056,7 +2056,7 @@ async function openModelDialog(forceRefresh = false) {
     const codexModels = Array.isArray(cat.codex) && cat.codex.length
       ? cat.codex
       : (cat.presets?.codex || []).map((slug) => ({ slug, displayName: slug, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }));
-    const curSlug = String(s.modelFamily || s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '').trim().toLowerCase();
+    const curSlug = String(s.modelFamily || s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim().toLowerCase();
     listEl.innerHTML = codexModels.length
       ? codexModels.map((m) => {
           const slug = String(m.slug || '').trim();

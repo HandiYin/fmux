@@ -1805,7 +1805,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
     method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
   });
 
-  // 1) Open Plan Council -> spawns BOTH Gemini Carbon (agy) AND Codex Astra (codex --model gpt-6.2-astra) in parallel!
+  // 1) Open Plan Council -> spawns BOTH Gemini Carbon (agy) AND Codex Astra (codex --model gpt-6.3-astra) in parallel!
   const cPlan = await h.router.api['team.council.open']({
     project: pid,
     topic: '双模型架构评审',
@@ -1818,7 +1818,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   const codexRev = cPlan.reviewers.find((r) => r.agent === 'codex');
   assert.ok(agyRev && codexRev, 'both agy and codex reviewers must be present');
   const codexSpawn = spawned.find((s) => s.name === codexRev.name);
-  assert.match(codexSpawn.command, /--model 'gpt-6\.2-astra'/);
+  assert.match(codexSpawn.command, /--model 'gpt-6\.3-astra'/);
   assert.match(codexSpawn.command, /model_reasoning_effort="high"/);
 
   // 2) First reviewer approves -> waits for peer reviewer!
