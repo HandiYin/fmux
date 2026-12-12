@@ -8,12 +8,12 @@ import { createFakeFeishu } from '../src/feishu.mjs';
 import { ManagedRegistry } from '../src/managed-registry.mjs';
 import { Router } from '../src/router.mjs';
 import { Store } from '../src/store.mjs';
-import { TeamCoordinator } from '../src/team.mjs';
+import { DEFAULT_RETIRE_GRACE_MS, DEFAULT_TAKEOVER_IDLE_EXPIRE_MS, TeamCoordinator } from '../src/team.mjs';
 import { SESSION_NAME_RE } from '../src/tmux.mjs';
 import { createProjectStore, sessionProjectIdentity } from '../src/web/projects.mjs';
 import { CHAT, fakeTmux, OWNER, pane } from './helpers.mjs';
 
-function makeHarness(t, { initialPanes = [], letstalkPollute = false } = {}) {
+function makeHarness(t, { initialPanes = [], letstalkPollute = false, webCfg = null, retireGraceMs = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-retire-iso-'));
   const stateDir = path.join(dir, 'state');
   fs.mkdirSync(stateDir, { recursive: true });
@@ -92,6 +92,7 @@ function makeHarness(t, { initialPanes = [], letstalkPollute = false } = {}) {
     },
     owner: { openId: OWNER, chatId: CHAT },
     notify: { enabled: false, quietIfLocalActiveSec: 180, minWorkSec: 20 },
+    ...(webCfg ? { web: webCfg } : {}),
   };
 
   const probe = {
@@ -113,6 +114,7 @@ function makeHarness(t, { initialPanes = [], letstalkPollute = false } = {}) {
     projectStore,
     stateDir,
     broadcast: () => {},
+    ...(retireGraceMs !== null ? { retireGraceMs } : {}),
   });
   router.team = team;
 
@@ -392,4 +394,199 @@ test('T-16: retireIdleWorkers retires idle temporary workers (including humanTak
   assert.equal(h.registry.sessions.has(humanSess.key), true, 'human-created session must be preserved');
   assert.equal(h.tmux.killed.includes('human-sess'), false);
   assert.equal(h.tmux.killed.includes('lead-main'), false);
+});
+
+test('T-17.1: sweepPendingRetires auto-releases expired idle humanTakeover temporary worker and triggers auto-retire', async (t) => {
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    webCfg: { teamTakeoverIdleExpireMs: 60_000, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'TakeoverExpireProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const worker = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-takeover-expired',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const workerSid = sessionProjectIdentity(worker);
+  const team = h.team.getTeam(proj.id);
+
+  const now = Date.now();
+  team.members[workerSid].humanTakeover = true;
+  team.members[workerSid].humanTakeoverAt = now - 120_000;
+  const live = h.registry.sessions.get(worker.key);
+  live.status = 'idle';
+  live.activityAt = now - 120_000;
+
+  h.team.sweepPendingRetires({ now });
+
+  assert.equal(team.members[workerSid].humanTakeover, false, 'expired takeover should be released');
+  assert.equal(team.members[workerSid].humanTakeoverAt, 0, 'humanTakeoverAt should be reset to 0');
+  assert.ok(
+    team.feed.some((f) => f.type === 'handback' && f.from === 'system' && f.to === 'tmp-takeover-expired'),
+    'system handback feed entry should be recorded',
+  );
+  assert.equal(
+    h.team.retireTimers.has(h.team.retireTimerKey(proj.id, workerSid)),
+    true,
+    'auto-retire timer should be scheduled immediately after takeover expiration',
+  );
+
+  // Wait for short graceMs timer (25ms) to fire and retire the worker.
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(team.members[workerSid].retired, true, 'worker should be retired after grace timer');
+  assert.equal(h.registry.sessions.has(worker.key), false, 'worker should be removed from registry');
+  assert.ok(h.tmux.killed.includes('tmp-takeover-expired'), 'tmux session should be killed');
+});
+
+test('T-17.2: sweepPendingRetires preserves humanTakeover temporary worker when not expired, tmux recently active, has open task, or busy', async (t) => {
+  const expireMs = 60_000;
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    webCfg: { teamTakeoverIdleExpireMs: expireMs, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'TakeoverGuardProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const spawnTmp = async (name) => (await h.team.spawnWorker(proj.id, {
+    name,
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+
+  const wRecentTakeover = await spawnTmp('tmp-recent-tk');
+  const wRecentTmux = await spawnTmp('tmp-recent-tmux');
+  const wOpenTask = await spawnTmp('tmp-open-tk');
+  const wWorking = await spawnTmp('tmp-working-tk');
+  const wBackground = await spawnTmp('tmp-bg-tk');
+
+  const team = h.team.getTeam(proj.id);
+  const now = Date.now();
+  const oldTs = now - expireMs - 30_000;
+
+  // 1) humanTakeoverAt not expired yet
+  const sid1 = sessionProjectIdentity(wRecentTakeover);
+  team.members[sid1].humanTakeover = true;
+  team.members[sid1].humanTakeoverAt = now - 10_000;
+  h.registry.sessions.get(wRecentTakeover.key).status = 'idle';
+  h.registry.sessions.get(wRecentTakeover.key).activityAt = oldTs;
+
+  // 2) humanTakeoverAt expired, but tmux activityAt is recent
+  const sid2 = sessionProjectIdentity(wRecentTmux);
+  team.members[sid2].humanTakeover = true;
+  team.members[sid2].humanTakeoverAt = oldTs;
+  h.registry.sessions.get(wRecentTmux.key).status = 'idle';
+  h.registry.sessions.get(wRecentTmux.key).activityAt = now - 5_000;
+
+  // 3) expired & idle, but has an open task
+  const sid3 = sessionProjectIdentity(wOpenTask);
+  team.members[sid3].humanTakeover = true;
+  team.members[sid3].humanTakeoverAt = oldTs;
+  h.registry.sessions.get(wOpenTask.key).status = 'idle';
+  h.registry.sessions.get(wOpenTask.key).activityAt = oldTs;
+  h.team.addTask(proj.id, { title: 'Still active', assignee: wOpenTask.key, status: 'in_progress' });
+
+  // 4) expired, but status === 'working'
+  const sid4 = sessionProjectIdentity(wWorking);
+  team.members[sid4].humanTakeover = true;
+  team.members[sid4].humanTakeoverAt = oldTs;
+  h.registry.sessions.get(wWorking.key).status = 'working';
+  h.registry.sessions.get(wWorking.key).activityAt = oldTs;
+
+  // 5) expired, but status === 'background'
+  const sid5 = sessionProjectIdentity(wBackground);
+  team.members[sid5].humanTakeover = true;
+  team.members[sid5].humanTakeoverAt = oldTs;
+  h.registry.sessions.get(wBackground.key).status = 'background';
+  h.registry.sessions.get(wBackground.key).activityAt = oldTs;
+
+  h.team.sweepPendingRetires({ now });
+
+  for (const [label, sid, sess] of [
+    ['recent takeover', sid1, wRecentTakeover],
+    ['recent tmux activity', sid2, wRecentTmux],
+    ['open task', sid3, wOpenTask],
+    ['working', sid4, wWorking],
+    ['background', sid5, wBackground],
+  ]) {
+    assert.equal(team.members[sid].humanTakeover, true, `${label}: humanTakeover must remain true`);
+    assert.equal(team.members[sid].retired, false, `${label}: must not be retired`);
+    assert.equal(
+      h.team.retireTimers.has(h.team.retireTimerKey(proj.id, sid)),
+      false,
+      `${label}: must not schedule auto-retire`,
+    );
+    assert.equal(h.registry.sessions.has(sess.key), true, `${label}: session must remain live`);
+  }
+});
+
+test('T-17.3: human-created session (spawnedBy: user) with humanTakeover=true idle >48h is NEVER released or retired', async (t) => {
+  const h = makeHarness(t, {
+    initialPanes: [
+      pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 }),
+      pane({ paneId: '%2', sessionName: 'human-owned', clients: 0 }),
+    ],
+    webCfg: { teamTakeoverIdleExpireMs: 60_000, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const humanSess = h.registry.list().find((s) => s.tmuxSession === 'human-owned');
+  const proj = h.projectStore.add({ name: 'HumanProtectProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.projectStore.assign(humanSess, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const team = h.team.getTeam(proj.id);
+  const humanSid = sessionProjectIdentity(humanSess);
+  const now = Date.now();
+  const twoDaysAgo = now - 49 * 60 * 60 * 1000;
+  team.members[humanSid] = {
+    id: humanSid,
+    name: 'human-owned',
+    spawnedBy: 'user',
+    retired: false,
+    humanTakeover: true,
+    humanTakeoverAt: twoDaysAgo,
+    createdAt: twoDaysAgo,
+    updatedAt: twoDaysAgo,
+  };
+  h.registry.sessions.get(humanSess.key).status = 'idle';
+  h.registry.sessions.get(humanSess.key).activityAt = twoDaysAgo;
+
+  h.team.sweepPendingRetires({ now });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(team.members[humanSid].humanTakeover, true, 'user session humanTakeover must never be auto-released');
+  assert.equal(team.members[humanSid].retired, false, 'user session must never be retired');
+  assert.equal(h.team.retireTimers.has(h.team.retireTimerKey(proj.id, humanSid)), false);
+  assert.equal(h.registry.sessions.has(humanSess.key), true, 'user session must remain live');
+  assert.equal(h.tmux.killed.includes('human-owned'), false, 'user session tmux must never be killed');
+});
+
+test('T-17.4: default auto-retire thresholds are 45s grace, 3min idle tmp, and 30min takeover idle expire', async (t) => {
+  assert.equal(DEFAULT_RETIRE_GRACE_MS, 45000);
+  assert.equal(DEFAULT_TAKEOVER_IDLE_EXPIRE_MS, 30 * 60 * 1000);
+
+  const h = makeHarness(t);
+  assert.equal(h.team.defaultRetireGraceMs, 45000);
+  assert.equal(h.team.defaultIdleTmpRetireMs, 180000);
+  assert.equal(h.team.defaultTakeoverIdleExpireMs, 30 * 60 * 1000);
+
+  // Verify <=0 disables takeover auto-expire
+  const hDisabled = makeHarness(t, { webCfg: { teamTakeoverIdleExpireMs: 0 } });
+  assert.equal(hDisabled.team.defaultTakeoverIdleExpireMs, 0);
 });

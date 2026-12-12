@@ -100,7 +100,8 @@ const MAX_ESCALATIONS = 40;
 const MAX_COUNCILS = 40;
 const MAX_LEDGER_ITEMS = 80;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 3000;
-const DEFAULT_RETIRE_GRACE_MS = 300000;
+export const DEFAULT_RETIRE_GRACE_MS = 45000;
+export const DEFAULT_TAKEOVER_IDLE_EXPIRE_MS = 30 * 60 * 1000;
 const REVIVE_FRESH_AFTER_MS = 30 * 60 * 1000;
 const REVIVE_FRESH_MAX_BYTES = 500 * 1024;
 const MAX_WATCHDOG_REPEATS = 2;
@@ -541,7 +542,11 @@ export class TeamCoordinator extends EventEmitter {
     const cfgIdleTmp = router?.cfg?.web?.teamIdleTmpRetireMs;
     this.defaultIdleTmpRetireMs = typeof cfgIdleTmp === 'number' && Number.isFinite(cfgIdleTmp)
       ? Math.max(0, cfgIdleTmp)
-      : 10 * 60 * 1000;
+      : 3 * 60 * 1000;
+    const cfgTakeoverExpire = router?.cfg?.web?.teamTakeoverIdleExpireMs;
+    this.defaultTakeoverIdleExpireMs = typeof cfgTakeoverExpire === 'number' && Number.isFinite(cfgTakeoverExpire)
+      ? (cfgTakeoverExpire <= 0 ? 0 : cfgTakeoverExpire)
+      : DEFAULT_TAKEOVER_IDLE_EXPIRE_MS;
     const cfgStaleCouncil = router?.cfg?.web?.teamStaleCouncilMs;
     this.defaultStaleCouncilMs = typeof cfgStaleCouncil === 'number' && Number.isFinite(cfgStaleCouncil)
       ? Math.max(0, cfgStaleCouncil)
@@ -2430,7 +2435,48 @@ export class TeamCoordinator extends EventEmitter {
       if (!team?.members) continue;
       let archivedGhost = false;
       for (const [sid, member] of Object.entries(team.members)) {
-        if (!member || sid === team.supervisorId || member.humanTakeover) continue;
+        if (!member || sid === team.supervisorId) continue;
+        // 0) Temporary worker under humanTakeover: auto-release and retire after prolonged inactivity
+        if (member.humanTakeover) {
+          if (member.spawnedBy !== 'supervisor' || member.retired || sid === team.supervisorId || this.defaultTakeoverIdleExpireMs <= 0) continue;
+          if (this.hasOpenTasksForMember(team, sid, member.name)) continue;
+          const live = this.findVerifiedLiveForMember(team, sid, member, { projectId });
+          if (!live) {
+            const lastTouch = Math.max(member.humanTakeoverAt || 0, member.updatedAt || 0, member.createdAt || 0);
+            if (lastTouch > 0 && (now - lastTouch) >= this.defaultTakeoverIdleExpireMs) {
+              member.humanTakeover = false;
+              member.humanTakeoverAt = 0;
+              member.retired = true;
+              member.retiredAt = now;
+              member.retirePending = false;
+              member.retireReason = '人工接管空闲超时且会话已离线，自动归档历史记录';
+              archivedGhost = true;
+            }
+            continue;
+          }
+          if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0 || this.hasPendingQueue?.(live)) continue;
+          const takeoverAt = Number(member.humanTakeoverAt || 0)
+            || Number(member.updatedAt || 0)
+            || Number(member.spawnedAt || 0)
+            || Number(member.createdAt || 0);
+          if (!(takeoverAt > 0 && (now - takeoverAt) >= this.defaultTakeoverIdleExpireMs)) continue;
+          const tmuxAct = Number(live.activityAt || 0);
+          if (tmuxAct > 0 && (now - tmuxAct) < this.defaultTakeoverIdleExpireMs) continue;
+          member.humanTakeover = false;
+          member.humanTakeoverAt = 0;
+          this.pushFeed(team, {
+            type: 'handback',
+            from: 'system',
+            to: member.name,
+            text: `临时 Worker「${member.name}」人工接管已空闲超时，自动交回主管并回收（历史已保留可随时 resume）`,
+          });
+          this.maybeScheduleAutoRetire(projectId, sid, {
+            reason: '人工接管空闲超时，自动回收临时 Worker（历史已保留可随时 resume）',
+            graceMs: Math.min(this.defaultRetireGraceMs, 3000),
+          });
+          archivedGhost = true;
+          continue;
+        }
         // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
         if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
           const orphan = this.findVerifiedLiveForMember(team, sid, member, { projectId });
