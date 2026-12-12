@@ -518,30 +518,44 @@ function quotaTone(pct) {
   return 'ok';
 }
 
+function fmtQuotaPct(bucket, { roundInt = false } = {}) {
+  const n = Number(bucket?.remainingPct);
+  if (!Number.isFinite(n)) return '--%';
+  return roundInt ? `${Math.round(n)}%` : `${n.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
 function renderQuota() {
   const q = state.quota;
   const wrap = $('quotaWrap');
   const rail = $('railQuota');
   if (!wrap) return;
-  const wk = q?.geminiWeekly || q?.thirdPartyWeekly || null;
-  if (!wk) {
+  const agyWk = q?.geminiWeekly || null;
+  const cdxWk = q?.codexWeekly || null;
+  if (!agyWk && !cdxWk) {
     wrap.style.display = 'none';
     if (rail) rail.style.display = 'none';
     return;
   }
   wrap.style.display = '';
-  const pct = Number(wk.remainingPct);
-  const pctTxt = `${pct.toFixed(1).replace(/\.0$/, '')}%`;
-  const tone = quotaTone(pct);
+  const weeklyPcts = [agyWk, cdxWk].filter(Boolean).map((b) => Number(b.remainingPct)).filter(Number.isFinite);
+  const minPct = Number.isFinite(Number(q?.weekly?.minRemainingPct))
+    ? Number(q.weekly.minRemainingPct)
+    : (weeklyPcts.length ? Math.min(...weeklyPcts) : 0);
+  const pctParts = [];
+  if (agyWk) pctParts.push(`AGY ${fmtQuotaPct(agyWk)}`);
+  if (cdxWk) pctParts.push(`CDX ${fmtQuotaPct(cdxWk)}`);
+  const pctTxt = pctParts.join(' · ');
+  const tone = quotaTone(minPct);
   const pill = $('quotaPill');
   pill.className = `quota-pill ${tone}`;
   if ($('quotaPct').textContent !== pctTxt) $('quotaPct').textContent = pctTxt;
-  $('quotaBarFill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  $('quotaBarFill').style.width = `${Math.max(0, Math.min(100, minPct))}%`;
 
   if (rail) {
-    const h5 = q?.gemini5h;
-    const h5Txt = h5 ? ` · 5H ${Number(h5.remainingPct).toFixed(1).replace(/\.0$/, '')}%` : '';
-    const railTxt = `WEEKLY ${pctTxt}${h5Txt}`;
+    const railParts = [];
+    if (agyWk) railParts.push(`AGY ${fmtQuotaPct(agyWk, { roundInt: true })}`);
+    if (cdxWk) railParts.push(`CDX ${fmtQuotaPct(cdxWk, { roundInt: true })}`);
+    const railTxt = `WK ${railParts.join(' · ')}`;
     rail.style.display = '';
     rail.className = `rail-quota ${tone === 'ok' ? '' : tone}`.trim();
     if (rail.textContent !== railTxt) rail.textContent = railTxt;
@@ -559,10 +573,10 @@ function renderQuota() {
   positionQuotaPopover();
 
   const entries = [
-    ['GEMINI WEEKLY (主额度)', q.geminiWeekly],
-    ['GEMINI 5H 滚动窗口', q.gemini5h],
-    ['CLAUDE / GPT WEEKLY', q.thirdPartyWeekly],
-    ['CLAUDE / GPT 5H', q.thirdParty5h],
+    ['AGY WEEKLY (主额度)', q.geminiWeekly],
+    ['AGY 5H 滚动窗口', q.gemini5h],
+    ['CODEX WEEKLY', q.codexWeekly],
+    ['CODEX 5H 滚动窗口', q.codex5h],
   ].filter(([, b]) => b);
 
   $('quotaRows').innerHTML = entries.map(([label, b]) => {
@@ -580,7 +594,12 @@ function renderQuota() {
     </div>`;
   }).join('');
 
-  $('quotaFoot').innerHTML = `<span>${esc(q.email || 'AGY ACCOUNT')}</span><span>SYNC ${fmtTime(q.updatedAt)}</span>`;
+  const agyLabel = q.email || (q.geminiWeekly || q.gemini5h ? 'AGY ACCOUNT' : '');
+  const codexLabel = q.codexPlanTier
+    ? `CODEX ${String(q.codexPlanTier).toUpperCase()}`
+    : (q.codexWeekly || q.codex5h ? 'CODEX' : '');
+  const footLeft = [agyLabel, codexLabel].filter(Boolean).join(' · ') || 'AGY + CODEX';
+  $('quotaFoot').innerHTML = `<span>${esc(footLeft)}</span><span>SYNC ${fmtTime(q.updatedAt)}</span>`;
 }
 
 function positionQuotaPopover() {

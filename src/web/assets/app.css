@@ -1627,13 +1627,14 @@ html[data-theme="day"].has-wallpaper .queue-tray { background: rgba(246, 249, 25
 .quota-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
   border: 1px solid var(--line-strong); background: var(--bg-rail); color: var(--ink);
-  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em;
+  white-space: nowrap; flex-shrink: 0;
   cursor: pointer; transition: border-color .15s ease, background .15s ease;
   clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 0 100%);
 }
 .quota-pill:hover { border-color: var(--cyan); background: var(--cyan-dim); }
 .quota-pill .q-lbl { color: var(--muted); font-size: 9.5px; }
-.quota-pill .q-pct { color: var(--cyan); min-width: 34px; text-align: right; }
+.quota-pill .q-pct { color: var(--cyan); min-width: 34px; text-align: right; white-space: nowrap; }
 .quota-pill.ok .q-pct { color: var(--green); }
 .quota-pill.warn .q-pct { color: var(--amber); }
 .quota-pill.low .q-pct { color: var(--red); }
