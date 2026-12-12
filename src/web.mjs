@@ -315,6 +315,19 @@ export function startWebServer({
     router.store?.set?.('hiddenSessions', arr);
   };
 
+  const memHiddenProjects = new Set();
+  const getHiddenProjectsSet = () => {
+    const saved = router.store?.get?.('hiddenProjects');
+    if (Array.isArray(saved)) return new Set(saved.filter(Boolean));
+    return memHiddenProjects;
+  };
+  const saveHiddenProjectsSet = (nextSet) => {
+    const arr = [...nextSet].filter(Boolean);
+    memHiddenProjects.clear();
+    for (const item of arr) memHiddenProjects.add(item);
+    router.store?.set?.('hiddenProjects', arr);
+  };
+
   const btwMgr = new BtwBranchManager({
     router,
     cfg,
@@ -339,6 +352,7 @@ export function startWebServer({
   const snapshot = async ({ fullTeams = false } = {}) => {
     const rawSessions = await router.api.ls({ stable: true });
     const hidden = getHiddenSet();
+    const hiddenProjSet = getHiddenProjectsSet();
     const { byParent, byBranch } = btwMgr.liveState();
     const projectSnap = projectStore.snapshot();
     let visIdx = 0;
@@ -421,7 +435,7 @@ export function startWebServer({
     });
     return {
       sessions,
-      projects: projectSnap.projects,
+      projects: projectSnap.projects.map((p) => ({ ...p, hidden: hiddenProjSet.has(p.id) })),
       teams: fullTeams ? teamCoordinator.snapshotAll() : teamCoordinator.snapshotAllSummary(),
       status: await router.api.status(),
       agents: Object.keys(cfg.agents || {}),
@@ -1331,7 +1345,9 @@ export function startWebServer({
 
       // ---- Project-Based Multi-Session Management APIs ----
       if (req.method === 'GET' && url.pathname === '/api/projects') {
-        sendJson(res, 200, { projects: projectStore.snapshot().projects }, req);
+        const hiddenProjSet = getHiddenProjectsSet();
+        const projects = projectStore.snapshot().projects.map((p) => ({ ...p, hidden: hiddenProjSet.has(p.id) }));
+        sendJson(res, 200, { projects }, req);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/projects') {
@@ -1341,7 +1357,21 @@ export function startWebServer({
         sendJson(res, 201, { ok: true, project });
         return;
       }
-      const projMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/(context|session))?$/);
+      if (req.method === 'POST' && url.pathname === '/api/projects/unhide') {
+        const body = await readJsonBody(req);
+        const targetId = String(body?.id || '').trim();
+        const hid = getHiddenProjectsSet();
+        if (targetId) {
+          hid.delete(targetId);
+          saveHiddenProjectsSet(hid);
+        } else {
+          saveHiddenProjectsSet(new Set());
+        }
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, hiddenProjects: [...getHiddenProjectsSet()] });
+        return;
+      }
+      const projMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/(context|session|hide))?$/);
       if (projMatch) {
         const projId = projMatch[1];
         const sub = projMatch[2] || '';
@@ -1355,8 +1385,23 @@ export function startWebServer({
         if (!sub && req.method === 'DELETE') {
           projectStore.remove(projId);
           teamCoordinator.deleteProject(projId);
+          const hid = getHiddenProjectsSet();
+          if (hid.delete(projId)) saveHiddenProjectsSet(hid);
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (sub === 'hide' && req.method === 'POST') {
+          const project = projectStore.get(projId);
+          if (!project) return sendJson(res, 404, { error: '找不到该项目。' });
+          const body = await readJsonBody(req);
+          const hid = getHiddenProjectsSet();
+          const nextHidden = body?.hidden === undefined ? true : Boolean(body.hidden);
+          if (nextHidden) hid.add(projId);
+          else hid.delete(projId);
+          saveHiddenProjectsSet(hid);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, id: projId, hidden: nextHidden, hiddenProjects: [...hid] });
           return;
         }
         if (sub === 'context' && req.method === 'GET') {

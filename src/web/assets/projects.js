@@ -10,6 +10,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     getAttentionTitle = () => '',
     getEffectiveQueue, selectSessionKey, renderSessions, renderWorkspace,
     openBtwWithQuestion, forkSessionInProject, openRenameDialog, openModelDialog,
+    hideProjectById, unhideProjectById,
     hideSessionByKey, unhideSessionByKey, registerRecentlyCreated,
   } = ctx;
 
@@ -362,8 +363,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   }
 
   // ---- Project-Grouped Left Roster Renderer ----
-  function renderRoster(list, sessions, hiddenSessions) {
-    const projects = Array.isArray(state.projects) ? state.projects : [];
+  function renderRoster(list, sessions, hiddenSessions = [], hiddenProjects = []) {
+    const allProjects = Array.isArray(state.projects) ? state.projects : [];
+    const projects = allProjects.filter((p) => !p.hidden);
+    const totalHidden = (hiddenSessions?.length || 0) + (hiddenProjects?.length || 0);
     const q = (state.rosterFilter || '').trim().toLowerCase();
     const matchesQuery = (s, projName = '') => {
       if (!q) return true;
@@ -391,8 +394,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       list.querySelectorAll(':scope > .proj-group, :scope > .proj-ungrouped').forEach((el) => el.remove());
       const msg = q
         ? `<div class="empty"><strong>NO MATCHES</strong>未找到匹配「${esc(q)}」的会话或项目</div>`
-        : (hiddenSessions.length
-          ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
+        : (totalHidden
+          ? `<div class="empty"><strong>ALL HIDDEN (${totalHidden})</strong>点击下方 HIDDEN 恢复显示（项目与会话仍在后台运行）</div>`
           : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>');
       if (!emptyEl || emptyEl.outerHTML !== msg) list.innerHTML = msg;
       return;
@@ -462,6 +465,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           <span class="proj-pills"></span>
           <div class="proj-actions">
             <button type="button" class="proj-act-btn proj-add-btn" title="在此项目下新建会话">+</button>
+            <button type="button" class="proj-act-btn proj-hide-btn" title="隐藏该项目（会话仍在后台运行，可在下方 HIDDEN 恢复）" aria-label="隐藏项目"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 2l12 12"/><path d="M6.5 6.6A2 2 0 0 0 9.4 9.5"/><path d="M9.9 4.2A7 7 0 0 1 14.5 8c-.8 1.4-2 2.6-3.4 3.3"/><path d="M6.1 11.8A7 7 0 0 1 1.5 8c.7-1.2 1.7-2.2 2.9-2.9"/></svg></button>
             <button type="button" class="proj-act-btn proj-edit-btn" title="编辑 / 删除项目">⋯</button>
           </div>
         </div>
@@ -474,6 +478,10 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         grp.querySelector('.proj-add-btn').onclick = (e) => {
           e.stopPropagation();
           openProjectHub(p.id, { focusLaunch: true });
+        };
+        grp.querySelector('.proj-hide-btn').onclick = (e) => {
+          e.stopPropagation();
+          hideProjectById?.(p.id);
         };
         grp.querySelector('.proj-edit-btn').onclick = (e) => {
           e.stopPropagation();
@@ -1137,6 +1145,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       btn.textContent = 'COPIED';
       setTimeout(() => { btn.textContent = 'COPY'; }, 1200);
     });
+  }
+  if ($('projHubHideBtn')) {
+    $('projHubHideBtn').onclick = () => {
+      const projId = state.selectedProjectId;
+      if (projId) hideProjectById?.(projId);
+    };
   }
   if ($('projHubEditBtn')) {
     $('projHubEditBtn').onclick = () => {

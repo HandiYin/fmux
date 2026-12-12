@@ -96,7 +96,7 @@
     </div>
     <div id="sessionList" class="session-list"></div>
     <div id="hiddenBar" class="hidden-bar" style="display:none">
-      <button id="hiddenToggleBtn" type="button" class="hidden-toggle-btn" title="查看 / 恢复已隐藏的 tmux 会话（运行中，未关闭）">
+      <button id="hiddenToggleBtn" type="button" class="hidden-toggle-btn" title="查看 / 恢复已隐藏的项目与会话（运行中，未关闭）">
         <span class="hb-ico" aria-hidden="true">◇</span>
         <span class="hb-lbl">HIDDEN</span>
         <span id="hiddenCount" class="hb-cnt">0</span>
@@ -118,7 +118,10 @@
           </div>
           <div id="projHubDesc" class="proj-hub-desc" style="display:none"></div>
         </div>
-        <button id="projHubEditBtn" type="button" class="btn ghost xs">EDIT</button>
+        <div class="proj-hub-head-actions">
+          <button id="projHubHideBtn" type="button" class="btn ghost xs" title="隐藏该项目（会话仍在后台运行，可在下方 HIDDEN 恢复）">HIDE</button>
+          <button id="projHubEditBtn" type="button" class="btn ghost xs">EDIT</button>
+        </div>
       </div>
 
       <section id="projTeamCard" class="proj-team-card collapsed">
@@ -1281,7 +1284,7 @@
 </div>
 <div id="hiddenPopover" class="outline-popover hidden-popover" style="display:none">
   <div class="ol-head">
-    <span>HIDDEN UNITS // 已隐藏（仍在运行）</span>
+    <span>HIDDEN // 已隐藏（仍在运行）</span>
     <div style="display:flex;gap:4px">
       <button id="unhideAllBtn" type="button" class="btn xs cyan">SHOW ALL</button>
       <button id="hiddenCloseBtn" type="button" class="btn xs ghost">✕</button>

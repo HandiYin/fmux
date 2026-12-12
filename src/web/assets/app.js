@@ -851,8 +851,12 @@ function syncProjectHubDriftBadge(projId) {
 function renderSessions() {
   renderHeader();
   const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
-  const sessions = allLive.filter((s) => !s.hidden);
-  const hiddenSessions = allLive.filter((s) => s.hidden);
+  const hiddenProjects = (state.projects || []).filter((p) => p.hidden);
+  const hiddenProjIds = new Set(hiddenProjects.map((p) => p.id));
+  const visibleProjects = (state.projects || []).filter((p) => !p.hidden);
+  const sessions = allLive.filter((s) => !s.hidden && !(s.projectId && hiddenProjIds.has(s.projectId)));
+  const hiddenSessions = allLive.filter((s) => s.hidden && !(s.projectId && hiddenProjIds.has(s.projectId)));
+  const totalHiddenCount = hiddenProjects.length + hiddenSessions.length;
   const total = sessions.length;
   const activeCount = sessions.filter((s) => s.status === 'working').length;
   const bgCount = sessions.reduce((sum, s) => sum + (s.runningTasks || 0), 0);
@@ -873,12 +877,12 @@ function renderSessions() {
 
   const hiddenBar = $('hiddenBar');
   if (hiddenBar) {
-    hiddenBar.style.display = hiddenSessions.length ? '' : 'none';
-    if ($('hiddenCount')) $('hiddenCount').textContent = String(hiddenSessions.length);
+    hiddenBar.style.display = totalHiddenCount ? '' : 'none';
+    if ($('hiddenCount')) $('hiddenCount').textContent = String(totalHiddenCount);
   }
   if ($('hiddenPopover') && $('hiddenPopover').style.display !== 'none') {
-    if (!hiddenSessions.length) closeHiddenPopover();
-    else renderHiddenList(hiddenSessions);
+    if (!totalHiddenCount) closeHiddenPopover();
+    else renderHiddenList(hiddenSessions, hiddenProjects);
   }
 
   const list = $('sessionList');
@@ -888,9 +892,9 @@ function renderSessions() {
       loadSessionDraft(null);
       loadBtwDraft?.(null);
     }
-    if (!(state.projects || []).length) {
-      list.innerHTML = hiddenSessions.length
-        ? `<div class="empty"><strong>ALL UNITS HIDDEN (${hiddenSessions.length})</strong>点击下方 HIDDEN 恢复显示（tmux 会话仍在后台运行）</div>`
+    if (!visibleProjects.length) {
+      list.innerHTML = totalHiddenCount
+        ? `<div class="empty"><strong>ALL HIDDEN (${totalHiddenCount})</strong>点击下方 HIDDEN 恢复显示（项目与会话仍在后台运行）</div>`
         : '<div class="empty"><strong>NO UNITS</strong>START A TMUX SESSION OR CLICK + DEPLOY</div>';
       return;
     }
@@ -905,7 +909,7 @@ function renderSessions() {
     closeWsMenu?.();
   }
   if (typeof projectWs !== 'undefined' && projectWs?.renderRoster) {
-    projectWs.renderRoster(list, sessions, hiddenSessions);
+    projectWs.renderRoster(list, sessions, hiddenSessions, hiddenProjects);
     patchRosterBadges(list, sessions);
     return;
   }
@@ -2152,7 +2156,7 @@ function scheduleSessionPrefetch() {
 
 async function renderWorkspace({ forceScroll = false, forceFetch = false } = {}) {
   if (state.mode !== 'sessions') return;
-  if (state.selectedProjectId && (state.projects || []).some((p) => p.id === state.selectedProjectId)) {
+  if (state.selectedProjectId && (state.projects || []).some((p) => p.id === state.selectedProjectId && !p.hidden)) {
     $('wsBar').style.display = 'none';
     if ($('wsSplit')) $('wsSplit').style.display = 'none';
     $('composer').style.display = 'none';
@@ -4172,26 +4176,68 @@ function closeHiddenPopover() {
   $('hiddenToggleBtn')?.classList.remove('open');
 }
 
-function renderHiddenList(hiddenSessions) {
+function hiddenProjectColorVar(color) {
+  const map = {
+    cyan: 'var(--cyan)',
+    amber: 'var(--amber)',
+    green: 'var(--green)',
+    violet: '#a78bfa',
+    rose: '#fb7185',
+    slate: 'var(--muted)',
+  };
+  return map[color] || 'var(--cyan)';
+}
+
+function renderHiddenList(hiddenSessions, hiddenProjects) {
   const listEl = $('hiddenList');
   if (!listEl) return;
-  if (!hiddenSessions.length) {
-    listEl.innerHTML = '<div class="ol-empty">暂无已隐藏的会话</div>';
+  const hProjs = Array.isArray(hiddenProjects)
+    ? hiddenProjects
+    : (state.projects || []).filter((p) => p.hidden);
+  const hSess = Array.isArray(hiddenSessions) ? hiddenSessions : [];
+  if (!hProjs.length && !hSess.length) {
+    listEl.innerHTML = '<div class="ol-empty">暂无已隐藏的项目或会话</div>';
     return;
   }
-  listEl.innerHTML = hiddenSessions.map((s) => {
-    const kind = (KIND_LABEL[s.kind] || s.kind || 'SHELL').toUpperCase();
-    const dispSt = getDisplayStatus(s);
-    const st = getDisplayStatusLabel(s);
-    return `<div class="hidden-row" data-hide-key="${esc(s.key)}" title="点击恢复显示并切换到该会话">`
-      + `<div class="hidden-row-main">`
-      + `<div class="hidden-row-name">${esc(s.name)}</div>`
-      + `<div class="hidden-row-meta"><span class="u-chip">${esc(kind)}</span><span class="u-chip st-${esc(dispSt)}">${esc(st)}</span></div>`
-      + `</div>`
-      + `<button type="button" class="btn xs cyan hidden-show-btn" data-show-key="${esc(s.key)}">SHOW ↗</button>`
-      + `</div>`;
-  }).join('');
-  listEl.querySelectorAll('.hidden-row').forEach((row) => {
+  const allLive = orderedSessions().filter((s) => !state.killingKeys.has(s.key));
+  const parts = [];
+  if (hProjs.length) {
+    parts.push(`<div class="hidden-section-head"><span>HIDDEN PROJECTS</span><span class="hidden-section-cnt">${hProjs.length}</span></div>`);
+    parts.push(hProjs.map((p) => {
+      const runningCnt = allLive.filter((s) => s.projectId === p.id).length;
+      const dotColor = hiddenProjectColorVar(p.color);
+      return `<div class="hidden-row hidden-proj-row" data-hide-proj="${esc(p.id)}" title="点击恢复显示该项目">`
+        + `<div class="hidden-row-main">`
+        + `<div class="hidden-row-name"><span class="proj-dot" style="background:${dotColor}"></span><span class="hidden-proj-title">${esc(p.name)}</span></div>`
+        + `<div class="hidden-row-meta"><span class="u-chip">${runningCnt} 个会话运行中</span></div>`
+        + `</div>`
+        + `<button type="button" class="btn xs cyan hidden-show-btn" data-show-proj="${esc(p.id)}">SHOW ↗</button>`
+        + `</div>`;
+    }).join(''));
+  }
+  if (hSess.length) {
+    parts.push(`<div class="hidden-section-head"><span>HIDDEN UNITS</span><span class="hidden-section-cnt">${hSess.length}</span></div>`);
+    parts.push(hSess.map((s) => {
+      const kind = (KIND_LABEL[s.kind] || s.kind || 'SHELL').toUpperCase();
+      const dispSt = getDisplayStatus(s);
+      const st = getDisplayStatusLabel(s);
+      return `<div class="hidden-row hidden-unit-row" data-hide-key="${esc(s.key)}" title="点击恢复显示并切换到该会话">`
+        + `<div class="hidden-row-main">`
+        + `<div class="hidden-row-name">${esc(s.name)}</div>`
+        + `<div class="hidden-row-meta"><span class="u-chip">${esc(kind)}</span><span class="u-chip st-${esc(dispSt)}">${esc(st)}</span></div>`
+        + `</div>`
+        + `<button type="button" class="btn xs cyan hidden-show-btn" data-show-key="${esc(s.key)}">SHOW ↗</button>`
+        + `</div>`;
+    }).join(''));
+  }
+  listEl.innerHTML = parts.join('');
+  listEl.querySelectorAll('.hidden-proj-row').forEach((row) => {
+    row.onclick = () => {
+      const pid = row.dataset.hideProj;
+      if (pid) unhideProjectById(pid);
+    };
+  });
+  listEl.querySelectorAll('.hidden-unit-row').forEach((row) => {
     row.onclick = () => {
       const target = state.sessions.find((x) => x.key === row.dataset.hideKey);
       if (target) unhideSession(target);
@@ -4203,8 +4249,10 @@ function openHiddenPopover() {
   const pop = $('hiddenPopover');
   const btn = $('hiddenToggleBtn');
   if (!pop || !btn) return;
-  const hiddenSessions = orderedSessions().filter((s) => s.hidden && !state.killingKeys.has(s.key));
-  renderHiddenList(hiddenSessions);
+  const hiddenProjects = (state.projects || []).filter((p) => p.hidden);
+  const hiddenProjIds = new Set(hiddenProjects.map((p) => p.id));
+  const hiddenSessions = orderedSessions().filter((s) => s.hidden && !(s.projectId && hiddenProjIds.has(s.projectId)) && !state.killingKeys.has(s.key));
+  renderHiddenList(hiddenSessions, hiddenProjects);
   pop.style.display = 'flex';
   btn.classList.add('open');
   const r = btn.getBoundingClientRect();
@@ -4221,10 +4269,75 @@ function openHiddenPopover() {
   }
 }
 
+async function hideProjectById(projId) {
+  const p = (state.projects || []).find((x) => x.id === projId);
+  if (!p) return;
+  const prevSelectedKey = state.selectedKey;
+  const prevSelectedProj = state.selectedProjectId;
+  const curSess = selectedSession();
+  if (curSess) {
+    saveSessionDraft(curSess.key);
+    saveBtwDraft?.(curSess.key);
+  }
+  window.PRTSVoice?.stopTts();
+  window.PRTSVoice?.cancelVoiceInput();
+  closeOutlinePopover();
+  closeWsMenu();
+  p.hidden = true;
+  if (state.selectedProjectId === projId) projectWs?.closeProjectHub();
+  if (curSess && curSess.projectId === projId) {
+    const hiddenProjIds = new Set((state.projects || []).filter((x) => x.hidden).map((x) => x.id));
+    const remaining = orderedSessions().filter((x) => !x.hidden && !(x.projectId && hiddenProjIds.has(x.projectId)) && !state.killingKeys.has(x.key));
+    state.selectedKey = remaining[0]?.key || null;
+    state.lastChatSig = '';
+    loadSessionDraft(state.selectedKey);
+    loadBtwDraft?.(state.selectedKey);
+  }
+  renderSessions();
+  renderWorkspace({ forceScroll: true });
+  renderBtwPane?.({ forceScroll: true });
+  try {
+    await api(`/api/projects/${encodeURIComponent(projId)}/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hidden: true }),
+    });
+  } catch (err) {
+    p.hidden = false;
+    state.selectedKey = prevSelectedKey;
+    state.selectedProjectId = prevSelectedProj;
+    renderSessions();
+    renderWorkspace();
+    alert(err.message);
+  }
+}
+
+async function unhideProjectById(projId) {
+  const p = (state.projects || []).find((x) => x.id === projId);
+  if (!p) return;
+  closeHiddenPopover();
+  p.hidden = false;
+  renderSessions();
+  renderWorkspace();
+  try {
+    await api(`/api/projects/${encodeURIComponent(projId)}/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hidden: false }),
+    });
+  } catch (err) {
+    p.hidden = true;
+    renderSessions();
+    renderWorkspace();
+    alert(err.message);
+  }
+}
+
 async function hideCurrentSession() {
   const s = selectedSession();
   if (!s) return;
-  const visible = orderedSessions().filter((x) => !x.hidden && !state.killingKeys.has(x.key));
+  const hiddenProjIds = new Set((state.projects || []).filter((p) => p.hidden).map((p) => p.id));
+  const visible = orderedSessions().filter((x) => !x.hidden && !(x.projectId && hiddenProjIds.has(x.projectId)) && !state.killingKeys.has(x.key));
   const curIdx = visible.findIndex((x) => x.key === s.key);
   const neighbor = visible[curIdx + 1] || visible[curIdx - 1] || null;
   saveSessionDraft(s.key);
@@ -4297,10 +4410,14 @@ if ($('unhideAllBtn')) {
   $('unhideAllBtn').onclick = async () => {
     closeHiddenPopover();
     for (const s of state.sessions) s.hidden = false;
+    for (const p of (state.projects || [])) p.hidden = false;
     renderSessions();
     renderWorkspace();
     try {
-      await api('/api/sessions/unhide', { method: 'POST' });
+      await Promise.all([
+        api('/api/projects/unhide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) }),
+        api('/api/sessions/unhide', { method: 'POST' }),
+      ]);
     } catch (err) {
       alert(err.message);
     }
@@ -5199,6 +5316,8 @@ const projectWs = typeof window.initProjectWorkspace === 'function' ? window.ini
   forkSessionInProject,
   openRenameDialog,
   openModelDialog,
+  hideProjectById,
+  unhideProjectById,
   hideSessionByKey: async (key) => {
     const s = state.sessions.find((x) => x.key === key);
     if (!s) return;
