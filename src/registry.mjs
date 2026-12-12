@@ -302,6 +302,7 @@ export class Registry extends EventEmitter {
     s.activityAt = pane.activityAt;
     s.title = cleanTitle(pane.title, pane.sessionName);
     s.paneTitle = pane.title;
+    s.hubLogicalId = pane.hubLogicalId ?? null;
     s.logicalId = pane.logicalId;
     s.clients = pane.clients;
     s.single = pane.single;

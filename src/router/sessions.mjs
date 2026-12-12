@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import * as cards from '../cards.mjs';
 import { formatCodexModelDisplay, readCodexDefaults } from '../codex.mjs';
@@ -155,7 +156,8 @@ async function createSessionOnce(router, {
       if (!router.registry.replaceSession) throw new Error('当前 registry 不支持替换同名会话');
       await router.registry.replaceSession({ name, cwd: dir, command, agent });
     } else {
-      await router.tmux.newSession({ name, cwd: dir, command });
+      const logicalId = typeof router.tmux.setSessionIdentity === 'function' ? `session:${randomUUID()}` : undefined;
+      await router.tmux.newSession(logicalId ? { name, cwd: dir, command, logicalId } : { name, cwd: dir, command });
     }
     await router.registry.poll();
     session = router.registry.list().find((s) => s.tmuxSession === name);

@@ -208,7 +208,8 @@ export function createControlApi(router) {
       const session = needInScope(scope, ref, '发送消息');
       assertSessionInScope(scope, session, '发送消息');
       if (session.status === 'blocked') throw new Error(`${session.name} is waiting on a dialog; answer it with "fmuxctl keys" first`);
-      const hook = !internal ? router.team?.onHumanMessage?.(session, text, { council: Boolean(council) }) : null;
+      const isAgentCaller = Boolean(scope?.callerSession);
+      const hook = (!internal && !isAgentCaller) ? router.team?.onHumanMessage?.(session, text, { council: Boolean(council) }) : null;
       await router.deliver(session, hook?.augmentedText || text);
       return { sent: session.name, note: 'the reply will show up in the chat as a card' };
     },

@@ -16,10 +16,14 @@ export class ProjectError extends Error {
   }
 }
 
+const DURABLE_SESSION_KEY_RE = /^session:[0-9a-f-]{36}$/i;
+
 // Persistent session key for project assignments: never rely on volatile tmux paneId (`%1`)!
 export function sessionProjectIdentity(session) {
   if (!session) return '';
-  return String(session.logicalId || session.tmuxSession || session.name || session.key || '').trim();
+  const key = String(session.key || '').trim();
+  if (DURABLE_SESSION_KEY_RE.test(key)) return key;
+  return String(session.hubLogicalId || session.logicalId || session.tmuxSession || session.name || key || '').trim();
 }
 
 function normAbsPath(raw) {

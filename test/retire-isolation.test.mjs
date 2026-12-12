@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createFakeFeishu } from '../src/feishu.mjs';
+import { ManagedRegistry } from '../src/managed-registry.mjs';
+import { Router } from '../src/router.mjs';
+import { Store } from '../src/store.mjs';
+import { TeamCoordinator } from '../src/team.mjs';
+import { SESSION_NAME_RE } from '../src/tmux.mjs';
+import { createProjectStore, sessionProjectIdentity } from '../src/web/projects.mjs';
+import { CHAT, fakeTmux, OWNER, pane } from './helpers.mjs';
+
+function makeHarness(t, { initialPanes = [], letstalkPollute = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-retire-iso-'));
+  const stateDir = path.join(dir, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const projDir = path.join(dir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  const paneOptions = new Map(); // paneId -> { '@fmux_hub_session_id'?: string, '@fmux_session_id'?: string }
+  for (const p of initialPanes) {
+    paneOptions.set(p.paneId, {
+      '@fmux_hub_session_id': p.hubLogicalId || '',
+      '@fmux_session_id': p.legacyLogicalId || p.logicalId || '',
+    });
+  }
+
+  let seq = 10;
+  let letstalkWrites = 0;
+  const tmux = fakeTmux(initialPanes.map((p) => ({ ...p, cwd: p.cwd || projDir })));
+  tmux.SESSION_NAME_RE = SESSION_NAME_RE;
+  tmux.setSessionIdentityCalls = [];
+
+  tmux.listPanes = async () => tmux.panes.map((p) => {
+    const opts = paneOptions.get(p.paneId) || {};
+    if (letstalkPollute) {
+      // Simulate letstalk-provider-tmux overwriting @fmux_session_id with a foreign UUID on every poll.
+      opts['@fmux_session_id'] = `session:${randomUUID()}`;
+      paneOptions.set(p.paneId, opts);
+      letstalkWrites++;
+    }
+    const hubLogicalId = opts['@fmux_hub_session_id'] || null;
+    const legacyLogicalId = opts['@fmux_session_id'] || null;
+    return {
+      ...p,
+      hubLogicalId,
+      legacyLogicalId,
+      logicalId: hubLogicalId || legacyLogicalId || null,
+    };
+  });
+
+  tmux.setSessionIdentity = async (paneId, logicalId) => {
+    tmux.setSessionIdentityCalls.push({ paneId, logicalId });
+    const opts = paneOptions.get(paneId) || {};
+    // fmux writes ONLY to @fmux_hub_session_id, never touching @fmux_session_id.
+    opts['@fmux_hub_session_id'] = logicalId;
+    paneOptions.set(paneId, opts);
+  };
+
+  tmux.newSession = async (spec) => {
+    tmux.created.push(spec);
+    const paneId = `%${++seq}`;
+    const opts = { '@fmux_hub_session_id': spec.logicalId || '', '@fmux_session_id': '' };
+    paneOptions.set(paneId, opts);
+    tmux.panes.push(pane({
+      paneId,
+      sessionName: spec.name,
+      cwd: spec.cwd || projDir,
+      clients: 0,
+      command: 'claude',
+    }));
+  };
+
+  tmux.killSession = async (name) => {
+    tmux.killed.push(name);
+    tmux.panes = tmux.panes.filter((p) => p.sessionName !== name);
+  };
+
+  const cfg = {
+    stateDir,
+    poll: { intervalMs: 2000 },
+    tmux: { hide: [] },
+    lifecycle: { enabled: false, idleMinutes: 60, restoreTimeoutMs: 1000 },
+    agents: {
+      claude: { flags: '-d', command: 'claude {flags} -n {name}', continue: 'claude {flags} -c', resume: 'claude {flags} -r {id}' },
+      codex: { flags: '--yolo', command: 'codex {flags}', continue: 'codex {flags} resume --last', resume: 'codex {flags} resume {id}' },
+      agy: { flags: '', command: 'agy', continue: 'agy -c', resume: 'agy -r {id}' },
+      shell: { flags: '', command: '' },
+    },
+    owner: { openId: OWNER, chatId: CHAT },
+    notify: { enabled: false, quietIfLocalActiveSec: 180, minWorkSec: 20 },
+  };
+
+  const probe = {
+    snapshot: () => ({ procs: new Map(), children: new Map() }),
+    findAgent: () => ({ kind: 'agy', pid: 300 }),
+    readClaudeMeta: () => null,
+    locateTranscript: () => null,
+  };
+
+  const store = new Store(path.join(stateDir, 'state.json'));
+  const registry = new ManagedRegistry({ cfg, store, tmux, probe });
+  const feishu = createFakeFeishu();
+  const projectStore = createProjectStore(stateDir);
+  const router = new Router({ feishu, registry, store, cfg, tmux: registry.transport });
+  router.projectStore = projectStore;
+
+  const team = new TeamCoordinator({
+    router,
+    projectStore,
+    stateDir,
+    broadcast: () => {},
+  });
+  router.team = team;
+
+  t.after(() => {
+    team.destroy?.();
+    clearTimeout(router.nudgeTimer);
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  return {
+    dir,
+    projDir,
+    tmux,
+    paneOptions,
+    registry,
+    router,
+    projectStore,
+    team,
+    getLetstalkWrites: () => letstalkWrites,
+  };
+}
+
+test('T-13.1: @fmux_hub_session_id isolates fmux from external @fmux_session_id pollution and allows retireWorker + killSession', async (t) => {
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    letstalkPollute: true,
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  assert.ok(lead, 'lead session should be discovered');
+
+  const proj = h.projectStore.add({ name: 'IsoProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  // Spawn a temporary worker while letstalk is aggressively mutating @fmux_session_id on every listPanes().
+  const spawned = await h.team.spawnWorker(proj.id, {
+    name: 'temp-worker-1',
+    agent: 'agy',
+    role: 'temp',
+    prompt: 'do quick task',
+    injectContext: false,
+  });
+  assert.ok(spawned.session, 'worker session should be created');
+  assert.match(h.tmux.created.at(-1).logicalId || '', /^session:[0-9a-f-]{36}$/i, 'newSession must receive pre-assigned logicalId');
+
+  const workerKey = spawned.session.key;
+  const workerPaneId = spawned.session.paneId;
+  const initialIdentity = sessionProjectIdentity(spawned.session);
+  assert.equal(initialIdentity, workerKey);
+
+  // Poll several times while letstalk keeps writing random foreign UUIDs to @fmux_session_id.
+  for (let i = 0; i < 4; i++) {
+    await h.registry.poll();
+    const liveWorker = h.registry.sessions.get(workerKey);
+    assert.ok(liveWorker, `worker should remain at key ${workerKey} on poll ${i + 1}`);
+    assert.equal(liveWorker.key, workerKey);
+    assert.equal(liveWorker.logicalId, workerKey, 'raw letstalk logicalId must not leak onto session.logicalId');
+    assert.equal(sessionProjectIdentity(liveWorker), initialIdentity, 'sessionProjectIdentity must not drift');
+    const opts = h.paneOptions.get(workerPaneId);
+    assert.equal(opts['@fmux_hub_session_id'], workerKey);
+    assert.notEqual(opts['@fmux_session_id'], workerKey, 'letstalk mutated @fmux_session_id to a foreign UUID');
+  }
+  assert.ok(h.getLetstalkWrites() >= 4, 'external letstalk pollution should have occurred');
+
+  // Retire the worker: must succeed cleanly without "终端身份已改变".
+  const retired = await h.team.retireWorker(proj.id, 'temp-worker-1', { reason: 'done', force: true });
+  assert.equal(retired.ok, true);
+  assert.equal(h.registry.sessions.has(workerKey), false, 'worker should be removed from managed registry');
+  assert.ok(h.tmux.killed.includes('temp-worker-1'), 'tmux.killSession should have been called for worker');
+});
+
+test('T-13.2: killSession cleans up cleanly when target tmux pane already exited naturally, while still guarding foreign same-name pane', async (t) => {
+  // Case A: Pane exits naturally BEFORE killSession (caught during pre-kill liveRegistry.poll()).
+  const h1 = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%2', sessionName: 'exited-worker', clients: 0 })],
+  });
+  await h1.registry.poll();
+  const s1 = h1.registry.list().find((s) => s.tmuxSession === 'exited-worker');
+  assert.ok(s1);
+  // Simulate natural exit in tmux before killSession runs.
+  h1.tmux.panes = [];
+  await assert.doesNotReject(
+    () => h1.registry.transport.killSession('exited-worker', { key: s1.key }),
+    'killSession must not throw when pane already exited before poll',
+  );
+  assert.equal(h1.registry.sessions.has(s1.key), false);
+  assert.deepEqual(h1.tmux.killed, [], 'should not invoke tmux.killSession when tmux pane is already gone');
+
+  // Case B: Pane disappears right between liveRegistry.poll() and tmux.listPanes().
+  const h2 = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%3', sessionName: 'race-worker', clients: 0 })],
+  });
+  await h2.registry.poll();
+  const s2 = h2.registry.list().find((s) => s.tmuxSession === 'race-worker');
+  assert.ok(s2);
+  let removedEvents = 0;
+  h2.registry.on('removed', (rem) => { if (rem.key === s2.key) removedEvents++; });
+  const origListPanes = h2.tmux.listPanes;
+  let calls = 0;
+  h2.tmux.listPanes = async () => {
+    calls++;
+    // First call is inside liveRegistry.poll() -> pane still present.
+    // Second call is inside killSession -> pane has just exited naturally!
+    if (calls >= 2) return [];
+    return origListPanes();
+  };
+  await assert.doesNotReject(
+    () => h2.registry.transport.killSession('race-worker', { key: s2.key }),
+    'killSession must clean up stale in-memory state instead of throwing identity changed',
+  );
+  assert.equal(h2.registry.sessions.has(s2.key), false);
+  assert.equal(h2.registry.rawKeys.has('%3'), false);
+  assert.equal(removedEvents, 1);
+  assert.deepEqual(h2.tmux.killed, []);
+
+  // Case C: A different pane with a foreign @fmux_hub_session_id took the same sessionName -> still rejected!
+  const h3 = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%4', sessionName: 'reused-name', clients: 0 })],
+  });
+  await h3.registry.poll();
+  const s3 = h3.registry.list().find((s) => s.tmuxSession === 'reused-name');
+  assert.ok(s3);
+  h3.paneOptions.set('%4', {
+    '@fmux_hub_session_id': `session:${randomUUID()}`,
+    '@fmux_session_id': '',
+  });
+  await assert.rejects(
+    () => h3.registry.transport.killSession('reused-name', { key: s3.key }),
+    /终端身份已改变/,
+  );
+  assert.deepEqual(h3.tmux.killed, []);
+});
+
+test('T-13.3: control-api send from Lead/Agent does not trigger humanTakeover or cancel auto-retire, while human send still does', async (t) => {
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'SendProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const spawned = await h.team.spawnWorker(proj.id, {
+    name: 'temp-worker-2',
+    agent: 'agy',
+    role: 'temp',
+    prompt: 'initial work',
+    injectContext: false,
+  });
+  const worker = spawned.session;
+  const workerSid = sessionProjectIdentity(worker);
+  const team = h.team.getTeam(proj.id);
+  assert.ok(team.members[workerSid], 'worker should be registered in team.members');
+
+  // Schedule auto-retire on the temporary worker (as happens when its task finishes).
+  const timerKey = h.team.retireTimerKey(proj.id, workerSid);
+  const timer = setTimeout(() => {}, 60000);
+  t.after(() => clearTimeout(timer));
+  h.team.retireTimers.set(timerKey, { timer, reason: 'done' });
+  team.members[workerSid].retirePending = true;
+  team.members[workerSid].humanTakeover = false;
+  assert.equal(h.team.retireTimers.has(timerKey), true, 'auto-retire timer should be scheduled');
+
+  // 1) Lead calls control-api `send` with `_callerPane` (resolves scope.callerSession = lead).
+  await h.router.api.send({
+    ref: 'temp-worker-2',
+    text: 'Lead follow-up instruction',
+    _callerPane: lead.paneId,
+  });
+  assert.equal(team.members[workerSid].humanTakeover, false, 'Agent/Lead send must NOT set humanTakeover=true');
+  assert.equal(h.team.retireTimers.has(timerKey), true, 'Agent/Lead send must NOT cancel auto-retire timer');
+  assert.equal(team.members[workerSid].retirePending, true, 'Agent/Lead send must NOT clear retirePending');
+
+  // 2) Human (no _callerPane) calls control-api `send` -> must trigger humanTakeover=true and cancel auto-retire.
+  await h.router.api.send({
+    ref: 'temp-worker-2',
+    text: 'Human taking over directly',
+  });
+  assert.equal(team.members[workerSid].humanTakeover, true, 'Human send must set humanTakeover=true');
+  assert.equal(h.team.retireTimers.has(timerKey), false, 'Human send must cancel auto-retire timer');
+  assert.equal(team.members[workerSid].retirePending, false, 'Human send must clear retirePending');
+});

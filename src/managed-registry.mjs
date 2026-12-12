@@ -108,16 +108,40 @@ export class ManagedRegistry extends Registry {
         const first = matches[0];
         if (!first) throw new Error('会话已删除。');
         return this.exclusive(first.key, async () => {
+          const existedBeforePoll = this.sessions.has(first.key);
+          if (!existedBeforePoll) throw new Error('会话已删除。');
           if (!first.dormant) await this.liveRegistry.poll();
           const selected = this.sessions.get(first.key);
-          if (!selected) throw new Error('会话已删除。');
+          if (!selected) {
+            // The target tmux pane exited naturally during the pre-kill poll and was already
+            // removed from `this.sessions`; clean up any leftover metadata cleanly without throwing.
+            if (first.paneId) this.rawKeys.delete(first.paneId);
+            for (const [rk, vk] of this.rawKeys) {
+              if (vk === first.key) this.rawKeys.delete(rk);
+            }
+            this.records.delete(first.key);
+            this.policies.delete(first.key);
+            this.restoring.delete(first.key);
+            this.starting.delete(first.key);
+            this.save(true);
+            return;
+          }
           let targets = [selected];
           if (!selected.dormant) {
             const panes = await tmux.listPanes();
-            const owned = panes.find((p) => p.paneId === selected.paneId && p.sessionName === name);
-            if (!owned || (owned.logicalId && owned.logicalId !== selected.key)) throw new Error('终端身份已改变，未结束任何会话。');
-            targets = this.list().filter((s) => s.tmuxSession === name && !s.dormant);
-            await tmux.killSession(name);
+            const owned = panes.find((p) => p.paneId === selected.paneId && p.sessionName === name)
+              || panes.find((p) => (p.hubLogicalId === selected.key || (!p.hubLogicalId && p.logicalId === selected.key)) && p.sessionName === name);
+            if (!owned) {
+              if (panes.some((p) => p.sessionName === name)) throw new Error('终端身份已改变，未结束任何会话。');
+              // Target tmux session already exited naturally; skip tmux kill and clean up in-memory state.
+              targets = this.list().filter((s) => s.tmuxSession === name && !s.dormant);
+              if (!targets.includes(selected)) targets.push(selected);
+            } else {
+              const ownedKey = owned.hubLogicalId || owned.logicalId;
+              if (ownedKey && ownedKey !== selected.key) throw new Error('终端身份已改变，未结束任何会话。');
+              targets = this.list().filter((s) => s.tmuxSession === name && !s.dormant);
+              await tmux.killSession(name);
+            }
           }
           for (const s of targets) {
             if (s.paneId) this.rawKeys.delete(s.paneId);
@@ -192,7 +216,10 @@ export class ManagedRegistry extends Registry {
   _convert(raw) {
     let key = this.rawKeys.get(raw.key);
     if (!key) {
-      key = LOGICAL.test(raw.logicalId || '') ? raw.logicalId : `session:${randomUUID()}`;
+      const preferredId = LOGICAL.test(raw.hubLogicalId || '')
+        ? raw.hubLogicalId
+        : (LOGICAL.test(raw.logicalId || '') ? raw.logicalId : '');
+      key = preferredId || `session:${randomUUID()}`;
       // A duplicated tmux option must never alias two different live panes.
       if ([...this.rawKeys.values()].includes(key) && !this.sessions.get(key)?.dormant) key = `session:${randomUUID()}`;
       this.rawKeys.set(raw.key, key);
@@ -200,7 +227,7 @@ export class ManagedRegistry extends Registry {
     const existed = this.sessions.has(key);
     const s = this.sessions.get(key) || { lastUseAt: this.now() };
     const changed = s.status !== raw.status || s.lastText !== raw.lastText || s.lastPrompt !== raw.lastPrompt;
-    Object.assign(s, raw, { key, paneId: raw.key, dormant: false });
+    Object.assign(s, raw, { key, paneId: raw.key, dormant: false, logicalId: key });
     if (changed) s.lastUseAt = this.now();
     this.sessions.set(key, s);
     return { session: s, existed };
@@ -270,8 +297,9 @@ export class ManagedRegistry extends Registry {
   async checkpoint(s) {
     // Every live pane needs a stable card target across hub restarts, including
     // shells, pi and multi-pane sessions that cannot be retired or restored.
-    if (s.paneId && s.logicalId !== s.key) {
+    if (s.paneId && s.hubLogicalId !== s.key) {
       await this.rawTmux.setSessionIdentity(s.paneId, s.key);
+      s.hubLogicalId = s.key;
       s.logicalId = s.key;
     }
     if (this.restoring.has(s.key)) {

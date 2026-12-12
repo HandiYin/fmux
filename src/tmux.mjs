@@ -18,7 +18,7 @@ const FIELDS = [
   'session_name', 'window_index', 'window_name', 'pane_index', 'pane_id', 'pane_pid',
   'pane_current_command', 'pane_current_path', 'pane_title', 'session_attached',
   'window_activity', 'pane_in_mode', 'pane_dead', 'session_windows', 'window_panes', 'pane_tty',
-  '@fmux_session_id', 'session_created',
+  '@fmux_hub_session_id', '@fmux_session_id', 'session_created',
 ];
 
 // Keys a card button or fmuxctl may send. Anything else is rejected.
@@ -70,7 +70,9 @@ export async function listPanes() {
       activityAt: Number(p.window_activity) * 1000,
       inMode: p.pane_in_mode === '1',
       single: p.session_windows === '1' && p.window_panes === '1',
-      logicalId: p['@fmux_session_id'] || null,
+      hubLogicalId: p['@fmux_hub_session_id'] || null,
+      legacyLogicalId: p['@fmux_session_id'] || null,
+      logicalId: p['@fmux_hub_session_id'] || p['@fmux_session_id'] || null,
     });
   }
   return panes;
@@ -225,7 +227,7 @@ export async function renameSession(oldName, newName) {
 }
 
 export async function setSessionIdentity(paneId, logicalId) {
-  await tmux(['set-option', '-p', '-t', paneId, '@fmux_session_id', logicalId]);
+  await tmux(['set-option', '-p', '-t', paneId, '@fmux_hub_session_id', logicalId]);
 }
 
 export async function killSession(name) {
