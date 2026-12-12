@@ -1945,6 +1945,16 @@ function resolveCurrentAgyFamily(s) {
   return null;
 }
 
+function resolveCurrentCodexModel(s) {
+  const codexList = state.modelCatalog?.codex || [];
+  if (!codexList.length || !s) return null;
+  const fam = String(s.modelFamily || '').trim().toLowerCase();
+  const raw = String(s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '').trim().toLowerCase();
+  const target = fam || raw;
+  if (!target) return null;
+  return codexList.find((m) => String(m.slug || '').toLowerCase() === target || String(m.displayName || '').toLowerCase() === target) || null;
+}
+
 function renderModelBar(s) {
   const bar = $('modelBar');
   if (!s || s.kind === 'shell') {
@@ -1957,17 +1967,22 @@ function renderModelBar(s) {
   $('modelPickBtn').disabled = busy;
 
   const agyFam = s.kind === 'agy' ? resolveCurrentAgyFamily(s) : null;
-  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(low|medium|high|xhigh|max)\)?\s*$/i)?.[1] || '').toLowerCase();
+  const codexModel = s.kind === 'codex' ? resolveCurrentCodexModel(s) : null;
+  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra)\)?\s*$/i)?.[1] || '').toLowerCase();
   const curEffort = String(s.effort || inferredEff).toLowerCase();
-  const displayModel = agyFam?.family || s.modelFamily || (s.model ? s.model.replace(/\s*·\s*(low|medium|high|xhigh|max)\s*$/i, '') : '') || `${(KIND_LABEL[s.kind] || s.kind).toUpperCase()} MODEL`;
+  const displayModel = agyFam?.family || codexModel?.slug || s.modelFamily || (s.model ? s.model.replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '') : '') || `${(KIND_LABEL[s.kind] || s.kind).toUpperCase()} MODEL`;
   if ($('modelPickText').textContent !== displayModel) $('modelPickText').textContent = displayModel;
 
-  const supportsEffort = s.kind === 'agy' || s.kind === 'dsh' || s.kind === 'claude';
+  const supportsEffort = s.kind === 'agy' || s.kind === 'dsh' || s.kind === 'claude' || s.kind === 'codex';
   $('effortWrap').style.display = supportsEffort ? 'inline-flex' : 'none';
   if (supportsEffort) {
     $('effortGroup').querySelectorAll('.eff-btn').forEach((btn) => {
       const eff = btn.dataset.eff;
-      const allowed = agyFam ? agyFam.variants.has(eff) : true;
+      const allowed = agyFam
+        ? agyFam.variants.has(eff)
+        : (codexModel && Array.isArray(codexModel.efforts) && codexModel.efforts.length
+          ? codexModel.efforts.includes(eff)
+          : true);
       btn.disabled = busy || !allowed;
       btn.classList.toggle('active', curEffort === eff);
     });
@@ -2015,9 +2030,9 @@ async function openModelDialog(forceRefresh = false) {
   listEl.innerHTML = '<div class="empty" style="padding:18px">LOADING MODELS…</div>';
   if (!$('modelDialog').open) $('modelDialog').showModal();
   const cat = await ensureModelCatalog(forceRefresh);
-  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(low|medium|high|xhigh|max)\)?\s*$/i)?.[1] || '').toLowerCase();
+  const inferredEff = (String(s.model || '').match(/(?:·\s*|-|\()(minimal|low|medium|high|xhigh|max|ultra)\)?\s*$/i)?.[1] || '').toLowerCase();
   const curEffort = String(s.effort || inferredEff).toLowerCase();
-  const EFF_LABEL = { low: 'LOW', medium: 'MED', high: 'HIGH', xhigh: 'XHIGH', max: 'MAX' };
+  const EFF_LABEL = { low: 'LOW', medium: 'MED', high: 'HIGH', xhigh: 'XHIGH', max: 'MAX', ultra: 'ULTRA' };
 
   if (s.kind === 'agy') {
     const curFam = resolveCurrentAgyFamily(s)?.family || '';
@@ -2037,6 +2052,25 @@ async function openModelDialog(forceRefresh = false) {
       }
       return `<div class="model-row${isCur ? ' current' : ''}"><span class="model-fam">${esc(g.family)}</span><div class="model-variants">${btns}</div></div>`;
     }).join('');
+  } else if (s.kind === 'codex') {
+    const codexModels = Array.isArray(cat.codex) && cat.codex.length
+      ? cat.codex
+      : (cat.presets?.codex || []).map((slug) => ({ slug, displayName: slug, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }));
+    const curSlug = String(s.modelFamily || s.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '').trim().toLowerCase();
+    listEl.innerHTML = codexModels.length
+      ? codexModels.map((m) => {
+          const slug = String(m.slug || '').trim();
+          const isCur = Boolean(curSlug && slug.toLowerCase() === curSlug);
+          const efforts = Array.isArray(m.efforts) && m.efforts.length ? m.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+          const btns = efforts.map((e) => {
+            const eff = String(e || '').toLowerCase();
+            const act = isCur && curEffort === eff;
+            return `<button type="button" class="btn xs ${act ? 'cyan' : 'ghost'}" data-mid="${esc(slug)}" data-eff="${esc(eff)}" data-mlbl="${esc(`${slug} · ${eff}`)}">${EFF_LABEL[eff] || eff.toUpperCase()}</button>`;
+          }).join('');
+          const title = m.isDefault ? `${slug} ★` : slug;
+          return `<div class="model-row${isCur ? ' current' : ''}"><span class="model-fam" title="${esc(m.displayName || slug)}">${esc(title)}</span><div class="model-variants">${btns}</div></div>`;
+        }).join('')
+      : '<div class="empty" style="padding:14px">在下方输入要切换的模型名称</div>';
   } else {
     const presets = cat.presets?.[s.kind] || [];
     listEl.innerHTML = presets.length
@@ -2046,11 +2080,11 @@ async function openModelDialog(forceRefresh = false) {
         }).join('')
       : '<div class="empty" style="padding:14px">在下方输入要切换的模型名称</div>';
   }
-  $('customEffortWrap').style.display = (s.kind === 'agy' || s.kind === 'dsh' || s.kind === 'claude') ? '' : 'none';
+  $('customEffortWrap').style.display = (s.kind === 'agy' || s.kind === 'dsh' || s.kind === 'claude' || s.kind === 'codex') ? '' : 'none';
   listEl.querySelectorAll('[data-mid]').forEach((btn) => {
     btn.onclick = async () => {
       $('modelDialog').close();
-      await applyModelSwitch({ model: btn.dataset.mid, label: btn.dataset.mlbl });
+      await applyModelSwitch({ model: btn.dataset.mid, effort: btn.dataset.eff || '', label: btn.dataset.mlbl });
     };
   });
 }
@@ -2189,7 +2223,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   syncStopButton(s);
   renderQueueTray(s);
   renderModelBar(s);
-  if (s.kind === 'agy' && !state.modelCatalog) ensureModelCatalog().then(() => renderModelBar(selectedSession()));
+  if ((s.kind === 'agy' || s.kind === 'codex') && !state.modelCatalog) ensureModelCatalog().then(() => renderModelBar(selectedSession()));
   document.querySelectorAll('#wsSubtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   syncSubtabGlider($('wsSubtabs'));
 

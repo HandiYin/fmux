@@ -87,6 +87,16 @@ export const adapters = {
 
   codex(d) {
     const p = d.payload || {};
+    if (d.type === 'turn_context') {
+      const model = String(p.model || '').trim();
+      const effort = String(p.effort || p.reasoning_effort || p.collaboration_mode?.settings?.reasoning_effort || '').trim().toLowerCase();
+      return (model || effort) ? [{ type: 'model', model, effort }] : [];
+    }
+    if (d.type === 'session_meta') {
+      const model = String(p.model || '').trim();
+      const effort = String(p.effort || p.reasoning_effort || '').trim().toLowerCase();
+      return (model || effort) ? [{ type: 'model', model, effort }] : [];
+    }
     if (d.type === 'response_item') {
       if (p.type === 'message' && p.role === 'assistant') {
         const text = (p.content || []).filter((c) => c.type === 'output_text').map((c) => c.text).join('').trim();
@@ -238,7 +248,10 @@ export function lastExchange(file, adapter, maxBytes = 768 * 1024) {
   for (const ev of adaptLines(text, adapter)) {
     if (ev.type === 'text') result.text = ev.text;
     else if (ev.type === 'user') result.prompt = ev.text;
-    else if (ev.type === 'model') result.model = ev.model;
+    else if (ev.type === 'model') {
+      if (ev.model) result.model = ev.model;
+      if (ev.effort) result.effort = ev.effort;
+    }
   }
   return result;
 }

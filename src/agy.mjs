@@ -577,11 +577,11 @@ export function parseAgyFooter(screen) {
 
 export function inferEffortFromModel(model) {
   const s = String(model || '').trim();
-  const dot = s.match(/·\s*(low|medium|high|xhigh|max)\s*$/i);
+  const dot = s.match(/·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i);
   if (dot) return dot[1].toLowerCase();
-  const paren = s.match(/\((low|medium|high|xhigh|max)\)\s*$/i);
+  const paren = s.match(/\((minimal|low|medium|high|xhigh|max|ultra)\)\s*$/i);
   if (paren) return paren[1].toLowerCase();
-  const dash = s.match(/-(low|medium|high|xhigh|max)$/i);
+  const dash = s.match(/-(minimal|low|medium|high|xhigh|max|ultra)$/i);
   if (dash) return dash[1].toLowerCase();
   return '';
 }

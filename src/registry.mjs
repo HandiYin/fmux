@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { agyPresenceConversationId, createAgyAdapter, hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
 import { applyTaskEvent, convIdFromTranscript, runningTasks, seedTasksFromTranscript, taskNote } from './agy-tasks.mjs';
+import { formatCodexModelDisplay, parseCodexArgs, parseCodexStatusBar, readCodexDefaults } from './codex.mjs';
 import { CodexBindingStore } from './codex-bindings.mjs';
 import { pick } from './match.mjs';
-import { findAgent, snapshot } from './procs.mjs';
+import { findAgent, procArgs, snapshot } from './procs.mjs';
 import { findDialog, looksWorking } from './screen.mjs';
 import { HUB_SESSION } from './service.mjs';
 import * as realTmux from './tmux.mjs';
@@ -76,6 +77,26 @@ function syncSubagentMetrics(s) {
   return activeSubagents;
 }
 
+function applyModelEvent(s, ev) {
+  const rawModel = String(ev?.model || '').trim();
+  const rawEffort = String(ev?.effort || '').trim().toLowerCase();
+  if (s.kind === 'codex') {
+    if (rawModel) {
+      const sameFamily = s.modelFamily && s.modelFamily.toLowerCase() === rawModel.toLowerCase();
+      s.modelFamily = rawModel;
+      if (rawEffort) s.effort = rawEffort;
+      else if (!sameFamily && !s.effort) s.effort = inferEffortFromModel(rawModel);
+      s.model = formatCodexModelDisplay(s.modelFamily, s.effort);
+    } else if (rawEffort) {
+      s.effort = rawEffort;
+      if (s.modelFamily) s.model = formatCodexModelDisplay(s.modelFamily, s.effort);
+    }
+    return;
+  }
+  if (rawModel) s.model = rawModel;
+  if (rawEffort) s.effort = rawEffort;
+}
+
 // Watches every tmux pane and emits:
 //   added(session) / removed(session)
 //   status(session, previous)      status changed (debounced)
@@ -89,7 +110,7 @@ export class Registry extends EventEmitter {
   constructor({ tmux = realTmux, intervalMs = 2000, hide = [], include = [], exclude = [], probe = {}, store = null } = {}) {
     super();
     this.tmux = tmux;
-    this.probe = { snapshot, findAgent, readClaudeMeta, locateTranscript, hasAgyActiveDb, agyPresenceConversationId, ...probe };
+    this.probe = { snapshot, findAgent, readClaudeMeta, locateTranscript, hasAgyActiveDb, agyPresenceConversationId, procArgs, readCodexDefaults, ...probe };
     this.intervalMs = intervalMs;
     this.hide = new Set([...hide, HUB_SESSION]);
     this.allows = sessionFilter({ include, exclude, hide: [...this.hide] });
@@ -332,6 +353,19 @@ export class Registry extends EventEmitter {
       s.modelFamily = footer.family;
       s.effort = footer.effort;
       s.model = footer.display;
+    } else if (kind === 'codex' && !s.model && !s.modelFamily) {
+      const cmdline = s.agentPid && this.probe.procArgs ? await this.probe.procArgs(s.agentPid).catch(() => '') : '';
+      const fromArgs = parseCodexArgs(cmdline);
+      const defaults = this.probe.readCodexDefaults ? this.probe.readCodexDefaults() : readCodexDefaults();
+      const family = fromArgs.model || defaults?.model || '';
+      const effort = fromArgs.effort || defaults?.effort || '';
+      if (family) {
+        s.modelFamily = family;
+        s.effort = effort;
+        s.model = formatCodexModelDisplay(family, effort);
+      } else if (effort) {
+        s.effort = effort;
+      }
     } else if (s.model && !s.effort) {
       s.effort = inferEffortFromModel(s.model);
     }
@@ -429,7 +463,7 @@ export class Registry extends EventEmitter {
         continue;
       }
       if (ev.type === 'model') {
-        s.model = ev.model;
+        applyModelEvent(s, ev);
         continue;
       }
       if (ev.type === 'task_start' || ev.type === 'task_tick' || ev.type === 'task_end' || ev.type === 'tasks_reset') {
@@ -522,7 +556,10 @@ export class Registry extends EventEmitter {
     const mainScreen = kind === 'agy' ? screen.replace(/^[ \t]*┃[^\n]*(?:\n|$)/gm, '') : screen;
     const dialog = findDialog(mainScreen);
     const statusBar = kind === 'agy' ? parseAgyStatusBar(screen) : null;
-    const footer = statusBar?.family ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display } : null;
+    const codexBar = kind === 'codex' ? parseCodexStatusBar(screen) : null;
+    const footer = statusBar?.family
+      ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display }
+      : (codexBar?.family ? { family: codexBar.family, effort: codexBar.effort, display: codexBar.display } : null);
     let status;
     if (dialog) status = 'blocked';
     else if (kind === 'agy' && statusBar?.state === 'working') status = 'working';
@@ -599,7 +636,7 @@ export class Registry extends EventEmitter {
       const last = lastExchange(file, adapters[kind]);
       s.lastText = last.text || s.lastText;
       s.lastPrompt = last.prompt || s.lastPrompt;
-      if (last.model) s.model = last.model;
+      if (last.model || last.effort) applyModelEvent(s, { type: 'model', model: last.model, effort: last.effort });
       // If the transcript was just updated with an unfinished turn (thinking/tools), mark it active immediately.
       try {
         const mtime = fs.statSync(file).mtimeMs;

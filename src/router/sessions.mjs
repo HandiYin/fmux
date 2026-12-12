@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import * as cards from '../cards.mjs';
+import { formatCodexModelDisplay, readCodexDefaults } from '../codex.mjs';
 import { compactScreen, findDialog, keysFor } from '../screen.mjs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { expandHome, log, oneLine, quoteArg, sleep } from '../util.mjs';
@@ -168,9 +169,18 @@ async function createSessionOnce(router, {
             : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel));
       }
       if (finalEffort && !session.effort) session.effort = finalEffort;
-    } else if (agent === 'claude' || agent === 'codex') {
+    } else if (agent === 'claude') {
       if (finalModel && !session.model) session.model = finalModel;
       if (finalEffort && !session.effort) session.effort = finalEffort;
+    } else if (agent === 'codex') {
+      const defaults = (!finalModel || !finalEffort) ? readCodexDefaults() : { model: '', effort: '' };
+      const initFamily = finalModel || defaults.model || '';
+      const initEffort = finalEffort || defaults.effort || '';
+      if (!session.modelFamily && initFamily) session.modelFamily = initFamily;
+      if (!session.effort && initEffort) session.effort = initEffort;
+      if (!session.model && (session.modelFamily || initFamily)) {
+        session.model = formatCodexModelDisplay(session.modelFamily || initFamily, session.effort || initEffort);
+      }
     }
     if (isExplicitManualModel && router.team?.markManualModelOverride) {
       router.team.markManualModelOverride(session, { model: cleanModel, effort: cleanEffort });

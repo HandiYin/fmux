@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { inferEffortFromModel, listAgyModels } from './agy.mjs';
 import { listTasks, readTaskLog, runningTasks } from './agy-tasks.mjs';
+import { formatCodexModelDisplay, listCodexModels } from './codex.mjs';
 import { createFeishuOidc, parseCookies } from './feishu-oidc.mjs';
 import { GpuRegistry } from './gpu.mjs';
 import { createHighlighter } from './highlight.mjs';
@@ -880,13 +881,16 @@ export function startWebServer({
       }
       if (req.method === 'GET' && url.pathname === '/api/models') {
         const force = url.searchParams.get('refresh') === '1';
+        const codexModels = listCodexModels({ force });
+        const codexSlugs = codexModels.map((m) => m.slug).filter(Boolean);
         sendJson(res, 200, {
           agy: await listAgyModels({ force }),
+          codex: codexModels,
           efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
           presets: {
             dsh: ['deepseek-chat', 'deepseek-reasoner'],
             claude: ['claude-opus-4-6', 'claude-sonnet-4-6', 'opus', 'sonnet', 'haiku'],
-            codex: ['gpt-5-codex', 'o3', 'o4-mini'],
+            codex: codexSlugs.length ? codexSlugs : ['gpt-5-codex', 'o3', 'o4-mini'],
           },
         });
         return;
@@ -1900,19 +1904,31 @@ export function startWebServer({
           const effort = String(body.effort || '').trim().toLowerCase();
           if (!model && !effort) return sendJson(res, 400, { error: 'model or effort required' });
           if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
-          if (effort && !/^(low|medium|high|xhigh|max)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
+          if (effort && !/^(low|medium|high|xhigh|max|ultra)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
 
           if (model) {
             await router.tmux.sendText(session.key, `/model ${model}`, { keys: true });
-            session.model = model;
-            const inferred = inferEffortFromModel(model);
-            if (inferred) session.effort = inferred;
+            if (session.kind === 'codex') {
+              session.modelFamily = model;
+              const inferred = inferEffortFromModel(model);
+              if (inferred) session.effort = inferred;
+              session.model = formatCodexModelDisplay(session.modelFamily, effort || session.effort);
+            } else {
+              session.model = model;
+              const inferred = inferEffortFromModel(model);
+              if (inferred) session.effort = inferred;
+            }
           }
           const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
           if (effort && !modelAlreadyHasEffort) {
             if (model) await new Promise((r) => setTimeout(r, 420));
             await router.tmux.sendText(session.key, `/effort ${effort}`, { keys: true });
             session.effort = effort;
+            if (session.kind === 'codex' && (session.modelFamily || session.model)) {
+              const fam = session.modelFamily || String(session.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra)\s*$/i, '').trim();
+              session.modelFamily = fam;
+              session.model = formatCodexModelDisplay(fam, effort);
+            }
           }
           router.touchAttached(session);
           teamCoordinator.markManualModelOverride(session, { model, effort });
