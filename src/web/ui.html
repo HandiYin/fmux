@@ -618,6 +618,14 @@
         </button>
       </div>
     </div>
+    <div id="paperJobsPanel" class="paper-jobs-panel" style="display:none">
+      <button id="paperJobsToggle" type="button" class="paper-jobs-toggle" aria-expanded="false">
+        <span id="paperJobsSummary" class="paper-jobs-summary">⚙ 后台精读队列</span>
+        <span id="paperJobsCaret" class="paper-jobs-caret">▸</span>
+      </button>
+      <div id="paperJobsNotice" class="paper-jobs-notice" style="display:none"></div>
+      <div id="paperJobsList" class="paper-jobs-list" style="display:none"></div>
+    </div>
     <div id="papersList" class="papers-list"></div>
   </aside>
 
@@ -682,6 +690,20 @@
         </div>
       </aside>
     </div>
+    <section id="paperJobLogDrawer" class="paper-job-log-drawer" style="display:none" aria-label="精读任务实时日志">
+      <div class="paper-job-log-head">
+        <div class="paper-job-log-title-wrap">
+          <span class="paper-job-log-kicker">JOB LOG</span>
+          <span id="paperJobLogTitle" class="paper-job-log-title"></span>
+          <span id="paperJobLogBadge" class="paper-job-badge"></span>
+        </div>
+        <div class="paper-job-log-acts">
+          <button id="paperJobLogRefreshBtn" type="button" class="p-pill-btn">刷新</button>
+          <button id="paperJobLogCloseBtn" type="button" class="p-ico-btn xs" title="关闭日志抽屉" aria-label="关闭日志">✕</button>
+        </div>
+      </div>
+      <pre id="paperJobLogPre" class="paper-job-log-pre"></pre>
+    </section>
     <div id="paperSelPopover" class="paper-sel-popover" style="display:none">
       <div class="p-hl-dots" role="group" aria-label="高亮颜色">
         <button type="button" class="p-hl-dot yellow" data-sel-hl="yellow" title="黄色高亮"></button>
@@ -712,7 +734,7 @@
   <div class="modal-stripe"></div>
   <form id="readPaperForm" class="modal-body">
     <h3 id="readPaperDlgTitle" style="margin:0 0 6px;font-size:16px">📖 READ PAPER // 提交论文精读任务</h3>
-    <div class="handoff-status">自动按 <code>paper-reading</code> Skill 规范拉起干净会话（默认 medium 思考强度，不抢占当前飞书会话），精读完成后自动出现在 03 // PAPERS。</div>
+    <div class="handoff-status">自动按 <code>paper-reading</code> Skill 规范加入后台无头精读队列（不占用 01 // SESSIONS，跑完自动退出并入库），可在 03 // PAPERS 随时查看进度与实时日志。</div>
     <div id="readPaperSourceSection">
       <div class="handoff-row">
         <div class="field" style="flex:0.85">

@@ -5271,3 +5271,224 @@ html.sidebar-collapsed .u-sub { display: none !important; }
   padding: 1px 5px;
   line-height: 16px;
 }
+
+/* ---- 03 // PAPERS Background Headless Job Queue & Log Drawer ---- */
+.paper-jobs-panel {
+  margin: 0 12px 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.paper-jobs-panel.has-active {
+  border-color: rgba(34, 211, 238, 0.42);
+  background: rgba(34, 211, 238, 0.06);
+}
+.paper-jobs-panel.has-failed {
+  border-color: rgba(244, 63, 94, 0.42);
+  background: rgba(244, 63, 94, 0.05);
+}
+.paper-jobs-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.paper-jobs-toggle:hover {
+  background: rgba(128, 140, 160, 0.08);
+}
+.paper-jobs-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-jobs-caret {
+  font-size: 11px;
+  color: var(--muted);
+}
+.paper-jobs-notice {
+  padding: 5px 10px 7px;
+  font-size: 11px;
+  color: var(--cyan, #22d3ee);
+  border-top: 1px solid var(--line);
+}
+html[data-theme="day"] .paper-jobs-notice {
+  color: #0284c7;
+}
+.paper-jobs-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.paper-job-item {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.paper-job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.paper-job-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.paper-job-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--panel-2);
+  color: var(--ink-2);
+}
+.paper-job-badge.st-running {
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--cyan, #22d3ee);
+}
+.paper-job-badge.st-queued {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber, #f59e0b);
+}
+.paper-job-badge.st-done {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--green, #10b981);
+}
+.paper-job-badge.st-failed {
+  background: rgba(244, 63, 94, 0.16);
+  color: var(--red, #f43f5e);
+}
+.paper-job-badge.st-cancelled {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--muted);
+}
+.paper-job-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.paper-job-err {
+  color: var(--red, #f43f5e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-job-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.p-job-btn {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.p-job-btn:hover {
+  background: var(--panel-2);
+  color: var(--ink);
+}
+.p-job-btn.primary {
+  border-color: rgba(34, 211, 238, 0.45);
+  color: var(--cyan, #22d3ee);
+}
+.p-job-btn.danger:hover {
+  border-color: rgba(244, 63, 94, 0.45);
+  color: var(--red, #f43f5e);
+}
+html[data-theme="day"] .paper-job-badge.st-running,
+html[data-theme="day"] .p-job-btn.primary {
+  color: #0284c7;
+}
+
+.paper-job-log-drawer {
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  height: 220px;
+  min-height: 140px;
+  max-height: 45vh;
+  flex-shrink: 0;
+}
+.paper-job-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.paper-job-log-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.paper-job-log-kicker {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+.paper-job-log-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-job-log-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.paper-job-log-pre {
+  margin: 0;
+  padding: 10px 12px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

@@ -24,6 +24,7 @@ import { HandoffCoordinator } from './web/handoff-coordinator.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
 import { createPaperLibrary, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_PAPERS_DIR, PaperError } from './web/papers.mjs';
+import { createPaperJobManager } from './web/paper-jobs.mjs';
 import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
@@ -156,6 +157,8 @@ export function startWebServer({
   oidc: customOidc = null,
   highlighter: customHighlighter = null,
   fetchImpl,
+  paperJobSpawnFn = null,
+  paperJobReadMemPct = null,
 }) {
   const webCfg = cfg.web || {};
   const host = webCfg.host || '127.0.0.1';
@@ -196,6 +199,13 @@ export function startWebServer({
   const wallpaperStore = createWallpaperStore(cfg.stateDir);
   const paperLib = createPaperLibrary({
     papersDir: webCfg.papersDir || process.env.FMUX_PAPERS_DIR || DEFAULT_PAPERS_DIR,
+  });
+  const paperJobMgr = createPaperJobManager({
+    paperLib,
+    stateDir: cfg.stateDir,
+    onChange: () => broadcast(),
+    ...(paperJobSpawnFn ? { spawnFn: paperJobSpawnFn } : {}),
+    ...(paperJobReadMemPct ? { readMemPct: paperJobReadMemPct } : {}),
   });
   const papersMaxUploadBytes = Number(webCfg.papersMaxUploadBytes) > 0
     ? Number(webCfg.papersMaxUploadBytes)
@@ -445,6 +455,7 @@ export function startWebServer({
       voice: { ...voiceEngine.status(), httpsPort: actualHttpsPort },
       httpsPort: actualHttpsPort,
       wallpaperVersion: wallpaperStore.readMeta()?.updatedAt || 0,
+      paperJobs: paperJobMgr.snapshot(),
       oidcEnabled,
       now: Date.now(),
     };
@@ -1150,33 +1161,55 @@ export function startWebServer({
       if (req.method === 'POST' && url.pathname === '/api/papers/read') {
         if (!verifySameOriginWrite(req, res)) return;
         const body = await readJsonBody(req, 64 * 1024);
-        const prep = paperLib.prepareReadSession({
-          sourceType: body.sourceType || 'arxiv',
+        const job = paperJobMgr.enqueue({
+          sourceType: body.sourceType || 'url',
           source: body.source || '',
           mode: body.mode || 'briefing',
           focus: body.focus || '',
           paperId: body.paperId || '',
-        });
-        const agent = ['agy', 'claude', 'codex', 'dsh'].includes(String(body.agent || '').trim())
-          ? String(body.agent).trim()
-          : 'agy';
-        const defaultModel = agent === 'agy' ? teamCoordinator.defaultWorkerAgyModel({ cwd: prep.cwd }) : '';
-        const defaultEffort = agent === 'agy'
-          ? (defaultModel ? DEFAULT_WORKER_AGY_EFFORT : '')
-          : teamCoordinator.defaultNonLeadEffort({ agent });
-        const created = await router.api.new({
-          name: prep.sessionName,
-          agent,
-          cwd: prep.cwd,
-          prompt: prep.prompt,
-          resume: 'new',
-          model: defaultModel,
-          effort: defaultEffort,
-          yolo: true,
-          attach: false,
+          agent: body.agent || 'agy',
         });
         broadcast({ immediate: true });
-        sendJson(res, 200, { ok: true, mode: prep.mode, session: created });
+        sendJson(res, 200, { ok: true, mode: job.mode, job });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/papers/jobs') {
+        sendJson(res, 200, { ok: true, ...paperJobMgr.snapshot() }, req);
+        return;
+      }
+      const paperJobLogMatch = url.pathname.match(/^\/api\/papers\/jobs\/([^/]+)\/log$/);
+      if (paperJobLogMatch && req.method === 'GET') {
+        const jobId = safeDecodeParam(paperJobLogMatch[1]);
+        const tailParam = Number(url.searchParams.get('tail') || 0);
+        const out = paperJobMgr.readLog(jobId, tailParam > 0 ? { tailBytes: tailParam } : {});
+        sendJson(res, 200, { ok: true, ...out }, req);
+        return;
+      }
+      const paperJobCancelMatch = url.pathname.match(/^\/api\/papers\/jobs\/([^/]+)\/cancel$/);
+      if (paperJobCancelMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const jobId = safeDecodeParam(paperJobCancelMatch[1]);
+        const job = paperJobMgr.cancel(jobId);
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, job });
+        return;
+      }
+      const paperJobRetryMatch = url.pathname.match(/^\/api\/papers\/jobs\/([^/]+)\/retry$/);
+      if (paperJobRetryMatch && req.method === 'POST') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const jobId = safeDecodeParam(paperJobRetryMatch[1]);
+        const job = paperJobMgr.retry(jobId);
+        broadcast({ immediate: true });
+        sendJson(res, 200, { ok: true, job });
+        return;
+      }
+      const paperJobItemMatch = url.pathname.match(/^\/api\/papers\/jobs\/([^/]+)$/);
+      if (paperJobItemMatch && req.method === 'DELETE') {
+        if (!verifySameOriginWrite(req, res)) return;
+        const jobId = safeDecodeParam(paperJobItemMatch[1]);
+        const out = paperJobMgr.dismiss(jobId);
+        broadcast({ immediate: true });
+        sendJson(res, 200, out);
         return;
       }
       const paperAssetMatch = url.pathname.match(/^\/api\/papers\/([^/]+)\/asset$/);
@@ -2379,6 +2412,7 @@ export function startWebServer({
           handoffMgr.close();
           queueMgr.close();
           quotaMonitor.close();
+          paperJobMgr.close();
           voiceEngine.close();
           if (ownedOps) opsEngine.stop();
           if (ownedGpu) gpuRegistry.stop();

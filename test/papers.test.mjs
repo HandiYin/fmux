@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -80,7 +81,20 @@ function makeEnv(t, { papersMaxUploadBytes = 64 * 1024 } = {}) {
   };
   h.cfg.highlight = { enabled: false };
 
-  return { tmp, papersDir, outsideDir, stateDir, p1, secretFile, h, launchedCalls };
+  const spawnedJobs = [];
+  const paperJobSpawnFn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 0;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => true;
+    spawnedJobs.push({ cmd, args, prompt: args[args.length - 1] || '', opts, child });
+    setImmediate(() => child.emit('close', 0, null));
+    return child;
+  };
+  const paperJobReadMemPct = () => 30;
+
+  return { tmp, papersDir, outsideDir, stateDir, p1, secretFile, h, launchedCalls, spawnedJobs, paperJobSpawnFn, paperJobReadMemPct };
 }
 
 test('03 // PAPERS end-to-end: STATIC_ASSETS /assets/papers.js 200, UI HTML, live DOM briefing/rl101 rendering with sandboxed asset URLs, and asset boundary enforcement', async (t) => {
@@ -281,9 +295,9 @@ test('03 // PAPERS security fixtures: external README/manifest symlinks & FIFO n
   assert.deepEqual(fs.readdirSync(outsideInbox), [], 'external _inbox target must have zero new files');
 });
 
-test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecretPath & session launch (attach:false + locked RL101 dir)', async (t) => {
-  const { h, papersDir, outsideDir, launchedCalls } = makeEnv(t, { papersMaxUploadBytes: 1024 });
-  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecretPath & headless job launch (+ locked RL101 dir)', async (t) => {
+  const { h, papersDir, outsideDir, launchedCalls, spawnedJobs, paperJobSpawnFn, paperJobReadMemPct } = makeEnv(t, { papersMaxUploadBytes: 1024 });
+  const web = await startWebServer({ router: h.router, cfg: h.cfg, paperJobSpawnFn, paperJobReadMemPct });
   t.after(() => web.close());
   const base = `http://127.0.0.1:${web.port}`;
   const auth = { Authorization: 'Bearer paper-tok' };
@@ -349,16 +363,19 @@ test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecr
   });
   assert.equal(secRes.status, 403);
 
-  // 4) Valid arXiv read (claude -> effort:medium), uploaded PDF read, RL101 upgrade (locked paperId dir), and followup all launch with attach:false
+  // 4) Valid arXiv read (claude -> effort:medium), uploaded PDF read, RL101 upgrade (locked paperId dir) run headless; followup still launches tmux session
   const readArxiv = await fetch(`${base}/api/papers/read`, {
     method: 'POST',
     headers: { Cookie: cookie, Origin: base, 'X-Fmux-Request': '1', 'Content-Type': 'application/json' },
     body: JSON.stringify({ sourceType: 'arxiv', source: 'https://arxiv.org/abs/2510.25889', mode: 'briefing', agent: 'claude' }),
   });
   assert.equal(readArxiv.status, 200);
-  assert.equal(launchedCalls.at(-1).attach, false);
-  assert.equal(launchedCalls.at(-1).effort, 'medium');
-  assert.match(launchedCalls.at(-1).prompt, /2510\.25889/);
+  const readArxivData = await readArxiv.json();
+  assert.ok(readArxivData.job?.id);
+  assert.equal(launchedCalls.length, 0);
+  assert.equal(spawnedJobs.at(-1).cmd, 'claude');
+  assert.ok(spawnedJobs.at(-1).args.includes('--effort') && spawnedJobs.at(-1).args.includes('medium'));
+  assert.match(spawnedJobs.at(-1).prompt, /2510\.25889/);
 
   const readUp = await fetch(`${base}/api/papers/read`, {
     method: 'POST',
@@ -366,7 +383,8 @@ test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecr
     body: JSON.stringify({ sourceType: 'upload', source: upData.inboxRelPath, mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(readUp.status, 200);
-  assert.equal(launchedCalls.at(-1).attach, false);
+  assert.equal(launchedCalls.length, 0);
+  assert.equal(spawnedJobs.at(-1).cmd, 'codex');
 
   const upgradeRl = await fetch(`${base}/api/papers/read`, {
     method: 'POST',
@@ -374,8 +392,8 @@ test('03 // PAPERS streaming upload, cross-port CSRF/Origin guard, isBlockedSecr
     body: JSON.stringify({ paperId: '2611.18562_pear_rurl', mode: 'rl101', agent: 'codex' }),
   });
   assert.equal(upgradeRl.status, 200);
-  assert.equal(launchedCalls.at(-1).attach, false);
-  assert.ok(launchedCalls.at(-1).prompt.includes('2611.18562_pear_rurl/rl101/RL101_Tutorial.md'), 'RL101 upgrade must lock existing paper directory');
+  assert.equal(launchedCalls.length, 0);
+  assert.ok(spawnedJobs.at(-1).prompt.includes('2611.18562_pear_rurl/rl101/RL101_Tutorial.md'), 'RL101 upgrade must lock existing paper directory');
 
   const followRes = await fetch(`${base}/api/papers/2611.18562_pear_rurl/followup`, {
     method: 'POST',
@@ -492,7 +510,7 @@ test('03 // PAPERS folders, notes, comments, rua_print_pack exclusion, symlink w
 });
 
 test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, direct PDF, arXiv auto-detect), SSRF guards & sourceUrl metadata', async (t) => {
-  const { h, papersDir, launchedCalls } = makeEnv(t);
+  const { h, papersDir, spawnedJobs, paperJobSpawnFn, paperJobReadMemPct } = makeEnv(t);
 
   // Add a non-arXiv web-parsed paper directory with Source URL in README.md
   const webDir = path.join(papersDir, '2026_pi05_blog');
@@ -504,7 +522,7 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
     '> **Takeaway**: Co-training on heterogeneous robot and web data enables open-world manipulation.',
   ].join('\n'));
 
-  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const web = await startWebServer({ router: h.router, cfg: h.cfg, paperJobSpawnFn, paperJobReadMemPct });
   t.after(() => web.close());
   const base = `http://127.0.0.1:${web.port}`;
   const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
@@ -531,16 +549,17 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
   assert.equal(listByHost.papers[0].sourceHost, 'physicalintelligence.company');
   assert.equal(listByHost.papers[0].arxivId, '');
 
-  // 2) OpenReview URL -> resolves direct PDF URL + clean openreview session slug
+  // 2) OpenReview URL -> resolves direct PDF URL + clean openreview job
   const orRes = await fetch(`${base}/api/papers/read`, {
     method: 'POST',
     headers: auth,
     body: JSON.stringify({ sourceType: 'url', source: 'https://openreview.net/forum?id=AbCdEf1234', mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(orRes.status, 200);
-  assert.match(launchedCalls.at(-1).name, /^openreview-abcdef1234-read$/);
-  assert.match(launchedCalls.at(-1).prompt, /https:\/\/openreview\.net\/pdf\?id=AbCdEf1234/);
-  assert.match(launchedCalls.at(-1).prompt, /\*\*Source\*\*: https:\/\/openreview\.net\/forum\?id=AbCdEf1234/);
+  const orData = await orRes.json();
+  assert.ok(orData.job?.id);
+  assert.match(spawnedJobs.at(-1).prompt, /https:\/\/openreview\.net\/pdf\?id=AbCdEf1234/);
+  assert.match(spawnedJobs.at(-1).prompt, /\*\*Source\*\*: https:\/\/openreview\.net\/forum\?id=AbCdEf1234/);
 
   // 3) Arbitrary web blog / project page URL (without https:// prefix too)
   const blogRes = await fetch(`${base}/api/papers/read`, {
@@ -549,8 +568,8 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
     body: JSON.stringify({ sourceType: 'url', source: 'physicalintelligence.company/blog/pi05', mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(blogRes.status, 200);
-  assert.match(launchedCalls.at(-1).prompt, /https:\/\/physicalintelligence\.company\/blog\/pi05/);
-  assert.match(launchedCalls.at(-1).prompt, /网页论文 \/ 项目主页 \/ 技术博客/);
+  assert.match(spawnedJobs.at(-1).prompt, /https:\/\/physicalintelligence\.company\/blog\/pi05/);
+  assert.match(spawnedJobs.at(-1).prompt, /网页论文 \/ 项目主页 \/ 技术博客/);
 
   // 4) Direct remote PDF URL
   const pdfUrlRes = await fetch(`${base}/api/papers/read`, {
@@ -559,7 +578,7 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
     body: JSON.stringify({ sourceType: 'url', source: 'https://proceedings.mlr.press/v235/example24a/example24a.pdf', mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(pdfUrlRes.status, 200);
-  assert.match(launchedCalls.at(-1).prompt, /远程 PDF 直链/);
+  assert.match(spawnedJobs.at(-1).prompt, /远程 PDF 直链/);
 
   // 5) HuggingFace Papers / bare arXiv ID auto-detected under sourceType=url
   const hfRes = await fetch(`${base}/api/papers/read`, {
@@ -568,7 +587,7 @@ test('03 // PAPERS arbitrary web URL parsing (OpenReview, blog/project page, dir
     body: JSON.stringify({ sourceType: 'url', source: 'https://huggingface.co/papers/2510.25889', mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(hfRes.status, 200);
-  assert.match(launchedCalls.at(-1).prompt, /arxiv\.org\/e-print\/2510\.25889/);
+  assert.match(spawnedJobs.at(-1).prompt, /arxiv\.org\/e-print\/2510\.25889/);
 
   // 6) Security guards: reject private/loopback/metadata/non-http/newline/credentials URLs
   for (const [badUrl, expectedStatus] of [
@@ -994,7 +1013,7 @@ test('03 // PAPERS time sorting: publishedAt/publishedLabel extraction, 4 sort m
 });
 
 test('03 // PAPERS title prefix stripping, briefing_print.pdf separation, and POST /api/papers/:id/print-pdf CSRF & symlink guards', async (t) => {
-  const { h, papersDir, outsideDir, p1, launchedCalls } = makeEnv(t);
+  const { h, papersDir, outsideDir, p1, spawnedJobs, paperJobSpawnFn, paperJobReadMemPct } = makeEnv(t);
 
   // Paper with redundant prefixes in H1
   const pPrefixed = path.join(papersDir, '2612.02557_neso');
@@ -1032,7 +1051,7 @@ test('03 // PAPERS title prefix stripping, briefing_print.pdf separation, and PO
   fs.mkdirSync(pNoReadme, { recursive: true });
   fs.writeFileSync(path.join(pNoReadme, 'only.pdf'), Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'));
 
-  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const web = await startWebServer({ router: h.router, cfg: h.cfg, paperJobSpawnFn, paperJobReadMemPct });
   t.after(() => web.close());
   const base = `http://127.0.0.1:${web.port}`;
   const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
@@ -1093,6 +1112,6 @@ test('03 // PAPERS title prefix stripping, briefing_print.pdf separation, and PO
     body: JSON.stringify({ sourceType: 'arxiv', source: '2612.02557', mode: 'briefing', agent: 'codex' }),
   });
   assert.equal(readRes.status, 200);
-  assert.match(launchedCalls.at(-1).prompt, /禁止.*文献精读/);
-  assert.match(launchedCalls.at(-1).prompt, /md_to_print_pdf\.py --paper-dir/);
+  assert.match(spawnedJobs.at(-1).prompt, /禁止.*文献精读/);
+  assert.match(spawnedJobs.at(-1).prompt, /md_to_print_pdf\.py --paper-dir/);
 });

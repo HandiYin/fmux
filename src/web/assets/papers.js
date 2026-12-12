@@ -56,7 +56,22 @@
     draftSection: '',
     pdfIdx: 0,
     readUpgradePaperId: '',
+    jobs: [],
+    jobsActiveCount: 0,
+    jobsQueuedCount: 0,
+    jobsMemPaused: false,
+    jobsMemUsedPct: 0,
+    jobsExpanded: false,
+    jobsNotice: '',
+    logJobId: '',
+    logText: '',
+    logTruncated: false,
   };
+
+  const prevJobStatuses = new Map();
+  let jobsPollTimer = null;
+  let logPollTimer = null;
+  let jobsNoticeTimer = null;
 
   function $(id) {
     return ctx?.$(id) || document.getElementById(id);
@@ -164,6 +179,279 @@
       if (q && !`${p.id} ${p.title} ${p.takeaway} ${p.arxivId} ${p.sourceHost || ''} ${p.sourceUrl || ''} ${p.publishedLabel || ''}`.toLowerCase().includes(q)) return false;
       return true;
     }).sort((a, b) => comparePapers(a, b, pState.sort));
+  }
+
+  function fmtDuration(startMs, endMs) {
+    const s = Number(startMs || 0);
+    if (!s) return '';
+    const e = Number(endMs || Date.now());
+    const sec = Math.max(0, Math.floor((e - s) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    return `${m}m ${r}s`;
+  }
+
+  function jobStatusLabel(status) {
+    if (status === 'running') return '精读中';
+    if (status === 'queued') return '排队中';
+    if (status === 'done') return '已完成';
+    if (status === 'cancelled') return '已取消';
+    return '失败';
+  }
+
+  function setJobsNotice(msg, ttlMs = 6000) {
+    pState.jobsNotice = msg || '';
+    if (jobsNoticeTimer) { clearTimeout(jobsNoticeTimer); jobsNoticeTimer = null; }
+    renderJobsPanel();
+    if (msg && ttlMs > 0) {
+      jobsNoticeTimer = setTimeout(() => {
+        jobsNoticeTimer = null;
+        pState.jobsNotice = '';
+        renderJobsPanel();
+      }, ttlMs);
+    }
+  }
+
+  function stopJobsPoll() {
+    if (jobsPollTimer) { clearTimeout(jobsPollTimer); jobsPollTimer = null; }
+  }
+
+  function scheduleJobsPoll() {
+    stopJobsPoll();
+    if (pState.jobsActiveCount > 0 || pState.jobsQueuedCount > 0) {
+      jobsPollTimer = setTimeout(() => {
+        jobsPollTimer = null;
+        loadJobs();
+      }, 3000);
+    }
+  }
+
+  function stopLogPoll() {
+    if (logPollTimer) { clearTimeout(logPollTimer); logPollTimer = null; }
+  }
+
+  function renderJobLogDrawer() {
+    const drawer = $('paperJobLogDrawer');
+    if (!drawer) return;
+    if (!pState.logJobId) {
+      drawer.style.display = 'none';
+      return;
+    }
+    const job = pState.jobs.find((j) => j.id === pState.logJobId);
+    drawer.style.display = 'flex';
+    const titleEl = $('paperJobLogTitle');
+    const badgeEl = $('paperJobLogBadge');
+    const preEl = $('paperJobLogPre');
+    if (titleEl) titleEl.textContent = job ? `${job.title} (${job.agent.toUpperCase()} · ${job.mode})` : pState.logJobId;
+    if (badgeEl) {
+      const st = job?.status || 'running';
+      badgeEl.className = `paper-job-badge st-${st}`;
+      badgeEl.textContent = jobStatusLabel(st);
+    }
+    if (preEl) {
+      const prefix = pState.logTruncated ? '…（仅展示最近日志尾部）\n' : '';
+      preEl.textContent = pState.logText ? `${prefix}${pState.logText}` : '（暂无日志输出，等待子进程写入…）';
+      preEl.scrollTop = preEl.scrollHeight;
+    }
+  }
+
+  async function fetchJobLog(jobId) {
+    if (!jobId || pState.logJobId !== jobId) return;
+    try {
+      const res = await ctx.api(`/api/papers/jobs/${encodeURIComponent(jobId)}/log`);
+      if (pState.logJobId !== jobId) return;
+      pState.logText = res.log || '';
+      pState.logTruncated = Boolean(res.truncated);
+      renderJobLogDrawer();
+      const active = res.status === 'running' || res.status === 'queued';
+      stopLogPoll();
+      if (active) {
+        logPollTimer = setTimeout(() => {
+          logPollTimer = null;
+          fetchJobLog(jobId);
+        }, 2500);
+      }
+    } catch (err) {
+      if (pState.logJobId !== jobId) return;
+      pState.logText = `读取日志失败：${err.message}`;
+      renderJobLogDrawer();
+    }
+  }
+
+  function openJobLog(jobId) {
+    if (!jobId) return;
+    pState.logJobId = jobId;
+    pState.logText = '正在加载日志…';
+    pState.logTruncated = false;
+    renderJobLogDrawer();
+    fetchJobLog(jobId);
+  }
+
+  function closeJobLog() {
+    pState.logJobId = '';
+    stopLogPoll();
+    renderJobLogDrawer();
+  }
+
+  async function cancelJob(jobId) {
+    try {
+      await ctx.api(`/api/papers/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: { 'X-Fmux-Request': '1' },
+      });
+      await loadJobs();
+    } catch (err) {
+      alert(`取消任务失败：${err.message}`);
+    }
+  }
+
+  async function retryJob(jobId) {
+    try {
+      await ctx.api(`/api/papers/jobs/${encodeURIComponent(jobId)}/retry`, {
+        method: 'POST',
+        headers: { 'X-Fmux-Request': '1' },
+      });
+      setJobsNotice('已重新加入后台精读队列');
+      await loadJobs();
+    } catch (err) {
+      alert(`重试任务失败：${err.message}`);
+    }
+  }
+
+  async function dismissJob(jobId) {
+    try {
+      await ctx.api(`/api/papers/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+        headers: { 'X-Fmux-Request': '1' },
+      });
+      if (pState.logJobId === jobId) closeJobLog();
+      await loadJobs();
+    } catch (err) {
+      alert(`清除记录失败：${err.message}`);
+    }
+  }
+
+  function renderJobsPanel() {
+    const panel = $('paperJobsPanel');
+    const toggleBtn = $('paperJobsToggle');
+    const summaryEl = $('paperJobsSummary');
+    const caretEl = $('paperJobsCaret');
+    const noticeEl = $('paperJobsNotice');
+    const listEl = $('paperJobsList');
+    if (!panel || !listEl) return;
+
+    const jobs = pState.jobs || [];
+    if (!jobs.length && !pState.jobsNotice) {
+      panel.style.display = 'none';
+      return;
+    }
+    panel.style.display = '';
+    const runningCnt = pState.jobsActiveCount;
+    const queuedCnt = pState.jobsQueuedCount;
+    const failedCnt = jobs.filter((j) => j.status === 'failed').length;
+    const hasActive = runningCnt > 0 || queuedCnt > 0;
+    panel.classList.toggle('has-active', hasActive);
+    panel.classList.toggle('has-failed', !hasActive && failedCnt > 0);
+
+    if (summaryEl) {
+      if (hasActive) {
+        const parts = [];
+        if (runningCnt > 0) parts.push(`${runningCnt} 精读中`);
+        if (queuedCnt > 0) parts.push(`${queuedCnt} 排队`);
+        if (pState.jobsMemPaused) parts.push('内存等待');
+        summaryEl.textContent = `⚙ ${parts.join(' · ')}`;
+      } else if (failedCnt > 0) {
+        summaryEl.textContent = `⚠ 后台队列 · ${failedCnt} 失败`;
+      } else {
+        summaryEl.textContent = `✓ 后台精读记录 (${jobs.length})`;
+      }
+    }
+    if (caretEl) caretEl.textContent = pState.jobsExpanded ? '▾' : '▸';
+    if (toggleBtn && typeof toggleBtn.setAttribute === 'function') {
+      toggleBtn.setAttribute('aria-expanded', pState.jobsExpanded ? 'true' : 'false');
+    }
+    if (noticeEl) {
+      if (pState.jobsNotice) {
+        noticeEl.style.display = '';
+        noticeEl.textContent = pState.jobsNotice;
+      } else {
+        noticeEl.style.display = 'none';
+      }
+    }
+    listEl.style.display = pState.jobsExpanded ? '' : 'none';
+    if (!pState.jobsExpanded) return;
+
+    listEl.innerHTML = jobs.slice(0, 12).map((j) => {
+      const dur = j.startedAt ? fmtDuration(j.startedAt, j.finishedAt || Date.now()) : '';
+      const active = j.status === 'running' || j.status === 'queued';
+      const canOpen = j.status === 'done' && j.resultPaperId;
+      const canRetry = j.status === 'failed' || j.status === 'cancelled';
+      return `<div class="paper-job-item st-${esc(j.status)}" data-job-id="${esc(j.id)}">
+        <div class="paper-job-top">
+          <span class="paper-job-title" title="${esc(j.source || j.title)}">${esc(j.title)}</span>
+          <span class="paper-job-badge st-${esc(j.status)}">${esc(jobStatusLabel(j.status))}</span>
+        </div>
+        <div class="paper-job-meta">
+          <span>${esc(String(j.mode || 'briefing').toUpperCase())} · ${esc(String(j.agent || 'agy').toUpperCase())}${dur ? ` · ${esc(dur)}` : ''}</span>
+          ${j.error ? `<span class="paper-job-err" title="${esc(j.error)}">${esc(j.error)}</span>` : ''}
+        </div>
+        <div class="paper-job-acts">
+          ${canOpen ? `<button type="button" class="p-job-btn primary" data-job-open="${esc(j.resultPaperId)}">打开论文</button>` : ''}
+          <button type="button" class="p-job-btn" data-job-log="${esc(j.id)}">日志</button>
+          ${active ? `<button type="button" class="p-job-btn danger" data-job-cancel="${esc(j.id)}">取消</button>` : ''}
+          ${canRetry ? `<button type="button" class="p-job-btn" data-job-retry="${esc(j.id)}">重试</button>` : ''}
+          ${!active ? `<button type="button" class="p-job-btn" data-job-dismiss="${esc(j.id)}">清除</button>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+
+    listEl.querySelectorAll('[data-job-open]').forEach((b) => {
+      b.onclick = () => selectPaper(b.dataset.jobOpen);
+    });
+    listEl.querySelectorAll('[data-job-log]').forEach((b) => {
+      b.onclick = () => openJobLog(b.dataset.jobLog);
+    });
+    listEl.querySelectorAll('[data-job-cancel]').forEach((b) => {
+      b.onclick = () => cancelJob(b.dataset.jobCancel);
+    });
+    listEl.querySelectorAll('[data-job-retry]').forEach((b) => {
+      b.onclick = () => retryJob(b.dataset.jobRetry);
+    });
+    listEl.querySelectorAll('[data-job-dismiss]').forEach((b) => {
+      b.onclick = () => dismissJob(b.dataset.jobDismiss);
+    });
+  }
+
+  function applyJobsSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    const list = Array.isArray(snap.jobs) ? snap.jobs : [];
+    let anyNewlyDone = false;
+    for (const j of list) {
+      const prev = prevJobStatuses.get(j.id);
+      if (prev && prev !== 'done' && j.status === 'done') {
+        anyNewlyDone = true;
+      }
+      prevJobStatuses.set(j.id, j.status);
+    }
+    pState.jobs = list;
+    pState.jobsActiveCount = Number(snap.activeCount || 0);
+    pState.jobsQueuedCount = Number(snap.queuedCount || 0);
+    pState.jobsMemPaused = Boolean(snap.memPaused);
+    pState.jobsMemUsedPct = Number(snap.memUsedPct || 0);
+    renderJobsPanel();
+    if (pState.logJobId) renderJobLogDrawer();
+    scheduleJobsPoll();
+    if (anyNewlyDone) {
+      loadList({ keepSelection: true });
+    }
+  }
+
+  async function loadJobs() {
+    try {
+      const res = await ctx.api('/api/papers/jobs');
+      applyJobsSnapshot(res);
+    } catch {}
   }
 
   function updateNavCount() {
@@ -1462,8 +1750,20 @@
     document.querySelectorAll('[data-prail]').forEach((btn) => {
       btn.onclick = () => switchRailTab(btn.dataset.prail);
     });
-    if ($('papersRefreshBtn')) $('papersRefreshBtn').onclick = () => loadList({ keepSelection: true });
+    if ($('papersRefreshBtn')) $('papersRefreshBtn').onclick = () => { loadList({ keepSelection: true }); loadJobs(); };
     if ($('papersAddBtn')) $('papersAddBtn').onclick = () => openReadDialog();
+    if ($('paperJobsToggle')) {
+      $('paperJobsToggle').onclick = () => {
+        pState.jobsExpanded = !pState.jobsExpanded;
+        renderJobsPanel();
+      };
+    }
+    if ($('paperJobLogCloseBtn')) $('paperJobLogCloseBtn').onclick = closeJobLog;
+    if ($('paperJobLogRefreshBtn')) {
+      $('paperJobLogRefreshBtn').onclick = () => {
+        if (pState.logJobId) fetchJobLog(pState.logJobId);
+      };
+    }
     if ($('papersSidebarToggle')) {
       $('papersSidebarToggle').onclick = () => {
         pState.sidebarCollapsed = !pState.sidebarCollapsed;
@@ -1690,7 +1990,11 @@
             body: JSON.stringify(payload),
           });
           dlg.close();
-          if (res.session?.key) {
+          if (res.job?.id) {
+            pState.jobsExpanded = true;
+            setJobsNotice('已加入后台精读队列，完成后自动入库并退出进程');
+            await loadJobs();
+          } else if (res.session?.key) {
             ctx.registerRecentlyCreated?.(res.session);
             ctx.setMode?.('sessions');
             ctx.selectSessionKey?.(res.session.key);
@@ -1755,17 +2059,21 @@
       pState.papersDir = res.papersDir || '';
       updateNavCount();
     }).catch(() => {});
+    loadJobs();
   }
 
   function onEnter() {
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, 0);
     loadList({ keepSelection: true });
+    loadJobs();
   }
 
   window.FMUX_PAPERS = {
     init,
     onEnter,
     loadList,
+    loadJobs,
+    onJobsUpdate: applyJobsSnapshot,
     selectPaper,
     switchDocTab,
     switchRailTab,
