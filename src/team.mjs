@@ -2455,13 +2455,22 @@ export class TeamCoordinator extends EventEmitter {
             continue;
           }
           if (live.status === 'working' || live.status === 'background' || live.status === 'blocked' || runningTasks(live).length > 0 || (live.runningTasks || 0) > 0 || this.hasPendingQueue?.(live)) continue;
+          if (Number(live.clients || 0) > 0) continue;
           const takeoverAt = Number(member.humanTakeoverAt || 0)
             || Number(member.updatedAt || 0)
             || Number(member.spawnedAt || 0)
             || Number(member.createdAt || 0);
-          if (!(takeoverAt > 0 && (now - takeoverAt) >= this.defaultTakeoverIdleExpireMs)) continue;
-          const tmuxAct = Number(live.activityAt || 0);
-          if (tmuxAct > 0 && (now - tmuxAct) < this.defaultTakeoverIdleExpireMs) continue;
+          const sentAt = Number(live.sentAt || 0);
+          let transcriptMtime = 0;
+          if (live.transcript) {
+            try {
+              const st = fs.statSync(live.transcript);
+              if (st && Number.isFinite(st.mtimeMs)) transcriptMtime = Math.trunc(st.mtimeMs);
+            } catch {}
+          }
+          const shellAct = (live.kind === 'shell' && !transcriptMtime) ? Number(live.activityAt || 0) : 0;
+          const realLastActive = Math.max(takeoverAt, sentAt, transcriptMtime, shellAct);
+          if (!(realLastActive > 0 && (now - realLastActive) >= this.defaultTakeoverIdleExpireMs)) continue;
           member.humanTakeover = false;
           member.humanTakeoverAt = 0;
           this.pushFeed(team, {

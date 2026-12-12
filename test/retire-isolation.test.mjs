@@ -484,12 +484,15 @@ test('T-17.2: sweepPendingRetires preserves humanTakeover temporary worker when 
   h.registry.sessions.get(wRecentTakeover.key).status = 'idle';
   h.registry.sessions.get(wRecentTakeover.key).activityAt = oldTs;
 
-  // 2) humanTakeoverAt expired, but tmux activityAt is recent
+  // 2) humanTakeoverAt expired, shell session with no transcript and recent tmux activityAt
   const sid2 = sessionProjectIdentity(wRecentTmux);
   team.members[sid2].humanTakeover = true;
   team.members[sid2].humanTakeoverAt = oldTs;
-  h.registry.sessions.get(wRecentTmux.key).status = 'idle';
-  h.registry.sessions.get(wRecentTmux.key).activityAt = now - 5_000;
+  const liveRecentTmux = h.registry.sessions.get(wRecentTmux.key);
+  liveRecentTmux.kind = 'shell';
+  liveRecentTmux.transcript = null;
+  liveRecentTmux.status = 'idle';
+  liveRecentTmux.activityAt = now - 5_000;
 
   // 3) expired & idle, but has an open task
   const sid3 = sessionProjectIdentity(wOpenTask);
@@ -589,4 +592,199 @@ test('T-17.4: default auto-retire thresholds are 45s grace, 3min idle tmp, and 3
   // Verify <=0 disables takeover auto-expire
   const hDisabled = makeHarness(t, { webCfg: { teamTakeoverIdleExpireMs: 0 } });
   assert.equal(hDisabled.team.defaultTakeoverIdleExpireMs, 0);
+});
+
+test('T-18A: agy worker with live.activityAt=now (TUI redraw) still releases humanTakeover and auto-retires when takeoverAt and transcript mtime are expired and clients=0', async (t) => {
+  const expireMs = 60_000;
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    webCfg: { teamTakeoverIdleExpireMs: expireMs, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'T18AProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const worker = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-agy-redraw',
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const workerSid = sessionProjectIdentity(worker);
+  const team = h.team.getTeam(proj.id);
+
+  const now = Date.now();
+  const oldTs = now - expireMs - 60_000;
+  const transcriptPath = path.join(h.dir, 'agy-expired-transcript.jsonl');
+  fs.writeFileSync(transcriptPath, '{"role":"assistant","text":"done"}\n');
+  const oldSec = Math.floor(oldTs / 1000);
+  fs.utimesSync(transcriptPath, oldSec, oldSec);
+
+  team.members[workerSid].humanTakeover = true;
+  team.members[workerSid].humanTakeoverAt = oldTs;
+  const live = h.registry.sessions.get(worker.key);
+  live.kind = 'agy';
+  live.status = 'idle';
+  live.clients = 0;
+  live.sentAt = oldTs;
+  live.transcript = transcriptPath;
+  // Simulate agy TUI cursor/status bar redraw constantly refreshing tmux window_activity
+  live.activityAt = now;
+
+  h.team.sweepPendingRetires({ now });
+
+  assert.equal(team.members[workerSid].humanTakeover, false, 'agy worker with TUI activityAt=now must release expired humanTakeover');
+  assert.equal(team.members[workerSid].humanTakeoverAt, 0);
+  assert.ok(
+    team.feed.some((f) => f.type === 'handback' && f.from === 'system' && f.to === 'tmp-agy-redraw'),
+    'system handback feed entry should be recorded',
+  );
+  assert.equal(
+    h.team.retireTimers.has(h.team.retireTimerKey(proj.id, workerSid)),
+    true,
+    'auto-retire timer should be scheduled',
+  );
+
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(team.members[workerSid].retired, true, 'worker should be retired after grace timer');
+  assert.equal(h.registry.sessions.has(worker.key), false, 'worker should be removed from registry');
+  assert.ok(h.tmux.killed.includes('tmp-agy-redraw'), 'tmux session should be killed');
+});
+
+test('T-18B: humanTakeover is strictly preserved when transcript mtime is recent, live.sentAt is recent, or live.clients > 0', async (t) => {
+  const expireMs = 60_000;
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    webCfg: { teamTakeoverIdleExpireMs: expireMs, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'T18BProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const spawnTmp = async (name) => (await h.team.spawnWorker(proj.id, {
+    name,
+    agent: 'agy',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+
+  const wRecentTranscript = await spawnTmp('tmp-recent-tr');
+  const wRecentSent = await spawnTmp('tmp-recent-sent');
+  const wAttachedClient = await spawnTmp('tmp-attached');
+
+  const team = h.team.getTeam(proj.id);
+  const now = Date.now();
+  const oldTs = now - expireMs - 60_000;
+
+  // 1) Recent transcript mtime
+  const recentTrPath = path.join(h.dir, 'agy-recent-transcript.jsonl');
+  fs.writeFileSync(recentTrPath, '{"role":"assistant","text":"fresh"}\n');
+  const recentSec = Math.floor((now - 5_000) / 1000);
+  fs.utimesSync(recentTrPath, recentSec, recentSec);
+  const sid1 = sessionProjectIdentity(wRecentTranscript);
+  team.members[sid1].humanTakeover = true;
+  team.members[sid1].humanTakeoverAt = oldTs;
+  const live1 = h.registry.sessions.get(wRecentTranscript.key);
+  live1.kind = 'agy';
+  live1.status = 'idle';
+  live1.clients = 0;
+  live1.sentAt = oldTs;
+  live1.transcript = recentTrPath;
+  live1.activityAt = oldTs;
+
+  // 2) Recent live.sentAt
+  const oldTrPath = path.join(h.dir, 'agy-old-transcript.jsonl');
+  fs.writeFileSync(oldTrPath, '{"role":"assistant","text":"old"}\n');
+  const oldSec = Math.floor(oldTs / 1000);
+  fs.utimesSync(oldTrPath, oldSec, oldSec);
+  const sid2 = sessionProjectIdentity(wRecentSent);
+  team.members[sid2].humanTakeover = true;
+  team.members[sid2].humanTakeoverAt = oldTs;
+  const live2 = h.registry.sessions.get(wRecentSent.key);
+  live2.kind = 'agy';
+  live2.status = 'idle';
+  live2.clients = 0;
+  live2.sentAt = now - 5_000;
+  live2.transcript = oldTrPath;
+  live2.activityAt = oldTs;
+
+  // 3) Human attached in tmux (live.clients > 0)
+  const sid3 = sessionProjectIdentity(wAttachedClient);
+  team.members[sid3].humanTakeover = true;
+  team.members[sid3].humanTakeoverAt = oldTs;
+  const live3 = h.registry.sessions.get(wAttachedClient.key);
+  live3.kind = 'agy';
+  live3.status = 'idle';
+  live3.clients = 1;
+  live3.sentAt = oldTs;
+  live3.transcript = oldTrPath;
+  live3.activityAt = oldTs;
+
+  h.team.sweepPendingRetires({ now });
+
+  for (const [label, sid, sess] of [
+    ['recent transcript mtime', sid1, wRecentTranscript],
+    ['recent sentAt', sid2, wRecentSent],
+    ['attached tmux client', sid3, wAttachedClient],
+  ]) {
+    assert.equal(team.members[sid].humanTakeover, true, `${label}: humanTakeover must remain true`);
+    assert.equal(team.members[sid].retired, false, `${label}: must not be retired`);
+    assert.equal(
+      h.team.retireTimers.has(h.team.retireTimerKey(proj.id, sid)),
+      false,
+      `${label}: must not schedule auto-retire`,
+    );
+    assert.equal(h.registry.sessions.has(sess.key), true, `${label}: session must remain live`);
+  }
+});
+
+test('T-18C: shell temporary worker without transcript is protected when live.activityAt is recent', async (t) => {
+  const expireMs = 60_000;
+  const h = makeHarness(t, {
+    initialPanes: [pane({ paneId: '%1', sessionName: 'lead-main', clients: 0 })],
+    webCfg: { teamTakeoverIdleExpireMs: expireMs, teamRetireGraceMs: 25 },
+  });
+
+  await h.registry.poll();
+  const lead = h.registry.list().find((s) => s.tmuxSession === 'lead-main');
+  const proj = h.projectStore.add({ name: 'T18CProj', rootCwd: h.projDir });
+  h.projectStore.assign(lead, proj.id);
+  h.team.setSupervisor(proj.id, lead.key, { injectProtocol: false });
+
+  const worker = (await h.team.spawnWorker(proj.id, {
+    name: 'tmp-shell-active',
+    agent: 'shell',
+    role: 'temp',
+    prompt: '',
+    injectContext: false,
+  })).session;
+  const workerSid = sessionProjectIdentity(worker);
+  const team = h.team.getTeam(proj.id);
+
+  const now = Date.now();
+  const oldTs = now - expireMs - 60_000;
+  team.members[workerSid].humanTakeover = true;
+  team.members[workerSid].humanTakeoverAt = oldTs;
+  const live = h.registry.sessions.get(worker.key);
+  live.kind = 'shell';
+  live.status = 'idle';
+  live.clients = 0;
+  live.sentAt = oldTs;
+  live.transcript = null;
+  live.activityAt = now - 5_000;
+
+  h.team.sweepPendingRetires({ now });
+
+  assert.equal(team.members[workerSid].humanTakeover, true, 'shell worker with recent activityAt must remain protected');
+  assert.equal(team.members[workerSid].retired, false);
+  assert.equal(h.team.retireTimers.has(h.team.retireTimerKey(proj.id, workerSid)), false);
+  assert.equal(h.registry.sessions.has(worker.key), true);
 });
