@@ -731,10 +731,89 @@ section.workspace { display: flex; flex-direction: column; min-width: 0; min-hei
   background: var(--bg-rail); font-family: var(--mono); font-size: 11.5px; color: var(--muted);
 }
 .thought-box summary {
-  padding: 6px 11px; cursor: pointer; user-select: none; letter-spacing: 0.08em;
-  display: flex; align-items: center; gap: 7px; color: var(--ink-2); font-weight: 600;
+  list-style: none;
+  padding: 6px 10px 6px 11px; cursor: pointer; user-select: none; letter-spacing: 0.06em;
+  display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--ink-2); font-weight: 600;
 }
+.thought-box summary::-webkit-details-marker { display: none; }
 .thought-box summary:hover { color: var(--cyan); }
+.thought-label {
+  flex-shrink: 0; font-weight: 700; letter-spacing: 0.08em; color: var(--ink-2);
+}
+.thought-box summary:hover .thought-label { color: var(--cyan); }
+.thought-headline {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--sans, system-ui, sans-serif); font-size: 11.5px; font-weight: 500;
+  letter-spacing: 0.01em; color: var(--cyan);
+}
+.thought-headline:empty { display: none; }
+.thought-sum-btn {
+  margin-left: auto; flex-shrink: 0;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--violet) 45%, var(--line-strong));
+  background: color-mix(in srgb, var(--violet-dim) 55%, var(--bg-rail));
+  color: var(--ink-2); font-family: var(--mono); font-size: 10px; font-weight: 700;
+  letter-spacing: 0.04em; line-height: 1.4; cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+}
+.thought-sum-btn:hover {
+  border-color: var(--cyan); color: var(--cyan);
+  background: color-mix(in srgb, var(--cyan-dim) 70%, var(--bg-rail));
+}
+.thought-sum-btn.is-loading {
+  border-color: var(--cyan); color: var(--cyan); opacity: 0.85; cursor: wait;
+  animation: cotBtnPulse 1.1s ease-in-out infinite;
+}
+.thought-sum-btn.is-done {
+  border-color: color-mix(in srgb, var(--cyan) 45%, var(--line));
+  background: color-mix(in srgb, var(--cyan-dim) 45%, transparent);
+  color: var(--cyan);
+}
+@keyframes cotBtnPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.thought-summary-card {
+  padding: 9px 12px 10px; border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--violet-dim) 36%, var(--bg-rail));
+  border-left: 2px solid var(--violet);
+  font-family: var(--sans, system-ui, sans-serif); font-size: 12.5px; line-height: 1.55; color: var(--ink);
+}
+.cot-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 5px; font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em;
+}
+.cot-card-title { color: var(--cyan); font-weight: 800; }
+.cot-card-src {
+  padding: 1px 6px; border-radius: 999px; font-size: 9.5px; letter-spacing: 0.04em;
+  border: 1px solid var(--line-strong); color: var(--muted); background: var(--bg-rail);
+}
+.cot-card-headline {
+  font-weight: 700; color: var(--ink); margin-bottom: 4px;
+}
+.cot-card-steps {
+  margin: 4px 0 0; padding-left: 17px; color: var(--ink-2);
+}
+.cot-card-steps li { margin: 2px 0; }
+.cot-off .thought-box:not(.cot-manual) .thought-headline,
+.cot-off .thought-box:not(.cot-manual) .thought-summary-card { display: none !important; }
+html[data-theme="day"] .thought-headline { color: #0284c7; }
+html[data-theme="day"] .thought-sum-btn {
+  border-color: rgba(124, 58, 237, 0.34); background: rgba(124, 58, 237, 0.08); color: #5b21b6;
+}
+html[data-theme="day"] .thought-sum-btn:hover {
+  border-color: #0284c7; color: #0369a1; background: rgba(2, 132, 199, 0.1);
+}
+html[data-theme="day"] .thought-sum-btn.is-done {
+  border-color: rgba(2, 132, 199, 0.38); background: rgba(2, 132, 199, 0.08); color: #0369a1;
+}
+html[data-theme="day"] .thought-summary-card {
+  background: rgba(243, 240, 255, 0.72); border-left-color: #7c3aed; color: var(--ink);
+}
+html[data-theme="day"] .cot-card-title { color: #6d28d9; }
+html.has-wallpaper .thought-summary-card { backdrop-filter: blur(4px); }
+html[data-theme="day"].has-wallpaper .thought-summary-card { background: rgba(245, 243, 255, 0.86); }
 .thought-body {
   padding: 8px 12px 10px; border-top: 1px solid var(--line);
   white-space: pre-wrap; word-break: break-word; line-height: 1.55; max-height: 220px; overflow-y: auto;

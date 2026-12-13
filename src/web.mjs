@@ -925,6 +925,15 @@ export function startWebServer({
         sendJson(res, 200, highlighter.request(body.text || '', { marksOnly: Boolean(body.marks_only) }));
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/api/highlight/thought') {
+        const body = await readJsonBody(req);
+        const text = String(body.text || '').slice(0, 24000);
+        const tools = Array.isArray(body.tools)
+          ? body.tools.slice(0, 20).map((x) => String(x || '').trim()).filter(Boolean)
+          : [];
+        sendJson(res, 200, highlighter.requestThought(text, { tools }));
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/api/voice/status') {
         sendJson(res, 200, { ...voiceEngine.status(), httpsPort: actualHttpsPort });
         return;

@@ -98,6 +98,19 @@ export const adapters = {
       return (model || effort) ? [{ type: 'model', model, effort }] : [];
     }
     if (d.type === 'response_item') {
+      if (p.type === 'reasoning') {
+        const parts = [];
+        for (const s of Array.isArray(p.summary) ? p.summary : []) {
+          if (typeof s?.text === 'string' && s.text.trim()) parts.push(s.text.trim());
+        }
+        if (!parts.length) {
+          for (const c of Array.isArray(p.content) ? p.content : []) {
+            if (typeof c?.text === 'string' && c.text.trim()) parts.push(c.text.trim());
+          }
+        }
+        const text = parts.join('\n').trim();
+        return text ? [{ type: 'thinking', text }] : [];
+      }
       if (p.type === 'message' && p.role === 'assistant') {
         const text = (p.content || []).filter((c) => c.type === 'output_text').map((c) => c.text).join('').trim();
         return text ? [{ type: 'text', text }] : [];
@@ -135,6 +148,9 @@ export const adapters = {
         const errMsg = typeof p.message === 'string' ? p.message.trim() : String(p.error?.message || p.error || '').trim();
         return errMsg ? [{ type: 'text', text: `⚠️ Codex Error: ${errMsg}` }] : [];
       }
+      if (p.type === 'agent_reasoning' && typeof p.text === 'string' && p.text.trim()) {
+        return [{ type: 'thinking', text: p.text.trim() }];
+      }
       if (p.type === 'user_message' && p.message?.trim()) return [{ type: 'user', text: p.message.trim() }];
       // Paginated-history Codex writes UserMessage items instead of user_message events.
       if (p.type === 'item_completed' && p.item?.type === 'UserMessage') {
@@ -151,7 +167,8 @@ export const adapters = {
     if (m.role === 'assistant') {
       const out = [];
       for (const b of m.content || []) {
-        if (b.type === 'text' && b.text?.trim()) out.push({ type: 'text', text: b.text.trim() });
+        if (b.type === 'thinking' && b.thinking?.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
+        else if (b.type === 'text' && b.text?.trim()) out.push({ type: 'text', text: b.text.trim() });
         else if (b.type === 'toolCall') out.push({ type: 'tool', name: b.name, summary: toolSummary(b.arguments) });
       }
       if (m.stopReason && m.stopReason !== 'toolUse') out.push({ type: 'turn_end' });

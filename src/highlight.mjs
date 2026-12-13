@@ -85,6 +85,112 @@ export function cleanTldr(tldr, text) {
   return trimmed.slice(0, 800);
 }
 
+const COT_PROMPT_GUIDE = `Reply with strict JSON only:
+{"headline":"一句话概括核心思考目标与结论(<=28字)","steps":["要点1(<=45字)","要点2","要点3"]}
+Rules:
+- steps: 2 to 4 concise bullet points distilling key judgments, debugging paths, or trade-off conclusions.
+- NEVER fabricate or invent any numbers, filenames, metrics, or commands not present in the reasoning or tools list.
+- Match the primary language of the reasoning (default concise Chinese if mixed/Chinese).
+- No markdown bullets or numbering prefixes inside steps, no extra keys, no preamble.`;
+
+function extractNumSet(s) {
+  return new Set(String(s || '').match(/\d+(?:\.\d+)?/g) || []);
+}
+
+function normalizeThoughtLine(s) {
+  return String(s || '')
+    .replace(/^\s*(?:[-*•+]|\d+[.)、])\s+/, '')
+    .replace(/[*`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Hallucination guard for CoT summary: drop any headline/step introducing numbers absent from source text/tools.
+export function cleanThoughtSummary(obj, rawText, tools = []) {
+  if (!obj || typeof obj !== 'object') return { headline: '', steps: [] };
+  const toolStr = Array.isArray(tools) ? tools.map((x) => String(x || '')).join(' ') : '';
+  const srcNums = extractNumSet(`${rawText || ''} ${toolStr}`);
+  const hasUngroundedNum = (line) => {
+    for (const n of extractNumSet(line)) {
+      if (!srcNums.has(n)) return true;
+    }
+    return false;
+  };
+
+  const steps = [];
+  const seen = new Set();
+  for (const item of Array.isArray(obj.steps) ? obj.steps : []) {
+    const clean = normalizeThoughtLine(item).slice(0, 120);
+    if (!clean || seen.has(clean) || hasUngroundedNum(clean)) continue;
+    seen.add(clean);
+    steps.push(clean);
+    if (steps.length >= 4) break;
+  }
+
+  let headline = normalizeThoughtLine(obj.headline).slice(0, 64);
+  if (headline && hasUngroundedNum(headline)) headline = '';
+  if (!headline && steps.length) {
+    headline = steps[0].length > 40 ? `${steps[0].slice(0, 39)}…` : steps[0];
+  }
+  return { headline, steps };
+}
+
+// Fast local heuristic fallback for CoT summary (missing API key, cooldown, error, or short text < 60 chars).
+export function heuristicThoughtSummary(text, tools = []) {
+  const raw = String(text || '').trim();
+  const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8) : [];
+  if (!raw) return { headline: '', steps: [], source: 'local' };
+
+  const prose = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\s*-{3,}\s*$/gm, '\n');
+
+  const clauses = [];
+  const seen = new Set();
+  for (const rawLine of prose.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    for (const part of line.split(/(?<=[。！？!?]|\.(?=\s|$))/)) {
+      const q = normalizeThoughtLine(part).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim();
+      if (q.length < 4 || seen.has(q)) continue;
+      seen.add(q);
+      clauses.push(q);
+    }
+  }
+
+  const first = clauses[0] || normalizeThoughtLine(raw);
+  const headline = first.length > 36 ? `${first.slice(0, 35)}…` : first;
+  if (raw.length < 60) {
+    return { headline, steps: clauses.slice(0, 2).map((c) => (c.length > 60 ? `${c.slice(0, 59)}…` : c)), source: 'local' };
+  }
+
+  const scored = clauses.map((q, idx) => {
+    let score = 0;
+    if (PROBLEM_RE.test(q.replace(NEGATED_PROBLEM_RE, ''))) score += 3;
+    if (RESULT_RE.test(q)) score += 3;
+    if (ACTION_RE.test(q)) score += 2;
+    if (/因此|所以|结论|根因|决定|方案|排查|检查|先|然后|需要|should|because|therefore|instead|check|fix|plan|verify/i.test(q)) score += 2;
+    if (idx === 0 || idx === clauses.length - 1) score += 1.5;
+    if (q.length >= 12 && q.length <= 90) score += 1;
+    return { q, idx, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const picked = [];
+  for (const item of scored) {
+    if (picked.length >= 3) break;
+    if (picked.some((p) => p.q.includes(item.q) || item.q.includes(p.q))) continue;
+    picked.push(item);
+  }
+  picked.sort((a, b) => a.idx - b.idx);
+  const steps = picked.map((x) => (x.q.length > 64 ? `${x.q.slice(0, 63)}…` : x.q));
+  if (!steps.length && headline) steps.push(headline);
+  if (steps.length < 2 && toolList.length) {
+    steps.push(`涉及工具：${toolList.slice(0, 4).join(', ')}`);
+  }
+  return { headline, steps: steps.slice(0, 4), source: 'local' };
+}
+
 // Fast local heuristic fallback when no DeepSeek API key is configured or the API is unreachable.
 export function heuristicHighlights(text, { marksOnly = false } = {}) {
   const raw = String(text || '');
@@ -141,6 +247,13 @@ export function resolveDeepSeekKey(cfgKey = '', home = os.homedir()) {
 
 function cacheKeyOf(text, marksOnly) {
   return `v2:${marksOnly ? 'm' : 'f'}:${text.length}:${text.slice(0, 120)}:${text.slice(-80)}`;
+}
+
+export function thoughtCacheKeyOf(text, tools = []) {
+  const raw = String(text || '');
+  const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20) : [];
+  const toolSuffix = toolList.length ? `:${toolList.join(',').slice(0, 80)}` : '';
+  return `cot:v1:${raw.length}:${raw.slice(0, 120)}:${raw.slice(-80)}${toolSuffix}`;
 }
 
 // Creates a DeepSeek API highlighter with disk-backed cache, concurrency cap, and graceful fallback.
@@ -239,6 +352,49 @@ export function createHighlighter({
     throw lastErr;
   }
 
+  async function callDeepSeekThought(text, tools, keyVal) {
+    const toolLine = tools.length ? `\nTOOLS USED: ${tools.join(', ')}\n` : '\n';
+    const prompt = `${COT_PROMPT_GUIDE}${toolLine}REASONING:\n${String(text || '').slice(0, 12000)}`;
+    const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
+    const tryModels = model === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [model];
+    let lastErr;
+    for (const m of tryModels) {
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
+        body: JSON.stringify({
+          model: m,
+          temperature: 0.1,
+          max_tokens: 450,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: 'You summarize AI chain-of-thought reasoning into a concise headline and 2-4 factual bullet steps in strict JSON without inventing facts or numbers.' },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const raw = data.choices?.[0]?.message?.content || '';
+        const jsonMatch = raw.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) throw new Error('DeepSeek returned non-JSON thought summary payload');
+        const parsed = JSON.parse(jsonMatch[0]);
+        const cleaned = cleanThoughtSummary(parsed, text, tools);
+        if (!cleaned.headline && !cleaned.steps.length) {
+          return heuristicThoughtSummary(text, tools);
+        }
+        return {
+          headline: cleaned.headline,
+          steps: cleaned.steps,
+          source: `deepseek:${m}`,
+        };
+      }
+      lastErr = new Error(`DeepSeek HTTP ${res.status}`);
+      if (res.status !== 400 && res.status !== 404) break;
+    }
+    throw lastErr;
+  }
+
   const INTERNAL_ORCH_RE = /^(?:\[(?:TEAM EVENT|TEAM TASK|TEAM PEER|COUNCIL|WATCHDOG|RESUMED TEMPORARY WORKER)\b|<TEAM_SUPERVISOR_PROTOCOL\b|<AUTO_COUNCIL_GATE\b)/i;
 
   return {
@@ -294,6 +450,59 @@ export function createHighlighter({
         })
         .catch((err) => {
           log('warn', 'highlight.deepseek', { message: err.message });
+          inflight.set(key, Date.now() + 60000);
+        })
+        .finally(() => {
+          active--;
+        });
+      return { pending: true, source: 'deepseek' };
+    },
+
+    requestThought(text, { tools = [] } = {}) {
+      const raw = String(text || '');
+      const trimmed = raw.trim();
+      const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20) : [];
+      if (trimmed.length < 60) return heuristicThoughtSummary(trimmed, toolList);
+
+      const key = thoughtCacheKeyOf(raw, toolList);
+      if (cache.has(key)) {
+        const hit = cache.get(key);
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
+
+      if (cachedApiKey === null) {
+        cachedApiKey = enabled ? resolveDeepSeekKey(apiKey) : '';
+      }
+      const resolvedKey = enabled ? (cachedApiKey || '') : '';
+      if (!resolvedKey) {
+        return heuristicThoughtSummary(raw, toolList);
+      }
+
+      const now = Date.now();
+      if (inflight.size > 64) {
+        for (const [k, v] of inflight) {
+          if (typeof v === 'number' && v <= now) inflight.delete(k);
+        }
+      }
+      const busy = inflight.get(key);
+      if (busy === 'running') return { pending: true, source: 'deepseek' };
+      if (typeof busy === 'number' && busy > now) {
+        return heuristicThoughtSummary(raw, toolList);
+      }
+      if (active >= 4) return { pending: true, source: 'deepseek' };
+
+      inflight.set(key, 'running');
+      active++;
+      callDeepSeekThought(raw, toolList, resolvedKey)
+        .then((res) => {
+          cache.set(key, res);
+          inflight.delete(key);
+          persist();
+        })
+        .catch((err) => {
+          log('warn', 'highlight.thought.deepseek', { message: err.message });
           inflight.set(key, Date.now() + 60000);
         })
         .finally(() => {

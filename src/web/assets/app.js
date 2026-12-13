@@ -62,7 +62,7 @@ const state = {
     opacity: LS.get('fmux_wp_opacity', 45),
     blur: LS.get('fmux_wp_blur', 6),
   },
-  hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cache: new Map() },
+  hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cot: LS.get('fmux_hl_cot', true), cache: new Map() },
   btw: {
     open: false,
     view: 'chat',
@@ -223,15 +223,18 @@ function syncHlClasses() {
   document.body.classList.toggle('hl-off', !state.hl.on);
   document.body.classList.toggle('hl-fade', state.hl.on && state.hl.fade);
   document.body.classList.toggle('tldr-off', !state.hl.tldr);
+  document.body.classList.toggle('cot-off', !state.hl.cot);
   $('chkHl').checked = state.hl.on;
   $('chkFade').checked = state.hl.fade;
   $('chkFade').disabled = !state.hl.on;
   $('chkTldr').checked = state.hl.tldr;
+  if ($('chkCot')) $('chkCot').checked = state.hl.cot;
 }
 syncHlClasses();
 $('chkHl').onchange = () => { state.hl.on = $('chkHl').checked; LS.set('fmux_hl_on', state.hl.on); syncHlClasses(); applyAllHighlights(); };
 $('chkFade').onchange = () => { state.hl.fade = $('chkFade').checked; LS.set('fmux_hl_fade', state.hl.fade); syncHlClasses(); };
 $('chkTldr').onchange = () => { state.hl.tldr = $('chkTldr').checked; LS.set('fmux_hl_tldr', state.hl.tldr); syncHlClasses(); applyAllHighlights(); };
+if ($('chkCot')) $('chkCot').onchange = () => { state.hl.cot = $('chkCot').checked; LS.set('fmux_hl_cot', state.hl.cot); syncHlClasses(); applyAllThoughtSummaries(); };
 
 
 // Throttled Highlight Scheduler (max concurrency = 2, latest 6 replies newest-first)
@@ -351,6 +354,221 @@ function applyAllHighlights() {
   }
   if (hlQueue.length) pumpHighlightQueue(epoch);
 }
+
+// ---- DeepSeek CoT (Thought) Summary Client Cache & Throttled Scheduler ----
+const cotClientCache = new Map();
+let cotEpoch = 0;
+let cotActive = 0;
+let cotQueue = [];
+let cotQueuedSet = new WeakSet();
+
+function cotCacheKey(raw) {
+  const s = String(raw || '');
+  return `${s.length}:${s.slice(0, 120)}:${s.slice(-80)}`;
+}
+function cotCacheGet(raw) {
+  const k = cotCacheKey(raw);
+  const v = cotClientCache.get(k);
+  if (v !== undefined) {
+    cotClientCache.delete(k);
+    cotClientCache.set(k, v);
+  }
+  return v;
+}
+function cotCacheSet(raw, val) {
+  const k = cotCacheKey(raw);
+  cotClientCache.delete(k);
+  cotClientCache.set(k, val);
+  if (cotClientCache.size > 150) cotClientCache.delete(cotClientCache.keys().next().value);
+}
+function resetThoughtQueue() {
+  cotEpoch++;
+  cotQueue = [];
+  cotQueuedSet = new WeakSet();
+}
+function thoughtRawOf(box) {
+  return (box?.querySelector('.thought-body')?.textContent || '').trim();
+}
+function thoughtToolsOf(box) {
+  const raw = box?.dataset?.cotTools || '';
+  return raw ? raw.split(',').map((x) => x.trim()).filter(Boolean).slice(0, 20) : [];
+}
+function setThoughtBtnState(box, mode) {
+  const btn = box?.querySelector('[data-cot-trigger]');
+  if (!btn) return;
+  btn.classList.remove('is-loading', 'is-done');
+  if (mode === 'loading') {
+    btn.classList.add('is-loading');
+    btn.disabled = true;
+    btn.textContent = '✦ 总结中…';
+    btn.title = 'DeepSeek 正在总结本轮思维链…';
+  } else if (mode === 'done') {
+    btn.classList.add('is-done');
+    btn.disabled = false;
+    btn.textContent = '✦ 已总结';
+    btn.title = '已生成思维链总结（点击展开/收起）';
+  } else {
+    btn.disabled = false;
+    btn.textContent = '✦ 总结思维链';
+    btn.title = '使用 DeepSeek 总结本轮思维链';
+  }
+}
+function paintThoughtSummaryOnto(box, data) {
+  if (!box || !data) return;
+  box.dataset.cotDone = '1';
+  const headline = String(data.headline || '').trim();
+  const steps = Array.isArray(data.steps) ? data.steps.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  const src = String(data.source || 'local');
+  const hlEl = box.querySelector('[data-cot-headline]');
+  if (hlEl) {
+    hlEl.textContent = headline ? `· ${headline}` : '';
+    hlEl.title = headline;
+  }
+  const card = box.querySelector('[data-cot-card]');
+  if (card) {
+    if (headline || steps.length) {
+      const title = src.startsWith('deepseek') ? '✦ DEEPSEEK 思维链总结' : '✦ 思维链速览';
+      const stepsHtml = steps.length
+        ? `<ul class="cot-card-steps">${steps.map((st) => `<li>${esc(st)}</li>`).join('')}</ul>`
+        : '';
+      card.innerHTML = `<div class="cot-card-head"><span class="cot-card-title">${title}</span><span class="cot-card-src">${esc(src)}</span></div>`
+        + (headline ? `<div class="cot-card-headline">${esc(headline)}</div>` : '')
+        + stepsHtml;
+      card.style.display = '';
+    } else {
+      card.innerHTML = '';
+      card.style.display = 'none';
+    }
+  }
+  setThoughtBtnState(box, 'done');
+}
+function pumpThoughtQueue(epoch) {
+  while (cotActive < 2 && cotQueue.length && epoch === cotEpoch) {
+    const item = cotQueue.shift();
+    if (!item) continue;
+    const { box, tries, manual } = item;
+    if (!box.isConnected || box.dataset.cotDone || (!manual && !state.hl.cot)) {
+      cotQueuedSet.delete(box);
+      continue;
+    }
+    const raw = thoughtRawOf(box);
+    if (!raw || (!manual && raw.length < 60)) {
+      cotQueuedSet.delete(box);
+      continue;
+    }
+    const cached = cotCacheGet(raw);
+    if (cached) {
+      cotQueuedSet.delete(box);
+      paintThoughtSummaryOnto(box, cached);
+      continue;
+    }
+    cotActive++;
+    setThoughtBtnState(box, 'loading');
+    const tools = thoughtToolsOf(box);
+    (async () => {
+      try {
+        const res = await api('/api/highlight/thought', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: raw.slice(0, 24000), tools }),
+        });
+        if (epoch !== cotEpoch || !box.isConnected) return;
+        if (res.pending) {
+          if (tries < 8) {
+            const delay = tries === 0 ? 600 : Math.min(1800, 700 + tries * 200);
+            setTimeout(() => {
+              if (epoch === cotEpoch && box.isConnected && !box.dataset.cotDone && (manual || state.hl.cot)) {
+                cotQueue.push({ box, tries: tries + 1, manual });
+                pumpThoughtQueue(epoch);
+              } else {
+                cotQueuedSet.delete(box);
+                if (box.isConnected && !box.dataset.cotDone) setThoughtBtnState(box, 'idle');
+              }
+            }, delay);
+          } else {
+            cotQueuedSet.delete(box);
+            setThoughtBtnState(box, 'idle');
+          }
+          return;
+        }
+        cotQueuedSet.delete(box);
+        cotCacheSet(raw, res);
+        paintThoughtSummaryOnto(box, res);
+      } catch {
+        cotQueuedSet.delete(box);
+        if (box.isConnected && !box.dataset.cotDone) setThoughtBtnState(box, 'idle');
+      } finally {
+        cotActive = Math.max(0, cotActive - 1);
+        if (cotQueue.length) pumpThoughtQueue(cotEpoch);
+      }
+    })();
+  }
+}
+function triggerThoughtSummary(box, { manual = true } = {}) {
+  if (!box || !box.isConnected) return;
+  if (manual) box.classList.add('cot-manual');
+  const raw = thoughtRawOf(box);
+  if (!raw) return;
+  const cached = cotCacheGet(raw);
+  if (cached) {
+    paintThoughtSummaryOnto(box, cached);
+    return;
+  }
+  if (cotQueuedSet.has(box)) return;
+  cotQueuedSet.add(box);
+  if (manual) cotQueue.unshift({ box, tries: 0, manual: true });
+  else cotQueue.push({ box, tries: 0, manual: false });
+  pumpThoughtQueue(cotEpoch);
+}
+function applyAllThoughtSummaries() {
+  const all = [...document.querySelectorAll('.thought-box')];
+  const uncached = [];
+  for (const box of all) {
+    const raw = thoughtRawOf(box);
+    if (!raw) continue;
+    const cached = cotCacheGet(raw);
+    if (cached) {
+      if (!box.dataset.cotDone) paintThoughtSummaryOnto(box, cached);
+      continue;
+    }
+    if (!state.hl.cot || box.dataset.cotDone || box.dataset.cotActive === '1') continue;
+    if (box.closest('details.sys-turn-fold:not([open])')) continue;
+    if (raw.length < 60) continue;
+    uncached.push(box);
+  }
+  if (!state.hl.cot) return;
+  const latest = uncached.slice(-4).reverse();
+  const epoch = cotEpoch;
+  for (const box of latest) {
+    if (!cotQueuedSet.has(box)) {
+      cotQueuedSet.add(box);
+      cotQueue.push({ box, tries: 0, manual: false });
+    }
+  }
+  if (cotQueue.length) pumpThoughtQueue(epoch);
+}
+
+// Event delegation for manual on-demand CoT summary button inside the chat panel (and BTW panel if present).
+[$('panel'), $('btwBody')].filter(Boolean).forEach((container) => {
+  container.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('.thought-sum-btn[data-cot-trigger]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const box = btn.closest('.thought-box');
+    if (!box) return;
+    box.classList.add('cot-manual');
+    const raw = thoughtRawOf(box);
+    const cached = cotCacheGet(raw);
+    if (box.dataset.cotDone === '1' || cached) {
+      if (cached && !box.dataset.cotDone) paintThoughtSummaryOnto(box, cached);
+      box.open = !box.open;
+      return;
+    }
+    box.open = true;
+    triggerThoughtSummary(box, { manual: true });
+  });
+});
 
 async function api(path, opts) {
   const nextOpts = opts ? { ...opts } : {};
@@ -1106,7 +1324,7 @@ function wireTurnButtons(root) {
       if (det.open) {
         chatScroll.sticky = false;
         state.expandedSysTurns.add(k);
-        if (det.classList.contains('sys-turn-fold')) applyAllHighlights();
+        if (det.classList.contains('sys-turn-fold')) { applyAllHighlights(); applyAllThoughtSummaries(); }
       } else {
         state.expandedSysTurns.delete(k);
       }
@@ -1386,7 +1604,15 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTur
   if (t.thoughts?.length) {
     const combined = t.thoughts.join('\n\n---\n\n');
     const openAttr = (!info.foldWholeTurn && isLast && isTurnActive && !t.texts?.length) ? ' open' : '';
-    traceParts.push(`<details class="thought-box"${openAttr}><summary>▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</summary><div class="thought-body">${esc(combined)}</div></details>`);
+    const toolNames = (t.tools || []).map((tl) => tl?.name).filter(Boolean).slice(0, 20).join(',');
+    const cotActive = (isLast && isTurnActive) ? '1' : '0';
+    traceParts.push(
+      `<details class="thought-box"${openAttr} data-cot-active="${cotActive}" data-cot-tools="${esc(toolNames)}">`
+      + `<summary><span class="thought-label">▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</span><span class="thought-headline" data-cot-headline></span><button type="button" class="thought-sum-btn" data-cot-trigger title="使用 DeepSeek 总结本轮思维链">✦ 总结思维链</button></summary>`
+      + `<div class="thought-summary-card" data-cot-card style="display:none"></div>`
+      + `<div class="thought-body">${esc(combined)}</div>`
+      + `</details>`
+    );
   }
   if (t.tools?.length) {
     const rows = t.tools.slice(-8).map((tl) =>
@@ -1777,6 +2003,10 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
           const cached = (state.hl.on || state.hl.tldr) ? hlCacheGet(w.dataset.raw || '') : null;
           if (cached) paintHighlightOnto(w, cached);
         });
+        block.querySelectorAll('.thought-box').forEach((tb) => {
+          const cached = cotCacheGet(thoughtRawOf(tb));
+          if (cached) paintThoughtSummaryOnto(tb, cached);
+        });
         wireTurnButtons(block);
       }
     }
@@ -1825,6 +2055,7 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
   const dialogAppeared = renderAskDialog($('chatDialog'), s, activeDialog);
 
   applyAllHighlights();
+  applyAllThoughtSummaries();
   renderCornerBg(s);
   if (switched) {
     window.PRTSVoice?.seedSpokenTurns(s.key, turns);
@@ -2267,6 +2498,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
 
   if (isSwitchingView) {
     resetHighlightQueue();
+    resetThoughtQueue();
     if (tabAtStart === 'chat' && cache.turns) {
       paintChat(s, cache.turns, cache.dialog, { forceScroll });
     } else if (tabAtStart === 'tasks' && cache.tasksData) {
@@ -4123,6 +4355,7 @@ function openOutlinePopover(anchorEl) {
               det.open = true;
               if (det.dataset.syskey) state.expandedSysTurns.add(det.dataset.syskey);
               applyAllHighlights();
+              applyAllThoughtSummaries();
             }
             chatScroll.sticky = false;
             block.scrollIntoView({ behavior: 'smooth', block: 'start' });
