@@ -1819,7 +1819,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   assert.ok(agyRev && codexRev, 'both agy and codex reviewers must be present');
   const codexSpawn = spawned.find((s) => s.name === codexRev.name);
   assert.match(codexSpawn.command, /--model 'gpt-6\.3-astra'/);
-  assert.match(codexSpawn.command, /model_reasoning_effort="high"/);
+  assert.match(codexSpawn.command, /model_reasoning_effort="xhigh"/);
 
   // 2) First reviewer approves -> waits for peer reviewer!
   const v1 = await h.router.api['team.council.verdict']({
