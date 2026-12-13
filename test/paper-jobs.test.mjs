@@ -33,7 +33,11 @@ function makeTempPapersDir(t) {
 test('buildPaperJobCommand constructs non-interactive CLI commands for agy, claude, codex, dsh', () => {
   const agy = buildPaperJobCommand({ agent: 'agy', prompt: 'hello' });
   assert.equal(agy.cmd, 'agy');
-  assert.deepEqual(agy.args, ['-p', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', 'hello']);
+  assert.deepEqual(agy.args, ['--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', '-p=hello']);
+
+  const agyDashPrompt = buildPaperJobCommand({ agent: 'agy', prompt: '--focus on ablations' });
+  assert.equal(agyDashPrompt.cmd, 'agy');
+  assert.deepEqual(agyDashPrompt.args, ['--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', '-p=--focus on ablations']);
 
   const claude = buildPaperJobCommand({ agent: 'claude', prompt: 'hello' });
   assert.equal(claude.cmd, 'claude');
@@ -45,7 +49,51 @@ test('buildPaperJobCommand constructs non-interactive CLI commands for agy, clau
 
   const dsh = buildPaperJobCommand({ agent: 'dsh', prompt: 'hello' });
   assert.equal(dsh.cmd, 'agy');
-  assert.ok(dsh.args.includes('-p'));
+  assert.deepEqual(dsh.args, ['--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', '-p=hello']);
+});
+
+test('paperJobManager: non-zero exit attaches log tail error summary (Error: priority, 160-char cap, empty fallback)', (t) => {
+  const { papersDir } = makeTempPapersDir(t);
+  const paperLib = createPaperLibrary({ papersDir });
+
+  const spawned = [];
+  const mgr = createPaperJobManager({
+    paperLib,
+    maxConcurrent: 3,
+    readMemPct: () => 30,
+    spawnFn: (cmd, args, opts) => {
+      const child = makeMockChild(0);
+      spawned.push({ cmd, args, opts, child });
+      return child;
+    },
+  });
+  t.after(() => mgr.close());
+
+  // 1) Prioritizes Error: line over earlier non-error output and skips [paper-job] / blank lines
+  const jErr = mgr.enqueue({ sourceType: 'arxiv', source: '2510.25889', mode: 'briefing', agent: 'agy' });
+  spawned[0].child.stdout.emit('data', '\nStarting paper reader...\n');
+  spawned[0].child.stderr.emit('data', 'Error: invalid CLI flag ordering\nMore details here\n');
+  spawned[0].child.emit('close', 2, null);
+  const errJob = mgr.snapshot().jobs.find((x) => x.id === jErr.id);
+  assert.equal(errJob.status, 'failed');
+  assert.equal(errJob.exitCode, 2);
+  assert.equal(errJob.error, '退出码 2 · Error: invalid CLI flag ordering');
+
+  // 2) Falls back to first non-empty line when no Error:/error: line exists, truncated to 160 chars
+  const jLong = mgr.enqueue({ sourceType: 'arxiv', source: '2510.25889', mode: 'briefing', agent: 'agy' });
+  const longLine = 'X'.repeat(220);
+  spawned[1].child.stderr.emit('data', `\n  ${longLine}  \nsecond line\n`);
+  spawned[1].child.emit('close', 1, null);
+  const longJob = mgr.snapshot().jobs.find((x) => x.id === jLong.id);
+  assert.equal(longJob.status, 'failed');
+  assert.equal(longJob.error, `退出码 1 · ${'X'.repeat(160)}`);
+
+  // 3) Keeps plain exit code message when log has only [paper-job] lines / empty output
+  const jEmpty = mgr.enqueue({ sourceType: 'arxiv', source: '2510.25889', mode: 'briefing', agent: 'agy' });
+  spawned[2].child.emit('close', 2, null);
+  const emptyJob = mgr.snapshot().jobs.find((x) => x.id === jEmpty.id);
+  assert.equal(emptyJob.status, 'failed');
+  assert.equal(emptyJob.error, '退出码 2');
 });
 
 test('paperJobManager: concurrency cap 2, bounded log reading, auto-drain queue, resultPaperId, cancel, retry, dismiss, restart recovery, and _jobs ignored by listPapers', async (t) => {

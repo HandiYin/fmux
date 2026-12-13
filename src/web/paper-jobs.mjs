@@ -12,6 +12,8 @@ const DEFAULT_MEM_LIMIT_PCT = 60;
 const DEFAULT_POLL_INTERVAL_MS = 15000;
 const DEFAULT_TAIL_BYTES = 32768;
 const MAX_TAIL_BYTES = 256 * 1024;
+const ERROR_SUMMARY_TAIL_BYTES = 16384;
+const ERROR_SUMMARY_MAX_LEN = 160;
 const CANCEL_KILL_DELAY_MS = 2000;
 
 export function readSystemMemUsedPct(meminfoPath = '/proc/meminfo') {
@@ -56,7 +58,7 @@ export function buildPaperJobCommand({ agent = 'agy', prompt = '' } = {}) {
   return {
     agent: cleanAgent,
     cmd: 'agy',
-    args: ['-p', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', textPrompt],
+    args: ['--dangerously-skip-permissions', '--model', 'gemini-4-neon-medium', '--output-format', 'text', `-p=${textPrompt}`],
   };
 }
 
@@ -94,6 +96,43 @@ function makeJobId() {
   const ts = Date.now().toString(36);
   const rand = crypto.randomBytes(3).toString('hex');
   return `pj_${ts}_${rand}`;
+}
+
+function extractLogErrorSummary(logPath) {
+  if (!logPath) return '';
+  let fd;
+  try {
+    if (!fs.existsSync(logPath)) return '';
+    fd = fs.openSync(logPath, 'r');
+    const st = fs.fstatSync(fd);
+    const size = st.size || 0;
+    if (size <= 0) return '';
+    const readLen = Math.min(size, ERROR_SUMMARY_TAIL_BYTES);
+    const offset = Math.max(0, size - readLen);
+    const buf = Buffer.alloc(readLen);
+    fs.readSync(fd, buf, 0, readLen, offset);
+    let text = buf.toString('utf8');
+    const lastStart = text.lastIndexOf('[paper-job] id=');
+    if (lastStart >= 0) {
+      const nl = text.indexOf('\n', lastStart);
+      text = nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    const candidates = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+      if (!line || line.startsWith('[paper-job]')) continue;
+      candidates.push(line);
+    }
+    if (!candidates.length) return '';
+    const errLine = candidates.find((line) => /error:/i.test(line)) || candidates[0];
+    return errLine.slice(0, ERROR_SUMMARY_MAX_LEN);
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 function publicJob(j) {
@@ -342,7 +381,13 @@ export function createPaperJobManager({
           appendLog(job.logPath, `\n[paper-job] finished exitCode=0 resultPaperId=${job.resultPaperId || '-'}\n`);
         } else {
           job.status = 'failed';
-          job.error = signal ? `进程被信号 ${signal} 终止` : `退出码 ${code ?? 'unknown'}`;
+          if (signal) {
+            job.error = `进程被信号 ${signal} 终止`;
+          } else {
+            const detail = extractLogErrorSummary(job.logPath);
+            const codeLabel = `退出码 ${code ?? 'unknown'}`;
+            job.error = detail ? `${codeLabel} · ${detail}` : codeLabel;
+          }
           appendLog(job.logPath, `\n[paper-job] failed exitCode=${code ?? 'null'} signal=${signal || '-'}\n`);
         }
       }
