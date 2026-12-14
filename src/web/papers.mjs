@@ -1610,8 +1610,11 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       '   - **防卡死与下载提速要求**：下载外部网页/arXiv/GitHub/PDF 前，先检测本机代理 `127.0.0.1:7897`（如 `(exec 3<>/dev/tcp/127.0.0.1/7897) 2>/dev/null && export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897`，可比直连提速 50×+）；所有 `curl` 必须带 `--connect-timeout 15 --max-time 120` 严禁无超时挂死；大文件先下载到 `/tmp/` 或 `.part` 临时文件，下载完成后再原子 `mv` 入目标目录（避免半成品 PDF 提前暴露在 03 // PAPERS）。',
     ];
 
-    const printPdfDirective = cleanMode === 'briefing'
+    const briefingDirectives = cleanMode === 'briefing'
       ? [
+        '   - **彻底去黑话与裸代号**：严禁使用比喻和自造黑话（如「阶梯、黄金桥、甜点、两难撕裂、倒 U 顶点、指数级坍缩、稀释悬崖、病灶」等），禁止直接丢未解释的内部代号、论文缩写、代码变量名或裸公式符号；首次出现专业术语/缩写必须用平实中文写清含义，如实写清做了什么、改了什么、测出什么。',
+        '   - **讲透细节、禁止走马观花**：正文须达到深度精读细度（建议 3,500–7,000 中文字，拒绝压缩成几百字提纲），必须包含：① 3–5 条平实核心结论；② 端到端真实任务具体实例逐步走查（从原始输入到每步处理/输出/异常纠错/结束判定）；③ 每个核心模块的完整步骤、数据构造/清洗、训练目标、超参工程细节、消融对比数字与适用边界；④ 评测基准/基线介绍、主实验逐项解读与失败案例/局限性分析；⑤ 完整符号定义表与不跳步推导统一放入文末 `Supplement`。',
+        '   - **配图规范**：架构/流程/对比框图优先参考 SPAR 瑞士编辑单色风（纯白底细线 + 琥珀金 `#C98A00` 唯一高亮 + 砖红 `#A63A2B` 异常虚线 + 框内嵌关键指标），定量图基于论文真实数字绘制；所有生成图须逐张目视核验，确保零重叠、零截断、中文无乱码。',
         '   - **标题规范**：`README.md` 一级标题 `# <标题>` 直接写论文标题，**禁止**以「文献精读：」「论文精读：」开头。',
         `   - **可打印 A4 PDF 版本**：写完 \`README.md\` 后默认执行 \`python3 /home/ubuntu/.local/share/fmux-release/scripts/md_to_print_pdf.py --paper-dir ${lockedDir || `${rootReal}/<arxiv_id_or_slug>`}\` 生成 \`briefing_print.pdf\`。`,
       ]
@@ -1623,9 +1626,9 @@ export function createPaperLibrary({ papersDir = DEFAULT_PAPERS_DIR } = {}) {
       `1. **论文来源**：${sourceDesc}`,
       ...(sourceDirective ? [`   - **抓取与解析要求**：${sourceDirective}`] : []),
       ...((stype === 'url' || stype === 'web' || stype === 'arxiv') && !lockedDir ? downloadGuard : []),
-      `2. **精读模式**：\`${cleanMode}\`${cleanMode === 'rl101' ? '（第一性原理递进教程 + 真实可运行 Toy Demo + OmniEgoCap 风格 GIF 动画）' : '（Takeaway-First 速读简报 + 直观 OmniEgoCap 图解 + Supplement 数学推导）'}`,
+      `2. **精读模式**：\`${cleanMode}\`${cleanMode === 'rl101' ? '（第一性原理递进教程 + 真实可运行 Toy Demo + OmniEgoCap 风格 GIF 动画）' : '（深度平实精读：零黑话去裸代号 + 端到端实例走查 + 全模块实现细节与消融 + SPAR 极简框图 + Supplement 数学推导）'}`,
       outputDirective,
-      ...printPdfDirective,
+      ...briefingDirectives,
       ...(cleanFocus ? [`4. **用户特别关注点**：${cleanFocus}`] : []),
       '',
       '完成后请确认所有图片/GIF 已逐张目视核验，并在末尾给出落盘文件路径。',

@@ -1115,3 +1115,42 @@ test('03 // PAPERS title prefix stripping, briefing_print.pdf separation, and PO
   assert.match(spawnedJobs.at(-1).prompt, /禁止.*文献精读/);
   assert.match(spawnedJobs.at(-1).prompt, /md_to_print_pdf\.py --paper-dir/);
 });
+
+test('03 // PAPERS prepareReadSession briefing prompt enforces deep plain-language spec, concrete walkthrough, SPAR diagrams, and briefing_print.pdf', async (t) => {
+  const { h, spawnedJobs, paperJobSpawnFn, paperJobReadMemPct } = makeEnv(t);
+  const web = await startWebServer({ router: h.router, cfg: h.cfg, paperJobSpawnFn, paperJobReadMemPct });
+  t.after(() => web.close());
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer paper-tok', 'Content-Type': 'application/json' };
+
+  const readRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ sourceType: 'arxiv', source: '2612.02557', mode: 'briefing', agent: 'codex' }),
+  });
+  assert.equal(readRes.status, 200);
+  const briefingPrompt = spawnedJobs.at(-1).prompt;
+  assert.match(briefingPrompt, /深度平实精读/);
+  assert.doesNotMatch(briefingPrompt, /Takeaway-First\s*速读简报/);
+  assert.match(briefingPrompt, /彻底去黑话与裸代号/);
+  assert.match(briefingPrompt, /讲透细节、禁止走马观花/);
+  assert.match(briefingPrompt, /端到端真实任务具体实例逐步走查/);
+  assert.match(briefingPrompt, /SPAR\s*瑞士编辑单色风/);
+  assert.match(briefingPrompt, /Supplement/);
+  assert.match(briefingPrompt, /禁止.*文献精读/);
+  assert.match(briefingPrompt, /md_to_print_pdf\.py --paper-dir/);
+  assert.match(briefingPrompt, /briefing_print\.pdf/);
+  assert.match(briefingPrompt, /127\.0\.0\.1:7897/);
+  assert.match(briefingPrompt, /--connect-timeout 15 --max-time 120/);
+
+  // rl101 mode keeps its own tutorial prompt without briefing-only print-pdf directive
+  const rlRes = await fetch(`${base}/api/papers/read`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ paperId: '2611.18562_pear_rurl', mode: 'rl101', agent: 'codex' }),
+  });
+  assert.equal(rlRes.status, 200);
+  const rlPrompt = spawnedJobs.at(-1).prompt;
+  assert.match(rlPrompt, /第一性原理递进教程/);
+  assert.doesNotMatch(rlPrompt, /briefing_print\.pdf/);
+});
