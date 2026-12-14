@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  mergeAgyQuotaMonotonic,
+  mergeCodexQuotaMonotonic,
+  mergeQuotaBucketMonotonic,
   parseAgyQuotaPayload,
   parseCodexRateLimitsPayload,
   probeCodexRateLimits,
@@ -170,4 +173,283 @@ test('UI and app.js render AGY + Codex weekly quota and remove Claude/3P labels'
   assert.match(appJs, /AGY 5H 滚动窗口/);
   assert.match(appJs, /CODEX WEEKLY/);
   assert.match(appJs, /CODEX 5H 滚动窗口/);
+});
+
+function writeAtomicJson(filePath, obj) {
+  const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj));
+  fs.renameSync(tmp, filePath);
+}
+
+test('mergeQuotaBucketMonotonic blocks same-cycle bounce-back, allows downward & new-cycle, blocks old-cycle, and honors force', () => {
+  const wkCycle1 = '2026-12-18T00:00:00.000Z';
+  const wkCycle1Jitter = '2026-12-18T00:00:30.000Z';
+  const wkCycle2 = '2026-12-25T00:00:00.000Z';
+
+  const b831 = { remainingFraction: 0.831, remainingPct: 83.1, resetTime: wkCycle1, resetInSec: 10000, disabled: false };
+  const b838 = { remainingFraction: 0.838, remainingPct: 83.8, resetTime: wkCycle1, resetInSec: 10000, disabled: false };
+  const b838Jitter = { remainingFraction: 0.838, remainingPct: 83.8, resetTime: wkCycle1Jitter, resetInSec: 10030, disabled: false };
+  const b825 = { remainingFraction: 0.825, remainingPct: 82.5, resetTime: wkCycle1, resetInSec: 9900, disabled: false };
+  const bNewCycle = { remainingFraction: 1, remainingPct: 100, resetTime: wkCycle2, resetInSec: 604800, disabled: false };
+  const bOldCycleLow = { remainingFraction: 0.12, remainingPct: 12, resetTime: wkCycle1, resetInSec: 0, disabled: false };
+  const bNoReset = { remainingFraction: 0.5, remainingPct: 50, resetTime: '', resetInSec: 0, disabled: false };
+
+  // Null handling
+  assert.deepEqual(mergeQuotaBucketMonotonic(null, b831), b831);
+  assert.deepEqual(mergeQuotaBucketMonotonic(b831, null), b831);
+
+  // Same cycle: higher fraction rejected
+  assert.equal(mergeQuotaBucketMonotonic(b831, b838).remainingPct, 83.1);
+  assert.equal(mergeQuotaBucketMonotonic(b831, b838Jitter).remainingPct, 83.1);
+
+  // Same cycle: lower fraction accepted
+  assert.equal(mergeQuotaBucketMonotonic(b831, b825).remainingPct, 82.5);
+
+  // New reset cycle (> +60s): jump back to 100% accepted
+  assert.equal(mergeQuotaBucketMonotonic(b825, bNewCycle).remainingPct, 100);
+  assert.equal(mergeQuotaBucketMonotonic(b825, bNewCycle).resetTime, wkCycle2);
+
+  // Old reset cycle (< -60s): rejected even if remainingFraction is lower
+  assert.equal(mergeQuotaBucketMonotonic(bNewCycle, bOldCycleLow).remainingPct, 100);
+  assert.equal(mergeQuotaBucketMonotonic(bNewCycle, bOldCycleLow).resetTime, wkCycle2);
+
+  // Previous had no resetTime, next has resetTime -> accept next
+  assert.equal(mergeQuotaBucketMonotonic(bNoReset, b838).remainingPct, 83.8);
+
+  // Force override accepts upward adjustment in same cycle
+  assert.equal(mergeQuotaBucketMonotonic(b831, b838, { force: true }).remainingPct, 83.8);
+});
+
+test('mergeAgyQuotaMonotonic handles account switching, per-bucket monotonicity, and force override', () => {
+  const wk = '2026-12-18T00:00:00.000Z';
+  const h5 = '2026-12-12T17:00:00.000Z';
+  const h5Next = '2026-12-12T22:00:00.000Z';
+
+  const prev = parseAgyQuotaPayload({
+    email: 'alice@example.com',
+    plan_tier: 'ultra',
+    quota: {
+      'gemini-weekly': { remaining_fraction: 0.831, reset_time: wk },
+      'gemini-5h': { remaining_fraction: 0.6, reset_time: h5 },
+    },
+  }, { updatedAt: 1000 });
+
+  // Stale weekly (0.838) rejected while 5h advances to new cycle (1.0)
+  const nextMixed = parseAgyQuotaPayload({
+    email: 'alice@example.com',
+    plan_tier: 'ultra',
+    quota: {
+      'gemini-weekly': { remaining_fraction: 0.838, reset_time: wk },
+      'gemini-5h': { remaining_fraction: 1.0, reset_time: h5Next },
+    },
+  }, { updatedAt: 2000 });
+
+  const merged = mergeAgyQuotaMonotonic(prev, nextMixed);
+  assert.equal(merged.geminiWeekly.remainingPct, 83.1);
+  assert.equal(merged.gemini5h.remainingPct, 100);
+  assert.equal(merged.gemini5h.resetTime, h5Next);
+  assert.equal(merged.updatedAt, 2000);
+
+  // Switching email resets quota even when higher
+  const otherAccount = parseAgyQuotaPayload({
+    email: 'bob@example.com',
+    plan_tier: 'pro',
+    quota: {
+      'gemini-weekly': { remaining_fraction: 0.99, reset_time: wk },
+      'gemini-5h': { remaining_fraction: 1.0, reset_time: h5 },
+    },
+  }, { updatedAt: 3000 });
+  const switched = mergeAgyQuotaMonotonic(prev, otherAccount);
+  assert.equal(switched.email, 'bob@example.com');
+  assert.equal(switched.planTier, 'pro');
+  assert.equal(switched.geminiWeekly.remainingPct, 99);
+
+  // Force accepts upward adjustment on same account
+  const forced = mergeAgyQuotaMonotonic(prev, nextMixed, { force: true });
+  assert.equal(forced.geminiWeekly.remainingPct, 83.8);
+});
+
+test('mergeCodexQuotaMonotonic prevents same-cycle bounce-back and honors force for live app-server', () => {
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const resetWk = Math.floor((now + 5 * 86400 * 1000) / 1000);
+  const reset5h = Math.floor((now + 3600 * 1000) / 1000);
+
+  const prev = parseCodexRateLimitsPayload({
+    rateLimits: {
+      primary: { usedPercent: 30, windowDurationMins: 10080, resetsAt: resetWk },
+      secondary: { usedPercent: 40, windowDurationMins: 300, resetsAt: reset5h },
+      planType: 'pro',
+    },
+  }, { updatedAt: 1000, now });
+
+  const staleHigher = parseCodexRateLimitsPayload({
+    rateLimits: {
+      primary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: resetWk },
+      secondary: { usedPercent: 25, windowDurationMins: 300, resetsAt: reset5h },
+      planType: 'pro',
+    },
+  }, { updatedAt: 2000, now });
+
+  const merged = mergeCodexQuotaMonotonic(prev, staleHigher);
+  assert.equal(merged.codexWeekly.remainingPct, 70);
+  assert.equal(merged.codex5h.remainingPct, 60);
+  assert.equal(merged.updatedAt, 2000);
+
+  // Force with live app-server (or plain object) accepts upward value
+  const forced = mergeCodexQuotaMonotonic(prev, { ...staleHigher, probeSource: 'app-server' }, { force: true });
+  assert.equal(forced.codexWeekly.remainingPct, 80);
+
+  // Force with rollout fallback still enforces monotonic guard
+  const forcedRollout = mergeCodexQuotaMonotonic(prev, { ...staleHigher, probeSource: 'rollout' }, { force: true });
+  assert.equal(forcedRollout.codexWeekly.remainingPct, 70);
+});
+
+test('QuotaMonitor filters stale bounce-back, persists agy-quota-best.json across restarts, handles cycle & email changes, and supports force refresh', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-mono-'));
+  try {
+    const agyFile = path.join(stateDir, 'agy-quota.json');
+    const bestFile = path.join(stateDir, 'agy-quota-best.json');
+    const wkCycle1 = '2026-12-18T00:00:00.000Z';
+    const wkCycle2 = '2026-12-25T00:00:00.000Z';
+    const h5Cycle1 = '2026-12-12T17:00:00.000Z';
+    const t0 = Date.UTC(2026, 11, 12, 12, 0, 0);
+
+    // 1. Initial reading: 83.1%
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.831, reset_time: wkCycle1 },
+        'gemini-5h': { remaining_fraction: 0.9, reset_time: h5Cycle1 },
+      },
+    });
+    const mon1 = new QuotaMonitor({ stateDir, autoProbe: false });
+    const snap1 = mon1.snapshot(t0);
+    assert.equal(snap1.geminiWeekly.remainingPct, 83.1);
+    assert.equal(snap1.gemini5h.resetInSec, 5 * 3600);
+    assert.ok(fs.existsSync(bestFile));
+    const bestMtime1 = fs.statSync(bestFile).mtimeMs;
+
+    // 2. Idle agy process overwrites with stale higher fraction 0.838 (same cycle) -> blocked, no rewrite
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.838, reset_time: wkCycle1 },
+        'gemini-5h': { remaining_fraction: 0.95, reset_time: h5Cycle1 },
+      },
+    });
+    const snap2 = mon1.snapshot(t0 + 60_000);
+    assert.equal(snap2.geminiWeekly.remainingPct, 83.1);
+    assert.equal(snap2.gemini5h.remainingPct, 90);
+    // resetInSec still refreshes dynamically with `now`
+    assert.equal(snap2.gemini5h.resetInSec, 5 * 3600 - 60);
+    assert.equal(fs.statSync(bestFile).mtimeMs, bestMtime1);
+
+    // 3. Lower fraction 0.825 in same cycle -> accepted & persisted
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.825, reset_time: wkCycle1 },
+        'gemini-5h': { remaining_fraction: 0.88, reset_time: h5Cycle1 },
+      },
+    });
+    const snap3 = mon1.snapshot(t0 + 120_000);
+    assert.equal(snap3.geminiWeekly.remainingPct, 82.5);
+    assert.equal(snap3.gemini5h.remainingPct, 88);
+    mon1.close();
+
+    // 4. Simulate restart while stale idle process wrote 0.838 into agy-quota.json
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.838, reset_time: wkCycle1 },
+        'gemini-5h': { remaining_fraction: 0.95, reset_time: h5Cycle1 },
+      },
+    });
+    const mon2 = new QuotaMonitor({ stateDir, autoProbe: false });
+    const snapAfterRestart = mon2.snapshot(t0 + 180_000);
+    assert.equal(snapAfterRestart.geminiWeekly.remainingPct, 82.5);
+    assert.equal(snapAfterRestart.gemini5h.remainingPct, 88);
+
+    // 5. Cross reset cycle -> resets to 100%, then old-cycle stale write is blocked
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 1.0, reset_time: wkCycle2 },
+        'gemini-5h': { remaining_fraction: 0.88, reset_time: h5Cycle1 },
+      },
+    });
+    const snapCycle2 = mon2.snapshot(t0 + 240_000);
+    assert.equal(snapCycle2.geminiWeekly.remainingPct, 100);
+    assert.equal(snapCycle2.geminiWeekly.resetTime, wkCycle2);
+
+    writeAtomicJson(agyFile, {
+      email: 'dev@example.com',
+      plan_tier: 'ultra',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.15, reset_time: wkCycle1 },
+        'gemini-5h': { remaining_fraction: 0.88, reset_time: h5Cycle1 },
+      },
+    });
+    const snapOldBlocked = mon2.snapshot(t0 + 300_000);
+    assert.equal(snapOldBlocked.geminiWeekly.remainingPct, 100);
+    assert.equal(snapOldBlocked.geminiWeekly.resetTime, wkCycle2);
+
+    // 6. Account switch resets quota
+    writeAtomicJson(agyFile, {
+      email: 'other@example.com',
+      plan_tier: 'pro',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.72, reset_time: wkCycle2 },
+        'gemini-5h': { remaining_fraction: 0.99, reset_time: h5Cycle1 },
+      },
+    });
+    const snapSwitched = mon2.snapshot(t0 + 360_000);
+    assert.equal(snapSwitched.email, 'other@example.com');
+    assert.equal(snapSwitched.geminiWeekly.remainingPct, 72);
+    assert.equal(snapSwitched.gemini5h.remainingPct, 99);
+
+    // 7. Failed active probe during refresh({ force: true }) must NOT allow stale disk bounce-back
+    writeAtomicJson(agyFile, {
+      email: 'other@example.com',
+      plan_tier: 'pro',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.91, reset_time: wkCycle2 },
+        'gemini-5h': { remaining_fraction: 0.99, reset_time: h5Cycle1 },
+      },
+    });
+    mon2.probeAgy = async () => ({ ok: false });
+    mon2.probeCodex = async () => null;
+    const snapFailedForce = await mon2.refresh({ force: true });
+    assert.equal(snapFailedForce.geminiWeekly.remainingPct, 72);
+
+    // 8. Successful active probe during refresh({ force: true }) accepts upward adjustment (e.g. quota top-up)
+    const toppedUpRaw = {
+      email: 'other@example.com',
+      plan_tier: 'pro',
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.95, reset_time: wkCycle2 },
+        'gemini-5h': { remaining_fraction: 1.0, reset_time: h5Cycle1 },
+      },
+    };
+    mon2.probeAgy = async () => {
+      writeAtomicJson(agyFile, toppedUpRaw);
+      return { ok: true, raw: toppedUpRaw, mtimeMs: Date.now() };
+    };
+    mon2.probeCodex = async () => null;
+    const snapForcedOk = await mon2.refresh({ force: true });
+    assert.equal(snapForcedOk.geminiWeekly.remainingPct, 95);
+    assert.equal(snapForcedOk.gemini5h.remainingPct, 100);
+
+    // Verify persisted bestAgy was updated to 95%
+    const persisted = JSON.parse(fs.readFileSync(bestFile, 'utf8'));
+    assert.equal(persisted.geminiWeekly.remainingPct, 95);
+    mon2.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });

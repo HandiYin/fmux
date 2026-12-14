@@ -343,6 +343,159 @@ export async function probeCodexRateLimits({
   return readCodexRateLimitsFromRollouts(codexHome);
 }
 
+const CYCLE_TOLERANCE_MS = 60_000;
+
+function parseBucketResetMs(bucket) {
+  const rt = bucket?.resetTime;
+  if (!rt || typeof rt !== 'string' || rt.startsWith('1970-')) return 0;
+  const ms = Date.parse(rt);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function refreshBucketResetInSec(bucket, now = Date.now()) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const resetMs = parseBucketResetMs(bucket);
+  if (resetMs > 0) {
+    const resetInSec = resetMs > now ? Math.max(0, Math.round((resetMs - now) / 1000)) : 0;
+    if (resetInSec !== bucket.resetInSec) {
+      return { ...bucket, resetInSec };
+    }
+  }
+  return bucket;
+}
+
+export function mergeQuotaBucketMonotonic(prev, next, { force = false } = {}) {
+  if (!prev) return next || null;
+  if (!next) return prev;
+  if (force) return next;
+
+  const prevResetMs = parseBucketResetMs(prev);
+  const nextResetMs = parseBucketResetMs(next);
+
+  if (nextResetMs > 0 && prevResetMs > 0) {
+    if (nextResetMs > prevResetMs + CYCLE_TOLERANCE_MS) return next;
+    if (prevResetMs > nextResetMs + CYCLE_TOLERANCE_MS) return prev;
+  } else if (nextResetMs > 0 && prevResetMs === 0) {
+    return next;
+  }
+
+  return next.remainingFraction <= prev.remainingFraction ? next : prev;
+}
+
+export function mergeAgyQuotaMonotonic(prev, next, { force = false } = {}) {
+  if (!prev) return next || null;
+  if (!next) return prev;
+  if (force) return next;
+  if (prev.email && next.email && prev.email !== next.email) return next;
+
+  return {
+    source: next.source || prev.source || 'agy',
+    updatedAt: Math.max(prev.updatedAt || 0, next.updatedAt || 0),
+    email: next.email || prev.email || '',
+    planTier: next.planTier || prev.planTier || '',
+    geminiWeekly: mergeQuotaBucketMonotonic(prev.geminiWeekly, next.geminiWeekly),
+    gemini5h: mergeQuotaBucketMonotonic(prev.gemini5h, next.gemini5h),
+    thirdPartyWeekly: mergeQuotaBucketMonotonic(prev.thirdPartyWeekly, next.thirdPartyWeekly),
+    thirdParty5h: mergeQuotaBucketMonotonic(prev.thirdParty5h, next.thirdParty5h),
+  };
+}
+
+export function mergeCodexQuotaMonotonic(prev, next, { force = false } = {}) {
+  if (!prev) return next || null;
+  if (!next) return prev;
+  const allowForce = Boolean(force) && next.probeSource !== 'rollout';
+  if (allowForce) return next;
+
+  return {
+    source: next.source || prev.source || 'codex',
+    updatedAt: Math.max(prev.updatedAt || 0, next.updatedAt || 0),
+    planTier: next.planTier || prev.planTier || '',
+    codexPlanTier: next.codexPlanTier || prev.codexPlanTier || '',
+    credits: next.credits ?? prev.credits ?? null,
+    codexWeekly: mergeQuotaBucketMonotonic(prev.codexWeekly, next.codexWeekly),
+    codex5h: mergeQuotaBucketMonotonic(prev.codex5h, next.codex5h),
+  };
+}
+
+function refreshAgyResetInSec(agy, now = Date.now()) {
+  if (!agy) return null;
+  return {
+    ...agy,
+    geminiWeekly: refreshBucketResetInSec(agy.geminiWeekly, now),
+    gemini5h: refreshBucketResetInSec(agy.gemini5h, now),
+    thirdPartyWeekly: refreshBucketResetInSec(agy.thirdPartyWeekly, now),
+    thirdParty5h: refreshBucketResetInSec(agy.thirdParty5h, now),
+  };
+}
+
+function refreshCodexResetInSec(codex, now = Date.now()) {
+  if (!codex) return null;
+  return {
+    ...codex,
+    codexWeekly: refreshBucketResetInSec(codex.codexWeekly, now),
+    codex5h: refreshBucketResetInSec(codex.codex5h, now),
+  };
+}
+
+function normalizePersistedBucket(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const frac = Number(raw.remainingFraction);
+  if (!Number.isFinite(frac)) return null;
+  const clamped = Math.max(0, Math.min(1, frac));
+  const resetTime = typeof raw.resetTime === 'string' && raw.resetTime && !raw.resetTime.startsWith('1970-')
+    ? raw.resetTime
+    : '';
+  const resetInSec = Math.max(0, Math.round(Number(raw.resetInSec) || 0));
+  return {
+    remainingFraction: clamped,
+    remainingPct: Math.round(clamped * 1000) / 10,
+    resetTime,
+    resetInSec,
+    disabled: Boolean(raw.disabled),
+  };
+}
+
+function normalizePersistedAgy(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const geminiWeekly = normalizePersistedBucket(raw.geminiWeekly);
+  const gemini5h = normalizePersistedBucket(raw.gemini5h);
+  const thirdPartyWeekly = normalizePersistedBucket(raw.thirdPartyWeekly);
+  const thirdParty5h = normalizePersistedBucket(raw.thirdParty5h);
+  if (!geminiWeekly && !gemini5h && !thirdPartyWeekly && !thirdParty5h) return null;
+  return {
+    source: 'agy',
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
+    email: String(raw.email || ''),
+    planTier: String(raw.planTier || ''),
+    geminiWeekly,
+    gemini5h,
+    thirdPartyWeekly,
+    thirdParty5h,
+  };
+}
+
+function bucketMeaningfullyChanged(prev, next) {
+  if (Boolean(prev) !== Boolean(next)) return true;
+  if (!prev || !next) return false;
+  if (prev.remainingFraction !== next.remainingFraction) return true;
+  if ((prev.resetTime || '') !== (next.resetTime || '')) return true;
+  if (Boolean(prev.disabled) !== Boolean(next.disabled)) return true;
+  return false;
+}
+
+function hasAgyQuotaMeaningfulChange(prev, next) {
+  if (!next) return false;
+  if (!prev) return true;
+  if ((prev.email || '') !== (next.email || '')) return true;
+  if ((prev.planTier || '') !== (next.planTier || '')) return true;
+  return (
+    bucketMeaningfullyChanged(prev.geminiWeekly, next.geminiWeekly) ||
+    bucketMeaningfullyChanged(prev.gemini5h, next.gemini5h) ||
+    bucketMeaningfullyChanged(prev.thirdPartyWeekly, next.thirdPartyWeekly) ||
+    bucketMeaningfullyChanged(prev.thirdParty5h, next.thirdParty5h)
+  );
+}
+
 // Tracks Antigravity CLI (`agy`) and Codex CLI (`codex`) weekly & 5-hour quota remaining fractions.
 export class QuotaMonitor {
   constructor({
@@ -358,6 +511,7 @@ export class QuotaMonitor {
     this.refreshIntervalMs = refreshIntervalMs;
     this.autoProbe = Boolean(autoProbe && stateDir && !stateDir.startsWith('/nonexistent'));
     this.file = stateDir ? path.join(stateDir, 'agy-quota.json') : '';
+    this.bestAgyFile = stateDir ? path.join(stateDir, 'agy-quota-best.json') : '';
     this.codexFile = stateDir ? path.join(stateDir, 'codex-quota.json') : '';
     this.hookFile = stateDir ? path.join(stateDir, 'agy-quota-hook.sh') : '';
     this.cachedRev = '';
@@ -366,6 +520,8 @@ export class QuotaMonitor {
     this.codexCachedRev = '';
     this.codexCachedRaw = null;
     this.codexCachedMtime = 0;
+    this.bestAgy = this.readBestAgyFromDisk();
+    this.bestCodex = null;
     this.refreshing = false;
     this.refreshPromise = null;
     this.timer = null;
@@ -373,6 +529,38 @@ export class QuotaMonitor {
     if (this.autoProbe) {
       this.ensureHookScript();
       this.start();
+    }
+  }
+
+  readFileRev(filePath) {
+    if (!filePath) return '';
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return '';
+    }
+  }
+
+  readBestAgyFromDisk() {
+    if (!this.bestAgyFile) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.bestAgyFile, 'utf8'));
+      return normalizePersistedAgy(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  writeBestAgyToDisk(payload) {
+    if (!this.bestAgyFile || !payload) return;
+    try {
+      fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.bestAgyFile}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+      fs.renameSync(tmp, this.bestAgyFile);
+    } catch (err) {
+      log('warn', 'quota.agy.best.write', { message: err.message });
     }
   }
 
@@ -390,7 +578,7 @@ export class QuotaMonitor {
     if (!this.file) return null;
     try {
       const st = fs.statSync(this.file);
-      const rev = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+      const rev = `${st.ino}:${st.size}:${st.mtimeMs}`;
       if (rev === this.cachedRev && this.cachedRaw) return { raw: this.cachedRaw, mtimeMs: this.cachedMtime };
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (parsed?.quota) {
@@ -409,7 +597,7 @@ export class QuotaMonitor {
     if (!this.codexFile) return null;
     try {
       const st = fs.statSync(this.codexFile);
-      const rev = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+      const rev = `${st.ino}:${st.size}:${st.mtimeMs}`;
       if (rev === this.codexCachedRev && this.codexCachedRaw) {
         return { raw: this.codexCachedRaw, mtimeMs: this.codexCachedMtime };
       }
@@ -438,11 +626,9 @@ export class QuotaMonitor {
     }
   }
 
-  snapshot(now = Date.now()) {
-    const agyRec = this.readRawFromDisk();
-    const agy = agyRec ? parseAgyQuotaPayload(agyRec.raw, { updatedAt: agyRec.mtimeMs, now }) : null;
-    const codexRec = this.readCodexFromDisk();
-    const codex = codexRec ? parseCodexRateLimitsPayload(codexRec.raw, { updatedAt: codexRec.mtimeMs, now }) : null;
+  buildSnapshot() {
+    const agy = this.bestAgy;
+    const codex = this.bestCodex;
 
     const geminiWeekly = agy?.geminiWeekly || null;
     const gemini5h = agy?.gemini5h || null;
@@ -478,6 +664,40 @@ export class QuotaMonitor {
     };
   }
 
+  syncAgyFromDisk(now = Date.now()) {
+    const agyRec = this.readRawFromDisk();
+    const parsedAgy = agyRec ? parseAgyQuotaPayload(agyRec.raw, { updatedAt: agyRec.mtimeMs, now }) : null;
+    if (parsedAgy) {
+      const prevBest = this.bestAgy;
+      const merged = mergeAgyQuotaMonotonic(prevBest, parsedAgy);
+      this.bestAgy = refreshAgyResetInSec(merged, now);
+      if (hasAgyQuotaMeaningfulChange(prevBest, this.bestAgy)) {
+        this.writeBestAgyToDisk(this.bestAgy);
+      }
+    } else if (this.bestAgy) {
+      this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
+    }
+  }
+
+  syncCodexFromDisk(now = Date.now()) {
+    const codexRec = this.readCodexFromDisk();
+    const parsedCodex = codexRec ? parseCodexRateLimitsPayload(codexRec.raw, { updatedAt: codexRec.mtimeMs, now }) : null;
+    if (parsedCodex) {
+      this.bestCodex = refreshCodexResetInSec(
+        mergeCodexQuotaMonotonic(this.bestCodex, parsedCodex),
+        now,
+      );
+    } else if (this.bestCodex) {
+      this.bestCodex = refreshCodexResetInSec(this.bestCodex, now);
+    }
+  }
+
+  snapshot(now = Date.now()) {
+    this.syncAgyFromDisk(now);
+    this.syncCodexFromDisk(now);
+    return this.buildSnapshot();
+  }
+
   isStale(maxAgeMs = this.refreshIntervalMs) {
     const now = Date.now();
     const agyRec = this.readRawFromDisk();
@@ -508,23 +728,21 @@ export class QuotaMonitor {
   }
 
   probeAgy() {
-    if (!this.file || !this.hookFile) return Promise.resolve();
+    if (!this.file || !this.hookFile) return Promise.resolve({ ok: false });
     this.ensureHookScript();
 
-    const prevMtime = (() => {
-      try { return Math.trunc(fs.statSync(this.file).mtimeMs); } catch { return 0; }
-    })();
+    const probeFile = `${this.file}.probe.${process.pid}.${Date.now()}`;
     const settingsArg = JSON.stringify({
       statusLine: {
         type: 'command',
-        command: `${this.hookFile} ${this.file}`,
+        command: `${this.hookFile} ${probeFile}`,
         enabled: true,
         stack_with_default: true,
       },
     });
     const pyScript = [
       'import json, os, pty, select, subprocess, sys, time',
-      'out_file, settings_json, prev_mtime = sys.argv[1], sys.argv[2], int(sys.argv[3])',
+      'out_file, settings_json = sys.argv[1], sys.argv[2]',
       'master, slave = pty.openpty()',
       'env = os.environ.copy()',
       'env["PATH"] = f"{os.path.expanduser(\'~\')}/.local/bin:" + env.get("PATH", "")',
@@ -539,10 +757,8 @@ export class QuotaMonitor {
       '      try: os.read(master, 65536)',
       '      except OSError: break',
       '    try:',
-      '      st = os.stat(out_file)',
-      '      if int(st.st_mtime * 1000) > prev_mtime:',
-      '        with open(out_file) as f:',
-      '          if json.load(f).get("quota"): break',
+      '      with open(out_file) as f:',
+      '        if json.load(f).get("quota"): break',
       '    except Exception: pass',
       'finally:',
       '  p.terminate()',
@@ -556,10 +772,28 @@ export class QuotaMonitor {
       const done = () => {
         if (settled) return;
         settled = true;
-        resolve();
+        let result = { ok: false };
+        try {
+          const st = fs.statSync(probeFile);
+          const parsed = JSON.parse(fs.readFileSync(probeFile, 'utf8'));
+          if (parsed?.quota) {
+            const mtimeMs = Math.trunc(st.mtimeMs);
+            try {
+              fs.renameSync(probeFile, this.file);
+            } catch {
+              try { fs.unlinkSync(probeFile); } catch {}
+            }
+            result = { ok: true, raw: parsed, mtimeMs };
+          } else {
+            try { fs.unlinkSync(probeFile); } catch {}
+          }
+        } catch {
+          try { fs.unlinkSync(probeFile); } catch {}
+        }
+        resolve(result);
       };
       try {
-        const child = spawn('python3', ['-c', pyScript, this.file, settingsArg, String(prevMtime)], {
+        const child = spawn('python3', ['-c', pyScript, probeFile, settingsArg], {
           stdio: 'ignore',
         });
         const killer = setTimeout(() => {
@@ -581,15 +815,17 @@ export class QuotaMonitor {
   }
 
   async probeCodex() {
-    if (!this.codexFile) return;
+    if (!this.codexFile) return null;
     try {
       const payload = await probeCodexRateLimits({ codexHome: this.codexHome });
       if (payload) {
         this.writeCodexToDisk(payload);
+        return payload;
       }
     } catch (err) {
       log('warn', 'quota.codex.probe', { message: err.message });
     }
+    return null;
   }
 
   refresh({ force = false } = {}) {
@@ -597,18 +833,76 @@ export class QuotaMonitor {
     if (!force && !this.isStale(30000)) return Promise.resolve(this.snapshot());
     if (this.refreshPromise) return this.refreshPromise;
 
+    const beforeAgyRev = this.readFileRev(this.file);
+    const beforeCodexRev = this.readFileRev(this.codexFile);
+
     this.refreshing = true;
     this.onChange?.();
 
     this.refreshPromise = Promise.allSettled([
       this.probeAgy(),
       this.probeCodex(),
-    ]).then(() => {
+    ]).then((results) => {
       this.refreshing = false;
       this.refreshPromise = null;
       this.cachedRev = '';
       this.codexCachedRev = '';
-      const snap = this.snapshot();
+
+      const now = Date.now();
+      let agyForced = false;
+      let codexForced = false;
+
+      if (force) {
+        const agyRes = results[0].status === 'fulfilled' ? results[0].value : null;
+        let freshAgyRec = null;
+        if (agyRes && typeof agyRes === 'object' && agyRes.ok && agyRes.raw) {
+          freshAgyRec = { raw: agyRes.raw, mtimeMs: agyRes.mtimeMs || now };
+        } else if (agyRes === true || (agyRes === undefined && this.readFileRev(this.file) !== beforeAgyRev)) {
+          freshAgyRec = this.readRawFromDisk();
+        }
+        if (freshAgyRec) {
+          const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
+          if (parsedAgy) {
+            const prevBest = this.bestAgy;
+            this.bestAgy = refreshAgyResetInSec(
+              mergeAgyQuotaMonotonic(prevBest, parsedAgy, { force: true }),
+              now,
+            );
+            if (hasAgyQuotaMeaningfulChange(prevBest, this.bestAgy)) {
+              this.writeBestAgyToDisk(this.bestAgy);
+            }
+            agyForced = true;
+          }
+        }
+
+        const codexRes = results[1].status === 'fulfilled' ? results[1].value : null;
+        let freshCodexRaw = null;
+        let freshCodexMtime = now;
+        if (codexRes && typeof codexRes === 'object' && codexRes.source === 'app-server') {
+          freshCodexRaw = codexRes;
+          freshCodexMtime = codexRes.updatedAt || now;
+        } else if (codexRes === undefined && this.readFileRev(this.codexFile) !== beforeCodexRev) {
+          const rec = this.readCodexFromDisk();
+          if (rec?.raw?.source === 'app-server') {
+            freshCodexRaw = rec.raw;
+            freshCodexMtime = rec.mtimeMs || now;
+          }
+        }
+        if (freshCodexRaw) {
+          const parsedCodex = parseCodexRateLimitsPayload(freshCodexRaw, { updatedAt: freshCodexMtime, now });
+          if (parsedCodex) {
+            this.bestCodex = refreshCodexResetInSec(
+              mergeCodexQuotaMonotonic(this.bestCodex, parsedCodex, { force: true }),
+              now,
+            );
+            codexForced = true;
+          }
+        }
+      }
+
+      if (!agyForced) this.syncAgyFromDisk(now);
+      if (!codexForced) this.syncCodexFromDisk(now);
+      const snap = this.buildSnapshot();
       this.onChange?.();
       return snap;
     });
