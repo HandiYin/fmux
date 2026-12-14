@@ -966,17 +966,6 @@ function formatSubagentTooltip(list, count, now = Date.now()) {
   return `运行中 Subagent (${total}):\n${lines.join('\n')}`;
 }
 
-function formatSupervisorDriftTooltip(drift) {
-  if (!drift?.active) return '';
-  const reason = drift.reason || drift.summary || drift.message || '';
-  const suggestion = drift.suggestion || drift.advice || drift.hint || '';
-  return [
-    '主管行为偏离提醒',
-    reason ? `原因：${reason}` : '',
-    suggestion ? `建议：${suggestion}` : '',
-  ].filter(Boolean).join('\n');
-}
-
 function patchRosterBadges(list, sessions) {
   if (!list) return;
   const byKey = new Map((sessions || []).map((s) => [s.key, s]));
@@ -1002,26 +991,7 @@ function patchRosterBadges(list, sessions) {
       subEl.style.display = 'none';
     }
   });
-  list.querySelectorAll('.proj-group[data-pid]').forEach((grp) => {
-    const pid = grp.dataset.pid;
-    const drift = (state.teams || {})[pid]?.supervisorDrift || null;
-    const head = grp.querySelector('.proj-head');
-    const pills = head?.querySelector('.proj-pills') || null;
-    let driftEl = head?.querySelector('.proj-drift-badge') || null;
-    if (drift?.active && head) {
-      if (!driftEl) {
-        driftEl = document.createElement('span');
-        driftEl.className = 'proj-pill proj-drift-badge';
-        head.insertBefore(driftEl, pills);
-      }
-      const nextTip = formatSupervisorDriftTooltip(drift);
-      if (driftEl.style.display !== '') driftEl.style.display = '';
-      if (driftEl.textContent !== '~DRIFT') driftEl.textContent = '~DRIFT';
-      if (driftEl.title !== nextTip) driftEl.title = nextTip;
-    } else if (driftEl) {
-      driftEl.style.display = 'none';
-    }
-  });
+  list.querySelectorAll('.proj-drift-badge').forEach((el) => el.remove());
 }
 
 function syncWorkspaceSubagentBadge(s) {
@@ -1041,27 +1011,6 @@ function syncWorkspaceSubagentBadge(s) {
     const nextTip = formatSubagentTooltip(subList, count);
     if (badge.style.display !== '') badge.style.display = '';
     if (badge.textContent !== nextTxt) badge.textContent = nextTxt;
-    if (badge.title !== nextTip) badge.title = nextTip;
-  } else if (badge) {
-    badge.style.display = 'none';
-  }
-}
-
-function syncProjectHubDriftBadge(projId) {
-  const teamTitle = $('projTeamCard')?.querySelector('.proj-team-title');
-  if (!teamTitle) return;
-  const drift = projId ? ((state.teams || {})[projId]?.supervisorDrift || null) : null;
-  let badge = $('projTeamDriftBadge');
-  if (drift?.active) {
-    if (!badge) {
-      badge = document.createElement('span');
-      badge.id = 'projTeamDriftBadge';
-      badge.className = 'u-chip proj-drift-badge';
-      teamTitle.appendChild(badge);
-    }
-    const nextTip = formatSupervisorDriftTooltip(drift);
-    if (badge.style.display !== '') badge.style.display = '';
-    if (badge.textContent !== '~DRIFT') badge.textContent = '~DRIFT';
     if (badge.title !== nextTip) badge.title = nextTip;
   } else if (badge) {
     badge.style.display = 'none';
@@ -2398,7 +2347,6 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     $('hlBar').style.display = 'none';
     $('cornerBg').style.display = 'none';
     projectWs?.renderProjectHub();
-    syncProjectHubDriftBadge(state.selectedProjectId);
     syncHeaderRestoreNeed?.();
     return;
   }
@@ -4153,7 +4101,6 @@ function connectSSE() {
       applyWallpaper(data.wallpaperVersion);
     }
     renderSessions();
-    if (state.selectedProjectId) syncProjectHubDriftBadge(state.selectedProjectId);
     if (state.mode === 'sessions') renderWorkspace();
     else if (state.mode === 'gpu') renderGpu();
     noteBootSseReady();

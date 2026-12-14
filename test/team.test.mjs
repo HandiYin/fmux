@@ -2262,13 +2262,13 @@ test('detectSupervisorDriftSignal exempts markdown docs and user config writes w
 });
 
 test('SSE summaryOnly merge preserves supervisorDrift & autorun and snapshotProjectSummary reflects drift clearance', (t) => {
-  // 1) Verify app.js summaryOnly merge copies supervisorDrift & autorun and refreshes Project Hub drift badge
+  // 1) Verify app.js summaryOnly merge copies supervisorDrift & autorun and does not render ~DRIFT badges
   const appSrc = fs.readFileSync(path.resolve('src/web/assets/app.js'), 'utf8');
   const mergeMatch = appSrc.match(/if\s*\(incomingTeam\?\.summaryOnly\s*&&\s*prev\s*&&\s*!prev\.summaryOnly\)\s*\{[\s\S]*?nextTeams\[pid\]\s*=\s*\{([\s\S]*?)\};/);
   assert.ok(mergeMatch, 'app.js must contain incomingTeam?.summaryOnly merge block');
   assert.match(mergeMatch[1], /supervisorDrift:\s*incomingTeam\.supervisorDrift\s*\?\?\s*null\b/);
   assert.match(mergeMatch[1], /autorun:\s*incomingTeam\.autorun\s*\?\?\s*prev\.autorun\b/);
-  assert.match(appSrc, /renderSessions\(\);\s*\n\s*if\s*\(state\.selectedProjectId\)\s*syncProjectHubDriftBadge\(state\.selectedProjectId\);/);
+  assert.doesNotMatch(appSrc, /~DRIFT|syncProjectHubDriftBadge|projTeamDriftBadge|formatSupervisorDriftTooltip/);
 
   // 2) Verify TeamCoordinator.snapshotProjectSummary for unconfigured team and cleared drift
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-drift-summary-'));
