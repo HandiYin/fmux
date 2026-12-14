@@ -594,7 +594,7 @@ function selectedSession() { return state.sessions.find((s) => s.key === state.s
 
 const MODE_ORDER = { sessions: 0, gpu: 1, papers: 2 };
 const SUBTAB_ORDER = { chat: 0, tasks: 1, term: 2 };
-const CLUSTER_ORDER = { all: 0, local: 1, hetao: 2, gongji: 3, volc: 4 };
+const CLUSTER_ORDER = { all: 0, local: 1, hetao: 2, huawei: 3, gongji: 4, volc: 5 };
 
 function setMode(mode) {
   const nextMode = mode === 'gpu' ? 'gpu' : (mode === 'papers' ? 'papers' : 'sessions');
@@ -880,12 +880,14 @@ function renderHeader() {
   const g = state.gpu || {};
   const liveJobIds = new Set([
     ...(g.hetaoJobs || []).map((j) => String(j.jobId || '')).filter(Boolean),
+    ...(g.huaweiJobs || []).map((j) => String(j.jobId || '')).filter(Boolean),
     ...(g.gongjiJobs || []).map((j) => String(j.taskId || '')).filter(Boolean),
     ...(g.volcJobs || []).map((j) => String(j.jobId || '')).filter(Boolean),
   ]);
   const unlinkedLeases = (g.leases || []).filter((l) => !l.expired && (!l.jobId || !liveJobIds.has(String(l.jobId)))).length;
   const gpuActive = (g.summary?.localBusy || 0)
     + (g.summary?.hetaoHandiJobs || 0)
+    + (g.summary?.huaweiHandiJobs || 0)
     + (g.summary?.gongjiOwn || 0)
     + (g.summary?.volcHandiJobs || 0)
     + unlinkedLeases;
@@ -2626,15 +2628,18 @@ function shortGpuName(raw) {
 }
 
 function renderGpu() {
-  const g = state.gpu || { localGpus: [], hetaoPools: [], hetaoJobs: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
+  const g = state.gpu || { localGpus: [], hetaoPools: [], hetaoJobs: [], huaweiPools: [], huaweiJobs: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
   const cl = g.clusters || {};
   const allLeases = Array.isArray(g.leases) ? g.leases : [];
   const localLeases = cl.local?.leases || allLeases.filter((l) => (l.cluster || 'local') === 'local');
   const hetaoLeases = cl.hetao?.leases || allLeases.filter((l) => l.cluster === 'hetao');
+  const huaweiLeases = cl.huawei?.leases || allLeases.filter((l) => l.cluster === 'huawei');
   const gongjiLeases = cl.gongji?.leases || allLeases.filter((l) => l.cluster === 'gongji');
   const volcLeases = cl.volc?.leases || allLeases.filter((l) => l.cluster === 'volc');
   const hetaoPools = g.hetaoPools || cl.hetao?.pools || [];
   const hetaoLive = g.hetaoJobs || cl.hetao?.liveJobs || [];
+  const huaweiPools = g.huaweiPools || cl.huawei?.pools || [];
+  const huaweiLive = g.huaweiJobs || cl.huawei?.liveJobs || [];
   const gongjiLive = g.gongjiJobs || cl.gongji?.liveJobs || [];
   const volcQueues = g.volcQueues || cl.volc?.queues || [];
   const volcLive = g.volcJobs || cl.volc?.liveJobs || [];
@@ -2643,11 +2648,12 @@ function renderGpu() {
   $('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => b.classList.toggle('active', b.dataset.cluster === f));
   syncSubtabGlider($('gpuClusterTabs'));
 
-  const syncTs = Math.max(Number(g.lastPolledAt || 0), Number(g.hetaoPolledAt || 0), Number(g.gongjiPolledAt || 0), Number(g.volcPolledAt || 0));
+  const syncTs = Math.max(Number(g.lastPolledAt || 0), Number(g.hetaoPolledAt || 0), Number(g.huaweiPolledAt || 0), Number(g.gongjiPolledAt || 0), Number(g.volcPolledAt || 0));
   if ($('gpuSyncMeta')) $('gpuSyncMeta').textContent = syncTs ? `SYNC ${fmtTime(syncTs)}` : '';
 
   const errs = [
     g.hetaoError ? `河套: ${g.hetaoError}` : '',
+    g.huaweiError ? `华为: ${g.huaweiError}` : '',
     g.gongjiError ? `共绩: ${g.gongjiError}` : '',
     g.volcError ? `火山: ${g.volcError}` : '',
   ].filter(Boolean);
@@ -2757,6 +2763,71 @@ function renderGpu() {
             })}
             <div class="gr-foot">
               <span>H100 <strong>${h100}</strong> · 5090 <strong>${g5090}</strong> (${alloc}/${tot})</span>
+              <span>handi <strong>${mine}G</strong></span>
+            </div>
+          </div>`;
+        }).join('');
+      }
+    }
+  }
+
+  // 1.75) Huawei Ascend 910C Cluster Ring Card (sched API)
+  const huaweiWrap = $('gpuHuaweiList');
+  if (huaweiWrap) {
+    const hwErr = g.huaweiError || cl.huawei?.error || '';
+    const huaweiSig = JSON.stringify([f, animCls, hwErr, huaweiPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.queueingGpus, p.handiJobs, p.handiGpus, p.admissionFrozen, p.freezeReason])]);
+    if (huaweiWrap.dataset.sig !== huaweiSig) {
+      huaweiWrap.dataset.sig = huaweiSig;
+      if (!huaweiPools.length) {
+        const offline = Boolean(hwErr);
+        huaweiWrap.innerHTML = `<div class="gpu-ring-card cl-huawei${cardFilterCls('huawei')}${animCls}" data-gcluster="huawei" style="--card-i:2">
+          <div class="gr-head"><span class="gr-badge cl-huawei">华为</span><span class="gr-title">Ascend 910C</span><span class="gr-pill ${offline ? 'st-error' : 'st-idle'}">${offline ? 'OFFLINE' : 'SYNC'}</span></div>
+          ${buildGpuRingSvg({ rings: [{ r: 47, sw: 8.5, segments: [] }], centerVal: '--', centerSub: offline ? 'OFFLINE' : 'PENDING', centerCls: offline ? 'danger' : 'muted' })}
+          <div class="gr-foot"><span title="${esc(hwErr)}">${esc(hwErr ? hwErr.slice(0, 26) : '点 SYNC 同步华为集群')}</span><span>huawei-eacv</span></div>
+        </div>`;
+      } else {
+        huaweiWrap.innerHTML = huaweiPools.map((p, idx) => {
+          const tot = Math.max(1, Number(p.gpuTotal) || 0);
+          const alloc = Math.max(0, Number(p.gpuAllocated) || 0);
+          const free = Math.max(0, Number(p.gpuFree) ?? Math.max(0, tot - alloc));
+          const mine = Math.max(0, Math.min(alloc, Number(p.handiGpus) || 0));
+          const other = Math.max(0, alloc - mine);
+          const queueGpus = Math.max(0, Number(p.queueingGpus) || 0);
+          const frozen = Boolean(p.admissionFrozen);
+          const availCls = frozen ? 'st-error' : (free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error');
+          const pillTxt = frozen ? 'FROZEN' : (free > 0 ? (p.freeWorkers8 > 0 ? `${p.freeWorkers8}×8卡` : `${free}卡`) : 'FULL');
+          const centerCls = frozen ? 'danger' : (free > 0 ? 'free' : 'danger');
+          const titleTxt = huaweiPools.length > 1 && p.billingMode && p.billingMode !== 'regular'
+            ? `Ascend 910C · ${p.billingMode}`
+            : 'Ascend 910C';
+          const titleTip = `${p.domainId || 'huawei-eacv'} (${alloc}/${tot}${frozen ? ` · 冻结${p.freezeReason ? `: ${p.freezeReason}` : ''}` : ''}${queueGpus > 0 ? ` · 排队 ${queueGpus} 卡` : ''})`;
+          const footLeft = frozen
+            ? `已占 <strong>${alloc}/${tot}</strong> · 冻结`
+            : (queueGpus > 0
+              ? `已占 <strong>${alloc}/${tot}</strong> · 排队 <strong>${queueGpus}</strong>`
+              : `已占 <strong>${alloc}/${tot}</strong> (${Math.round((alloc / tot) * 100)}%)`);
+          return `<div class="gpu-ring-card cl-huawei${cardFilterCls('huawei')}${animCls}" data-gcluster="huawei" style="--card-i:${idx + 2}">
+            <div class="gr-head">
+              <span class="gr-badge cl-huawei">华为</span>
+              <span class="gr-title" title="${esc(titleTip)}">${esc(titleTxt)}</span>
+              <span class="gr-pill ${availCls}">${pillTxt}</span>
+            </div>
+            ${buildGpuRingSvg({
+              rings: [{
+                r: 47,
+                sw: 8.5,
+                segments: [
+                  { frac: free / tot, cls: 'free' },
+                  { frac: mine / tot, cls: 'mine' },
+                  { frac: other / tot, cls: 'used' },
+                ],
+              }],
+              centerVal: String(free),
+              centerSub: `FREE / ${tot}`,
+              centerCls,
+            })}
+            <div class="gr-foot">
+              <span>${footLeft}</span>
               <span>handi <strong>${mine}G</strong></span>
             </div>
           </div>`;
@@ -2955,6 +3026,40 @@ function renderGpu() {
     });
   }
 
+  // Huawei Ascend 910C live handi* jobs merged with registered leases by jobId
+  for (const j of huaweiLive) {
+    const matchLease = huaweiLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
+    if (matchLease) usedLeaseIds.add(matchLease.id);
+    const isRun = /running/i.test(j.status || '');
+    rows.push({
+      cluster: 'huawei',
+      clusterLabel: '华为 910C',
+      status: String(j.status || 'RUNNING').toUpperCase(),
+      statusCls: isRun ? 'st-working' : 'st-blocked',
+      name: j.name || j.displayName || j.jobId,
+      subId: j.jobId,
+      spec: `${j.gpuCount || 1}× ${j.model || 'Ascend 910C'}`,
+      session: matchLease?.session || '',
+      meta: j.elapsedSec > 0 ? fmtSec(j.elapsedSec) : (j.domainId || 'huawei-eacv'),
+      leaseId: matchLease?.id || '',
+    });
+  }
+  for (const l of huaweiLeases) {
+    if (usedLeaseIds.has(l.id)) continue;
+    rows.push({
+      cluster: 'huawei',
+      clusterLabel: '华为',
+      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
+      statusCls: l.expired ? 'st-error' : 'st-background',
+      name: l.task || l.jobId || l.id,
+      subId: l.jobId || l.id,
+      spec: `${l.gpus.join(',')}× ${l.model || 'Ascend 910C'}`,
+      session: l.session || '',
+      meta: l.host || 'huawei-eacv',
+      leaseId: l.id,
+    });
+  }
+
   // Gongji live jobs merged with registered leases by jobId
   for (const j of gongjiLive) {
     const matchLease = gongjiLeases.find((l) => l.jobId && String(l.jobId) === String(j.taskId));
@@ -3033,7 +3138,7 @@ function renderGpu() {
     if (jobsEl.dataset.sig !== jobsSig) {
       jobsEl.dataset.sig = jobsSig;
       if (!visibleRows.length) {
-        jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'hetao' ? '河套' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
+        jobsEl.innerHTML = `<div class="gpu-jobs-empty">当前${f === 'all' ? '全集群' : (f === 'local' ? '本机' : f === 'hetao' ? '河套' : f === 'huawei' ? '华为' : f === 'gongji' ? '共绩' : '火山')}无活跃 GPU 任务</div>`;
       } else {
         jobsEl.innerHTML = visibleRows.map((r) => {
           const sKey = r.session ? (liveByName.get(r.session.toLowerCase()) || '') : '';
@@ -3901,8 +4006,13 @@ $('gpuClusterTabs')?.querySelectorAll('[data-cluster]').forEach((b) => {
 });
 $('gpuCluster').onchange = () => {
   const c = $('gpuCluster').value;
-  $('gpuHost').value = c === 'gongji' ? 'tj1q' : c === 'volc' ? 'cn-beijing' : c === 'hetao' ? 'p18-eacv' : 'local';
+  $('gpuHost').value = c === 'gongji' ? 'tj1q' : c === 'volc' ? 'cn-beijing' : c === 'hetao' ? 'p18-eacv' : c === 'huawei' ? 'huawei-eacv' : 'local';
   $('gpuIds').value = c === 'local' ? '0' : '8';
+  if (c === 'huawei') {
+    $('gpuModel').value = 'Ascend 910C';
+  } else if ($('gpuModel').value === 'Ascend 910C') {
+    $('gpuModel').value = '';
+  }
 };
 if ($('copyGpuCli')) {
   $('copyGpuCli').onclick = () => {

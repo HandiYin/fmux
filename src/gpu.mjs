@@ -11,6 +11,7 @@ const uid = () => `gpu_${crypto.randomBytes(4).toString('hex')}`;
 export const CLUSTER_META = {
   local: { id: 'local', label: '本机器', en: 'LOCAL MACHINE' },
   hetao: { id: 'hetao', label: '河套集群', en: 'HETAO SENSECORE' },
+  huawei: { id: 'huawei', label: '华为集群', en: 'HUAWEI ASCEND 910C' },
   gongji: { id: 'gongji', label: '共绩集群', en: 'GONGJI CLUSTER' },
   volc: { id: 'volc', label: '火山集群', en: 'VOLCANO MLP' },
 };
@@ -50,12 +51,13 @@ export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
 
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
+  if (/huawei|华为|ascend|910c|910b|snt9b|modelarts|huawei-eacv|pool-eacv|\bnpu\b/.test(raw)) return 'huawei';
   if (/hetao|河套|sensecore|\bsco\b|n6ls|5090-01g|p18-eacv|htpc/.test(raw)) return 'hetao';
   if (/gongji|共绩|suanli|tj1q/.test(raw)) return 'gongji';
   if (/volc|volcano|火山|mlp|vepfs|cn-beijing|cn-shanghai|hpcpni/.test(raw)) return 'volc';
   if (/local|本机|localhost/.test(raw)) return 'local';
   const c = String(cluster || '').trim().toLowerCase();
-  if (c === 'hetao' || c === 'gongji' || c === 'volc' || c === 'local') return c;
+  if (c === 'hetao' || c === 'huawei' || c === 'gongji' || c === 'volc' || c === 'local') return c;
   return 'local';
 }
 
@@ -254,6 +256,179 @@ export function parseHetaoScoOutput(stdout = '', {
   };
 }
 
+const HUAWEI_TERMINAL_STATES = new Set([
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+  'CANCELED',
+  'EXPIRED',
+  'COMPLETED',
+  'KILLED',
+  'STOPPED',
+  'DONE',
+  'ABORTED',
+  'TERMINATED',
+  'TIMED_OUT',
+  'TIMEOUT',
+]);
+
+// Read ~/.config/sched/client.json safely without ever logging token values.
+export function readSchedClientConfig(configPath = '') {
+  const filePath = String(configPath || process.env.SCHED_CLIENT_CONFIG || path.join(os.homedir(), '.config', 'sched', 'client.json')).trim();
+  const empty = { url: '', token: '', path: filePath, exists: false, error: '' };
+  if (!filePath) return empty;
+  try {
+    if (!fs.existsSync(filePath)) return empty;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const url = String(parsed?.url || '').trim().replace(/\/+$/, '');
+    const token = String(parsed?.token || '').trim();
+    return { url, token, path: filePath, exists: true, error: '' };
+  } catch {
+    return { ...empty, exists: true, error: 'sched client.json 解析失败' };
+  }
+}
+
+function toTimestampMs(val) {
+  if (val == null || val === '') return 0;
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+  }
+  const num = Number(val);
+  if (Number.isFinite(num) && num > 0) {
+    return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+  }
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function parseHuaweiSchedCapacity(data) {
+  const domains = Array.isArray(data?.domains) ? data.domains : (Array.isArray(data) ? data : []);
+  const pools = [];
+  for (const d of domains) {
+    if (!d || typeof d !== 'object') continue;
+    const domainId = String(d.domain_id || '').trim();
+    const backendId = String(d.backend_id || '').trim();
+    if (!/^huawei/i.test(domainId) && !/huawei/i.test(backendId)) continue;
+    const workspace = String(d.workspace || domainId.split(':')[0] || 'huawei-eacv').trim();
+    const billingMode = String(d.billing_mode || 'regular').trim();
+    const gpuTotal = Math.max(0, Number(d.capacity_vector?.accel ?? 0) || 0);
+    const gpuAllocated = Math.max(0, Number(d.effective_used_accel ?? 0) || 0);
+    const gpuFree = d.free_slots != null
+      ? Math.max(0, Number(d.free_slots) || 0)
+      : Math.max(0, gpuTotal - gpuAllocated);
+    pools.push({
+      id: domainId || workspace || 'huawei-eacv',
+      domainId: domainId || workspace,
+      backendId,
+      workspace,
+      billingMode,
+      name: billingMode && billingMode !== 'regular' ? `${workspace} (${billingMode})` : workspace,
+      model: 'Ascend 910C',
+      gpuTotal,
+      gpuAllocated,
+      gpuFree,
+      freeWorkers8: Math.floor(gpuFree / 8),
+      admissionFrozen: Boolean(d.admission_frozen),
+      freezeReason: d.freeze_reason ? String(d.freeze_reason) : '',
+      activeReservations: Array.isArray(d.active_reservations) ? d.active_reservations.length : 0,
+      runningJobs: 0,
+      queueingJobs: 0,
+      queueingGpus: 0,
+      activeAllJobs: 0,
+      activeAllGpus: 0,
+      handiJobs: 0,
+      handiGpus: 0,
+    });
+  }
+  return pools;
+}
+
+export function parseHuaweiSchedJobs(data, { taskPrefix = DEFAULT_GPU_TASK_PREFIX, now = Date.now() } = {}) {
+  const list = Array.isArray(data?.jobs) ? data.jobs : (Array.isArray(data) ? data : []);
+  const out = [];
+  const seen = new Set();
+  for (const j of list) {
+    if (!j || typeof j !== 'object') continue;
+    const domainId = String(j.domain_id || '').trim();
+    const accelClass = String(j.accelerator_class || '').trim();
+    // Server ignores domain_id query param and returns all domains (e.g. p18-eacv), so filter strictly on client.
+    if (!/^huawei/i.test(domainId) && !/huawei|ascend|910c/i.test(accelClass)) continue;
+    const status = String(j.state || j.status || '').trim().toUpperCase();
+    if (!status || HUAWEI_TERMINAL_STATES.has(status)) continue;
+    const jobId = String(j.job_id || j.id || '').trim();
+    if (jobId && seen.has(jobId)) continue;
+    if (jobId) seen.add(jobId);
+
+    const name = String(j.name || j.display_name || jobId).trim();
+    const displayName = String(j.display_name || j.name || jobId).trim();
+    const gpuCount = Math.max(0, Number(j.accel_count ?? j.gpu_count ?? 0) || 0);
+    const model = /910c/i.test(accelClass)
+      ? 'Ascend 910C'
+      : (/910b/i.test(accelClass) ? 'Ascend 910B' : (accelClass || 'Ascend 910C'));
+    const createdMs = toTimestampMs(j.created_at);
+    const startedMs = toTimestampMs(j.started_at);
+    const refMs = startedMs || createdMs;
+    const elapsedSec = refMs > 0 ? Math.max(0, Math.floor((now - refMs) / 1000)) : 0;
+    const createTime = createdMs > 0 ? new Date(createdMs).toISOString().slice(0, 19).replace('T', ' ') : '';
+    const isHandi = isHandiJobName(j.name || j.display_name, taskPrefix) || isHandiJobName(j.display_name || j.name, taskPrefix);
+
+    out.push({
+      jobId,
+      name,
+      displayName,
+      domainId,
+      poolId: String(j.pool_id || '').trim(),
+      acceleratorClass: accelClass,
+      model,
+      gpuCount,
+      billingMode: String(j.billing_mode || '').trim(),
+      status,
+      groupId: String(j.group_id || '').trim(),
+      owner: String(j.owner_display_name || '').trim(),
+      createdAt: createdMs,
+      startedAt: startedMs,
+      createTime,
+      elapsedSec,
+      isHandi,
+      own: isHandi,
+    });
+  }
+  return out;
+}
+
+export function combineHuaweiSchedTelemetry(capData, jobsData, { taskPrefix = DEFAULT_GPU_TASK_PREFIX, now = Date.now() } = {}) {
+  const pools = parseHuaweiSchedCapacity(capData);
+  const activeJobs = parseHuaweiSchedJobs(jobsData, { taskPrefix, now });
+
+  const poolByDomain = new Map(pools.map((p) => [p.domainId, p]));
+  for (const j of activeJobs) {
+    const pool = poolByDomain.get(j.domainId)
+      || pools.find((p) => j.domainId && p.workspace && j.domainId.startsWith(p.workspace))
+      || (pools.length === 1 ? pools[0] : null);
+    if (!pool) continue;
+    pool.activeAllJobs += 1;
+    pool.activeAllGpus += j.gpuCount || 0;
+    if (j.status === 'RUNNING') {
+      pool.runningJobs += 1;
+    } else {
+      pool.queueingJobs += 1;
+      pool.queueingGpus += j.gpuCount || 0;
+    }
+    if (j.isHandi) {
+      pool.handiJobs += 1;
+      pool.handiGpus += j.gpuCount || 0;
+    }
+  }
+
+  const handiJobs = activeJobs.filter((j) => j.isHandi);
+  return {
+    pools,
+    jobs: handiJobs,
+    error: '',
+  };
+}
+
 // Read ~/gongji/.env safely without ever logging token values.
 function readGongjiEnv(envFile) {
   const out = {
@@ -348,23 +523,27 @@ function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
   return { gpuCount: total || 8, model, flavor };
 }
 
-// Unified 4-cluster GPU telemetry & registration hub:
+// Unified 5-cluster GPU telemetry & registration hub:
 //   1. local  (本机器)   — live nvidia-smi + registered local leases
 //   2. hetao  (河套集群) — live SenseCore SCO H100 (01e + 01e-02) & RTX 5090 (01g) via htpc + handi* jobs + leases
-//   3. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
-//   4. volc   (火山集群) — live Volcano MLP A100 queue quota + active handi* jobs + registered leases
+//   3. huawei (华为集群) — live sched API Huawei Ascend 910C capacity & active handi* jobs + leases
+//   4. gongji (共绩集群) — live suanli.cn Open API jobs (filtered to handi* prefix) + registered leases
+//   5. volc   (火山集群) — live Volcano MLP A100 queue quota + active handi* jobs + registered leases
 export class GpuRegistry extends EventEmitter {
   constructor({
     registry,
     stateDir = '',
     pollMs = 5000,
     hetaoPollMs = 45000,
+    huaweiPollMs = 30000,
     gongjiPollMs = 30000,
     volcPollMs = 45000,
     hetaoEnabled = true,
     hetaoHost = process.env.HETAO_SCO_SSH_HOST || 'htpc',
     hetaoWorkspace = process.env.HETAO_SCO_WORKSPACE || 'p18-eacv',
     hetaoStandardQuota = DEFAULT_HETAO_STANDARD_QUOTA,
+    huaweiEnabled = true,
+    huaweiConfigPath = process.env.SCHED_CLIENT_CONFIG || '',
     gongjiEnabled = true,
     volcEnabled = true,
     taskPrefix = DEFAULT_GPU_TASK_PREFIX,
@@ -381,12 +560,15 @@ export class GpuRegistry extends EventEmitter {
     this.file = stateDir ? path.join(stateDir, 'gpu-leases.json') : '';
     this.pollMs = pollMs;
     this.hetaoPollMs = hetaoPollMs;
+    this.huaweiPollMs = huaweiPollMs;
     this.gongjiPollMs = gongjiPollMs;
     this.volcPollMs = volcPollMs;
     this.hetaoEnabled = hetaoEnabled;
     this.hetaoHost = String(hetaoHost || 'htpc').trim() || 'htpc';
     this.hetaoWorkspace = String(hetaoWorkspace || 'p18-eacv').trim() || 'p18-eacv';
     this.hetaoStandardQuota = Math.max(1, Number(hetaoStandardQuota) || DEFAULT_HETAO_STANDARD_QUOTA);
+    this.huaweiEnabled = huaweiEnabled;
+    this.huaweiConfigPath = String(huaweiConfigPath || '').trim();
     this.gongjiEnabled = gongjiEnabled;
     this.volcEnabled = volcEnabled;
     this.taskPrefix = String(taskPrefix || DEFAULT_GPU_TASK_PREFIX).trim() || DEFAULT_GPU_TASK_PREFIX;
@@ -404,6 +586,8 @@ export class GpuRegistry extends EventEmitter {
     this.localGpus = [];
     this.hetaoPools = [];
     this.hetaoJobs = [];
+    this.huaweiPools = [];
+    this.huaweiJobs = [];
     this.gongjiJobs = [];
     this.gongjiTotalRaw = 0;
     this.volcQueues = [];
@@ -411,6 +595,8 @@ export class GpuRegistry extends EventEmitter {
     this.lastPolledAt = 0;
     this.hetaoPolledAt = 0;
     this.hetaoError = '';
+    this.huaweiPolledAt = 0;
+    this.huaweiError = '';
     this.gongjiPolledAt = 0;
     this.gongjiError = '';
     this.volcPolledAt = 0;
@@ -419,7 +605,7 @@ export class GpuRegistry extends EventEmitter {
     this.timer = null;
     this._pollPromise = null;
     this._queuedPollPromise = null;
-    this._pendingForce = { hetao: false, gongji: false, volc: false };
+    this._pendingForce = { hetao: false, huawei: false, gongji: false, volc: false };
     this.load();
   }
 
@@ -750,15 +936,67 @@ export class GpuRegistry extends EventEmitter {
     return { pools: this.hetaoPools, jobs: this.hetaoJobs };
   }
 
+  // Poll Huawei Ascend 910C capacity & active jobs from sched API (token is never logged).
+  async pollHuawei({ force = false } = {}) {
+    if (!this.huaweiEnabled || !this.fetchImpl) return { pools: this.huaweiPools, jobs: this.huaweiJobs };
+    const now = Date.now();
+    if (!force && this.huaweiPolledAt && now - this.huaweiPolledAt < this.huaweiPollMs) {
+      return { pools: this.huaweiPools, jobs: this.huaweiJobs };
+    }
+    const cfg = readSchedClientConfig(this.huaweiConfigPath);
+    if (!cfg.url || !cfg.token) {
+      this.huaweiError = cfg.error || '';
+      if (cfg.error) this.emitIfChanged();
+      return { pools: this.huaweiPools, jobs: this.huaweiJobs };
+    }
+    this.huaweiPolledAt = now;
+    try {
+      const headers = { Authorization: `Bearer ${cfg.token}` };
+      const [capRes, jobsRes] = await Promise.all([
+        this.fetchImpl(`${cfg.url}/v1/capacity`, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(15000),
+        }),
+        this.fetchImpl(`${cfg.url}/v1/jobs?limit=200`, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(15000),
+        }),
+      ]);
+      if (!capRes.ok) throw new Error(`sched /v1/capacity HTTP ${capRes.status}`);
+      if (!jobsRes.ok) throw new Error(`sched /v1/jobs HTTP ${jobsRes.status}`);
+      const [capData, jobsData] = await Promise.all([capRes.json(), jobsRes.json()]);
+      const parsed = combineHuaweiSchedTelemetry(capData, jobsData, {
+        taskPrefix: this.taskPrefix,
+        now,
+      });
+      this.huaweiPools = parsed.pools;
+      this.huaweiJobs = parsed.jobs;
+      this.huaweiError = parsed.error || '';
+      this.emitIfChanged();
+    } catch (err) {
+      const rawMsg = String(err?.message || 'sched 查询失败').split('\n')[0].slice(0, 80);
+      const safeMsg = cfg.token ? rawMsg.split(cfg.token).join('***') : rawMsg;
+      this.huaweiError = safeMsg;
+      log('warn', 'gpu.huawei.poll', { message: safeMsg });
+      this.emitIfChanged();
+    }
+    return { pools: this.huaweiPools, jobs: this.huaweiJobs };
+  }
+
   emitIfChanged() {
     const sig = JSON.stringify([
       this.localGpus.map((g) => [g.index, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0]),
       this.hetaoPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.handiGpus]),
       this.hetaoJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
+      this.huaweiPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.queueingGpus, p.handiJobs, p.handiGpus, p.admissionFrozen]),
+      this.huaweiJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
       this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiGpus]),
       this.hetaoError,
+      this.huaweiError,
       this.gongjiError,
       this.volcError,
     ]);
@@ -768,7 +1006,7 @@ export class GpuRegistry extends EventEmitter {
     return true;
   }
 
-  _runPoll({ forceHetao = false, forceGongji = false, forceVolc = false } = {}) {
+  _runPoll({ forceHetao = false, forceHuawei = false, forceGongji = false, forceVolc = false } = {}) {
     const p = (async () => {
       try {
         const gpuCsv = await this.exec('nvidia-smi', [
@@ -796,6 +1034,7 @@ export class GpuRegistry extends EventEmitter {
       }
       await Promise.all([
         this.pollHetao({ force: forceHetao || forceGongji }),
+        this.pollHuawei({ force: forceHuawei || forceGongji }),
         this.pollGongji({ force: forceGongji }),
         this.pollVolc({ force: forceVolc || forceGongji }),
       ]);
@@ -808,10 +1047,11 @@ export class GpuRegistry extends EventEmitter {
     return p;
   }
 
-  poll({ forceHetao = false, forceGongji = false, forceVolc = false } = {}) {
+  poll({ forceHetao = false, forceHuawei = false, forceGongji = false, forceVolc = false } = {}) {
     if (this._pollPromise) {
-      if (!forceHetao && !forceGongji && !forceVolc) return this._pollPromise;
+      if (!forceHetao && !forceHuawei && !forceGongji && !forceVolc) return this._pollPromise;
       if (forceHetao || forceGongji) this._pendingForce.hetao = true;
+      if (forceHuawei || forceGongji) this._pendingForce.huawei = true;
       if (forceGongji) this._pendingForce.gongji = true;
       if (forceVolc || forceGongji) this._pendingForce.volc = true;
       if (!this._queuedPollPromise) {
@@ -819,18 +1059,33 @@ export class GpuRegistry extends EventEmitter {
           .catch(() => {})
           .then(() => {
             const nextForceHetao = this._pendingForce.hetao;
+            const nextForceHuawei = this._pendingForce.huawei;
             const nextForceGongji = this._pendingForce.gongji;
             const nextForceVolc = this._pendingForce.volc;
             this._pendingForce.hetao = false;
+            this._pendingForce.huawei = false;
             this._pendingForce.gongji = false;
             this._pendingForce.volc = false;
             this._queuedPollPromise = null;
-            return this._runPoll({ forceHetao: nextForceHetao, forceGongji: nextForceGongji, forceVolc: nextForceVolc });
+            return this._runPoll({
+              forceHetao: nextForceHetao,
+              forceHuawei: nextForceHuawei,
+              forceGongji: nextForceGongji,
+              forceVolc: nextForceVolc,
+            });
           });
       }
       return this._queuedPollPromise;
     }
-    return this._runPoll({ forceHetao, forceGongji, forceVolc });
+    return this._runPoll({ forceHetao, forceHuawei, forceGongji, forceVolc });
+  }
+
+  pollAll() {
+    return this.poll({ forceHetao: true, forceHuawei: true, forceGongji: true, forceVolc: true });
+  }
+
+  refresh() {
+    return this.pollAll();
   }
 
   register({
@@ -849,7 +1104,15 @@ export class GpuRegistry extends EventEmitter {
     ttlMinutes = 240,
   } = {}) {
     const normCluster = normalizeCluster(cluster, host);
-    const defaultHost = normCluster === 'gongji' ? 'gongji' : normCluster === 'volc' ? 'volc-mlp' : normCluster === 'hetao' ? this.hetaoWorkspace : 'local';
+    const defaultHost = normCluster === 'gongji'
+      ? 'gongji'
+      : normCluster === 'volc'
+        ? 'volc-mlp'
+        : normCluster === 'hetao'
+          ? this.hetaoWorkspace
+          : normCluster === 'huawei'
+            ? 'huawei-eacv'
+            : 'local';
     const gpuList = Array.isArray(gpus)
       ? gpus.map((g) => String(g).trim()).filter(Boolean)
       : String(gpus || '0').split(',').map((g) => g.trim()).filter(Boolean);
@@ -965,6 +1228,7 @@ export class GpuRegistry extends EventEmitter {
 
     const localLeases = leases.filter((l) => l.cluster === 'local');
     const hetaoLeases = leases.filter((l) => l.cluster === 'hetao');
+    const huaweiLeases = leases.filter((l) => l.cluster === 'huawei');
     const gongjiLeases = leases.filter((l) => l.cluster === 'gongji');
     const volcLeases = leases.filter((l) => l.cluster === 'volc');
 
@@ -976,6 +1240,18 @@ export class GpuRegistry extends EventEmitter {
       .reduce((sum, l) => sum + gpuUnits(l), 0);
     const hetaoActiveGpus = this.hetaoJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + hetaoExtraLeaseGpus;
     const stdPool = this.hetaoPools.find((p) => p.kind === 'standard') || null;
+
+    const huaweiLiveIds = new Set(this.huaweiJobs.map((j) => j.jobId));
+    const huaweiExtraLeaseGpus = active(huaweiLeases)
+      .filter((l) => !l.jobId || !huaweiLiveIds.has(l.jobId))
+      .reduce((sum, l) => sum + gpuUnits(l), 0);
+    const huaweiHandiGpus = this.huaweiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+    const huaweiActiveGpus = huaweiHandiGpus + huaweiExtraLeaseGpus;
+    const huaweiTotal = this.huaweiPools.reduce((sum, p) => sum + (p.gpuTotal || 0), 0);
+    const huaweiUsed = this.huaweiPools.reduce((sum, p) => sum + (p.gpuAllocated || 0), 0);
+    const huaweiFree = this.huaweiPools.reduce((sum, p) => sum + (p.gpuFree || 0), 0);
+    const huaweiQueueingGpus = this.huaweiPools.reduce((sum, p) => sum + (p.queueingGpus || 0), 0);
+
     const gongjiOwnJobs = this.gongjiJobs.filter((j) => j.own);
     const gongjiLiveIds = new Set(this.gongjiJobs.map((j) => j.taskId));
     const gongjiExtraLeaseGpus = active(gongjiLeases)
@@ -997,6 +1273,8 @@ export class GpuRegistry extends EventEmitter {
       lastPolledAt: this.lastPolledAt,
       hetaoPolledAt: this.hetaoPolledAt,
       hetaoError: this.hetaoError,
+      huaweiPolledAt: this.huaweiPolledAt,
+      huaweiError: this.huaweiError,
       gongjiPolledAt: this.gongjiPolledAt,
       gongjiError: this.gongjiError,
       volcPolledAt: this.volcPolledAt,
@@ -1004,6 +1282,8 @@ export class GpuRegistry extends EventEmitter {
       localGpus: this.localGpus,
       hetaoPools: this.hetaoPools,
       hetaoJobs: this.hetaoJobs,
+      huaweiPools: this.huaweiPools,
+      huaweiJobs: this.huaweiJobs,
       gongjiJobs: this.gongjiJobs,
       volcQueues: this.volcQueues,
       volcJobs: this.volcJobs,
@@ -1011,6 +1291,7 @@ export class GpuRegistry extends EventEmitter {
       clusters: {
         local: { ...CLUSTER_META.local, localGpus: this.localGpus, leases: localLeases, totalGpus: this.localGpus.length, busyGpus: localBusy },
         hetao: { ...CLUSTER_META.hetao, workspace: this.hetaoWorkspace, pools: this.hetaoPools, liveJobs: this.hetaoJobs, leases: hetaoLeases, activeGpus: hetaoActiveGpus, error: this.hetaoError },
+        huawei: { ...CLUSTER_META.huawei, pools: this.huaweiPools, liveJobs: this.huaweiJobs, leases: huaweiLeases, activeGpus: huaweiActiveGpus, error: this.huaweiError },
         gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, totalRaw: this.gongjiTotalRaw, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
         volc: { ...CLUSTER_META.volc, queues: this.volcQueues, liveJobs: this.volcJobs, leases: volcLeases, activeGpus: volcActiveGpus },
       },
@@ -1026,6 +1307,14 @@ export class GpuRegistry extends EventEmitter {
         hetaoHandiJobs: this.hetaoJobs.length,
         hetaoLeases: active(hetaoLeases).length,
         hetaoGpus: hetaoActiveGpus,
+        huaweiTotal,
+        huaweiUsed,
+        huaweiFree,
+        huaweiQueueingGpus,
+        huaweiHandiJobs: this.huaweiJobs.length,
+        huaweiHandiGpus,
+        huaweiLeases: active(huaweiLeases).length,
+        huaweiGpus: huaweiActiveGpus,
         gongjiOwn: gongjiOwnJobs.length,
         gongjiTotal: this.gongjiJobs.length,
         gongjiGpus: gongjiOwnGpus,

@@ -145,6 +145,11 @@ function collectGpuSnapshot(gpuRegistry, { projectId = '', teamCoordinator = nul
       liveJobs.push({ cluster: 'hetao', jobId: String(j.jobId), name: j.name, status: j.status, gpus: j.gpuCount, model: j.model });
     }
   }
+  for (const j of snap.huaweiJobs || []) {
+    if (matchedJobIds.has(String(j.jobId || ''))) {
+      liveJobs.push({ cluster: 'huawei', jobId: String(j.jobId), name: j.name, status: j.status, gpus: j.gpuCount, model: j.model });
+    }
+  }
   for (const j of snap.volcJobs || []) {
     if (matchedJobIds.has(String(j.jobId || ''))) {
       liveJobs.push({ cluster: 'volc', jobId: String(j.jobId), name: j.name, status: j.status, gpus: j.gpuCount, model: j.model });
