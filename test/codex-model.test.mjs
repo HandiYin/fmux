@@ -449,7 +449,7 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(sw.modelFamily, 'gpt-6-luna');
     assert.equal(sw.effort, 'high');
     assert.equal(sw.model, 'gpt-6-luna · high');
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6-luna high'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6-luna --reasoning=high'));
     assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
 
     // Also verify `persistent` reasoning effort passes end-to-end through POST /api/session/:key/model.
@@ -463,10 +463,10 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(swPersist.modelFamily, 'gpt-6.3-astra');
     assert.equal(swPersist.effort, 'persistent');
     assert.equal(swPersist.model, 'gpt-6.3-astra · persistent');
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra persistent'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra --reasoning=persistent'));
     assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
 
-    // Switching effort only must auto-fill current modelFamily into atomic `/model <fam> <effort>`.
+    // Switching effort only must auto-fill current modelFamily into atomic `/model <fam> --reasoning=<effort>`.
     h.tmux.screens.set('%1', '›\n  gpt-6.3-astra medium · 96% left · ~/fmux');
     const swEffortOnly = await (await fetch(`${base}/api/session/%251/model`, {
       method: 'POST',
@@ -477,7 +477,23 @@ test('Web /api/models exposes codex catalog and /api/session/:key/model updates 
     assert.equal(swEffortOnly.modelFamily, 'gpt-6.3-astra');
     assert.equal(swEffortOnly.effort, 'medium');
     assert.equal(swEffortOnly.model, 'gpt-6.3-astra · medium');
-    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra medium'));
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.3-astra --reasoning=medium'));
+    assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
+
+    // Uppercase modelFamily must be normalized to lowercase slug when switching effort only.
+    s.modelFamily = 'GPT-6.2-Astra';
+    s.model = 'GPT-6.2-Astra · high';
+    h.tmux.screens.set('%1', '›\n  gpt-6.2-astra medium · 96% left · ~/fmux');
+    const swUpper = await (await fetch(`${base}/api/session/%251/model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ effort: 'medium' }),
+    })).json();
+    assert.equal(swUpper.ok, true);
+    assert.equal(swUpper.modelFamily, 'gpt-6.2-astra');
+    assert.equal(swUpper.effort, 'medium');
+    assert.equal(swUpper.model, 'gpt-6.2-astra · medium');
+    assert.ok(h.tmux.sent.some(([, txt]) => txt === '/model gpt-6.2-astra --reasoning=medium'));
     assert.equal(h.tmux.sent.some(([, txt]) => txt.startsWith('/effort')), false, 'must NEVER send /effort to codex');
 
     // Effort-only when current model is unknown must return 400 without sending tmux commands.

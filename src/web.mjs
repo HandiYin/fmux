@@ -2010,9 +2010,10 @@ export function startWebServer({
             if (!targetModel) {
               return sendJson(res, 400, { error: 'Codex 切换思考档位需先确定当前模型' });
             }
-            const cmd = effort ? `/model ${targetModel} ${effort}` : `/model ${targetModel}`;
+            const cmdSlug = targetModel.toLowerCase();
+            const cmd = effort ? `/model ${cmdSlug} --reasoning=${effort}` : `/model ${cmdSlug}`;
             await router.tmux.sendText(session.key, cmd, { keys: true });
-            session.modelFamily = targetModel;
+            session.modelFamily = cmdSlug;
             if (effort) {
               session.effort = effort;
             } else if (model) {
