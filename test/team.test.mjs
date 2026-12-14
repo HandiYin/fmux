@@ -2260,3 +2260,55 @@ test('detectSupervisorDriftSignal exempts markdown docs and user config writes w
     assert.equal(isBookkeepingOrDocWrite(nonExempt), false, `${nonExempt || '<empty>'} must NOT be exempted`);
   }
 });
+
+test('SSE summaryOnly merge preserves supervisorDrift & autorun and snapshotProjectSummary reflects drift clearance', (t) => {
+  // 1) Verify app.js summaryOnly merge copies supervisorDrift & autorun and refreshes Project Hub drift badge
+  const appSrc = fs.readFileSync(path.resolve('src/web/assets/app.js'), 'utf8');
+  const mergeMatch = appSrc.match(/if\s*\(incomingTeam\?\.summaryOnly\s*&&\s*prev\s*&&\s*!prev\.summaryOnly\)\s*\{[\s\S]*?nextTeams\[pid\]\s*=\s*\{([\s\S]*?)\};/);
+  assert.ok(mergeMatch, 'app.js must contain incomingTeam?.summaryOnly merge block');
+  assert.match(mergeMatch[1], /supervisorDrift:\s*incomingTeam\.supervisorDrift\s*\?\?\s*null\b/);
+  assert.match(mergeMatch[1], /autorun:\s*incomingTeam\.autorun\s*\?\?\s*prev\.autorun\b/);
+  assert.match(appSrc, /renderSessions\(\);\s*\n\s*if\s*\(state\.selectedProjectId\)\s*syncProjectHubDriftBadge\(state\.selectedProjectId\);/);
+
+  // 2) Verify TeamCoordinator.snapshotProjectSummary for unconfigured team and cleared drift
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-drift-summary-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  h.cfg.stateDir = path.join(tmp, 'state');
+  const projectStore = createProjectStore(h.cfg.stateDir);
+  const proj = projectStore.add({ name: 'DriftTestProj', rootCwd: tmp });
+  const coordinator = new TeamCoordinator({ router: h.router, projectStore, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
+  t.after(() => coordinator.close?.());
+
+  // Unconfigured project (!team branch) must include supervisorDrift: null and normalized autorun
+  const unconfigured = coordinator.snapshotProjectSummary(proj.id);
+  assert.equal(unconfigured.configured, false);
+  assert.equal(unconfigured.summaryOnly, true);
+  assert.equal(unconfigured.supervisorDrift, null);
+  assert.equal(typeof unconfigured.autorun, 'object');
+  assert.equal(unconfigured.autorun.enabled, false);
+
+  // Configured team: active drift -> cleared drift must be accurately reflected in snapshotProjectSummary
+  const { team } = coordinator.ensureTeam(proj.id);
+  const now = Date.now();
+  team.supervisorDrift = {
+    active: true,
+    kind: 'write_tools',
+    detail: '4 file writes',
+    detectedAt: now - 5000,
+    cooldownUntil: now + 60000,
+    pendingAdvice: true,
+    clearedAt: 0,
+    clearReason: '',
+  };
+  const activeSummary = coordinator.snapshotProjectSummary(proj.id);
+  assert.equal(activeSummary.supervisorDrift?.active, true);
+  assert.equal(activeSummary.supervisorDrift?.kind, 'write_tools');
+
+  const cleared = coordinator.clearSupervisorDrift(proj.id, { reason: 'delegated', now });
+  assert.equal(cleared, true);
+  const clearedSummary = coordinator.snapshotProjectSummary(proj.id);
+  assert.equal(clearedSummary.supervisorDrift?.active, false);
+  assert.equal(clearedSummary.supervisorDrift?.clearReason, 'delegated');
+  assert.equal(clearedSummary.supervisorDrift?.clearedAt, now);
+});

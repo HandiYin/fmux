@@ -6784,6 +6784,8 @@ export class TeamCoordinator extends EventEmitter {
         escalatedCouncilCount: 0,
         pendingEscalationCount: 0,
         taskCounts: { total: 0, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 },
+        supervisorDrift: null,
+        autorun: normalizeAutorunState(null),
       };
     }
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;

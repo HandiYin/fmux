@@ -4131,6 +4131,8 @@ function connectSSE() {
             escalatedCouncilCount: incomingTeam.escalatedCouncilCount,
             pendingEscalationCount: incomingTeam.pendingEscalationCount,
             taskCounts: incomingTeam.taskCounts,
+            supervisorDrift: incomingTeam.supervisorDrift ?? null,
+            autorun: incomingTeam.autorun ?? prev.autorun,
             _summaryRev: incomingTeam.rev,
           };
         } else {
@@ -4151,6 +4153,7 @@ function connectSSE() {
       applyWallpaper(data.wallpaperVersion);
     }
     renderSessions();
+    if (state.selectedProjectId) syncProjectHubDriftBadge(state.selectedProjectId);
     if (state.mode === 'sessions') renderWorkspace();
     else if (state.mode === 'gpu') renderGpu();
     noteBootSseReady();
