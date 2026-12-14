@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { DEFAULT_LEADER_AGY_MODEL, DEFAULT_LEADER_EFFORT, DEFAULT_NON_LEAD_EFFORT, DEFAULT_WORKER_AGY_MODEL, hasAgyPromptDraft, isAgyAboveMedium, isAgyBelowXhigh, resolveAgyMediumTarget, resolveAgyXhighTarget, TeamCoordinator } from '../src/team.mjs';
+import { DEFAULT_LEADER_AGY_MODEL, DEFAULT_LEADER_EFFORT, DEFAULT_NON_LEAD_EFFORT, DEFAULT_WORKER_AGY_MODEL, detectSupervisorDriftSignal, hasAgyPromptDraft, isAgyAboveMedium, isAgyBelowXhigh, isBookkeepingOrDocWrite, resolveAgyMediumTarget, resolveAgyXhighTarget, TeamCoordinator } from '../src/team.mjs';
 import { isCommitOrPrRequest, isSubstantiveProposition, parseVerdictFromText, shouldTriggerAutoCouncil } from '../src/team-council.mjs';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
@@ -2197,4 +2197,66 @@ test('STOP blocks queue_recover_enter, human messages jump ahead of automated qu
   await assert.rejects(() => h.router.api['team.status']({ all: true, _callerPane: lead.key }), /严格项目隔离拦截/);
   await assert.rejects(() => h.router.api['team.inspect']({ workerRef: 'solo-dev', _callerPane: lead.key }), /严格项目隔离拦截/);
   await assert.rejects(() => h.router.api['team.assign']({ project: pid, workerRef: 'solo-dev', instruction: '跨项目派单', force: true, _callerPane: lead.key }), /严格项目隔离拦截/);
+});
+
+test('detectSupervisorDriftSignal exempts markdown docs and user config writes while still flagging real code edits', () => {
+  // 1) 6 consecutive edits to markdown/rule docs & user config files -> writeCount === 0, signal === null
+  const exemptTurn = {
+    toolCalls: [
+      { name: 'edit_file', summary: 'AGENTS.md' },
+      { name: 'edit_file', summary: 'CLAUDE.md' },
+      { name: 'write_file', summary: 'SKILL.md' },
+      { name: 'replace_file_content', summary: 'docs/plan.md' },
+      { name: 'write_file', summary: '~/.config/primatix-jobs/client.env' },
+      { name: 'edit_file', summary: 'config.toml' },
+    ],
+  };
+  const exemptRes = detectSupervisorDriftSignal({ turn: exemptTurn });
+  assert.equal(exemptRes.writeCount, 0);
+  assert.equal(exemptRes.signal, null);
+
+  // Additional exempt paths: .mdx, .fmux/*, full /.config/ paths, bare client.env, bookkeeping files
+  const extraExemptTurn = {
+    toolCalls: [
+      { name: 'edit_file', summary: 'docs/report.mdx' },
+      { name: 'write_file', summary: '.fmux/state.json' },
+      { name: 'edit_file', summary: '/home/ubuntu/repo/PROJECT.md' },
+      { name: 'edit_file', summary: '/home/ubuntu/repo/LEDGER.md' },
+      { name: 'edit_file', summary: '/home/ubuntu/repo/TEAM_BOARD.md' },
+      { name: 'write_file', summary: '/home/ubuntu/.config/fmux/settings.json' },
+      { name: 'edit_file', summary: 'client.env' },
+    ],
+  };
+  const extraExemptRes = detectSupervisorDriftSignal({ turn: extraExemptTurn });
+  assert.equal(extraExemptRes.writeCount, 0);
+  assert.equal(extraExemptRes.signal, null);
+
+  // 2) Real code edits still trigger write_tools supervisor drift signal
+  const codeTurn = {
+    toolCalls: [
+      { name: 'edit_file', summary: 'src/app.js' },
+      { name: 'edit_file', summary: 'src/gpu.mjs' },
+      { name: 'write_file', summary: 'train.py' },
+      { name: 'replace_file_content', summary: 'scripts/run.sh' },
+    ],
+  };
+  const codeRes = detectSupervisorDriftSignal({ turn: codeTurn });
+  assert.equal(codeRes.writeCount, 4);
+  assert.equal(codeRes.signal?.kind, 'write_tools');
+
+  // 3) Mixed turn: docs/config ignored, real code files counted accurately
+  for (const nonExempt of [
+    'src/app.js',
+    'src/gpu.mjs',
+    'train.py',
+    'src/md.js',
+    'src/plan.md.ts',
+    'src/config.json',
+    'src/my.config/index.js',
+    'styles.css',
+    'index.html',
+    '',
+  ]) {
+    assert.equal(isBookkeepingOrDocWrite(nonExempt), false, `${nonExempt || '<empty>'} must NOT be exempted`);
+  }
 });

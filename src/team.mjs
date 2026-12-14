@@ -114,7 +114,17 @@ const SUPERVISOR_DRIFT_SELF_SUBAGENT_MIN_MS = 2 * 60 * 1000;
 const SUPERVISOR_WRITE_TOOL_RE = /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|apply_patch|patch_file|create_file|Edit|Write|NotebookEdit|MultiEdit)$/i;
 const SAFE_SUBAGENT_TYPE_RE = /^(?:research|image[-_ ]?generator|schedule|cron|timer)$/i;
 const SAFE_SUBAGENT_DESC_RE = /\b(?:research|researcher|image[-_ ]?generator|schedule|cron|timer|patrol|hees|flash|flash_lite)\b|巡检|定时提醒/i;
-const BOOKKEEPING_WRITE_RE = /(?:^|[/\\])(?:\.fmux[/\\]|PROJECT\.md\b|LEDGER\.md\b|TEAM_BOARD\.md\b)/i;
+const BOOKKEEPING_WRITE_RE = /(?:^|[/\\\s"'(])(?:\.fmux[/\\]|PROJECT\.md\b|LEDGER\.md\b|TEAM_BOARD\.md\b)/i;
+const DOC_MARKDOWN_WRITE_RE = /[^/\\\s"']\.mdx?(?:$|[\s"'):,\]])/i;
+const USER_CONFIG_WRITE_RE = /(?:^|[/\\\s"'(])(?:\.config[/\\]|(?:config\.toml|client\.env)(?:$|[\s"'):,\]]))/i;
+
+export function isBookkeepingOrDocWrite(summary) {
+  const text = String(summary || '').trim();
+  if (!text) return false;
+  return BOOKKEEPING_WRITE_RE.test(text)
+    || DOC_MARKDOWN_WRITE_RE.test(text)
+    || USER_CONFIG_WRITE_RE.test(text);
+}
 const RESUMABLE_AGENTS = new Set(['agy', 'claude', 'codex', 'dsh']);
 const DSH_TRANSCRIPT_ID_RE = /[/\\]\.dsh[/\\]sessions[/\\][^/\\]+[/\\]([^/\\]+)[/\\]/;
 
@@ -285,7 +295,7 @@ export function detectSupervisorDriftSignal({
     const name = String(tool?.name || '').trim();
     if (!name || !SUPERVISOR_WRITE_TOOL_RE.test(name)) continue;
     const summary = String(tool?.summary || '');
-    if (BOOKKEEPING_WRITE_RE.test(summary)) continue;
+    if (isBookkeepingOrDocWrite(summary)) continue;
     writeCount += 1;
   }
   if (session) {
