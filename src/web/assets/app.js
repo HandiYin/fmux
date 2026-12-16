@@ -499,10 +499,10 @@ function paintThoughtSummaryOnto(box, data, { live = false, updating = false, fi
   if (card) {
     if (headline || steps.length) {
       const title = live
-        ? (src.startsWith('deepseek') ? '✦ DEEPSEEK 实时思考' : '✦ 实时思考速览')
+        ? (src.startsWith('deepseek') ? '✦ DEEPSEEK 实时思维链' : '✦ 实时思维链速览')
         : (src.startsWith('deepseek') ? '✦ DEEPSEEK 思维链总结' : '✦ 思维链速览');
       const liveBadge = live
-        ? `<span class="cot-live-badge"><span class="cot-live-dot" aria-hidden="true"></span>${updating ? 'UPDATING' : 'LIVE'}</span>`
+        ? `<span class="cot-live-badge"><span class="cot-live-dot" aria-hidden="true"></span>${updating ? '更新中' : '实时'}</span>`
         : '';
       const stepsHtml = steps.length
         ? `<ul class="cot-card-steps">${steps.map((st) => `<li>${esc(st)}</li>`).join('')}</ul>`

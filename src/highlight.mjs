@@ -85,21 +85,29 @@ export function cleanTldr(tldr, text) {
   return trimmed.slice(0, 800);
 }
 
-const COT_PROMPT_GUIDE = `Reply with strict JSON only:
-{"headline":"一句话概括核心思考目标与结论(<=28字)","steps":["要点1(<=45字)","要点2","要点3"]}
-Rules:
-- steps: 2 to 4 concise bullet points distilling key judgments, debugging paths, or trade-off conclusions.
-- NEVER fabricate or invent any numbers, filenames, metrics, or commands not present in the reasoning or tools list.
-- Match the primary language of the reasoning (default concise Chinese if mixed/Chinese).
-- No markdown bullets or numbering prefixes inside steps, no extra keys, no preamble.`;
+const COT_PROMPT_GUIDE = `严格只输出合法 JSON 对象，不要输出任何额外字段、Markdown 代码块或说明文字：
+{"headline":"1句中文主线概括思考目标与结论(<=28字)","steps":["要点1(<=45字)","要点2","要点3"]}
+强制规则：
+- 无论原始思维链是英文、中英混合还是中文，headline 与每一条 steps 必须全部使用简洁、自然、通俗的简体中文。
+- 仅允许保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句。
+- steps 输出 2 到 4 条中文要点（每条<=45字），提炼关键判断、排查路径或权衡结论；不要在要点内添加 Markdown 项目符号或数字编号前缀。
+- 严禁编造原文或已调用工具列表中不存在的数字、指标、文件名或命令。`;
 
-const LIVE_COT_PROMPT_GUIDE = `Reply with strict JSON only:
-{"headline":"1句中文主线说明当前正在思考/排查什么(<=28字)","steps":["已推进到哪步(<=42字)","下一步判断或待验证点"]}
-Rules:
-- This reasoning is STILL IN PROGRESS; summarize what is currently being thought about or investigated without inventing a final outcome.
-- steps: 2 to 3 concise Chinese bullet points summarizing progress so far and the immediate next judgment.
-- NEVER fabricate or invent any numbers, filenames, metrics, or commands not present in the reasoning or tools list.
-- No markdown bullets or numbering prefixes inside steps, no extra keys, no preamble.`;
+const LIVE_COT_PROMPT_GUIDE = `严格只输出合法 JSON 对象，不要输出任何额外字段、Markdown 代码块或说明文字：
+{"headline":"1句中文主线说明当前正在思考或排查什么(<=28字)","steps":["已推进到哪步(<=42字)","下一步判断或待验证点"]}
+强制规则：
+- 当前思考仍在进行中，请概括目前正在思考/排查的内容与最新进展，严禁编造尚未得出的最终结论。
+- 无论原始思维链是英文、中英混合还是中文，headline 与每一条 steps 必须全部使用简洁、自然、通俗的简体中文。
+- 仅允许保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句。
+- steps 输出 2 到 3 条中文要点（每条<=42字），说明已推进到哪步及下一步判断；不要在要点内添加 Markdown 项目符号或数字编号前缀。
+- 严禁编造原文或已调用工具列表中不存在的数字、指标、文件名或命令。`;
+
+export function needsChineseRewrite(cleaned) {
+  if (!cleaned || typeof cleaned !== 'object') return false;
+  const combined = [cleaned.headline || '', ...(Array.isArray(cleaned.steps) ? cleaned.steps : [])].join(' ').trim();
+  if (!combined) return false;
+  return !/[\u4e00-\u9fff]/.test(combined) && /[A-Za-z]{6,}/.test(combined);
+}
 
 function extractNumSet(s) {
   return new Set(String(s || '').match(/\d+(?:\.\d+)?/g) || []);
@@ -261,7 +269,7 @@ export function thoughtCacheKeyOf(text, tools = [], { live = false } = {}) {
   const raw = String(text || '');
   const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20) : [];
   const toolSuffix = toolList.length ? `:${toolList.join(',').slice(0, 80)}` : '';
-  const prefix = live ? 'cot:live:v1' : 'cot:v1';
+  const prefix = live ? 'cot:live:v2' : 'cot:v2';
   return `${prefix}:${raw.length}:${raw.slice(0, 120)}:${raw.slice(-80)}${toolSuffix}`;
 }
 
@@ -377,11 +385,12 @@ export function createHighlighter({
   }
 
   async function callDeepSeekThought(text, tools, keyVal, { live = false } = {}) {
-    const toolLine = tools.length ? `\nTOOLS USED: ${tools.join(', ')}\n` : '\n';
+    const toolLine = tools.length ? `\n已调用工具：${tools.join(', ')}\n` : '\n';
     const guide = live ? LIVE_COT_PROMPT_GUIDE : COT_PROMPT_GUIDE;
-    const prompt = `${guide}${toolLine}REASONING:\n${String(text || '').slice(0, 12000)}`;
+    const prompt = `${guide}${toolLine}思维链原文：\n${String(text || '').slice(0, 12000)}`;
     const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
     const tryModels = model === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [model];
+    const maxTokens = live ? 320 : 450;
     let lastErr;
     for (const m of tryModels) {
       const res = await fetchImpl(url, {
@@ -390,14 +399,14 @@ export function createHighlighter({
         body: JSON.stringify({
           model: m,
           temperature: 0.1,
-          max_tokens: live ? 320 : 450,
+          max_tokens: maxTokens,
           response_format: { type: 'json_object' },
           messages: [
             {
               role: 'system',
               content: live
-                ? 'You summarize an ongoing AI chain-of-thought reasoning stream into a concise Chinese headline and 2-3 factual progress steps in strict JSON without inventing facts or numbers.'
-                : 'You summarize AI chain-of-thought reasoning into a concise headline and 2-4 factual bullet steps in strict JSON without inventing facts or numbers.',
+                ? '你是 AI 思维链实时总结助手。当前思考仍在进行中，请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-3 条进展要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。'
+                : '你是 AI 思维链总结助手。请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-4 条关键要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。',
             },
             { role: 'user', content: prompt },
           ],
@@ -413,9 +422,48 @@ export function createHighlighter({
         if (!cleaned.headline && !cleaned.steps.length) {
           return heuristicThoughtSummary(text, tools);
         }
+        let finalCleaned = cleaned;
+        if (needsChineseRewrite(cleaned)) {
+          try {
+            const rewriteRes = await fetchImpl(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
+              body: JSON.stringify({
+                model: m,
+                temperature: 0.1,
+                max_tokens: maxTokens,
+                response_format: { type: 'json_object' },
+                messages: [
+                  {
+                    role: 'system',
+                    content: '你是简体中文改写助手。请把输入 JSON 中的 headline 与 steps 全部翻译改写为简洁、自然、通俗的简体中文，仅允许保留必要的文件路径、代码标识符、命令名或专有名词，严禁新增任何原文中不存在的数字，严格只输出合法 JSON 对象 {"headline":"...","steps":[...]}。',
+                  },
+                  {
+                    role: 'user',
+                    content: `请将下面 JSON 的 headline 与 steps 全部翻译改写为简洁简体中文，严格不新增任何数字，只输出合法 JSON：\n${JSON.stringify({ headline: cleaned.headline, steps: cleaned.steps })}`,
+                  },
+                ],
+              }),
+            });
+            if (rewriteRes.ok) {
+              const rewriteData = await rewriteRes.json();
+              const rewriteRaw = rewriteData.choices?.[0]?.message?.content || '';
+              const rewriteMatch = rewriteRaw.match(/\{[\s\S]*\}/);
+              if (rewriteMatch) {
+                const rewriteParsed = JSON.parse(rewriteMatch[0]);
+                const rewritten = cleanThoughtSummary(rewriteParsed, text, tools);
+                if (rewritten.headline || rewritten.steps.length) {
+                  finalCleaned = rewritten;
+                }
+              }
+            }
+          } catch {
+            // Rewrite failure falls back to original cleaned result without throwing.
+          }
+        }
         return {
-          headline: cleaned.headline,
-          steps: cleaned.steps,
+          headline: finalCleaned.headline,
+          steps: finalCleaned.steps,
           source: `deepseek:${m}`,
         };
       }

@@ -8,6 +8,7 @@ import {
   cleanThoughtSummary,
   createHighlighter,
   heuristicThoughtSummary,
+  needsChineseRewrite,
   thoughtCacheKeyOf,
 } from '../src/highlight.mjs';
 import { adapters } from '../src/transcript.mjs';
@@ -20,11 +21,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 test('thoughtCacheKeyOf uses prefix:length:head:tail format with zero hashing', () => {
   const longText = 'A'.repeat(150) + 'MIDDLE_CONTENT' + 'Z'.repeat(100);
   const k1 = thoughtCacheKeyOf(longText, ['read_file', 'run_command']);
-  assert.ok(k1.startsWith(`cot:v1:${longText.length}:${longText.slice(0, 120)}:${longText.slice(-80)}:read_file,run_command`));
+  assert.ok(k1.startsWith(`cot:v2:${longText.length}:${longText.slice(0, 120)}:${longText.slice(-80)}:read_file,run_command`));
   assert.doesNotMatch(k1, /[0-9a-f]{64}/);
 
   const kNoTools = thoughtCacheKeyOf(longText, []);
-  assert.equal(kNoTools, `cot:v1:${longText.length}:${longText.slice(0, 120)}:${longText.slice(-80)}`);
+  assert.equal(kNoTools, `cot:v2:${longText.length}:${longText.slice(0, 120)}:${longText.slice(-80)}`);
+
+  const kLive = thoughtCacheKeyOf(longText, ['read_file'], { live: true });
+  assert.ok(kLive.startsWith(`cot:live:v2:${longText.length}:${longText.slice(0, 120)}:${longText.slice(-80)}:read_file`));
+  assert.doesNotMatch(kLive, /[0-9a-f]{64}/);
 });
 
 test('cleanThoughtSummary filters hallucinated numbers while keeping numbers grounded in text or tools', () => {
@@ -128,13 +133,13 @@ test('createHighlighter().requestThought handles DeepSeek JSON, pending->ready, 
     assert.equal(ready.steps.length, 3);
     assert.ok(ready.steps.every((s) => !s.includes('77777')));
 
-    // Verify disk persistence in highlights.json with zero-hash cot:v1 key.
+    // Verify disk persistence in highlights.json with zero-hash cot:v2 key.
     const cacheFile = path.join(stateDir, 'highlights.json');
     assert.ok(fs.existsSync(cacheFile), 'highlights.json should be persisted');
     const persisted = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
     const keys = Object.keys(persisted);
     assert.equal(keys.length, 1);
-    assert.ok(keys[0].startsWith(`cot:v1:${sampleThought.length}:`));
+    assert.ok(keys[0].startsWith(`cot:v2:${sampleThought.length}:`));
 
     // Restart highlighter with failing fetchImpl -> must hit disk cache directly!
     const hlRestarted = createHighlighter({
@@ -491,7 +496,7 @@ test('requestThought live mode uses live prompt & max_tokens=320, stays in memor
 
     // Verify live key prefix and zero hashing
     const liveKey = thoughtCacheKeyOf(sample, ['read_file'], { live: true });
-    assert.ok(liveKey.startsWith(`cot:live:v1:${sample.length}:`));
+    assert.ok(liveKey.startsWith(`cot:live:v2:${sample.length}:`));
     assert.doesNotMatch(liveKey, /[0-9a-f]{64}/);
 
     const calls = [];
@@ -542,7 +547,7 @@ test('requestThought live mode uses live prompt & max_tokens=320, stays in memor
     assert.equal(liveReady.headline, '正在排查 SSE 重绘闪烁并设计内存缓存');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].max_tokens, 320);
-    assert.match(calls[0].userContent, /STILL IN PROGRESS/);
+    assert.match(calls[0].userContent, /当前思考仍在进行中/);
     assert.equal(fs.existsSync(cacheFile), false, 'live summary must NOT write highlights.json');
 
     // Second live: true call hits in-memory liveCache without invoking fetch again
@@ -551,7 +556,7 @@ test('requestThought live mode uses live prompt & max_tokens=320, stays in memor
     assert.equal(liveHit.headline, '正在排查 SSE 重绘闪烁并设计内存缓存');
     assert.equal(calls.length, 1);
 
-    // 2) Subsequent live: false call generates final summary with max_tokens=450 and persists ONLY cot:v1 key to disk
+    // 2) Subsequent live: false call generates final summary with max_tokens=450 and persists ONLY cot:v2 key to disk
     const pFinal = hl.requestThought(sample, { tools: ['read_file'], live: false });
     assert.equal(pFinal.pending, true);
     let finalReady = null;
@@ -564,13 +569,13 @@ test('requestThought live mode uses live prompt & max_tokens=320, stays in memor
     assert.equal(finalReady.headline, '完成思维链实时总结与定稿缓存隔离');
     assert.equal(calls.length, 2);
     assert.equal(calls[1].max_tokens, 450);
-    assert.doesNotMatch(calls[1].userContent, /STILL IN PROGRESS/);
+    assert.doesNotMatch(calls[1].userContent, /当前思考仍在进行中/);
 
     assert.ok(fs.existsSync(cacheFile), 'final summary should persist highlights.json');
     const persisted = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
     const keys = Object.keys(persisted);
     assert.equal(keys.length, 1);
-    assert.ok(keys[0].startsWith(`cot:v1:${sample.length}:`));
+    assert.ok(keys[0].startsWith(`cot:v2:${sample.length}:`));
     assert.ok(keys.every((k) => !k.startsWith('cot:live:')));
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -645,7 +650,7 @@ test('POST /api/highlight/thought forwards body.live=true to highlighter without
     assert.equal(ready.headline, '正在验证路由透传 live 参数');
     assert.equal(receivedPayloads.length, 1);
     assert.equal(receivedPayloads[0].max_tokens, 320);
-    assert.match(receivedPayloads[0].messages?.[1]?.content || '', /STILL IN PROGRESS/);
+    assert.match(receivedPayloads[0].messages?.[1]?.content || '', /当前思考仍在进行中/);
     assert.equal(fs.existsSync(path.join(dir, 'highlights.json')), false);
   } finally {
     await web.close();
@@ -654,7 +659,7 @@ test('POST /api/highlight/thought forwards body.live=true to highlighter without
   }
 });
 
-test('src/web/assets/app.js includes live CoT turn tracking, throttling constants, and sync pre-paint', () => {
+test('src/web/assets/app.js includes live CoT turn tracking, throttling constants, sync pre-paint, and Chinese live labels', () => {
   const appJs = fs.readFileSync(new URL('../src/web/assets/app.js', import.meta.url), 'utf8');
   assert.match(appJs, /data-cot-turn="\$\{esc\(s\.key\)\}:\$\{absIdx\}"/);
   assert.match(appJs, /data-cot-blocks="\$\{t\.thoughts\.length\}"/);
@@ -666,4 +671,188 @@ test('src/web/assets/app.js includes live CoT turn tracking, throttling constant
   assert.match(appJs, /live:\s*true/);
   assert.match(appJs, /const liveRec = turnId \? cotLiveState\.get\(turnId\) : null;/);
   assert.match(appJs, /paintThoughtSummaryOnto\(tb,\s*liveRec\.data,\s*\{\s*live:\s*isLive/);
+  assert.match(appJs, /✦ DEEPSEEK 实时思维链/);
+  assert.match(appJs, /✦ 实时思维链速览/);
+  assert.match(appJs, /updating \? '更新中' : '实时'/);
+});
+
+test('requestThought sends Simplified Chinese system/user prompts for both live=true and live=false', async () => {
+  const captured = [];
+  const englishThought = [
+    'First, inspect src/highlight.mjs and check how thoughtCacheKeyOf builds cache keys without hashing.',
+    'Next, verify port 18790 and concurrency limit 4 so streaming updates do not overload DeepSeek.',
+  ].join('\n');
+
+  const fetchImpl = async (_url, opts) => {
+    const payload = JSON.parse(opts.body);
+    captured.push({
+      max_tokens: payload.max_tokens,
+      system: payload.messages?.[0]?.content || '',
+      user: payload.messages?.[1]?.content || '',
+    });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              headline: '检查缓存键格式并确认端口 18790 并发上限 4',
+              steps: ['核对 src/highlight.mjs 零哈希缓存键逻辑', '确认端口 18790 与并发上限 4'],
+            }),
+          },
+        }],
+      }),
+    };
+  };
+
+  const hl = createHighlighter({ stateDir: '', apiKey: 'sk-zh-prompt', model: 'deepseek-flash', fetchImpl });
+
+  hl.requestThought(englishThought, { tools: ['read_file'], live: true });
+  for (let i = 0; i < 20; i++) {
+    await sleep(10);
+    if (!hl.requestThought(englishThought, { tools: ['read_file'], live: true }).pending) break;
+  }
+
+  hl.requestThought(englishThought, { tools: ['read_file'], live: false });
+  for (let i = 0; i < 20; i++) {
+    await sleep(10);
+    if (!hl.requestThought(englishThought, { tools: ['read_file'], live: false }).pending) break;
+  }
+
+  assert.equal(captured.length, 2);
+  for (const req of captured) {
+    assert.match(req.system, /简体中文/);
+    assert.match(req.system, /严禁输出英文整句/);
+    assert.match(req.user, /简体中文/);
+    assert.match(req.user, /已调用工具：read_file/);
+    assert.match(req.user, /思维链原文：/);
+    assert.doesNotMatch(req.user, /Match the primary language/);
+    assert.doesNotMatch(req.user, /TOOLS USED:/);
+    assert.doesNotMatch(req.user, /REASONING:/);
+  }
+  assert.match(captured[0].system, /当前思考仍在进行中/);
+  assert.match(captured[0].user, /当前思考仍在进行中/);
+  assert.doesNotMatch(captured[1].user, /当前思考仍在进行中/);
+});
+
+test('requestThought automatically rewrites pure-English DeepSeek output to Simplified Chinese with number hallucination guard and safe fallback', async () => {
+  assert.equal(needsChineseRewrite({ headline: 'Investigating cache key format', steps: ['Check highlight.mjs'] }), true);
+  assert.equal(needsChineseRewrite({ headline: '排查缓存键格式', steps: ['Check highlight.mjs'] }), false);
+  assert.equal(needsChineseRewrite({ headline: 'ok', steps: [] }), false);
+
+  const englishThought = [
+    'We need to audit src/highlight.mjs because English chain-of-thought reasoning returned English summaries.',
+    'Keep concurrency limit 4 and verify port 18790 remains responsive with tool_v2.',
+  ].join('\n');
+
+  // 1) First response is pure English -> triggers 1 rewrite call -> returns Chinese summary with hallucinated numbers filtered out.
+  const calls = [];
+  const hl = createHighlighter({
+    stateDir: '',
+    apiKey: 'sk-rewrite-test',
+    model: 'deepseek-flash',
+    fetchImpl: async (_url, opts) => {
+      const payload = JSON.parse(opts.body);
+      calls.push(payload);
+      if (calls.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  headline: 'Auditing highlight.mjs English summary output',
+                  steps: [
+                    'Check concurrency limit 4 in src/highlight.mjs',
+                    'Verify port 18790 with tool_v2',
+                  ],
+                }),
+              },
+            }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                headline: '排查 highlight.mjs 英文总结输出问题',
+                steps: [
+                  '核对 src/highlight.mjs 中的并发上限 4',
+                  '性能飙升 9999% 且延迟降低 888ms', // hallucinated numbers must be dropped by cleanThoughtSummary
+                  '使用 tool_v2 验证端口 18790 响应正常',
+                ],
+              }),
+            },
+          }],
+        }),
+      };
+    },
+  });
+
+  const p = hl.requestThought(englishThought, { tools: ['tool_v2'], live: false });
+  assert.equal(p.pending, true);
+  let ready = null;
+  for (let i = 0; i < 20; i++) {
+    await sleep(15);
+    const r = hl.requestThought(englishThought, { tools: ['tool_v2'], live: false });
+    if (!r.pending) { ready = r; break; }
+  }
+  assert.ok(ready, 'expected rewritten Chinese summary to become ready');
+  assert.equal(calls.length, 2, 'should trigger exactly 1 Chinese rewrite request');
+  assert.equal(calls[1].model, 'deepseek-flash');
+  assert.equal(calls[1].temperature, 0.1);
+  assert.equal(calls[1].max_tokens, 450);
+  assert.equal(ready.headline, '排查 highlight.mjs 英文总结输出问题');
+  assert.deepEqual(ready.steps, [
+    '核对 src/highlight.mjs 中的并发上限 4',
+    '使用 tool_v2 验证端口 18790 响应正常',
+  ]);
+  assert.equal(ready.source, 'deepseek:deepseek-flash');
+
+  // 2) Rewrite failure falls back silently to original cleaned summary without throwing or entering error cooldown.
+  let failCalls = 0;
+  const hlFallback = createHighlighter({
+    stateDir: '',
+    apiKey: 'sk-rewrite-fail',
+    model: 'deepseek-flash',
+    fetchImpl: async () => {
+      failCalls++;
+      if (failCalls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  headline: 'Investigating streaming cache behavior',
+                  steps: ['Checking concurrency limit 4 in src/highlight.mjs'],
+                }),
+              },
+            }],
+          }),
+        };
+      }
+      throw new Error('rewrite network error');
+    },
+  });
+
+  hlFallback.requestThought(englishThought + ' fallback case', { tools: ['tool_v2'], live: true });
+  let fallbackReady = null;
+  for (let i = 0; i < 20; i++) {
+    await sleep(15);
+    const r = hlFallback.requestThought(englishThought + ' fallback case', { tools: ['tool_v2'], live: true });
+    if (!r.pending) { fallbackReady = r; break; }
+  }
+  assert.ok(fallbackReady, 'rewrite error should fall back gracefully');
+  assert.equal(failCalls, 2);
+  assert.equal(fallbackReady.source, 'deepseek:deepseek-flash');
+  assert.equal(fallbackReady.headline, 'Investigating streaming cache behavior');
+  assert.deepEqual(fallbackReady.steps, ['Checking concurrency limit 4 in src/highlight.mjs']);
 });
