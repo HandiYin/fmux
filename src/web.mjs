@@ -931,7 +931,7 @@ export function startWebServer({
         const tools = Array.isArray(body.tools)
           ? body.tools.slice(0, 20).map((x) => String(x || '').trim()).filter(Boolean)
           : [];
-        sendJson(res, 200, highlighter.requestThought(text, { tools }));
+        sendJson(res, 200, highlighter.requestThought(text, { tools, live: Boolean(body.live) }));
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/voice/status') {

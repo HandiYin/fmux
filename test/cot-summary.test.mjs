@@ -480,3 +480,190 @@ test('GET /api/models returns updated DeepSeek presets [deepseek-flash, deepseek
     await web.close();
   }
 });
+
+test('requestThought live mode uses live prompt & max_tokens=320, stays in memory liveCache without disk write, and never pollutes highlights.json', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-cot-live-'));
+  try {
+    const sample = [
+      '正在排查 SSE 流式重绘导致思考总结卡片闪烁的问题，准备引入 cotLiveState 按 turnId 追踪。',
+      '接下来检查 paintChat 同步预绘逻辑，并确认 live 模式只写内存 liveCache 不落盘 highlights.json。',
+    ].join('\n');
+
+    // Verify live key prefix and zero hashing
+    const liveKey = thoughtCacheKeyOf(sample, ['read_file'], { live: true });
+    assert.ok(liveKey.startsWith(`cot:live:v1:${sample.length}:`));
+    assert.doesNotMatch(liveKey, /[0-9a-f]{64}/);
+
+    const calls = [];
+    const fetchImpl = async (_url, opts) => {
+      const payload = JSON.parse(opts.body);
+      calls.push({
+        max_tokens: payload.max_tokens,
+        userContent: payload.messages?.[1]?.content || '',
+      });
+      const isLivePrompt = payload.max_tokens === 320;
+      await sleep(15);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: JSON.stringify(
+                isLivePrompt
+                  ? {
+                      headline: '正在排查 SSE 重绘闪烁并设计内存缓存',
+                      steps: ['确认按 turnId 追踪 live 状态', '下一步验证 liveCache 不落盘'],
+                    }
+                  : {
+                      headline: '完成思维链实时总结与定稿缓存隔离',
+                      steps: ['通过 cotLiveState 消除 SSE 重绘闪烁', '回合结束后定稿并持久化到 highlights.json'],
+                    },
+              ),
+            },
+          }],
+        }),
+      };
+    };
+
+    const hl = createHighlighter({ stateDir, apiKey: 'sk-live-test', model: 'deepseek-flash', fetchImpl });
+    const cacheFile = path.join(stateDir, 'highlights.json');
+
+    // 1) live: true -> pending -> ready in memory liveCache, NEVER writes highlights.json
+    const pLive = hl.requestThought(sample, { tools: ['read_file'], live: true });
+    assert.equal(pLive.pending, true);
+    let liveReady = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(15);
+      const r = hl.requestThought(sample, { tools: ['read_file'], live: true });
+      if (!r.pending) { liveReady = r; break; }
+    }
+    assert.ok(liveReady, 'expected live thought summary to become ready');
+    assert.equal(liveReady.headline, '正在排查 SSE 重绘闪烁并设计内存缓存');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].max_tokens, 320);
+    assert.match(calls[0].userContent, /STILL IN PROGRESS/);
+    assert.equal(fs.existsSync(cacheFile), false, 'live summary must NOT write highlights.json');
+
+    // Second live: true call hits in-memory liveCache without invoking fetch again
+    const liveHit = hl.requestThought(sample, { tools: ['read_file'], live: true });
+    assert.equal(liveHit.pending, undefined);
+    assert.equal(liveHit.headline, '正在排查 SSE 重绘闪烁并设计内存缓存');
+    assert.equal(calls.length, 1);
+
+    // 2) Subsequent live: false call generates final summary with max_tokens=450 and persists ONLY cot:v1 key to disk
+    const pFinal = hl.requestThought(sample, { tools: ['read_file'], live: false });
+    assert.equal(pFinal.pending, true);
+    let finalReady = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(15);
+      const r = hl.requestThought(sample, { tools: ['read_file'], live: false });
+      if (!r.pending) { finalReady = r; break; }
+    }
+    assert.ok(finalReady, 'expected final thought summary to become ready');
+    assert.equal(finalReady.headline, '完成思维链实时总结与定稿缓存隔离');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].max_tokens, 450);
+    assert.doesNotMatch(calls[1].userContent, /STILL IN PROGRESS/);
+
+    assert.ok(fs.existsSync(cacheFile), 'final summary should persist highlights.json');
+    const persisted = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    const keys = Object.keys(persisted);
+    assert.equal(keys.length, 1);
+    assert.ok(keys[0].startsWith(`cot:v1:${sample.length}:`));
+    assert.ok(keys.every((k) => !k.startsWith('cot:live:')));
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/highlight/thought forwards body.live=true to highlighter without persisting to disk', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-cot-live-http-'));
+  const receivedPayloads = [];
+  const dsServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      receivedPayloads.push(parsed);
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                headline: '正在验证路由透传 live 参数',
+                steps: ['检查 POST /api/highlight/thought 入参', '确认返回实时总结且不写盘'],
+              }),
+            },
+          }],
+        }));
+      }, 20);
+    });
+  });
+
+  await new Promise((resolve) => dsServer.listen(0, '127.0.0.1', resolve));
+  const dsPort = dsServer.address().port;
+
+  const s = session({ kind: 'codex', status: 'idle' });
+  const h = harness({ sessions: [s] });
+  h.cfg.stateDir = dir;
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'cot-live-secret' };
+  h.cfg.highlight = {
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${dsPort}/v1`,
+    model: 'deepseek-flash',
+    apiKey: 'sk-http-live-test',
+  };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  const auth = { Authorization: 'Bearer cot-live-secret', 'Content-Type': 'application/json' };
+
+  try {
+    const liveThought = '正在验证 POST /api/highlight/thought 在传入 live: true 时能正确透传给 highlighter.requestThought，且走 max_tokens=320 与内存 liveCache。';
+    const r1 = await fetch(`${base}/api/highlight/thought`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: liveThought, tools: ['read_file'], live: true }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).pending, true);
+
+    let ready = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(20);
+      const r = await fetch(`${base}/api/highlight/thought`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ text: liveThought, tools: ['read_file'], live: true }),
+      });
+      const j = await r.json();
+      if (!j.pending) { ready = j; break; }
+    }
+    assert.ok(ready, 'expected live HTTP thought summary to finish');
+    assert.equal(ready.headline, '正在验证路由透传 live 参数');
+    assert.equal(receivedPayloads.length, 1);
+    assert.equal(receivedPayloads[0].max_tokens, 320);
+    assert.match(receivedPayloads[0].messages?.[1]?.content || '', /STILL IN PROGRESS/);
+    assert.equal(fs.existsSync(path.join(dir, 'highlights.json')), false);
+  } finally {
+    await web.close();
+    await new Promise((resolve) => dsServer.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('src/web/assets/app.js includes live CoT turn tracking, throttling constants, and sync pre-paint', () => {
+  const appJs = fs.readFileSync(new URL('../src/web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(appJs, /data-cot-turn="\$\{esc\(s\.key\)\}:\$\{absIdx\}"/);
+  assert.match(appJs, /data-cot-blocks="\$\{t\.thoughts\.length\}"/);
+  assert.match(appJs, /const COT_LIVE_MIN_LEN = 80;/);
+  assert.match(appJs, /const COT_LIVE_COOLDOWN_MS = 5000;/);
+  assert.match(appJs, /const COT_LIVE_MIN_DELTA = 350;/);
+  assert.match(appJs, /const cotLiveState = new Map\(\);/);
+  assert.match(appJs, /function findThoughtBoxByTurn\(turnId\)/);
+  assert.match(appJs, /live:\s*true/);
+  assert.match(appJs, /const liveRec = turnId \? cotLiveState\.get\(turnId\) : null;/);
+  assert.match(appJs, /paintThoughtSummaryOnto\(tb,\s*liveRec\.data,\s*\{\s*live:\s*isLive/);
+});

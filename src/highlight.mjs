@@ -93,6 +93,14 @@ Rules:
 - Match the primary language of the reasoning (default concise Chinese if mixed/Chinese).
 - No markdown bullets or numbering prefixes inside steps, no extra keys, no preamble.`;
 
+const LIVE_COT_PROMPT_GUIDE = `Reply with strict JSON only:
+{"headline":"1句中文主线说明当前正在思考/排查什么(<=28字)","steps":["已推进到哪步(<=42字)","下一步判断或待验证点"]}
+Rules:
+- This reasoning is STILL IN PROGRESS; summarize what is currently being thought about or investigated without inventing a final outcome.
+- steps: 2 to 3 concise Chinese bullet points summarizing progress so far and the immediate next judgment.
+- NEVER fabricate or invent any numbers, filenames, metrics, or commands not present in the reasoning or tools list.
+- No markdown bullets or numbering prefixes inside steps, no extra keys, no preamble.`;
+
 function extractNumSet(s) {
   return new Set(String(s || '').match(/\d+(?:\.\d+)?/g) || []);
 }
@@ -249,11 +257,12 @@ function cacheKeyOf(text, marksOnly) {
   return `v2:${marksOnly ? 'm' : 'f'}:${text.length}:${text.slice(0, 120)}:${text.slice(-80)}`;
 }
 
-export function thoughtCacheKeyOf(text, tools = []) {
+export function thoughtCacheKeyOf(text, tools = [], { live = false } = {}) {
   const raw = String(text || '');
   const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20) : [];
   const toolSuffix = toolList.length ? `:${toolList.join(',').slice(0, 80)}` : '';
-  return `cot:v1:${raw.length}:${raw.slice(0, 120)}:${raw.slice(-80)}${toolSuffix}`;
+  const prefix = live ? 'cot:live:v1' : 'cot:v1';
+  return `${prefix}:${raw.length}:${raw.slice(0, 120)}:${raw.slice(-80)}${toolSuffix}`;
 }
 
 // Creates a DeepSeek API highlighter with disk-backed cache, concurrency cap, and graceful fallback.
@@ -267,10 +276,25 @@ export function createHighlighter({
 } = {}) {
   const file = stateDir ? path.join(stateDir, 'highlights.json') : '';
   const cache = new Map();
+  const liveCache = new Map(); // In-memory LRU (max 80) for streaming CoT summaries; never persisted to disk.
   const inflight = new Map(); // key -> Promise or cooldown timestamp
   let active = 0;
   let cachedApiKey = null;
   let persistTimer = null;
+
+  function liveCacheGet(key) {
+    if (!liveCache.has(key)) return undefined;
+    const hit = liveCache.get(key);
+    liveCache.delete(key);
+    liveCache.set(key, hit);
+    return hit;
+  }
+
+  function liveCacheSet(key, val) {
+    liveCache.delete(key);
+    liveCache.set(key, val);
+    while (liveCache.size > 80) liveCache.delete(liveCache.keys().next().value);
+  }
 
   if (file && fs.existsSync(file)) {
     try {
@@ -352,9 +376,10 @@ export function createHighlighter({
     throw lastErr;
   }
 
-  async function callDeepSeekThought(text, tools, keyVal) {
+  async function callDeepSeekThought(text, tools, keyVal, { live = false } = {}) {
     const toolLine = tools.length ? `\nTOOLS USED: ${tools.join(', ')}\n` : '\n';
-    const prompt = `${COT_PROMPT_GUIDE}${toolLine}REASONING:\n${String(text || '').slice(0, 12000)}`;
+    const guide = live ? LIVE_COT_PROMPT_GUIDE : COT_PROMPT_GUIDE;
+    const prompt = `${guide}${toolLine}REASONING:\n${String(text || '').slice(0, 12000)}`;
     const url = `${String(baseUrl).replace(/\/+$/, '')}/chat/completions`;
     const tryModels = model === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [model];
     let lastErr;
@@ -365,10 +390,15 @@ export function createHighlighter({
         body: JSON.stringify({
           model: m,
           temperature: 0.1,
-          max_tokens: 450,
+          max_tokens: live ? 320 : 450,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: 'You summarize AI chain-of-thought reasoning into a concise headline and 2-4 factual bullet steps in strict JSON without inventing facts or numbers.' },
+            {
+              role: 'system',
+              content: live
+                ? 'You summarize an ongoing AI chain-of-thought reasoning stream into a concise Chinese headline and 2-3 factual progress steps in strict JSON without inventing facts or numbers.'
+                : 'You summarize AI chain-of-thought reasoning into a concise headline and 2-4 factual bullet steps in strict JSON without inventing facts or numbers.',
+            },
             { role: 'user', content: prompt },
           ],
         }),
@@ -458,14 +488,25 @@ export function createHighlighter({
       return { pending: true, source: 'deepseek' };
     },
 
-    requestThought(text, { tools = [] } = {}) {
+    requestThought(text, { tools = [], live = false } = {}) {
       const raw = String(text || '');
       const trimmed = raw.trim();
       const toolList = Array.isArray(tools) ? tools.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 20) : [];
       if (trimmed.length < 60) return heuristicThoughtSummary(trimmed, toolList);
 
-      const key = thoughtCacheKeyOf(raw, toolList);
-      if (cache.has(key)) {
+      const isLive = Boolean(live);
+      const finalKey = thoughtCacheKeyOf(raw, toolList, { live: false });
+      const key = isLive ? thoughtCacheKeyOf(raw, toolList, { live: true }) : finalKey;
+      if (isLive) {
+        const liveHit = liveCacheGet(key);
+        if (liveHit) return liveHit;
+        if (cache.has(finalKey)) {
+          const hit = cache.get(finalKey);
+          cache.delete(finalKey);
+          cache.set(finalKey, hit);
+          return hit;
+        }
+      } else if (cache.has(key)) {
         const hit = cache.get(key);
         cache.delete(key);
         cache.set(key, hit);
@@ -495,14 +536,18 @@ export function createHighlighter({
 
       inflight.set(key, 'running');
       active++;
-      callDeepSeekThought(raw, toolList, resolvedKey)
+      callDeepSeekThought(raw, toolList, resolvedKey, { live: isLive })
         .then((res) => {
-          cache.set(key, res);
+          if (isLive) {
+            liveCacheSet(key, res);
+          } else {
+            cache.set(key, res);
+            persist();
+          }
           inflight.delete(key);
-          persist();
         })
         .catch((err) => {
-          log('warn', 'highlight.thought.deepseek', { message: err.message });
+          log('warn', 'highlight.thought.deepseek', { message: err.message, live: isLive });
           inflight.set(key, Date.now() + 60000);
         })
         .finally(() => {

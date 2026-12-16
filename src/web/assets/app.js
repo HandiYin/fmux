@@ -356,7 +356,13 @@ function applyAllHighlights() {
 }
 
 // ---- DeepSeek CoT (Thought) Summary Client Cache & Throttled Scheduler ----
+const COT_LIVE_MIN_LEN = 80;
+const COT_LIVE_COOLDOWN_MS = 5000;
+const COT_LIVE_MIN_DELTA = 350;
+const COT_LIVE_MAX_ENTRIES = 60;
+
 const cotClientCache = new Map();
+const cotLiveState = new Map(); // turnId -> { data, rawLen, blocks, lastReqAt, lastReqLen, inFlight, retryTimer, deferTimer }
 let cotEpoch = 0;
 let cotActive = 0;
 let cotQueue = [];
@@ -381,10 +387,57 @@ function cotCacheSet(raw, val) {
   cotClientCache.set(k, val);
   if (cotClientCache.size > 150) cotClientCache.delete(cotClientCache.keys().next().value);
 }
+function clearCotLiveTimers(rec) {
+  if (!rec) return;
+  if (rec.retryTimer) { clearTimeout(rec.retryTimer); rec.retryTimer = null; }
+  if (rec.deferTimer) { clearTimeout(rec.deferTimer); rec.deferTimer = null; }
+}
+function cotLiveGet(turnId) {
+  if (!turnId || !cotLiveState.has(turnId)) return null;
+  const rec = cotLiveState.get(turnId);
+  cotLiveState.delete(turnId);
+  cotLiveState.set(turnId, rec);
+  return rec;
+}
+function cotLiveTouch(turnId) {
+  let rec = cotLiveGet(turnId);
+  if (!rec) {
+    rec = {
+      data: null,
+      rawLen: 0,
+      blocks: 0,
+      lastReqAt: 0,
+      lastReqLen: 0,
+      inFlight: false,
+      retryTimer: null,
+      deferTimer: null,
+    };
+    cotLiveState.set(turnId, rec);
+    while (cotLiveState.size > COT_LIVE_MAX_ENTRIES) {
+      const oldestKey = cotLiveState.keys().next().value;
+      const oldest = cotLiveState.get(oldestKey);
+      clearCotLiveTimers(oldest);
+      cotLiveState.delete(oldestKey);
+    }
+  }
+  return rec;
+}
+function findThoughtBoxByTurn(turnId) {
+  if (!turnId) return null;
+  const boxes = document.querySelectorAll('.thought-box[data-cot-turn]');
+  for (const box of boxes) {
+    if (box.dataset.cotTurn === turnId) return box;
+  }
+  return null;
+}
 function resetThoughtQueue() {
   cotEpoch++;
   cotQueue = [];
   cotQueuedSet = new WeakSet();
+  for (const rec of cotLiveState.values()) {
+    clearCotLiveTimers(rec);
+    rec.inFlight = false;
+  }
 }
 function thoughtRawOf(box) {
   return (box?.querySelector('.thought-body')?.textContent || '').trim();
@@ -396,12 +449,22 @@ function thoughtToolsOf(box) {
 function setThoughtBtnState(box, mode) {
   const btn = box?.querySelector('[data-cot-trigger]');
   if (!btn) return;
-  btn.classList.remove('is-loading', 'is-done');
+  btn.classList.remove('is-loading', 'is-done', 'is-live');
   if (mode === 'loading') {
     btn.classList.add('is-loading');
     btn.disabled = true;
     btn.textContent = '✦ 总结中…';
     btn.title = 'DeepSeek 正在总结本轮思维链…';
+  } else if (mode === 'live-updating') {
+    btn.classList.add('is-live', 'is-loading');
+    btn.disabled = false;
+    btn.textContent = '✦ 实时更新…';
+    btn.title = 'DeepSeek 正在刷新实时思维链总结…';
+  } else if (mode === 'live') {
+    btn.classList.add('is-live');
+    btn.disabled = false;
+    btn.textContent = '✦ 实时';
+    btn.title = '思考中实时总结（点击立即刷新）';
   } else if (mode === 'done') {
     btn.classList.add('is-done');
     btn.disabled = false;
@@ -413,9 +476,17 @@ function setThoughtBtnState(box, mode) {
     btn.title = '使用 DeepSeek 总结本轮思维链';
   }
 }
-function paintThoughtSummaryOnto(box, data) {
+function paintThoughtSummaryOnto(box, data, { live = false, updating = false, final = !live } = {}) {
   if (!box || !data) return;
-  box.dataset.cotDone = '1';
+  if (live) {
+    delete box.dataset.cotDone;
+    box.dataset.cotLive = '1';
+    box.classList.add('is-cot-live');
+  } else {
+    delete box.dataset.cotLive;
+    box.classList.remove('is-cot-live');
+    if (final) box.dataset.cotDone = '1';
+  }
   const headline = String(data.headline || '').trim();
   const steps = Array.isArray(data.steps) ? data.steps.map((x) => String(x || '').trim()).filter(Boolean) : [];
   const src = String(data.source || 'local');
@@ -427,11 +498,16 @@ function paintThoughtSummaryOnto(box, data) {
   const card = box.querySelector('[data-cot-card]');
   if (card) {
     if (headline || steps.length) {
-      const title = src.startsWith('deepseek') ? '✦ DEEPSEEK 思维链总结' : '✦ 思维链速览';
+      const title = live
+        ? (src.startsWith('deepseek') ? '✦ DEEPSEEK 实时思考' : '✦ 实时思考速览')
+        : (src.startsWith('deepseek') ? '✦ DEEPSEEK 思维链总结' : '✦ 思维链速览');
+      const liveBadge = live
+        ? `<span class="cot-live-badge"><span class="cot-live-dot" aria-hidden="true"></span>${updating ? 'UPDATING' : 'LIVE'}</span>`
+        : '';
       const stepsHtml = steps.length
         ? `<ul class="cot-card-steps">${steps.map((st) => `<li>${esc(st)}</li>`).join('')}</ul>`
         : '';
-      card.innerHTML = `<div class="cot-card-head"><span class="cot-card-title">${title}</span><span class="cot-card-src">${esc(src)}</span></div>`
+      card.innerHTML = `<div class="cot-card-head"><span class="cot-card-title">${title}</span><span class="cot-card-meta">${liveBadge}<span class="cot-card-src">${esc(src)}</span></span></div>`
         + (headline ? `<div class="cot-card-headline">${esc(headline)}</div>` : '')
         + stepsHtml;
       card.style.display = '';
@@ -440,18 +516,157 @@ function paintThoughtSummaryOnto(box, data) {
       card.style.display = 'none';
     }
   }
-  setThoughtBtnState(box, 'done');
+  if (live) setThoughtBtnState(box, updating ? 'live-updating' : 'live');
+  else setThoughtBtnState(box, final ? 'done' : 'idle');
+}
+function requestLiveThoughtSummary(turnId, { force = false, tries = 0, snapshot = null } = {}) {
+  if (!turnId) return;
+  const curBox = findThoughtBoxByTurn(turnId);
+  if (!curBox || curBox.dataset.cotActive !== '1') return;
+  if (!force && !state.hl.cot) return;
+
+  const rec = cotLiveTouch(turnId);
+  let snap = snapshot;
+  if (!snap) {
+    const raw = thoughtRawOf(curBox);
+    if (!raw || (!force && raw.length < COT_LIVE_MIN_LEN)) return;
+    snap = {
+      raw,
+      tools: thoughtToolsOf(curBox),
+      blocks: Number(curBox.dataset.cotBlocks || 0) || 1,
+    };
+  }
+  if (tries === 0) {
+    if (rec.inFlight) return;
+    if (rec.deferTimer) { clearTimeout(rec.deferTimer); rec.deferTimer = null; }
+    rec.inFlight = true;
+    rec.lastReqAt = Date.now();
+    rec.lastReqLen = snap.raw.length;
+    rec.blocks = Math.max(rec.blocks || 0, snap.blocks);
+    if (rec.data) {
+      paintThoughtSummaryOnto(curBox, rec.data, { live: true, updating: true, final: false });
+    } else {
+      curBox.classList.add('is-cot-live');
+      setThoughtBtnState(curBox, 'live-updating');
+    }
+  }
+
+  const epoch = cotEpoch;
+  (async () => {
+    try {
+      const res = await api('/api/highlight/thought', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: snap.raw.slice(0, 24000), tools: snap.tools, live: true }),
+      });
+      if (epoch !== cotEpoch) {
+        rec.inFlight = false;
+        return;
+      }
+      if (res.pending) {
+        if (tries < 6) {
+          const delay = tries === 0 ? 550 : Math.min(1600, 650 + tries * 200);
+          if (rec.retryTimer) clearTimeout(rec.retryTimer);
+          rec.retryTimer = setTimeout(() => {
+            rec.retryTimer = null;
+            if (epoch !== cotEpoch) { rec.inFlight = false; return; }
+            const latestBox = findThoughtBoxByTurn(turnId);
+            if (!latestBox || latestBox.dataset.cotActive !== '1' || (!force && !state.hl.cot)) {
+              rec.inFlight = false;
+              return;
+            }
+            requestLiveThoughtSummary(turnId, { force, tries: tries + 1, snapshot: snap });
+          }, delay);
+          return;
+        }
+        rec.inFlight = false;
+        const latestBox = findThoughtBoxByTurn(turnId);
+        if (latestBox && latestBox.dataset.cotActive === '1') {
+          if (rec.data) paintThoughtSummaryOnto(latestBox, rec.data, { live: true, updating: false, final: false });
+          else setThoughtBtnState(latestBox, 'idle');
+        }
+        return;
+      }
+
+      rec.inFlight = false;
+      rec.data = res;
+      rec.rawLen = snap.raw.length;
+      rec.blocks = Math.max(rec.blocks || 0, snap.blocks);
+      const latestBox = findThoughtBoxByTurn(turnId);
+      if (!latestBox) return;
+      if (latestBox.dataset.cotActive === '1') {
+        paintThoughtSummaryOnto(latestBox, res, { live: true, updating: false, final: false });
+        const latestRaw = thoughtRawOf(latestBox);
+        const latestBlocks = Number(latestBox.dataset.cotBlocks || 0) || 1;
+        if (state.hl.cot && (latestRaw.length - rec.lastReqLen >= COT_LIVE_MIN_DELTA || latestBlocks > rec.blocks)) {
+          maybeTriggerLiveThoughtSummary(latestBox, { force: false });
+        }
+      } else if (!latestBox.dataset.cotDone) {
+        paintThoughtSummaryOnto(latestBox, res, { live: false, updating: false, final: false });
+      }
+    } catch {
+      rec.inFlight = false;
+      if (epoch !== cotEpoch) return;
+      const latestBox = findThoughtBoxByTurn(turnId);
+      if (latestBox && latestBox.dataset.cotActive === '1') {
+        if (rec.data) paintThoughtSummaryOnto(latestBox, rec.data, { live: true, updating: false, final: false });
+        else setThoughtBtnState(latestBox, 'idle');
+      }
+    }
+  })();
+}
+function maybeTriggerLiveThoughtSummary(box, { force = false } = {}) {
+  if (!box || !box.isConnected || box.dataset.cotActive !== '1') return;
+  if (!force && !state.hl.cot) return;
+  const turnId = box.dataset.cotTurn || '';
+  if (!turnId) return;
+  const raw = thoughtRawOf(box);
+  if (!raw || (!force && raw.length < COT_LIVE_MIN_LEN)) return;
+  const blocks = Number(box.dataset.cotBlocks || 0) || 1;
+  const rec = cotLiveTouch(turnId);
+  if (rec.inFlight) {
+    if (rec.data) paintThoughtSummaryOnto(box, rec.data, { live: true, updating: true, final: false });
+    else {
+      box.classList.add('is-cot-live');
+      setThoughtBtnState(box, 'live-updating');
+    }
+    return;
+  }
+  const hasPrev = Boolean(rec.data);
+  const deltaLen = raw.length - (rec.lastReqLen || 0);
+  const blocksGrew = blocks > (rec.blocks || 0);
+  if (!force && hasPrev && deltaLen < COT_LIVE_MIN_DELTA && !blocksGrew) return;
+
+  const now = Date.now();
+  const elapsed = now - (rec.lastReqAt || 0);
+  if (!force && rec.lastReqAt > 0 && elapsed < COT_LIVE_COOLDOWN_MS) {
+    if (!rec.deferTimer) {
+      const epoch = cotEpoch;
+      rec.deferTimer = setTimeout(() => {
+        rec.deferTimer = null;
+        if (epoch !== cotEpoch || !state.hl.cot) return;
+        const latestBox = findThoughtBoxByTurn(turnId);
+        if (latestBox && latestBox.dataset.cotActive === '1') {
+          maybeTriggerLiveThoughtSummary(latestBox, { force: false });
+        }
+      }, Math.max(50, COT_LIVE_COOLDOWN_MS - elapsed + 30));
+    }
+    return;
+  }
+  requestLiveThoughtSummary(turnId, { force, tries: 0 });
 }
 function pumpThoughtQueue(epoch) {
   while (cotActive < 2 && cotQueue.length && epoch === cotEpoch) {
     const item = cotQueue.shift();
     if (!item) continue;
     const { box, tries, manual } = item;
-    if (!box.isConnected || box.dataset.cotDone || (!manual && !state.hl.cot)) {
+    const turnId = box?.dataset?.cotTurn || '';
+    const liveBox = box?.isConnected ? box : findThoughtBoxByTurn(turnId);
+    if (!liveBox || liveBox.dataset.cotDone || (!manual && !state.hl.cot)) {
       cotQueuedSet.delete(box);
       continue;
     }
-    const raw = thoughtRawOf(box);
+    const raw = thoughtRawOf(liveBox);
     if (!raw || (!manual && raw.length < 60)) {
       cotQueuedSet.delete(box);
       continue;
@@ -459,12 +674,12 @@ function pumpThoughtQueue(epoch) {
     const cached = cotCacheGet(raw);
     if (cached) {
       cotQueuedSet.delete(box);
-      paintThoughtSummaryOnto(box, cached);
+      paintThoughtSummaryOnto(liveBox, cached, { live: false });
       continue;
     }
     cotActive++;
-    setThoughtBtnState(box, 'loading');
-    const tools = thoughtToolsOf(box);
+    setThoughtBtnState(liveBox, 'loading');
+    const tools = thoughtToolsOf(liveBox);
     (async () => {
       try {
         const res = await api('/api/highlight/thought', {
@@ -472,31 +687,35 @@ function pumpThoughtQueue(epoch) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: raw.slice(0, 24000), tools }),
         });
-        if (epoch !== cotEpoch || !box.isConnected) return;
+        if (epoch !== cotEpoch) return;
+        const targetBox = liveBox.isConnected ? liveBox : findThoughtBoxByTurn(turnId);
+        if (!targetBox) return;
         if (res.pending) {
           if (tries < 8) {
             const delay = tries === 0 ? 600 : Math.min(1800, 700 + tries * 200);
             setTimeout(() => {
-              if (epoch === cotEpoch && box.isConnected && !box.dataset.cotDone && (manual || state.hl.cot)) {
-                cotQueue.push({ box, tries: tries + 1, manual });
+              const retryBox = targetBox.isConnected ? targetBox : findThoughtBoxByTurn(turnId);
+              if (epoch === cotEpoch && retryBox && !retryBox.dataset.cotDone && (manual || state.hl.cot)) {
+                cotQueue.push({ box: retryBox, tries: tries + 1, manual });
                 pumpThoughtQueue(epoch);
               } else {
                 cotQueuedSet.delete(box);
-                if (box.isConnected && !box.dataset.cotDone) setThoughtBtnState(box, 'idle');
+                if (retryBox && !retryBox.dataset.cotDone) setThoughtBtnState(retryBox, 'idle');
               }
             }, delay);
           } else {
             cotQueuedSet.delete(box);
-            setThoughtBtnState(box, 'idle');
+            setThoughtBtnState(targetBox, 'idle');
           }
           return;
         }
         cotQueuedSet.delete(box);
         cotCacheSet(raw, res);
-        paintThoughtSummaryOnto(box, res);
+        paintThoughtSummaryOnto(targetBox, res, { live: false });
       } catch {
         cotQueuedSet.delete(box);
-        if (box.isConnected && !box.dataset.cotDone) setThoughtBtnState(box, 'idle');
+        const targetBox = liveBox.isConnected ? liveBox : findThoughtBoxByTurn(turnId);
+        if (targetBox && !targetBox.dataset.cotDone) setThoughtBtnState(targetBox, 'idle');
       } finally {
         cotActive = Math.max(0, cotActive - 1);
         if (cotQueue.length) pumpThoughtQueue(cotEpoch);
@@ -511,7 +730,7 @@ function triggerThoughtSummary(box, { manual = true } = {}) {
   if (!raw) return;
   const cached = cotCacheGet(raw);
   if (cached) {
-    paintThoughtSummaryOnto(box, cached);
+    paintThoughtSummaryOnto(box, cached, { live: false });
     return;
   }
   if (cotQueuedSet.has(box)) return;
@@ -526,12 +745,25 @@ function applyAllThoughtSummaries() {
   for (const box of all) {
     const raw = thoughtRawOf(box);
     if (!raw) continue;
+    const turnId = box.dataset.cotTurn || '';
+    const isActive = box.dataset.cotActive === '1';
+    if (!isActive && turnId && cotLiveState.has(turnId)) {
+      const rec = cotLiveState.get(turnId);
+      clearCotLiveTimers(rec);
+      rec.inFlight = false;
+    }
     const cached = cotCacheGet(raw);
     if (cached) {
-      if (!box.dataset.cotDone) paintThoughtSummaryOnto(box, cached);
+      if (!box.dataset.cotDone) paintThoughtSummaryOnto(box, cached, { live: false });
       continue;
     }
-    if (!state.hl.cot || box.dataset.cotDone || box.dataset.cotActive === '1') continue;
+    if (isActive) {
+      if (state.hl.cot && !box.closest('details.sys-turn-fold:not([open])')) {
+        maybeTriggerLiveThoughtSummary(box, { force: false });
+      }
+      continue;
+    }
+    if (!state.hl.cot || box.dataset.cotDone) continue;
     if (box.closest('details.sys-turn-fold:not([open])')) continue;
     if (raw.length < 60) continue;
     uncached.push(box);
@@ -558,10 +790,15 @@ function applyAllThoughtSummaries() {
     const box = btn.closest('.thought-box');
     if (!box) return;
     box.classList.add('cot-manual');
+    if (box.dataset.cotActive === '1') {
+      box.open = true;
+      maybeTriggerLiveThoughtSummary(box, { force: true });
+      return;
+    }
     const raw = thoughtRawOf(box);
     const cached = cotCacheGet(raw);
     if (box.dataset.cotDone === '1' || cached) {
-      if (cached && !box.dataset.cotDone) paintThoughtSummaryOnto(box, cached);
+      if (cached && !box.dataset.cotDone) paintThoughtSummaryOnto(box, cached, { live: false });
       box.open = !box.open;
       return;
     }
@@ -1558,7 +1795,7 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTur
     const toolNames = (t.tools || []).map((tl) => tl?.name).filter(Boolean).slice(0, 20).join(',');
     const cotActive = (isLast && isTurnActive) ? '1' : '0';
     traceParts.push(
-      `<details class="thought-box"${openAttr} data-cot-active="${cotActive}" data-cot-tools="${esc(toolNames)}">`
+      `<details class="thought-box"${openAttr} data-cot-active="${cotActive}" data-cot-turn="${esc(s.key)}:${absIdx}" data-cot-blocks="${t.thoughts.length}" data-cot-tools="${esc(toolNames)}">`
       + `<summary><span class="thought-label">▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</span><span class="thought-headline" data-cot-headline></span><button type="button" class="thought-sum-btn" data-cot-trigger title="使用 DeepSeek 总结本轮思维链">✦ 总结思维链</button></summary>`
       + `<div class="thought-summary-card" data-cot-card style="display:none"></div>`
       + `<div class="thought-body">${esc(combined)}</div>`
@@ -1956,7 +2193,19 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
         });
         block.querySelectorAll('.thought-box').forEach((tb) => {
           const cached = cotCacheGet(thoughtRawOf(tb));
-          if (cached) paintThoughtSummaryOnto(tb, cached);
+          if (cached) {
+            paintThoughtSummaryOnto(tb, cached, { live: false });
+            return;
+          }
+          const turnId = tb.dataset.cotTurn || '';
+          const liveRec = turnId ? cotLiveState.get(turnId) : null;
+          if (liveRec?.data) {
+            const isLive = tb.dataset.cotActive === '1';
+            paintThoughtSummaryOnto(tb, liveRec.data, { live: isLive, updating: isLive && Boolean(liveRec.inFlight), final: false });
+          } else if (liveRec?.inFlight && tb.dataset.cotActive === '1') {
+            tb.classList.add('is-cot-live');
+            setThoughtBtnState(tb, 'live-updating');
+          }
         });
         wireTurnButtons(block);
       }
