@@ -281,7 +281,8 @@ export async function generateHandoffBrief(session, {
   }
   const digest = buildConversationDigest(session, turns);
   const baseUrl = String(hlCfg.baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
-  const model = hlCfg.model === 'deepseek-flash' ? 'deepseek-chat' : (hlCfg.model || 'deepseek-chat');
+  const primaryModel = hlCfg.model || 'deepseek-flash';
+  const tryModels = primaryModel === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [primaryModel];
   const systemPrompt = [
     '你是一个资深工程交接助理。请把一个较长的 Coding Agent 会话提炼为一份极度紧凑、准确、可直接喂给全新接力会话的 Markdown 交接简报（Handover Brief）。',
     '要求：',
@@ -297,29 +298,37 @@ export async function generateHandoffBrief(session, {
   ].filter(Boolean).join('\n\n');
 
   try {
-    const res = await fetchImpl(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.2,
-        max_tokens: 2400,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-      }),
-      signal: AbortSignal.timeout(18000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const text = String(data?.choices?.[0]?.message?.content || '').trim();
-    if (text.length >= 60) {
-      return { brief: text, source: 'deepseek' };
+    let lastErr = null;
+    for (const m of tryModels) {
+      const res = await fetchImpl(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: m,
+          temperature: 0.2,
+          max_tokens: 2400,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+        }),
+        signal: AbortSignal.timeout(18000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const text = String(data?.choices?.[0]?.message?.content || '').trim();
+        if (text.length >= 60) {
+          return { brief: text, source: 'deepseek' };
+        }
+        break;
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+      if (res.status !== 400 && res.status !== 404) break;
     }
+    if (lastErr) throw lastErr;
   } catch (err) {
     log('warn', 'web.handoff.deepseek_fallback', { session: session?.name, message: err.message });
   }

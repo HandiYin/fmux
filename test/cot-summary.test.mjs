@@ -12,6 +12,7 @@ import {
 } from '../src/highlight.mjs';
 import { adapters } from '../src/transcript.mjs';
 import { startWebServer } from '../src/web.mjs';
+import { generateHandoffBrief } from '../src/web/handoff.mjs';
 import { harness, session } from './helpers.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -353,5 +354,129 @@ test('POST /api/highlight/thought enforces auth and transitions pending -> ready
     await web.close();
     await new Promise((resolve) => dsServer.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createHighlighter defaults to deepseek-flash when model is omitted', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-ds-flash-'));
+  try {
+    const requestedModels = [];
+    const fetchImpl = async (_url, opts) => {
+      const payload = JSON.parse(opts.body);
+      requestedModels.push(payload.model);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                marks: [{ q: 'deepseek-flash', k: 'info' }],
+                tldr: '默认使用 deepseek-flash 模型完成高亮。',
+              }),
+            },
+          }],
+        }),
+      };
+    };
+
+    const hl = createHighlighter({ stateDir, apiKey: 'sk-default-flash', fetchImpl });
+    const sampleText = '验证 createHighlighter 在未显式传入 model 时默认请求 deepseek-flash，并正确返回带模型名的 source 字段。';
+    const first = hl.request(sampleText);
+    assert.equal(first.pending, true);
+
+    let ready = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(15);
+      const r = hl.request(sampleText);
+      if (!r.pending) { ready = r; break; }
+    }
+    assert.ok(ready, 'expected highlight result to become ready');
+    assert.deepEqual(requestedModels, ['deepseek-flash']);
+    assert.equal(ready.source, 'deepseek:deepseek-flash');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('generateHandoffBrief defaults to deepseek-flash without coercing to deepseek-chat and falls back on 404', async () => {
+  const s = session({ name: 'demo-handoff', cwd: '/home/ubuntu/fmux', kind: 'agy', status: 'idle' });
+  const turns = [
+    { role: 'user', text: '把默认 DeepSeek 模型统一升级为 deepseek-flash' },
+    { role: 'assistant', text: '已完成 highlight、handoff 和 models preset 的升级并通过测试。' },
+  ];
+  const briefBody = '## 当前目标与已完成进展\n已将 WebMUX 默认 DeepSeek 模型统一升级为 deepseek-flash，保留 400/404 回退到 deepseek-chat 的保护逻辑。';
+
+  // 1) Default (omitted model) requests deepseek-flash directly
+  const modelsDefault = [];
+  const resDefault = await generateHandoffBrief(s, {
+    turns,
+    cfg: { highlight: { enabled: true, apiKey: 'sk-handoff-test' } },
+    fetchImpl: async (_url, opts) => {
+      modelsDefault.push(JSON.parse(opts.body).model);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: briefBody } }] }),
+      };
+    },
+  });
+  assert.deepEqual(modelsDefault, ['deepseek-flash']);
+  assert.equal(resDefault.source, 'deepseek');
+  assert.equal(resDefault.brief, briefBody);
+
+  // 2) Explicit deepseek-flash is NOT coerced to deepseek-chat
+  const modelsExplicit = [];
+  const resExplicit = await generateHandoffBrief(s, {
+    turns,
+    cfg: { highlight: { enabled: true, apiKey: 'sk-handoff-test', model: 'deepseek-flash' } },
+    fetchImpl: async (_url, opts) => {
+      modelsExplicit.push(JSON.parse(opts.body).model);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: briefBody } }] }),
+      };
+    },
+  });
+  assert.deepEqual(modelsExplicit, ['deepseek-flash']);
+  assert.equal(resExplicit.source, 'deepseek');
+
+  // 3) 404 on deepseek-flash falls back to deepseek-chat
+  const modelsFallback = [];
+  const resFallback = await generateHandoffBrief(s, {
+    turns,
+    cfg: { highlight: { enabled: true, apiKey: 'sk-handoff-test' } },
+    fetchImpl: async (_url, opts) => {
+      const m = JSON.parse(opts.body).model;
+      modelsFallback.push(m);
+      if (m === 'deepseek-flash') return { ok: false, status: 404 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: briefBody } }] }),
+      };
+    },
+  });
+  assert.deepEqual(modelsFallback, ['deepseek-flash', 'deepseek-chat']);
+  assert.equal(resFallback.source, 'deepseek');
+});
+
+test('GET /api/models returns updated DeepSeek presets [deepseek-flash, deepseek-v4-pro]', async () => {
+  const s = session({ kind: 'dsh', status: 'idle' });
+  const h = harness({ sessions: [s] });
+  h.cfg.web = { enabled: true, host: '127.0.0.1', port: 0, token: 'models-secret' };
+
+  const web = await startWebServer({ router: h.router, cfg: h.cfg });
+  const base = `http://127.0.0.1:${web.port}`;
+  try {
+    const res = await fetch(`${base}/api/models`, {
+      headers: { Authorization: 'Bearer models-secret' },
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data.presets?.dsh, ['deepseek-flash', 'deepseek-v4-pro']);
+  } finally {
+    await web.close();
   }
 });

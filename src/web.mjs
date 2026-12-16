@@ -190,7 +190,7 @@ export function startWebServer({
   const highlighter = customHighlighter || createHighlighter({
     stateDir: cfg.stateDir && cfg.stateDir !== '/nonexistent' ? cfg.stateDir : '',
     baseUrl: hlCfg.baseUrl || 'https://api.deepseek.com/v1',
-    model: hlCfg.model || 'deepseek-chat',
+    model: hlCfg.model || 'deepseek-flash',
     apiKey: hlCfg.apiKey || '',
     enabled: hlCfg.enabled !== false,
     fetchImpl,
@@ -913,7 +913,7 @@ export function startWebServer({
           codex: codexModels,
           efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
           presets: {
-            dsh: ['deepseek-chat', 'deepseek-reasoner'],
+            dsh: ['deepseek-flash', 'deepseek-v4-pro'],
             claude: ['claude-opus-4-6', 'claude-sonnet-4-6', 'opus', 'sonnet', 'haiku'],
             codex: codexSlugs.length ? codexSlugs : ['gpt-5-codex', 'o3', 'o4-mini'],
           },

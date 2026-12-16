@@ -260,7 +260,7 @@ export function thoughtCacheKeyOf(text, tools = []) {
 export function createHighlighter({
   stateDir = '',
   baseUrl = 'https://api.deepseek.com/v1',
-  model = 'deepseek-chat',
+  model = 'deepseek-flash',
   apiKey = '',
   enabled = true,
   fetchImpl = globalThis.fetch,
