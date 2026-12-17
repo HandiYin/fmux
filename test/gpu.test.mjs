@@ -6,7 +6,9 @@ import test from 'node:test';
 import {
   CLUSTER_META,
   GpuRegistry,
+  HUAWEI_DIES_PER_CARD,
   combineHuaweiSchedTelemetry,
+  huaweiDiesToCards,
   normalizeCluster,
   parseHuaweiSchedCapacity,
   parseHuaweiSchedJobs,
@@ -106,16 +108,22 @@ test('parseHuaweiSchedCapacity retains only Huawei domains and computes free slo
   };
 
   const pools = parseHuaweiSchedCapacity(cap);
+  assert.equal(HUAWEI_DIES_PER_CARD, 2);
+  assert.equal(huaweiDiesToCards(512), 256);
+  assert.equal(huaweiDiesToCards(1), 0.5);
   assert.equal(pools.length, 2);
   assert.equal(pools[0].id, 'huawei-eacv:regular');
-  assert.equal(pools[0].gpuTotal, 512);
-  assert.equal(pools[0].gpuAllocated, 272);
-  assert.equal(pools[0].gpuFree, 240);
-  assert.equal(pools[0].freeWorkers8, 30);
+  assert.equal(pools[0].gpuTotal, 256);
+  assert.equal(pools[0].gpuAllocated, 136);
+  assert.equal(pools[0].gpuFree, 120);
+  assert.equal(pools[0].freeWorkers8, 15);
   assert.equal(pools[0].admissionFrozen, false);
   assert.equal(pools[0].model, 'Ascend 910C');
 
   assert.equal(pools[1].id, 'custom-domain:spot');
+  assert.equal(pools[1].gpuTotal, 32);
+  assert.equal(pools[1].gpuAllocated, 32);
+  assert.equal(pools[1].gpuFree, 0);
   assert.equal(pools[1].admissionFrozen, true);
   assert.equal(pools[1].freezeReason, 'maintenance');
   assert.equal(pools[1].activeReservations, 1);
@@ -237,12 +245,13 @@ test('parseHuaweiSchedJobs filters mixed domains on client, drops terminal state
   const runHandi = active[0];
   assert.equal(runHandi.isHandi, true);
   assert.equal(runHandi.model, 'Ascend 910C');
-  assert.equal(runHandi.gpuCount, 16);
+  assert.equal(runHandi.gpuCount, 8); // 16 dies / 2
   assert.equal(runHandi.elapsedSec, 600);
   assert.ok(runHandi.createTime.length === 19);
 
   const queuedHandi = active[1];
   assert.equal(queuedHandi.isHandi, true);
+  assert.equal(queuedHandi.gpuCount, 4); // 8 dies / 2
   assert.equal(queuedHandi.status, 'QUEUED');
   assert.equal(queuedHandi.elapsedSec, 120);
 
@@ -269,12 +278,12 @@ test('parseHuaweiSchedJobs filters mixed domains on client, drops terminal state
 
   assert.equal(combined.pools.length, 1);
   assert.equal(combined.pools[0].activeAllJobs, 4);
-  assert.equal(combined.pools[0].activeAllGpus, 120); // 16 + 8 + 64 + 32
+  assert.equal(combined.pools[0].activeAllGpus, 60); // (16 + 8 + 64 + 32) / 2
   assert.equal(combined.pools[0].runningJobs, 2);
   assert.equal(combined.pools[0].queueingJobs, 2);
-  assert.equal(combined.pools[0].queueingGpus, 40); // 8 + 32
+  assert.equal(combined.pools[0].queueingGpus, 20); // (8 + 32) / 2
   assert.equal(combined.pools[0].handiJobs, 2);
-  assert.equal(combined.pools[0].handiGpus, 24); // 16 + 8
+  assert.equal(combined.pools[0].handiGpus, 12); // (16 + 8) / 2
   assert.deepEqual(combined.jobs.map((j) => j.jobId), ['hw-run-handi', 'hw-queued-handi']);
 });
 
@@ -417,16 +426,16 @@ test('GpuRegistry.pollHuawei + snapshot() end-to-end with mocked sched API and h
   assert.equal(snap.clusters.huawei.pools.length, 1);
   assert.equal(snap.clusters.huawei.liveJobs.length, 1);
   assert.equal(snap.clusters.huawei.leases.length, 2);
-  assert.equal(snap.clusters.huawei.activeGpus, 24); // 16 live (deduped) + 8 unlinked lease
+  assert.equal(snap.clusters.huawei.activeGpus, 16); // 8 live cards (16 dies / 2, deduped) + 8 unlinked lease cards
 
-  assert.equal(snap.summary.huaweiTotal, 512);
-  assert.equal(snap.summary.huaweiUsed, 272);
-  assert.equal(snap.summary.huaweiFree, 240);
-  assert.equal(snap.summary.huaweiQueueingGpus, 32);
+  assert.equal(snap.summary.huaweiTotal, 256);
+  assert.equal(snap.summary.huaweiUsed, 136);
+  assert.equal(snap.summary.huaweiFree, 120);
+  assert.equal(snap.summary.huaweiQueueingGpus, 16); // 32 dies / 2
   assert.equal(snap.summary.huaweiHandiJobs, 1);
-  assert.equal(snap.summary.huaweiHandiGpus, 16);
+  assert.equal(snap.summary.huaweiHandiGpus, 8); // 16 dies / 2
   assert.equal(snap.summary.huaweiLeases, 2);
-  assert.equal(snap.summary.huaweiGpus, 24);
+  assert.equal(snap.summary.huaweiGpus, 16);
 
   // Verify handoff-snapshot picks up active huaweiJobs
   const hs = await buildHandoffSnapshot({

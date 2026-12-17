@@ -302,6 +302,13 @@ function toTimestampMs(val) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+export const HUAWEI_DIES_PER_CARD = 2;
+
+export function huaweiDiesToCards(dies) {
+  const raw = Math.max(0, Number(dies) || 0);
+  return Math.round((raw / HUAWEI_DIES_PER_CARD) * 10) / 10;
+}
+
 export function parseHuaweiSchedCapacity(data) {
   const domains = Array.isArray(data?.domains) ? data.domains : (Array.isArray(data) ? data : []);
   const pools = [];
@@ -312,11 +319,12 @@ export function parseHuaweiSchedCapacity(data) {
     if (!/^huawei/i.test(domainId) && !/huawei/i.test(backendId)) continue;
     const workspace = String(d.workspace || domainId.split(':')[0] || 'huawei-eacv').trim();
     const billingMode = String(d.billing_mode || 'regular').trim();
-    const gpuTotal = Math.max(0, Number(d.capacity_vector?.accel ?? 0) || 0);
-    const gpuAllocated = Math.max(0, Number(d.effective_used_accel ?? 0) || 0);
+    // Huawei sched API reports Ascend 910C accelerator counts in dies (2 dies = 1 physical card).
+    const gpuTotal = huaweiDiesToCards(d.capacity_vector?.accel ?? 0);
+    const gpuAllocated = huaweiDiesToCards(d.effective_used_accel ?? 0);
     const gpuFree = d.free_slots != null
-      ? Math.max(0, Number(d.free_slots) || 0)
-      : Math.max(0, gpuTotal - gpuAllocated);
+      ? huaweiDiesToCards(d.free_slots)
+      : Math.max(0, Math.round((gpuTotal - gpuAllocated) * 10) / 10);
     pools.push({
       id: domainId || workspace || 'huawei-eacv',
       domainId: domainId || workspace,
@@ -362,7 +370,7 @@ export function parseHuaweiSchedJobs(data, { taskPrefix = DEFAULT_GPU_TASK_PREFI
 
     const name = String(j.name || j.display_name || jobId).trim();
     const displayName = String(j.display_name || j.name || jobId).trim();
-    const gpuCount = Math.max(0, Number(j.accel_count ?? j.gpu_count ?? 0) || 0);
+    const gpuCount = huaweiDiesToCards(j.accel_count ?? j.gpu_count ?? 0);
     const model = /910c/i.test(accelClass)
       ? 'Ascend 910C'
       : (/910b/i.test(accelClass) ? 'Ascend 910B' : (accelClass || 'Ascend 910C'));
