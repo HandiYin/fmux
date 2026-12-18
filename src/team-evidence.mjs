@@ -81,6 +81,19 @@ export function ensureSwarmContainers(team) {
     }
   }
   team.inboxCursors = cursors;
+  let maxSeq = 0;
+  for (const entry of team.evidence) {
+    const explicit = Number(entry?.seq);
+    if (Number.isFinite(explicit) && explicit > maxSeq) maxSeq = Math.floor(explicit);
+    const m = /-(\d+)$/.exec(String(entry?.id || ''));
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  const currentSeq = Number(team.evidenceSeq);
+  const baseSeq = Number.isFinite(currentSeq) && currentSeq >= 0 ? Math.floor(currentSeq) : 0;
+  team.evidenceSeq = Math.max(baseSeq, maxSeq);
   return team;
 }
 
@@ -97,16 +110,11 @@ function cloneEvidenceEntry(entry) {
   };
 }
 
-function nextEvidenceSeq(team, taskPart) {
-  const prefix = `e-${taskPart}-`;
-  let max = 0;
-  for (const entry of team.evidence) {
-    const id = String(entry?.id || '');
-    if (!id.startsWith(prefix)) continue;
-    const tail = id.slice(prefix.length);
-    if (/^\d+$/.test(tail)) max = Math.max(max, Number(tail));
-  }
-  return max + 1;
+function nextEvidenceSeq(team) {
+  const current = Number(team.evidenceSeq);
+  const next = (Number.isFinite(current) && current >= 0 ? Math.floor(current) : 0) + 1;
+  team.evidenceSeq = next;
+  return next;
 }
 
 function evidencePreviewSource(entry) {
@@ -179,6 +187,7 @@ export function admitEvidence(
     worktree = '',
     branch = '',
     commitRef = '',
+    provenance = 'manual_api_submission',
     now = Date.now(),
   } = {},
 ) {
@@ -209,8 +218,11 @@ export function admitEvidence(
   });
   const rawLen = Buffer.byteLength(versionRaw, 'utf8');
   const taskPart = cleanTask || 'rep';
-  const seq = nextEvidenceSeq(team, taskPart);
+  const seq = nextEvidenceSeq(team);
   const id = `e-${taskPart}-${seq}`;
+  const cleanProvenance = provenance === 'controller_authenticated_task_report'
+    ? 'controller_authenticated_task_report'
+    : 'manual_api_submission';
   const entry = {
     id,
     seq,
@@ -226,7 +238,7 @@ export function admitEvidence(
     commitRef: snapshot.commitRef,
     snapshot,
     verification: {
-      provenance: 'controller_authenticated_task_report',
+      provenance: cleanProvenance,
       hasArtifact: artifactList.length > 0,
       hasEvidenceText: cleanEvidenceText.trim().length > 0,
       authorStatement: 'verbatim_attributed_unverified',
@@ -358,7 +370,7 @@ export function citeEvidence(team, { actor = '', taskId = '', ids = [], now = Da
 
 export function verifyEvidence(
   team,
-  { id = '', verifiedBy = 'supervisor', verdict = 'verified', note = '', now = Date.now() } = {},
+  { id = '', verifiedBy = 'supervisor', verdict = '', note = '', now = Date.now() } = {},
 ) {
   requireTeam(team);
   ensureSwarmContainers(team);
@@ -569,7 +581,7 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
     } else {
       roleStats.workerCount += 1;
       const live = findLive(sid, name);
-      if (!member.retired && !member.humanTakeover && (!hasLiveInfo || live)) {
+      if (live && !member.retired && !member.humanTakeover) {
         roleStats.activeWorkers += 1;
       }
     }
@@ -594,6 +606,15 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
       (cleanId(task.assigneeId) && cleanId(task.assigneeId) === sid)
       || (!cleanId(task.assigneeId) && cleanId(task.assigneeName) && cleanId(task.assigneeName).toLowerCase() === name.toLowerCase())
     ) && task.status !== 'done' && task.status !== 'cancelled') || null;
+    const isOpenTask = (task) => Boolean(task && task.status !== 'done' && task.status !== 'cancelled');
+    const memberActiveId = cleanId(member.activeTaskId);
+    const memberActiveTask = memberActiveId
+      ? tasks.find((task) => cleanId(task.id) === memberActiveId && isOpenTask(task)) || null
+      : null;
+    const lastAssignedId = cleanId(member.lastAssignedTaskId);
+    const lastAssignedTask = lastAssignedId
+      ? tasks.find((task) => cleanId(task.id) === lastAssignedId && isOpenTask(task)) || null
+      : null;
     const status = member.retired
       ? 'retired'
       : cleanId(live?.status) || cleanId(member.status) || (member.humanTakeover ? 'human_takeover' : 'active');
@@ -604,7 +625,7 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
       branch,
       worktree,
       status,
-      activeTaskId: cleanId(member.activeTaskId) || cleanId(openTask?.id) || cleanId(member.lastAssignedTaskId),
+      activeTaskId: cleanId(memberActiveTask?.id) || cleanId(openTask?.id) || cleanId(lastAssignedTask?.id) || '',
       spawnedBy: cleanId(member.spawnedBy) || 'user',
     };
     worktrees.push(row);
@@ -618,10 +639,11 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
     let row = (assigneeId && rowBySid.get(assigneeId))
       || (assigneeName && rowByName.get(assigneeName.toLowerCase()))
       || null;
+    const taskOpen = task.status !== 'done' && task.status !== 'cancelled';
     if (row) {
       if (!row.branch && branch) row.branch = branch;
       if (!row.worktree && worktree) row.worktree = worktree;
-      if (!row.activeTaskId) row.activeTaskId = cleanId(task.id);
+      if (!row.activeTaskId && taskOpen) row.activeTaskId = cleanId(task.id);
       continue;
     }
     const memberHit = members.find(([sid, member]) => (
@@ -635,7 +657,7 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
       branch,
       worktree,
       status: cleanId(task.status) || 'todo',
-      activeTaskId: cleanId(task.id),
+      activeTaskId: taskOpen ? cleanId(task.id) : '',
       spawnedBy: cleanId(memberHit?.[1]?.spawnedBy) || cleanId(task.spawnedBy),
     };
     worktrees.push(row);

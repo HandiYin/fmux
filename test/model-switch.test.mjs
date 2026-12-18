@@ -221,12 +221,19 @@ test('resolveSwitchTarget generates downshift commands for every agent kind', ()
       model: 'gemini-3.8-flash-medium',
       effort: 'medium',
       command: '/model gemini-3.8-flash-medium',
+      commands: ['/model gemini-3.8-flash-medium'],
       label: 'Gemini 3.8 Flash · medium',
     },
   );
   assert.deepEqual(
     resolveSwitchTarget('agy', 'gemini-3.8-flash-medium', 'medium', 'downshift'),
-    { model: 'gemini-3.8-flash-medium', effort: 'low', command: '/effort low', label: 'Flash · low' },
+    {
+      model: 'gemini-3.8-flash-medium',
+      effort: 'low',
+      command: '/effort low',
+      commands: ['/effort low'],
+      label: 'Flash · low',
+    },
   );
   assert.equal(resolveSwitchTarget('agy', 'gemini-3.8-flash-low', 'low', 'downshift'), null);
 
@@ -236,6 +243,7 @@ test('resolveSwitchTarget generates downshift commands for every agent kind', ()
       model: 'gpt-6.3-astra',
       effort: 'low',
       command: '/model gpt-6.3-astra --reasoning=low',
+      commands: ['/model gpt-6.3-astra --reasoning=low'],
       label: 'gpt-6.3-astra · low',
     },
   );
@@ -245,6 +253,7 @@ test('resolveSwitchTarget generates downshift commands for every agent kind', ()
       model: 'gpt-6.3-astra',
       effort: 'low',
       command: '/model gpt-6.3-astra --reasoning=low',
+      commands: ['/model gpt-6.3-astra --reasoning=low'],
       label: 'gpt-6.3-astra · low',
     },
   );
@@ -252,11 +261,23 @@ test('resolveSwitchTarget generates downshift commands for every agent kind', ()
 
   assert.deepEqual(
     resolveSwitchTarget('claude', 'claude-opus-5-5', 'high', 'downshift'),
-    { model: 'sonnet', effort: 'medium', command: '/model sonnet', label: 'Claude Sonnet' },
+    {
+      model: 'sonnet',
+      effort: 'medium',
+      command: '/model sonnet',
+      commands: ['/model sonnet', '/effort medium'],
+      label: 'Claude Sonnet',
+    },
   );
   assert.deepEqual(
     resolveSwitchTarget('claude', 'sonnet', 'high', 'downshift'),
-    { model: 'sonnet', effort: 'low', command: '/effort low', label: 'Sonnet · low' },
+    {
+      model: 'sonnet',
+      effort: 'low',
+      command: '/effort low',
+      commands: ['/effort low'],
+      label: 'Sonnet · low',
+    },
   );
   assert.equal(resolveSwitchTarget('claude', 'sonnet', 'low', 'downshift'), null);
   assert.equal(resolveSwitchTarget('claude', '', 'high', 'downshift'), null);
@@ -275,6 +296,7 @@ test('resolveSwitchTarget generates upshift commands restoring originals or stro
       model: 'gemini-4-neon-high',
       effort: 'high',
       command: '/model gemini-4-neon-high',
+      commands: ['/model gemini-4-neon-high'],
       label: 'Gemini 4 Neon · high',
     },
   );
@@ -291,6 +313,7 @@ test('resolveSwitchTarget generates upshift commands restoring originals or stro
       model: 'gpt-6.3-astra',
       effort: 'high',
       command: '/model gpt-6.3-astra --reasoning=high',
+      commands: ['/model gpt-6.3-astra --reasoning=high'],
       label: 'gpt-6.3-astra · high',
     },
   );
@@ -300,11 +323,50 @@ test('resolveSwitchTarget generates upshift commands restoring originals or stro
 
   assert.deepEqual(
     resolveSwitchTarget('claude', 'sonnet', 'low', 'upshift', { model: 'opus', effort: 'high' }),
-    { model: 'opus', effort: 'high', command: '/model opus', label: 'Claude Opus' },
+    {
+      model: 'opus',
+      effort: 'high',
+      command: '/model opus',
+      commands: ['/model opus', '/effort high'],
+      label: 'Claude Opus',
+    },
   );
   const claudeDefault = resolveSwitchTarget('claude', 'sonnet', 'low', 'upshift');
   assert.equal(claudeDefault.model, 'opus');
   assert.equal(claudeDefault.command, '/model opus');
+  assert.deepEqual(claudeDefault.commands, ['/model opus', '/effort high']);
+});
+
+test('resolveSwitchTarget normalizes UI display names to CLI slugs and emits split Claude commands', () => {
+  const agyUp = resolveSwitchTarget('agy', 'gemini-3.8-flash-medium', 'medium', 'upshift', {
+    model: 'Gemini 4 Neon · high',
+    effort: 'high',
+  });
+  assert.equal(agyUp.model, 'gemini-4-neon-high');
+  assert.equal(agyUp.command, '/model gemini-4-neon-high');
+  assert.deepEqual(agyUp.commands, ['/model gemini-4-neon-high']);
+  assert.ok(!agyUp.commands.some((c) => c.includes('·') || /\s[A-Z]/.test(c)));
+
+  const agyDown = resolveSwitchTarget('agy', 'Gemini 4 Neon · high', 'high', 'downshift');
+  assert.equal(agyDown.command, '/model gemini-3.8-flash-medium');
+  assert.deepEqual(agyDown.commands, ['/model gemini-3.8-flash-medium']);
+
+  const agyFlashDown = resolveSwitchTarget('agy', 'Gemini 3.8 Flash · medium', 'medium', 'downshift');
+  assert.equal(agyFlashDown.command, '/effort low');
+  assert.deepEqual(agyFlashDown.commands, ['/effort low']);
+
+  const codexDown = resolveSwitchTarget('codex', 'GPT-6.3-Astra · high', 'high', 'downshift');
+  assert.equal(codexDown.model, 'gpt-6.3-astra');
+  assert.equal(codexDown.command, '/model gpt-6.3-astra --reasoning=low');
+
+  const claudeDown = resolveSwitchTarget('claude', 'claude-opus-5-5', 'high', 'downshift');
+  assert.deepEqual(claudeDown.commands, ['/model sonnet', '/effort medium']);
+  const claudeUp = resolveSwitchTarget('claude', 'sonnet', 'low', 'upshift', {
+    model: 'Claude Opus',
+    effort: 'high',
+  });
+  assert.equal(claudeUp.model, 'opus');
+  assert.deepEqual(claudeUp.commands, ['/model opus', '/effort high']);
 });
 
 test('renderCompactTrajectory includes prompt, recent text/tools, and strictly respects limits', () => {
@@ -750,6 +812,138 @@ test('serialize/restore preserves config, sessions, histories, and cooldown stat
   // Mutating the serialized snapshot does not leak back into the controller.
   state.sessions['persist-1'].switches.push({ action: 'downshift' });
   assert.equal(ctrl.snapshot().sessions['persist-1'].switches.length, 1);
+});
+
+test('renderCompactTrajectory and judges never leak raw thoughts or credentials and cap taskPrompt at 4000 chars', async () => {
+  const secretPrompt = `请处理任务 ${'长'.repeat(4500)} Bearer abc.def.ghi sk-live-secret123456 pj_token_abcdef123`;
+  const turns = [{
+    prompt: secretPrompt,
+    texts: ['最近执行结果 sk-anothersecret'],
+    thoughts: ['RAW_THOUGHT_MUST_NOT_LEAK'],
+    tools: [{ name: 'bash', summary: 'curl -H "Bearer tooltok123" example.com' }],
+  }];
+  const compact = renderCompactTrajectory(turns, { maxSteps: 10, maxChars: 16000 });
+  assert.ok(!compact.includes('RAW_THOUGHT_MUST_NOT_LEAK'));
+  assert.ok(!compact.includes('sk-live-secret123456'));
+  assert.ok(!compact.includes('pj_token_abcdef123'));
+  assert.ok(!compact.includes('abc.def.ghi'));
+  assert.ok(compact.includes('[REDACTED]'));
+
+  const { fetchImpl, requests } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine',
+    reason: 'ok',
+  }));
+  await judgeModelHandoff({
+    taskPrompt: secretPrompt,
+    turns,
+    currentModel: 'gemini-4-neon-high',
+    kind: 'agy',
+    apiKey: 'test-key',
+    fetchImpl,
+  });
+  const prompt = requests[0].prompt;
+  assert.ok(!prompt.includes('RAW_THOUGHT_MUST_NOT_LEAK'));
+  assert.ok(!prompt.includes('sk-live-secret123456'));
+  assert.ok(!prompt.includes('pj_token_abcdef123'));
+  assert.ok(!prompt.includes('abc.def.ghi'));
+  assert.ok(prompt.includes('[REDACTED]'));
+  // The task section is strictly capped at 4000 chars.
+  const taskSection = prompt.split('任务目标：\n')[1]?.split('\n\n近期轨迹：')[0] || '';
+  assert.ok(taskSection.length <= 4000, `task prompt length ${taskSection.length}`);
+});
+
+test('evaluateSession dryCommit does not mutate switch state until commitSwitch is called', async () => {
+  const { fetchImpl } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '方案已确定',
+  }));
+  const ctrl = new ModelSwitchController({ judgeEvery: 5, cooldownMs: 60_000, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 5 });
+  const t0 = 2_400_000_000_000;
+  const dry = await ctrl.evaluateSession({
+    sessionKey: 'dry-1',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: healthyTurns(5),
+    now: t0,
+    dryCommit: true,
+  });
+  assert.equal(dry.action, 'downshift');
+  assert.ok(dry.pendingCommit);
+  let session = ctrl.snapshot().sessions['dry-1'];
+  assert.equal(session.switchedDown, false);
+  assert.equal(session.switches.length, 0);
+  assert.equal(session.estimatedSavedCalls, 0);
+  assert.equal(session.originalModel, '');
+
+  assert.equal(ctrl.commitSwitch('dry-1', dry, { now: t0 }), true);
+  session = ctrl.snapshot().sessions['dry-1'];
+  assert.equal(session.switchedDown, true);
+  assert.equal(session.switches.length, 1);
+  assert.equal(session.originalModel, 'opus');
+  assert.equal(session.originalEffort, 'high');
+  assert.ok(session.estimatedSavedCalls > 0);
+  assert.equal(session.currentTarget.model, 'sonnet');
+  assert.deepEqual(session.currentTarget.commands, ['/model sonnet', '/effort medium']);
+
+  // dryCommit upshift also waits for commitSwitch.
+  ctrl.setConfig({ mode: 'bidirectional' });
+  ctrl.fetchImpl = mockFetchRouter(() => ({
+    handback: true,
+    phase: 'needs_decision',
+    reason: '需要强模型',
+  })).fetchImpl;
+  const upDry = await ctrl.evaluateSession({
+    sessionKey: 'dry-1',
+    kind: 'claude',
+    model: 'sonnet',
+    effort: 'medium',
+    turns: healthyTurns(10),
+    now: t0 + 120_000,
+    dryCommit: true,
+  });
+  assert.equal(upDry.action, 'upshift');
+  assert.equal(ctrl.snapshot().sessions['dry-1'].switchedDown, true, 'upshift is pending until committed');
+  assert.equal(ctrl.commitSwitch('dry-1', upDry, { now: t0 + 120_000 }), true);
+  assert.equal(ctrl.snapshot().sessions['dry-1'].switchedDown, false);
+});
+
+test('stall recovery clears lastStall, ignores superseded failures, and pruneOfflineSessions removes offline state', () => {
+  const ctrl = new ModelSwitchController({ judgeEvery: 5 });
+  ctrl.setConfig({ enabled: true, judgeEvery: 5 });
+  assert.equal(ctrl.snapshot().judgeEvery, 5);
+
+  const stall = ctrl.checkStall('s1', stalledTurns());
+  assert.ok(stall);
+  assert.ok(ctrl.snapshot().sessions.s1.lastStall);
+  assert.equal(ctrl.snapshot().activeStalls, 1);
+  // Same persistent stall does not refresh lastStall.at.
+  const firstAt = ctrl.snapshot().sessions.s1.lastStall.at;
+  ctrl.checkStall('s1', stalledTurns(), { now: 2_600_000_000_000 });
+  assert.equal(ctrl.snapshot().sessions.s1.lastStall.at, firstAt);
+  // Recovery clears the alert immediately.
+  assert.equal(ctrl.checkStall('s1', healthyTurns(3)), null);
+  assert.equal(ctrl.snapshot().sessions.s1.lastStall, null);
+  assert.equal(ctrl.snapshot().activeStalls, 0);
+
+  // Old failures superseded by same-command success or real progress no longer alert.
+  const failures = Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'npm test', failed: true }));
+  assert.ok(detectTrajectoryStall(failures));
+  assert.equal(detectTrajectoryStall([...failures, { name: 'bash', summary: 'npm test' }]), null);
+  assert.equal(detectTrajectoryStall([...failures, { name: 'write_file', summary: 'src/fix.mjs' }]), null);
+  const sixFailures = Array.from({ length: 6 }, (_, i) => ({ name: 'bash', summary: `cmd-${i}`, failed: true }));
+  assert.equal(detectTrajectoryStall(sixFailures)?.signal, 'invalid_actions');
+  assert.equal(detectTrajectoryStall([...sixFailures, { name: 'edit_file', summary: 'src/fix.mjs' }]), null);
+
+  ctrl.checkStall('offline-session', stalledTurns());
+  ctrl.checkStall('online-session', stalledTurns());
+  const removed = ctrl.pruneOfflineSessions(['s1', 'online-session']);
+  assert.deepEqual(removed, ['offline-session']);
+  assert.equal(ctrl.snapshot().sessions['offline-session'], undefined);
+  assert.ok(ctrl.snapshot().sessions['online-session']);
 });
 
 test('static guard: src/model-switch.mjs never uses content hashing', () => {

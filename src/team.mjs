@@ -605,9 +605,10 @@ export class TeamCoordinator extends EventEmitter {
     this.gpuRegistry = null;
     this.autorunHandoffTrigger = null;
     this.modelDowngradeAt = new Map(); // sessionKey -> ts
-    this.modelSwitchInflight = new Map(); // sessionKey -> Promise<boolean>
+    this.modelSwitchInflight = new Map(); // sessionKey/project lock -> Promise
     this.modelSwitchControllers = new Map(); // projectId -> ModelSwitchController
     this.swarmEvalInflight = new Map(); // projectId -> Promise for background watchdog evaluation
+    this.swarmTurnsCache = new Map(); // sessionKey -> { transcript, mtimeMs, size, turns }
     this.swarmModelSwitchHook = null;
     this.manualModelOverrides = new Set(); // sid explicitly switched away from role default by user
     this.pendingManualModelNames = new Set(); // in-flight explicit-model session names during createSession
@@ -3893,8 +3894,9 @@ export class TeamCoordinator extends EventEmitter {
           : (Array.isArray(task?.artifacts) ? task.artifacts : []),
         evidenceText: typeof evidence === 'string' ? evidence : String(evidence ?? ''),
         outcome: normStatus,
-        worktree: member?.worktree || '',
-        branch: member?.branch || '',
+        provenance: 'controller_authenticated_task_report',
+        worktree: member?.worktreePath || '',
+        branch: member?.worktree || member?.branch || '',
       });
       postBroadcast(team, {
         from: fromName,
@@ -4099,6 +4101,53 @@ export class TeamCoordinator extends EventEmitter {
           return Boolean(n && (n === sName || n === sTmux));
         });
       })) return true;
+    }
+    return false;
+  }
+
+  isReviewerIdentity(team, sid, session = null, member = null) {
+    const rec = member || (sid && team?.members?.[sid]) || null;
+    if (rec?.isReviewer) return true;
+    if (/reviewer/i.test(String(rec?.role || ''))) return true;
+    if (this.isCouncilReviewer(team, sid, session)) return true;
+    const names = new Set();
+    if (session?.name) names.add(String(session.name).trim().toLowerCase());
+    if (session?.tmuxSession) names.add(String(session.tmuxSession).trim().toLowerCase());
+    if (!names.size && !sid) return false;
+    for (const c of (team?.councils || [])) {
+      if (sid && (String(c?.reviewerId || '') === sid)) return true;
+      const rn = String(c?.reviewerName || '').trim().toLowerCase();
+      if (rn && names.has(rn)) return true;
+      for (const r of (Array.isArray(c?.reviewers) ? c.reviewers : [])) {
+        if (sid && String(r?.id || '') === sid) return true;
+        const n = String(r?.name || '').trim().toLowerCase();
+        if (n && names.has(n)) return true;
+      }
+    }
+    return false;
+  }
+
+  sessionBelongsToProject(projectId, team, session) {
+    if (!projectId || !session) return false;
+    const sid = sessionProjectIdentity(session);
+    if (!sid) return false;
+    if (this.isSessionExplicitlyDetached(sid)) return false;
+    if (this.projectStore?.resolveForSession) {
+      const res = this.projectStore.resolveForSession(session);
+      return Boolean(res && res.projectId === projectId);
+    }
+    return Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
+  }
+
+  isManualModelOverride(session, member = null, team = null) {
+    if (!session) return false;
+    const sid = sessionProjectIdentity(session);
+    if (this.hasManualModelOverride(session, member)) return true;
+    if (sid && this.manualModelOverrides?.has?.(sid)) return true;
+    if (member?.manualModelOverride) return true;
+    if (sid && team?.manualModelOverrides) {
+      const mm = team.manualModelOverrides;
+      if (mm instanceof Set ? mm.has(sid) : (Array.isArray(mm) ? mm.includes(sid) : Boolean(mm[sid]))) return true;
     }
     return false;
   }
@@ -5241,6 +5290,33 @@ export class TeamCoordinator extends EventEmitter {
 
   // ---- Shared Swarm Evidence Library, Live Inbox, Broadcast & Model-Switch Controller ----
 
+  _modelSwitchActiveKeys(projectId, team, liveOverride = null) {
+    const all = Array.isArray(liveOverride) ? liveOverride : this.liveSessions();
+    const keys = [];
+    for (const sess of all) {
+      if (!sess || sess.kind === 'shell' || sess.dormant) continue;
+      const sid = sessionProjectIdentity(sess);
+      if (!sid) continue;
+      if (!this.sessionBelongsToProject(projectId, team, sess)) continue;
+      const key = String(sess.key || sid || sess.name || '').trim();
+      if (key) keys.push(key);
+    }
+    return keys;
+  }
+
+  _pruneModelSwitchController(projectId, team, ctrl, liveOverride = null, { save = false } = {}) {
+    const activeKeys = this._modelSwitchActiveKeys(projectId, team, liveOverride);
+    const removed = typeof ctrl?.pruneOfflineSessions === 'function' ? ctrl.pruneOfflineSessions(activeKeys) : [];
+    if (removed.length) {
+      for (const key of removed) this.swarmTurnsCache.delete(key);
+      if (team) {
+        team.modelSwitchState = ctrl.serialize();
+        if (save) this.save();
+      }
+    }
+    return removed;
+  }
+
   getModelSwitchController(projectId, team = null) {
     const pid = String(projectId || '').trim();
     if (!pid) throw new TeamError(400, 'projectId is required');
@@ -5260,6 +5336,7 @@ export class TeamCoordinator extends EventEmitter {
   getModelSwitchSnapshot(projectId) {
     const team = this.data.teams?.[projectId] || null;
     const ctrl = this.getModelSwitchController(projectId, team);
+    this._pruneModelSwitchController(projectId, team, ctrl, null, { save: false });
     return { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery };
   }
 
@@ -5275,6 +5352,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     const inboxTotal = Array.isArray(team?.inbox) ? team.inbox.length : 0;
     const ctrl = this.getModelSwitchController(projectId, team);
+    this._pruneModelSwitchController(projectId, team, ctrl, null, { save: false });
     let activeStallsCount = 0;
     let estimatedSavedCalls = 0;
     for (const session of Object.values(ctrl.sessions || {})) {
@@ -5313,6 +5391,7 @@ export class TeamCoordinator extends EventEmitter {
       const sid = sessionProjectIdentity(sess);
       return Boolean(realTeam && (realTeam.supervisorId === sid || realTeam.members?.[sid]));
     });
+    this._pruneModelSwitchController(projectId, realTeam, ctrl, liveAll, { save: false });
     return buildSwarmSummary(team, {
       liveSessions: liveAll,
       modelSwitchSnapshot: ctrl.snapshot(),
@@ -5390,48 +5469,45 @@ export class TeamCoordinator extends EventEmitter {
     }
     this.save();
     const pushedTo = [];
+    let targetMissing = false;
     if (push === true) {
       const fromLower = String(item.from || from || '').trim().toLowerCase();
-      const liveAll = this.liveSessions();
-      const collectCandidates = () => {
-        const list = [];
-        const pushOne = (sess) => {
-          if (!sess || sess.kind === 'shell' || sess.dormant) return;
-          if (fromLower && String(sess.name || '').trim().toLowerCase() === fromLower) return;
-          const sid = sessionProjectIdentity(sess);
-          if (!sid) return;
-          const member = team.members?.[sid] || null;
-          if (member?.humanTakeover) return;
-          list.push(sess);
-        };
-        if (item.target) {
-          const resolved = this.findLiveSessionByIdOrRef(item.target, { allowFuzzy: false, projectId: project.id })
-            || this.findLiveSessionByIdOrRef(item.target, { projectId: project.id });
-          if (resolved) {
-            const proj = this.projectStore?.resolveForSession?.(resolved);
-            const sid = sessionProjectIdentity(resolved);
-            const inProj = proj?.projectId === project.id
-              || (team.supervisorId && team.supervisorId === sid)
-              || Boolean(team.members?.[sid]);
-            if (inProj) pushOne(resolved);
-          }
-          return list;
-        }
-        for (const sess of liveAll) {
-          const proj = this.projectStore?.resolveForSession?.(sess);
-          const sid = sessionProjectIdentity(sess);
-          const inProj = proj?.projectId === project.id
-            || (team.supervisorId && team.supervisorId === sid)
-            || Boolean(team.members?.[sid]);
-          if (!inProj) continue;
-          const member = team.members?.[sid] || null;
-          if (!member || member.retired || member.isSupervisor || member.isReviewer) continue;
-          pushOne(sess);
-        }
-        return list;
-      };
+      const candidates = [];
+      for (const sess of this.liveSessions()) {
+        if (!sess || sess.kind === 'shell' || sess.dormant) continue;
+        const sid = sessionProjectIdentity(sess);
+        if (!sid) continue;
+        // Strict realtime project membership: never trust stale team.members rows.
+        if (!this.sessionBelongsToProject(project.id, team, sess)) continue;
+        const member = team.members?.[sid] || null;
+        if (member?.retired) continue;
+        const sessName = String(sess.name || '').trim();
+        const tmuxName = String(sess.tmuxSession || '').trim();
+        const keyLower = String(sess.key || '').trim().toLowerCase();
+        if (fromLower && (
+          sessName.toLowerCase() === fromLower
+          || tmuxName.toLowerCase() === fromLower
+          || keyLower === fromLower
+          || sid.toLowerCase() === fromLower
+        )) continue;
+        if (team.supervisorId && sid === team.supervisorId) continue;
+        if (member?.isReviewer || this.isReviewerIdentity(team, sid, sess, member)) continue;
+        if (member?.humanTakeover) continue;
+        candidates.push({ sess, sid });
+      }
+      let selected = candidates;
+      if (item.target) {
+        const want = String(item.target || '').trim().toLowerCase();
+        selected = candidates.filter(({ sess, sid }) => {
+          const keys = [sess.key, sid, sess.name, sess.tmuxSession]
+            .filter(Boolean)
+            .map((x) => String(x).trim().toLowerCase());
+          return keys.includes(want);
+        });
+        if (!selected.length) targetMissing = true;
+      }
       const seen = new Set();
-      for (const sess of collectCandidates()) {
+      for (const { sess } of selected) {
         if (seen.has(sess.key)) continue;
         seen.add(sess.key);
         try {
@@ -5442,7 +5518,7 @@ export class TeamCoordinator extends EventEmitter {
         }
       }
     }
-    return { ok: true, item, pushedTo };
+    return { ok: true, item, pushedTo, ...(item.target ? { targetMissing } : {}) };
   }
 
   configureModelSwitch(projectId, { enabled, mode, judgeEvery } = {}) {
@@ -5486,11 +5562,50 @@ export class TeamCoordinator extends EventEmitter {
     }
     const adapter = session?.transcript && adapters[session.kind];
     if (!adapter) return [];
+    const transcript = String(session.transcript || '');
+    let stat = null;
     try {
-      return lastTurns(session.transcript, adapter, 2 * 1024 * 1024);
+      stat = fs.statSync(transcript);
     } catch {
       return [];
     }
+    if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) return [];
+    const cacheKey = String(session.key || transcript);
+    const cached = this.swarmTurnsCache.get(cacheKey);
+    if (cached && cached.transcript === transcript && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.turns;
+    }
+    try {
+      const turns = lastTurns(transcript, adapter, 2 * 1024 * 1024);
+      if (this.swarmTurnsCache.has(cacheKey)) this.swarmTurnsCache.delete(cacheKey);
+      this.swarmTurnsCache.set(cacheKey, {
+        transcript,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        turns,
+      });
+      if (this.swarmTurnsCache.size > 500) {
+        const oldest = this.swarmTurnsCache.keys().next().value;
+        if (oldest !== undefined) this.swarmTurnsCache.delete(oldest);
+      }
+      return turns;
+    } catch {
+      return [];
+    }
+  }
+
+  _activeWorkerSessionsForProject(projectId, team, liveOverride = null) {
+    const all = Array.isArray(liveOverride) ? liveOverride : this.liveSessions();
+    return all.filter((sess) => {
+      if (!sess || sess.kind === 'shell' || sess.dormant) return false;
+      const sid = sessionProjectIdentity(sess);
+      if (!sid) return false;
+      if (!this.sessionBelongsToProject(projectId, team, sess)) return false;
+      if (team?.supervisorId && sid === team.supervisorId) return false;
+      const member = team?.members?.[sid] || null;
+      if (member?.isReviewer || this.isReviewerIdentity(team, sid, sess, member)) return false;
+      return true;
+    });
   }
 
   _projectSwarmSessions(projectId, team, liveOverride = null) {
@@ -5499,67 +5614,177 @@ export class TeamCoordinator extends EventEmitter {
     for (const sess of all) {
       if (!sess || sess.kind === 'shell' || sess.dormant) continue;
       const sid = sessionProjectIdentity(sess);
-      const proj = this.projectStore?.resolveForSession?.(sess);
-      const inTeam = Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
-      const inProj = proj?.projectId ? proj.projectId === projectId : inTeam;
-      if (!inProj) continue;
+      if (!sid) continue;
+      // Only sessions that currently belong to this project participate; stale team.members are ignored.
+      if (!this.sessionBelongsToProject(projectId, team, sess)) continue;
       const member = team?.members?.[sid] || null;
+      if (team?.supervisorId && sid === team.supervisorId) continue;
       if (member?.humanTakeover || member?.retired) continue;
+      if (member?.isReviewer || this.isReviewerIdentity(team, sid, sess, member)) continue;
+      if (this.isManualModelOverride(sess, member, team)) continue;
+      if (sess.status !== 'idle') continue;
       out.push({ session: sess, sid, member });
     }
     return out;
   }
 
+  _validateModelSwitchTarget(target) {
+    const rawList = Array.isArray(target?.commands) && target.commands.length
+      ? target.commands
+      : [target?.command];
+    const commands = [];
+    for (const raw of rawList) {
+      const cmd = String(raw || '').trim();
+      if (!cmd || cmd.length > 160 || /[\r\n\0`;&|$()<>"']/.test(cmd)) {
+        return { ok: false, commands: [], reason: 'invalid_command' };
+      }
+      if (!/^\/(?:model|effort)\s+[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\s+(?:--[A-Za-z0-9_-]+=)?[A-Za-z0-9][A-Za-z0-9._:=/-]*)*$/.test(cmd)) {
+        return { ok: false, commands: [], reason: 'invalid_command' };
+      }
+      commands.push(cmd);
+    }
+    if (!commands.length) return { ok: false, commands: [], reason: 'missing_command' };
+    return { ok: true, commands };
+  }
+
   async _sendModelSwitchCommand(projectId, team, session, target, opts = {}) {
-    const command = String(target?.command || '').trim();
-    if (!command) return { switched: false, reason: 'missing_command' };
+    const validation = this._validateModelSwitchTarget(target);
+    if (!validation.ok) return { switched: false, reason: validation.reason };
+    const commands = validation.commands;
+    const expected = opts.expected && typeof opts.expected === 'object' ? opts.expected : null;
+    const expectedSid = expected?.sid || sessionProjectIdentity(session);
+    const expectedKey = expected?.sessionKey || session?.key || '';
+    const expectedPane = expected?.paneInstanceId !== undefined
+      ? expected.paneInstanceId
+      : extractSessionPaneInstanceId(session);
+    const expectedProjectId = expected?.projectId || projectId;
+    if (!expectedSid || !expectedPane || expectedProjectId !== projectId) {
+      return { switched: false, reason: 'stale_snapshot' };
+    }
+
+    const verifyLive = () => {
+      const liveAll = this.liveSessions();
+      const liveNow = liveAll.find((s) => s && s.key === expectedKey)
+        || liveAll.find((s) => s && expectedSid && sessionProjectIdentity(s) === expectedSid)
+        || null;
+      if (!liveNow || liveNow.dormant || liveNow.kind === 'shell') return { ok: false, reason: 'session_offline' };
+      const sidNow = sessionProjectIdentity(liveNow);
+      if (!sidNow || sidNow !== expectedSid) return { ok: false, reason: 'session_changed' };
+      if (!this.sessionBelongsToProject(projectId, team, liveNow)) return { ok: false, reason: 'project_mismatch' };
+      const paneNow = extractSessionPaneInstanceId(liveNow);
+      if (!paneNow || paneNow !== expectedPane) return { ok: false, reason: 'pane_changed' };
+      if (team?.supervisorId && sidNow === team.supervisorId) return { ok: false, reason: 'supervisor' };
+      const memberNow = team?.members?.[sidNow] || null;
+      if (memberNow?.retired) return { ok: false, reason: 'retired' };
+      if (memberNow?.humanTakeover) return { ok: false, reason: 'human_takeover' };
+      if (memberNow?.isReviewer || this.isReviewerIdentity(team, sidNow, liveNow, memberNow)) {
+        return { ok: false, reason: 'reviewer' };
+      }
+      if (this.isManualModelOverride(liveNow, memberNow, team)) return { ok: false, reason: 'manual_override' };
+      if (liveNow.status !== 'idle') return { ok: false, reason: 'not_idle' };
+      if (typeof this.hasPendingQueue === 'function' && this.hasPendingQueue(liveNow)) {
+        return { ok: false, reason: 'queue_pending' };
+      }
+      return { ok: true, live: liveNow, sid: sidNow, member: memberNow };
+    };
+
+    const pre = verifyLive();
+    if (!pre.ok) return { switched: false, reason: pre.reason };
+    const captureFn = this.router?.tmux?.capture;
+    if (typeof captureFn !== 'function') return { switched: false, reason: 'capture_unavailable' };
+    let screen;
+    try {
+      screen = await captureFn.call(this.router.tmux, pre.live.key);
+    } catch (err) {
+      return { switched: false, reason: 'capture_failed', error: err?.message || String(err) };
+    }
+    if (typeof screen !== 'string' || !screen.trim()) return { switched: false, reason: 'capture_failed' };
+    if (findDialog(screen)) return { switched: false, reason: 'dialog_open' };
+    if (hasAgyPromptDraft(screen)) return { switched: false, reason: 'prompt_draft' };
+    // Re-verify after async capture immediately before any command injection.
+    const post = verifyLive();
+    if (!post.ok) return { switched: false, reason: post.reason };
+    const live = post.live;
+    const command = commands[0];
     const hook = typeof opts.switchModel === 'function'
       ? opts.switchModel
       : (typeof this.swarmModelSwitchHook === 'function' ? this.swarmModelSwitchHook : null);
     try {
       if (hook) {
-        const result = await hook({ projectId, team, session, target, command });
+        const result = await hook({ projectId, team, session: live, target, command, commands });
         const switched = result === false || result?.switched === false ? false : true;
         if (!switched) return { switched: false, reason: result?.reason || 'hook_skipped' };
-        session.model = target.label || target.model || session.model;
-        if (target.effort) session.effort = target.effort;
-        return { switched: true };
-      }
-      if (session.dormant) return { switched: false, reason: 'dormant' };
-      if (session.status === 'blocked') return { switched: false, reason: 'blocked' };
-      if (typeof this.hasPendingQueue === 'function' && this.hasPendingQueue(session)) {
-        return { switched: false, reason: 'queue_pending' };
-      }
-      if (typeof this.router?.tmux?.capture === 'function') {
-        const screen = await this.router.tmux.capture(session.key).catch(() => '');
-        if (screen) {
-          if (findDialog(screen)) return { switched: false, reason: 'dialog_open' };
-          if (hasAgyPromptDraft(screen)) return { switched: false, reason: 'prompt_draft' };
+        live.model = target.label || target.model || live.model;
+        if (target.effort) live.effort = target.effort;
+        if (session && session !== live) {
+          session.model = live.model;
+          if (target.effort) session.effort = target.effort;
         }
+        return { switched: true, commands };
       }
-      if (typeof this.router?.tmux?.sendText === 'function') {
-        await this.router.tmux.sendText(session.key, command, { keys: true });
-      } else if (typeof this.router?.tmux?.sendKeys === 'function') {
-        await this.router.tmux.sendKeys(session.key, [command]);
-      } else {
-        return { switched: false, reason: 'no_transport' };
+      const sendText = typeof this.router?.tmux?.sendText === 'function'
+        ? this.router.tmux.sendText
+        : null;
+      if (!sendText) return { switched: false, reason: 'no_transport' };
+      for (let i = 0; i < commands.length; i += 1) {
+        if (i > 0) await sleep(420);
+        await sendText.call(this.router.tmux, live.key, commands[i], { keys: true });
       }
-      session.model = target.label || target.model || session.model;
-      if (target.effort) session.effort = target.effort;
-      return { switched: true };
+      live.model = target.label || target.model || live.model;
+      if (target.effort) live.effort = target.effort;
+      if (session && session !== live) {
+        session.model = live.model;
+        if (target.effort) session.effort = target.effort;
+      }
+      return { switched: true, commands };
     } catch (err) {
       return { switched: false, reason: 'error', error: err?.message || String(err) };
     }
   }
 
-  async evaluateModelSwitch(projectId, { checkStallsOnly = false, ...opts } = {}) {
+  async evaluateModelSwitch(projectId, opts = {}) {
+    const pid = String(projectId || '').trim();
+    const lockKey = `project:${pid}`;
+    const prev = this.modelSwitchInflight.get(lockKey);
+    const work = (async () => {
+      if (prev) {
+        try { await prev; } catch {}
+      }
+      return this._evaluateModelSwitchLocked(projectId, opts || {});
+    })();
+    this.modelSwitchInflight.set(lockKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.modelSwitchInflight.get(lockKey) === work) this.modelSwitchInflight.delete(lockKey);
+    }
+  }
+
+  async _evaluateModelSwitchLocked(projectId, { checkStallsOnly = false, ...opts } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
     const ctrl = this.getModelSwitchController(project.id, team);
     const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
-    const entries = this._projectSwarmSessions(project.id, team, opts.liveSessions || null);
+    const liveAll = Array.isArray(opts.liveSessions) ? opts.liveSessions : this.liveSessions();
     const actions = [];
     let stateChanged = false;
+    let teamDirty = false;
+    const pruned = this._pruneModelSwitchController(project.id, team, ctrl, liveAll, { save: false });
+    if (pruned.length) stateChanged = true;
+
+    const workerLive = this._activeWorkerSessionsForProject(project.id, team, liveAll);
+    if (!ctrl.enabled && workerLive.length === 0) {
+      if (stateChanged) {
+        team.modelSwitchState = ctrl.serialize();
+        this.save();
+      }
+      return {
+        modelSwitch: { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery },
+        actions,
+      };
+    }
+
+    const entries = this._projectSwarmSessions(project.id, team, liveAll);
     const recordStallAlert = (sess, sessionKey, stall) => {
       const signal = String(stall?.signal || 'stall');
       const detail = String(stall?.detail || stall?.reason || '检测到轨迹卡死');
@@ -5577,6 +5802,7 @@ export class TeamCoordinator extends EventEmitter {
         },
         now,
       });
+      teamDirty = true;
       actions.push({
         sessionKey,
         sessionName: sess.name || '',
@@ -5586,21 +5812,33 @@ export class TeamCoordinator extends EventEmitter {
         detail,
       });
     };
+
     for (const { session, sid, member } of entries) {
       const sessionKey = String(session.key || sid || session.name || '').trim();
       if (!sessionKey) continue;
+      const beforeSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
       const kind = String(session.kind || member?.agent || '').trim();
       const model = String(session.model || '').trim();
       const effort = String(session.effort || '').trim();
-      const role = team.supervisorId === sid ? 'supervisor' : (member?.isReviewer ? 'reviewer' : 'worker');
+      const role = team.supervisorId === sid
+        ? 'supervisor'
+        : ((member?.isReviewer || this.isReviewerIdentity(team, sid, session, member)) ? 'reviewer' : 'worker');
       const turns = this._swarmTurnsForSession(session, opts);
       try {
         if (checkStallsOnly) {
           const stall = ctrl.checkStall(sessionKey, turns, { now });
-          stateChanged = true;
+          const afterSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+          if (afterSession !== beforeSession) stateChanged = true;
           if (stall) recordStallAlert(session, sessionKey, stall);
           continue;
         }
+        const expected = {
+          sid,
+          sessionKey,
+          name: session.name || '',
+          paneInstanceId: extractSessionPaneInstanceId(session),
+          projectId: project.id,
+        };
         const result = await ctrl.evaluateSession({
           sessionKey,
           kind,
@@ -5609,9 +5847,19 @@ export class TeamCoordinator extends EventEmitter {
           role,
           turns,
           now,
+          dryCommit: true,
         });
-        stateChanged = true;
-        if (!result || result.action === 'none') continue;
+        const afterEval = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+        if (afterEval !== beforeSession) stateChanged = true;
+        if (!result || result.action === 'none') {
+          if (result?.pendingCommit) {
+            const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+            ctrl.commitSwitch(sessionKey, result, { now });
+            const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+            if (afterCommit !== beforeCommit) stateChanged = true;
+          }
+          continue;
+        }
         if (result.action === 'stall_alert') {
           recordStallAlert(session, sessionKey, {
             signal: result.signal,
@@ -5631,10 +5879,22 @@ export class TeamCoordinator extends EventEmitter {
             phase: result.phase || '',
             signal: result.signal || null,
           };
-          const sendRes = await this._sendModelSwitchCommand(project.id, team, session, result.target, opts);
+          const sendRes = await this._sendModelSwitchCommand(project.id, team, session, result.target, {
+            ...opts,
+            expected,
+          });
           payload.switched = Boolean(sendRes?.switched);
           if (sendRes?.reason) payload.skipReason = sendRes.reason;
           if (sendRes?.error) payload.error = sendRes.error;
+          if (sendRes?.switched) {
+            const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+            ctrl.commitSwitch(sessionKey, result, { now });
+            const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+            if (afterCommit !== beforeCommit) stateChanged = true;
+            payload.committed = true;
+          } else {
+            payload.committed = false;
+          }
           recordSwarmEvent(team, {
             kind: 'model_switch',
             actor: session.name || sessionKey,
@@ -5653,21 +5913,21 @@ export class TeamCoordinator extends EventEmitter {
               phase: result.phase || '',
               signal: result.signal || null,
               switched: payload.switched,
+              committed: payload.committed,
               skipReason: payload.skipReason || '',
               error: payload.error || '',
             },
             now,
           });
+          teamDirty = true;
           actions.push(payload);
         }
       } catch (err) {
         log('warn', 'team.model_switch_eval', { projectId: project.id, session: session.name, message: err?.message || String(err) });
       }
     }
-    if (stateChanged) {
-      team.modelSwitchState = ctrl.serialize();
-      this.save();
-    }
+    if (stateChanged) team.modelSwitchState = ctrl.serialize();
+    if (stateChanged || teamDirty) this.save();
     return {
       modelSwitch: { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery },
       actions,

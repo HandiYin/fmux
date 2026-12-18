@@ -1800,6 +1800,7 @@ export function startWebServer({
             worktree: body.worktree || '',
             branch: body.branch || '',
             commitRef: body.commitRef || '',
+            provenance: 'manual_api_submission',
           });
           broadcast({ immediate: true });
           sendJson(res, 201, { ok: true, ...out, entry: out });
@@ -1807,11 +1808,15 @@ export function startWebServer({
         }
         if (sub === 'evidence' && itemId && subAction === 'verify' && req.method === 'POST') {
           const body = await readJsonBody(req, 256 * 1024);
+          const verdict = String(body.verdict ?? '').trim();
+          if (verdict !== 'verified' && verdict !== 'rejected') {
+            return sendJson(res, 400, { error: 'verdict must be explicitly "verified" or "rejected"' });
+          }
           const out = teamCoordinator.verifyEvidence(projId, {
             id: itemId,
-            verdict: body.verdict || 'verified',
+            verdict,
             note: body.note || '',
-            verifiedBy: body.verifiedBy || body.actor || 'supervisor',
+            verifiedBy: 'operator',
           });
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, entry: out });
@@ -1824,7 +1829,7 @@ export function startWebServer({
             text: body.text || '',
             target: body.target || body.to || '',
             kind: body.kind || 'note',
-            push: Boolean(body.push),
+            push: body.push === true,
           });
           broadcast({ immediate: true });
           sendJson(res, 201, { ok: true, ...out });

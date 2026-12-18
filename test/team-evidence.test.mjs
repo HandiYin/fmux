@@ -76,6 +76,7 @@ test('admitEvidence stores provenance, unverified status, len version tag, and t
     worktree: '/tmp/wt',
     branch: 'wt/t33',
     commitRef: 'abc1234',
+    provenance: 'controller_authenticated_task_report',
     now,
   });
   assert.equal(entry.id, 'e-T-33-1');
@@ -133,14 +134,15 @@ test('admitEvidence stores provenance, unverified status, len version tag, and t
   assert.equal(second.versionTag, `len:${second.versionTag.split(':')[1]}:${now + 1}`);
 
   const anonymous = admitEvidence(team, { owner: 'workerB', title: 'No task id', now: now + 2 });
-  assert.equal(anonymous.id, 'e-rep-1');
+  assert.equal(anonymous.id, 'e-rep-3');
   assert.equal(anonymous.taskId, '');
 
   for (let i = 3; i <= 205; i += 1) {
     admitEvidence(team, { taskId: 'T-33', owner: 'workerA', title: `Bulk ${i}`, now: now + i });
   }
   assert.equal(team.evidence.length, 200);
-  assert.equal(team.evidence[team.evidence.length - 1].id, 'e-T-33-205');
+  assert.equal(team.evidence[team.evidence.length - 1].id, 'e-T-33-206');
+  assert.equal(team.evidenceSeq, 206);
   assert.ok(!team.evidence.some((e) => e.id === 'e-T-33-1'));
 });
 
@@ -322,7 +324,7 @@ test('citeEvidence enforces unfold-before-cite and rejects duplicates, overflow,
 test('verifyEvidence transitions verified/rejected and rejects invalid input', () => {
   const team = makeTeam();
   const now = 1700000003000;
-  const entry = admitEvidence(team, { taskId: 'T-33', owner: 'workerA', title: 'Verify me', now });
+  const entry = admitEvidence(team, { taskId: 'T-33', owner: 'workerA', title: 'Verify me', provenance: 'controller_authenticated_task_report', now });
   assert.throws(
     () => verifyEvidence(team, { id: 'e-T-33-999', verdict: 'verified', now: now + 1 }),
     /Unknown evidence id: e-T-33-999/,
@@ -621,10 +623,10 @@ test('recordSwarmEvent and buildSwarmSummary aggregate evidence, inbox, worktree
     assert.ok(summary.timeline[i - 1].ts >= summary.timeline[i].ts);
   }
 
-  // Without liveSessions, non-retired workers default to active; modelSwitch defaults to null.
+  // Without liveSessions every worker is offline; modelSwitch defaults to null.
   const minimal = buildSwarmSummary(team);
   assert.equal(minimal.modelSwitch, null);
-  assert.equal(minimal.roleStats.activeWorkers, 1);
+  assert.equal(minimal.roleStats.activeWorkers, 0);
   assert.equal(minimal.worktrees.find((row) => row.sid === 'sid-w1').status, 'active');
 
   // recordSwarmEvent caps at 150 and requires a kind.
@@ -646,6 +648,115 @@ test('recordSwarmEvent and buildSwarmSummary aggregate evidence, inbox, worktree
   assert.equal(capSummary.timeline.length, 30);
   assert.equal(capSummary.timeline[0].meta.i, 159);
   assert.equal(capSummary.timeline[29].meta.i, 130);
+});
+
+test('evidenceSeq is persistent monotonic and never reuses IDs after cap eviction or reload', () => {
+  const team = makeTeam();
+  let last = null;
+  for (let i = 1; i <= 205; i += 1) {
+    last = admitEvidence(team, { taskId: 'T-77', owner: 'w', title: `ev ${i}`, now: 1700000100000 + i });
+  }
+  assert.equal(last.id, 'e-T-77-205');
+  assert.equal(team.evidence.length, 200);
+  assert.equal(team.evidenceSeq, 205);
+  assert.ok(!team.evidence.some((e) => e.id === 'e-T-77-1'));
+
+  const afterCap = admitEvidence(team, { taskId: 'T-77', owner: 'w', title: 'after cap', now: 1700000200000 });
+  assert.equal(afterCap.id, 'e-T-77-206', 'evicted IDs must never be reused');
+  assert.equal(afterCap.seq, 206);
+  assert.equal(team.evidenceSeq, 206);
+
+  // Reloading legacy state without an explicit counter derives the max from surviving entries.
+  const reloaded = JSON.parse(JSON.stringify(team));
+  delete reloaded.evidenceSeq;
+  ensureSwarmContainers(reloaded);
+  assert.ok(reloaded.evidenceSeq >= 206);
+  const afterReload = admitEvidence(reloaded, { taskId: 'T-77', owner: 'w', title: 'after reload', now: 1700000300000 });
+  assert.equal(afterReload.id, 'e-T-77-207');
+
+  // Explicit persisted counter survives even when all evidence rows are evicted manually.
+  const emptyButCounter = makeTeam({ evidence: [], evidenceSeq: 999 });
+  ensureSwarmContainers(emptyButCounter);
+  assert.equal(admitEvidence(emptyButCounter, { taskId: 'T-77', owner: 'w', title: 'n' }).id, 'e-T-77-1000');
+});
+
+test('admitEvidence provenance defaults to manual_api_submission and only accepts known provenance values', () => {
+  const team = makeTeam();
+  const manual = admitEvidence(team, { taskId: 'T-40', owner: 'user', title: 'manual' });
+  assert.equal(manual.verification.provenance, 'manual_api_submission');
+  const spoof = admitEvidence(team, { taskId: 'T-40', owner: 'user', title: 'spoof', provenance: 'something_fake' });
+  assert.equal(spoof.verification.provenance, 'manual_api_submission');
+  const internal = admitEvidence(team, {
+    taskId: 'T-40',
+    owner: 'workerA',
+    title: 'authenticated report',
+    provenance: 'controller_authenticated_task_report',
+  });
+  assert.equal(internal.verification.provenance, 'controller_authenticated_task_report');
+  assert.throws(
+    () => verifyEvidence(team, { id: manual.id, verifiedBy: 'supervisor' }),
+    /Invalid verdict/,
+  );
+});
+
+test('buildSwarmSummary counts only live workers and never shows completed tasks as activeTaskId', () => {
+  const team = makeTeam({
+    supervisorId: 'sup',
+    members: {
+      sup: { id: 'sup', name: 'lead', role: 'Supervisor' },
+      w1: {
+        id: 'w1',
+        name: 'workerDone',
+        role: 'Worker',
+        worktree: 'wt/done',
+        worktreePath: '/tmp/wt-done',
+        activeTaskId: 'T-DONE',
+        lastAssignedTaskId: 'T-DONE',
+      },
+      w2: {
+        id: 'w2',
+        name: 'workerOpen',
+        role: 'Worker',
+        worktree: 'wt/open',
+        worktreePath: '/tmp/wt-open',
+        activeTaskId: 'T-DONE',
+        lastAssignedTaskId: 'T-DONE',
+      },
+    },
+    tasks: [
+      {
+        id: 'T-DONE',
+        status: 'done',
+        assigneeId: 'w1',
+        assigneeName: 'workerDone',
+        worktree: 'wt/done',
+        worktreePath: '/tmp/wt-done',
+      },
+      {
+        id: 'T-OPEN',
+        status: 'in_progress',
+        assigneeId: 'w2',
+        assigneeName: 'workerOpen',
+        worktree: 'wt/open',
+        worktreePath: '/tmp/wt-open',
+      },
+    ],
+  });
+
+  const offline = buildSwarmSummary(team, { liveSessions: [] });
+  assert.equal(offline.roleStats.activeWorkers, 0, 'all offline -> activeWorkers must be 0');
+  const rowDone = offline.worktrees.find((row) => row.sid === 'w1');
+  assert.equal(rowDone.activeTaskId, '', 'completed task must not be reported as active');
+  const rowOpen = offline.worktrees.find((row) => row.sid === 'w2');
+  assert.equal(rowOpen.activeTaskId, 'T-OPEN');
+
+  const online = buildSwarmSummary(team, {
+    liveSessions: [
+      { id: 'sup', name: 'lead' },
+      { id: 'w1', name: 'workerDone' },
+    ],
+  });
+  assert.equal(online.roleStats.activeWorkers, 1, 'supervisor must not be counted as an active worker');
 });
 
 test('source module contains no content-hash primitives (zero-hash policy)', () => {

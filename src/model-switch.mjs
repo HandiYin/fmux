@@ -142,7 +142,24 @@ export function detectTrajectoryStall(turns = [], options = {}) {
 
   const { calls, turnTimestamps } = collectCalls(turns);
   const totalCalls = calls.length;
-  const failedCalls = calls.filter((c) => c.failed).length;
+
+  // A later successful execution of the same command or any newer valid progress call
+  // supersedes old failures so they neither stick nor raise stale alerts.
+  let latestProgressIdx = -1;
+  const lastSuccessByIdx = new Map();
+  for (let i = 0; i < calls.length; i += 1) {
+    if (calls[i].progress) latestProgressIdx = i;
+    if (!calls[i].failed) lastSuccessByIdx.set(calls[i].key, i);
+  }
+  for (let i = 0; i < calls.length; i += 1) {
+    const call = calls[i];
+    if (!call.failed) continue;
+    const recoveredByProgress = latestProgressIdx > i;
+    const recoveredBySuccess = (lastSuccessByIdx.get(call.key) ?? -1) > i;
+    call.recoveredFailure = recoveredByProgress || recoveredBySuccess;
+  }
+  const effectiveCalls = calls.filter((c) => !c.recoveredFailure);
+  const failedCalls = effectiveCalls.filter((c) => c.failed).length;
   const progressCalls = calls.filter((c) => c.progress).length;
 
   // (a) repeated_failure: same normalized call fails repeatedly without an intervening success.
@@ -150,6 +167,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   let maxFailureStreak = 0;
   let repeatedFailureKey = '';
   for (const call of calls) {
+    if (call.recoveredFailure) continue;
     if (!call.failed) {
       streaks.clear();
       continue;
@@ -164,10 +182,10 @@ export function detectTrajectoryStall(turns = [], options = {}) {
 
   // (b) invalid_actions: recent window has too many failures.
   const recentForErrors = calls.slice(-errorWindow);
-  const recentFailureCount = recentForErrors.filter((c) => c.failed).length;
+  const recentFailureCount = recentForErrors.filter((c) => c.failed && !c.recoveredFailure).length;
 
   // (c) repeated_action: recent window has no progress and repeats the identical call.
-  const recentForRepeat = calls.slice(-repeatWindow);
+  const recentForRepeat = effectiveCalls.slice(-repeatWindow);
   const recentProgressCount = recentForRepeat.filter((c) => c.progress).length;
   const counts = new Map();
   let topRepeatCount = 0;
@@ -267,6 +285,85 @@ export function detectTrajectoryStall(turns = [], options = {}) {
 
 export const detectStall = detectTrajectoryStall;
 
+const AGY_SLUG_FAMILIES = [
+  { re: /\bgemini[- ]4[- ]neon\b/i, slug: 'gemini-4-neon' },
+  { re: /\bgemini[- ]4[- ]carbon\b/i, slug: 'gemini-4-carbon' },
+  { re: /\bgemini[- ]4[- ]argon\b/i, slug: 'gemini-4-argon' },
+  { re: /\bgemini[- ]4[- ]hydrogen\b/i, slug: 'gemini-4-hydrogen' },
+  { re: /\bgemini[- ]3\.?8[- ]flash\b/i, slug: 'gemini-3.8-flash' },
+  { re: /\bclaude[- ]opus[- ]5[.-]5\b/i, slug: 'claude-opus-5-5' },
+  { re: /\bclaude[- ]sonnet[- ]5[.-]5\b/i, slug: 'claude-sonnet-5-5' },
+];
+const FORMAT_EFFORT_RE = /^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+
+function normalizeEffort(effort, fallback = '') {
+  const s = String(effort || '').trim().toLowerCase();
+  if (FORMAT_EFFORT_RE.test(s)) return s;
+  const fb = String(fallback || '').trim().toLowerCase();
+  return FORMAT_EFFORT_RE.test(fb) ? fb : '';
+}
+
+function inferEffortFromRaw(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/(?:[-·\s])(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function normalizeAgyModel(raw, effort = '') {
+  const s = String(raw || '').trim();
+  const eff = normalizeEffort(effort, '');
+  if (!s) return eff ? `gemini-4-neon-${eff}` : '';
+  let base = '';
+  for (const fam of AGY_SLUG_FAMILIES) {
+    if (fam.re.test(s)) {
+      base = fam.slug;
+      break;
+    }
+  }
+  const embedded = inferEffortFromRaw(s);
+  const finalEffort = embedded || eff;
+  if (base) return finalEffort ? `${base}-${finalEffort}` : base;
+  let cleaned = s
+    .replace(/\s*[·]\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-');
+  if (!cleaned) return '';
+  if (finalEffort && !new RegExp(`[-_]${finalEffort}$`, 'i').test(cleaned)) cleaned = `${cleaned}-${finalEffort}`;
+  return cleaned;
+}
+
+function normalizeCodexModel(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/\s*[·]\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim();
+  s = s.replace(/\s+--reasoning=\S+$/i, '').trim();
+  return s.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+function normalizeClaudeModel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/\bopus\b/i.test(s) || /claude[- ]?opus/i.test(s)) return 'opus';
+  if (/\bsonnet\b/i.test(s) || /claude[- ]?sonnet/i.test(s)) return 'sonnet';
+  return s.split(/[·]/)[0].trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+}
+
+function makeSwitchTarget(model, effort, commands, label) {
+  const list = (Array.isArray(commands) ? commands : [commands])
+    .map((c) => String(c || '').trim())
+    .filter(Boolean);
+  return {
+    model,
+    effort,
+    command: list[0] || '',
+    commands: list,
+    label,
+  };
+}
+
 export function resolveSwitchTarget(kind, currentModel = '', currentEffort = '', direction = 'downshift', original = null) {
   const k = normalizeName(kind);
   const model = String(currentModel || '').trim();
@@ -276,99 +373,94 @@ export function resolveSwitchTarget(kind, currentModel = '', currentEffort = '',
 
   if (direction === 'upshift') {
     if (k === 'agy') {
-      const targetModel = origModel || 'gemini-4-neon-high';
-      const targetEffort = origEffort || (origModel ? (origModel.match(/-(low|medium|high|xhigh|max)$/i)?.[1]?.toLowerCase() || 'high') : 'high');
-      return {
-        model: targetModel,
-        effort: targetEffort,
-        command: `/model ${targetModel}`,
-        label: targetModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : `${targetModel} · ${targetEffort}`,
-      };
+      const targetEffort = normalizeEffort(origEffort, inferEffortFromRaw(origModel) || 'high');
+      const targetModel = normalizeAgyModel(origModel, targetEffort) || `gemini-4-neon-${targetEffort}`;
+      const currentModelNorm = normalizeAgyModel(model, normalizeEffort(effort, inferEffortFromRaw(model) || ''));
+      const currentEffortNorm = normalizeEffort(effort, inferEffortFromRaw(model) || '');
+      const commands = [];
+      if (!currentModelNorm || currentModelNorm !== targetModel) commands.push(`/model ${targetModel}`);
+      else if (targetEffort && targetEffort !== currentEffortNorm) commands.push(`/effort ${targetEffort}`);
+      if (!commands.length) commands.push(`/model ${targetModel}`);
+      return makeSwitchTarget(
+        targetModel,
+        targetEffort,
+        commands,
+        targetModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : `${targetModel} · ${targetEffort}`,
+      );
     }
     if (k === 'codex') {
-      const slug = (origModel || 'gpt-6.3-astra').toLowerCase();
-      const targetEffort = origEffort || 'high';
-      return {
-        model: slug,
-        effort: targetEffort,
-        command: `/model ${slug} --reasoning=${targetEffort}`,
-        label: `${slug} · ${targetEffort}`,
-      };
+      const targetEffort = normalizeEffort(origEffort, inferEffortFromRaw(origModel) || 'high');
+      const slug = normalizeCodexModel(origModel) || 'gpt-6.3-astra';
+      const command = `/model ${slug} --reasoning=${targetEffort}`;
+      return makeSwitchTarget(slug, targetEffort, [command], `${slug} · ${targetEffort}`);
     }
     if (k === 'claude') {
-      const targetModel = origModel || 'opus';
-      const targetEffort = origEffort || 'high';
+      const targetModel = normalizeClaudeModel(origModel) || 'opus';
+      const targetEffort = normalizeEffort(origEffort, inferEffortFromRaw(origModel) || 'high');
+      const currentModelNorm = normalizeClaudeModel(model);
+      const currentEffortNorm = normalizeEffort(effort, inferEffortFromRaw(model) || '');
+      const commands = [];
+      if (currentModelNorm !== targetModel) commands.push(`/model ${targetModel}`);
+      if (targetEffort && currentEffortNorm !== targetEffort) commands.push(`/effort ${targetEffort}`);
+      if (!commands.length) commands.push(`/model ${targetModel}`);
       const display = targetModel.toLowerCase() === 'opus'
         ? 'Claude Opus'
         : targetModel.toLowerCase() === 'sonnet'
           ? 'Claude Sonnet'
           : targetModel;
-      return {
-        model: targetModel,
-        effort: targetEffort,
-        command: `/model ${targetModel}`,
-        label: display,
-      };
+      return makeSwitchTarget(targetModel, targetEffort, commands, display);
     }
     if (k === 'dsh') {
       if (!origModel) return null;
-      const targetEffort = origEffort || 'high';
-      return {
-        model: origModel,
-        effort: targetEffort,
-        command: `/model ${origModel}`,
-        label: `${origModel} · ${targetEffort}`,
-      };
+      const targetEffort = normalizeEffort(origEffort, 'high');
+      return makeSwitchTarget(origModel, targetEffort, [`/model ${origModel}`], `${origModel} · ${targetEffort}`);
     }
     return null;
   }
 
   // downshift
   if (k === 'agy') {
-    const isFlash = /flash/i.test(model);
-    if (isFlash && effort === 'low') return null;
+    const currentEffortNorm = normalizeEffort(effort, inferEffortFromRaw(model) || '');
+    const slug = normalizeAgyModel(model, currentEffortNorm);
+    const isFlash = /flash/i.test(model) || /flash/i.test(slug);
+    if (isFlash && (currentEffortNorm === 'low' || /-low$/i.test(slug))) return null;
     if (!isFlash) {
-      return {
-        model: 'gemini-3.8-flash-medium',
-        effort: 'medium',
-        command: '/model gemini-3.8-flash-medium',
-        label: 'Gemini 3.8 Flash · medium',
-      };
+      return makeSwitchTarget(
+        'gemini-3.8-flash-medium',
+        'medium',
+        ['/model gemini-3.8-flash-medium'],
+        'Gemini 3.8 Flash · medium',
+      );
     }
-    return {
-      model,
-      effort: 'low',
-      command: '/effort low',
-      label: 'Flash · low',
-    };
+    const baseFlash = slug.replace(/-(minimal|low|medium|high|xhigh|max|ultra|persistent)$/i, '');
+    const targetModel = baseFlash ? `${baseFlash}-medium` : 'gemini-3.8-flash-medium';
+    return makeSwitchTarget(targetModel, 'low', ['/effort low'], 'Flash · low');
   }
   if (k === 'codex') {
-    if (effort === 'low') return null;
-    const slug = (model || 'gpt-6.3-astra').toLowerCase();
-    return {
-      model: slug,
-      effort: 'low',
-      command: `/model ${slug} --reasoning=low`,
-      label: `${slug} · low`,
-    };
+    const currentEffortNorm = normalizeEffort(effort, inferEffortFromRaw(model) || '');
+    if (currentEffortNorm === 'low' || /-low$/i.test(model)) return null;
+    const slug = normalizeCodexModel(model) || 'gpt-6.3-astra';
+    const command = `/model ${slug} --reasoning=low`;
+    return makeSwitchTarget(slug, 'low', [command], `${slug} · low`);
   }
   if (k === 'claude') {
     const lower = model.toLowerCase();
+    const currentModelNorm = normalizeClaudeModel(model);
+    const currentEffortNorm = normalizeEffort(effort, inferEffortFromRaw(model) || '');
     if (/opus/i.test(lower)) {
-      return {
-        model: 'sonnet',
-        effort: 'medium',
-        command: '/model sonnet',
-        label: 'Claude Sonnet',
-      };
+      const commands = [];
+      if (currentModelNorm !== 'sonnet') commands.push('/model sonnet');
+      if (currentEffortNorm !== 'medium') commands.push('/effort medium');
+      if (!commands.length) commands.push('/model sonnet');
+      return makeSwitchTarget('sonnet', 'medium', commands, 'Claude Sonnet');
     }
-    if (/sonnet/i.test(lower) && effort !== 'low') {
-      return {
-        model: 'sonnet',
-        effort: 'low',
-        command: '/effort low',
-        label: 'Sonnet · low',
-      };
+    if (/sonnet/i.test(lower)) {
+      if (currentEffortNorm === 'low' || effort === 'low') return null;
+      const commands = [];
+      if (currentModelNorm && currentModelNorm !== 'sonnet') commands.push('/model sonnet');
+      if (currentEffortNorm !== 'low') commands.push('/effort low');
+      if (!commands.length) return null;
+      return makeSwitchTarget('sonnet', 'low', commands, 'Sonnet · low');
     }
     return null;
   }
@@ -386,6 +478,19 @@ function truncateChars(value, max) {
   return `${s.slice(0, limit - 1)}…`;
 }
 
+export const MAX_TASK_PROMPT_CHARS = 4000;
+
+function redactSecrets(value) {
+  return String(value ?? '')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9._~+/=-]{4,}/gi, '[REDACTED]')
+    .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]');
+}
+
+export function sanitizeTaskPrompt(value, maxChars = MAX_TASK_PROMPT_CHARS) {
+  return truncateChars(redactSecrets(String(value ?? '')), maxChars);
+}
+
 function extractTaskPrompt(turns = []) {
   const arr = Array.isArray(turns) ? turns : [];
   for (const item of arr) {
@@ -400,7 +505,7 @@ function collectTexts(turns = []) {
   const texts = [];
   for (const item of arr) {
     if (!item || typeof item !== 'object' || !isTurnLike(item)) continue;
-    for (const key of ['texts', 'thoughts']) {
+    for (const key of ['texts']) {
       const list = Array.isArray(item[key]) ? item[key] : [];
       for (const text of list) {
         const s = normalizeSummary(text);
@@ -416,13 +521,13 @@ export function renderCompactTrajectory(turns = [], { maxSteps = 40, maxChars = 
   const charLimit = Math.max(1, Math.floor(toNumber(maxChars, 16000)));
   const arr = Array.isArray(turns) ? turns : [];
   const lines = [];
-  const taskPrompt = extractTaskPrompt(arr);
+  const taskPrompt = sanitizeTaskPrompt(extractTaskPrompt(arr), MAX_TASK_PROMPT_CHARS);
   if (taskPrompt) lines.push(`任务目标: ${truncateChars(taskPrompt, 2000)}`);
 
   const texts = collectTexts(arr).slice(-3);
   if (texts.length) {
     lines.push('最近文本:');
-    for (const text of texts) lines.push(`- ${truncateChars(text, 400)}`);
+    for (const text of texts) lines.push(`- ${truncateChars(redactSecrets(text), 400)}`);
   }
 
   const { calls } = collectCalls(arr);
@@ -431,7 +536,7 @@ export function renderCompactTrajectory(turns = [], { maxSteps = 40, maxChars = 
     lines.push('最近工具调用:');
     for (const call of recentCalls) {
       const failed = call.failed ? ' [FAILED]' : '';
-      lines.push(`- ${call.name || 'tool'}: ${truncateChars(call.summary, 300)}${failed}`);
+      lines.push(`- ${call.name || 'tool'}: ${truncateChars(redactSecrets(call.summary), 300)}${failed}`);
     }
   }
 
@@ -550,7 +655,7 @@ function errorMessage(err) {
 }
 
 export async function judgeModelHandoff({
-  taskPrompt = '',
+  taskPrompt: rawTaskPrompt = '',
   turns = [],
   currentModel = '',
   kind = '',
@@ -561,6 +666,7 @@ export async function judgeModelHandoff({
 } = {}) {
   try {
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 40, maxChars: 16000 });
+    const taskPrompt = sanitizeTaskPrompt(rawTaskPrompt, MAX_TASK_PROMPT_CHARS);
     const prompt = [
       '你是模型交接裁判。判断当前剩余工作是否已进入低推理密度的常规执行阶段（方案已确定、测试已跑通，剩余仅为批量修改、补测试、整理文档）。',
       `当前 Agent: ${kind || 'unknown'}；当前模型: ${currentModel || 'unknown'}。`,
@@ -601,7 +707,7 @@ export async function judgeModelHandoff({
 }
 
 export async function judgeModelReturn({
-  taskPrompt = '',
+  taskPrompt: rawTaskPrompt = '',
   turns = [],
   brief = '',
   currentModel = '',
@@ -613,6 +719,7 @@ export async function judgeModelReturn({
 } = {}) {
   try {
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 40, maxChars: 16000 });
+    const taskPrompt = sanitizeTaskPrompt(rawTaskPrompt, MAX_TASK_PROMPT_CHARS);
     const prompt = [
       '你是模型回升裁判。当前由轻量模型继续执行任务，请判断是否需要交回强模型。',
       '需要交回（handback=true）的情形：轻量模型已卡住（重复失败、原地打转）、结果质量明显退化，或遇到新的架构/关键设计决策、超出常规执行范围的问题。',
@@ -620,7 +727,7 @@ export async function judgeModelReturn({
       '只返回严格 JSON（简体中文）：{"handback": true 或 false, "phase": "简短阶段名", "reason": "20-80字理由"}。',
       '',
       `任务目标：\n${taskPrompt || '（未提供）'}`,
-      brief ? `\n交接简报：\n${truncateChars(brief, 3000)}` : '',
+      brief ? `\n交接简报：\n${truncateChars(redactSecrets(brief), 3000)}` : '',
       '',
       `近期轨迹：\n${trajectory || '（无）'}`,
     ].join('\n');
@@ -686,24 +793,25 @@ function localHandbackNote({ turns = [], brief = '' } = {}) {
   const unverified = '交接后需重新运行相关测试并复核改动';
 
   const note = [
-    `已完成：${truncateChars(done, 60)}`,
-    `当前状态：${truncateChars(state, 60)}`,
-    `未解决：${truncateChars(open, 65)}`,
-    `未核验项：${truncateChars(unverified, 45)}`,
+    `已完成：${truncateChars(redactSecrets(done), 60)}`,
+    `当前状态：${truncateChars(redactSecrets(state), 60)}`,
+    `未解决：${truncateChars(redactSecrets(open), 65)}`,
+    `未核验项：${truncateChars(redactSecrets(unverified), 45)}`,
   ].join('\n');
   return truncateChars(note, 300);
 }
 
 export async function buildHandbackNote({
   turns = [],
-  brief = '',
+  brief: rawBrief = '',
   apiKey,
   baseUrl = 'https://api.deepseek.com/v1',
   model = 'deepseek-flash',
   fetchImpl = globalThis.fetch,
 } = {}) {
   try {
-    const taskPrompt = extractTaskPrompt(turns);
+    const taskPrompt = sanitizeTaskPrompt(extractTaskPrompt(turns), MAX_TASK_PROMPT_CHARS);
+    const brief = redactSecrets(rawBrief);
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 30, maxChars: 10000 });
     const prompt = [
       '请用简体中文生成一份不超过300字的交接摘要，供强模型接手。',
@@ -748,7 +856,7 @@ export async function buildHandbackNote({
     if (!text) throw new Error('空摘要响应');
     return truncateChars(text, 300);
   } catch {
-    return localHandbackNote({ turns, brief });
+    return localHandbackNote({ turns, brief: rawBrief });
   }
 }
 
@@ -847,16 +955,132 @@ export class ModelSwitchController {
   checkStall(sessionKey, turns = [], { now = Date.now() } = {}) {
     const session = this._session(sessionKey);
     const result = detectTrajectoryStall(turns, { now });
-    session.lastStall = result
-      ? {
+    if (!result) {
+      session.lastStall = null;
+      return result;
+    }
+    const prev = session.lastStall;
+    const same = prev
+      && prev.signal === result.signal
+      && prev.detail === result.detail
+      && prev.severity === result.severity
+      && JSON.stringify(prev.stats) === JSON.stringify(result.stats);
+    if (!same) {
+      session.lastStall = {
         signal: result.signal,
         detail: result.detail,
         severity: result.severity,
         stats: deepClone(result.stats),
         at: now,
-      }
-      : null;
+      };
+    }
     return result;
+  }
+
+  _switchRecord({ at = Date.now(), action, fromModel = '', fromEffort = '', target = null, reason = '', phase = '', signal = null } = {}) {
+    return {
+      at,
+      action,
+      from: fromModel,
+      fromModel,
+      fromEffort,
+      to: target?.model ?? '',
+      toModel: target?.model ?? '',
+      toEffort: target?.effort ?? '',
+      command: target?.command ?? '',
+      label: target?.label ?? '',
+      reason,
+      phase,
+      signal: signal || null,
+    };
+  }
+
+  _applyCommit(session, commit, now = Date.now()) {
+    if (!session || !commit || typeof commit !== 'object') return false;
+    const action = String(commit.action || '');
+    const at = Number.isFinite(Number(commit.at)) ? Number(commit.at) : now;
+    const target = commit.target && typeof commit.target === 'object' ? commit.target : null;
+    const fromModel = String(commit.fromModel ?? commit.from ?? '');
+    const fromEffort = String(commit.fromEffort ?? '');
+    const savedDelta = Math.max(0, Number(commit.savedDelta) || 0);
+    if (action === 'downshift') {
+      if (!target) return false;
+      session.originalModel = fromModel;
+      session.originalEffort = fromEffort;
+      session.currentTarget = deepClone(target);
+      session.switchedDown = true;
+      session.estimatedSavedCalls = (Number(session.estimatedSavedCalls) || 0) + savedDelta;
+      this._pushSwitch(session, this._switchRecord({
+        at,
+        action,
+        fromModel,
+        fromEffort,
+        target,
+        reason: commit.reason || '',
+        phase: commit.phase || '',
+        signal: commit.signal ?? null,
+      }));
+      return true;
+    }
+    if (action === 'upshift') {
+      if (!target) return false;
+      session.switchedDown = false;
+      session.currentTarget = null;
+      session.estimatedSavedCalls = (Number(session.estimatedSavedCalls) || 0) + savedDelta;
+      this._pushSwitch(session, this._switchRecord({
+        at,
+        action,
+        fromModel,
+        fromEffort,
+        target,
+        reason: commit.reason || '',
+        phase: commit.phase || '',
+        signal: commit.signal ?? null,
+      }));
+      return true;
+    }
+    if (action === 'saved') {
+      if (savedDelta > 0) session.estimatedSavedCalls = (Number(session.estimatedSavedCalls) || 0) + savedDelta;
+      return true;
+    }
+    return false;
+  }
+
+  commitSwitch(sessionKey, decision, { now = Date.now() } = {}) {
+    const key = String(sessionKey || 'default');
+    const session = this.sessions[key];
+    if (!session) return false;
+    const raw = decision?.pendingCommit || decision?.commit || decision;
+    if (!raw || typeof raw !== 'object' || !raw.action) return false;
+    const commit = {
+      action: raw.action,
+      at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : now,
+      target: raw.target || decision?.target || null,
+      reason: raw.reason ?? decision?.reason ?? '',
+      phase: raw.phase ?? decision?.phase ?? '',
+      signal: raw.signal ?? decision?.signal ?? null,
+      fromModel: raw.fromModel ?? raw.from ?? decision?.fromModel ?? decision?.from ?? '',
+      fromEffort: raw.fromEffort ?? decision?.fromEffort ?? '',
+      savedDelta: Number(raw.savedDelta ?? decision?.savedDelta ?? 0) || 0,
+    };
+    return this._applyCommit(session, commit, now);
+  }
+
+  pruneOfflineSessions(activeSessionKeys) {
+    const source = activeSessionKeys instanceof Set
+      ? activeSessionKeys
+      : (Array.isArray(activeSessionKeys)
+        ? activeSessionKeys
+        : (activeSessionKeys && typeof activeSessionKeys === 'object' ? Object.keys(activeSessionKeys) : []));
+    const active = new Set([...source].map((x) => String(x)));
+    const removed = [];
+    for (const key of Object.keys(this.sessions)) {
+      if (!active.has(key)) {
+        delete this.sessions[key];
+        removed.push(key);
+      }
+    }
+    return removed;
   }
 
   async evaluateSession({
@@ -867,11 +1091,20 @@ export class ModelSwitchController {
     role = 'worker',
     turns = [],
     now = Date.now(),
+    dryCommit = false,
   } = {}) {
     const key = String(sessionKey || 'default');
     const session = this._session(key);
     const stall = this.checkStall(key, turns, { now });
     const steps = collectCalls(turns).calls.length;
+    const finish = (result, commit) => {
+      if (dryCommit) {
+        if (commit) result.pendingCommit = commit;
+        return result;
+      }
+      if (commit) this._applyCommit(session, commit, now);
+      return result;
+    };
 
     if (stall) {
       if (this.enabled && session.switchedDown && this.mode === 'bidirectional') {
@@ -889,33 +1122,27 @@ export class ModelSwitchController {
             fetchImpl: this.fetchImpl,
           });
           const reason = `检测到轨迹卡死信号 ${stall.signal}，自动回切强模型`;
-          this._pushSwitch(session, {
-            at: now,
+          session.cooldownUntil = now + this.cooldownMs;
+          session.lastJudgedCalls = Math.max(session.lastJudgedCalls, steps);
+          const commit = {
             action: 'upshift',
-            from: model,
+            at: now,
             fromModel: model,
             fromEffort: effort,
-            to: target.model,
-            toModel: target.model,
-            toEffort: target.effort,
-            command: target.command,
-            label: target.label,
+            target,
             reason,
             phase: 'stall',
             signal: stall.signal,
-          });
-          session.switchedDown = false;
-          session.currentTarget = null;
-          session.cooldownUntil = now + this.cooldownMs;
-          session.lastJudgedCalls = Math.max(session.lastJudgedCalls, steps);
-          return {
+            savedDelta: 0,
+          };
+          return finish({
             action: 'upshift',
             target,
             reason,
             phase: 'stall',
             signal: stall.signal,
             handbackNote,
-          };
+          }, commit);
         }
       }
       return {
@@ -979,35 +1206,26 @@ export class ModelSwitchController {
       if (judged.handoff) {
         const target = resolveSwitchTarget(kind, model, effort, 'downshift');
         if (target) {
-          session.originalModel = model;
-          session.originalEffort = effort;
-          session.currentTarget = target;
-          session.switchedDown = true;
-          session.estimatedSavedCalls = (session.estimatedSavedCalls || 0) + Math.max(this.judgeEvery, 1);
           const reason = judged.reason || `裁判判定进入常规执行阶段（${judged.phase}）`;
-          this._pushSwitch(session, {
-            at: now,
+          const commit = {
             action: 'downshift',
-            from: model,
+            at: now,
             fromModel: model,
             fromEffort: effort,
-            to: target.model,
-            toModel: target.model,
-            toEffort: target.effort,
-            command: target.command,
-            label: target.label,
+            target,
             reason,
             phase: judged.phase,
             signal: null,
-          });
-          return {
+            savedDelta: Math.max(this.judgeEvery, 1),
+          };
+          return finish({
             action: 'downshift',
             target,
             reason,
             phase: judged.phase,
             signal: null,
             handbackNote: null,
-          };
+          }, commit);
         }
         return {
           action: 'none',
@@ -1033,15 +1251,14 @@ export class ModelSwitchController {
       const delta = Math.max(0, steps - prevJudged);
       session.lastJudgedCalls = steps;
       session.cooldownUntil = now + this.cooldownMs;
-      session.estimatedSavedCalls = (session.estimatedSavedCalls || 0) + delta;
-      return {
+      return finish({
         action: 'none',
         target: null,
         reason: '单向降档模式不自动回升',
         phase: 'one_way',
         signal: null,
         handbackNote: null,
-      };
+      }, { action: 'saved', savedDelta: delta });
     }
 
     const judged = await judgeModelReturn({
@@ -1058,7 +1275,6 @@ export class ModelSwitchController {
     const delta = Math.max(0, steps - prevJudged);
     session.lastJudgedCalls = steps;
     session.cooldownUntil = now + this.cooldownMs;
-    session.estimatedSavedCalls = (session.estimatedSavedCalls || 0) + delta;
 
     if (judged.handback) {
       const target = resolveSwitchTarget(kind, model, effort, 'upshift', {
@@ -1075,41 +1291,35 @@ export class ModelSwitchController {
           fetchImpl: this.fetchImpl,
         });
         const reason = judged.reason || `裁判判定需回切强模型（${judged.phase}）`;
-        this._pushSwitch(session, {
-          at: now,
+        const commit = {
           action: 'upshift',
-          from: model,
+          at: now,
           fromModel: model,
           fromEffort: effort,
-          to: target.model,
-          toModel: target.model,
-          toEffort: target.effort,
-          command: target.command,
-          label: target.label,
+          target,
           reason,
           phase: judged.phase,
           signal: null,
-        });
-        session.switchedDown = false;
-        session.currentTarget = null;
-        return {
+          savedDelta: delta,
+        };
+        return finish({
           action: 'upshift',
           target,
           reason,
           phase: judged.phase,
           signal: null,
           handbackNote,
-        };
+        }, commit);
       }
     }
-    return {
+    return finish({
       action: 'none',
       target: null,
       reason: judged.reason || '裁判判定继续由轻量模型执行',
       phase: judged.phase,
       signal: null,
       handbackNote: null,
-    };
+    }, { action: 'saved', savedDelta: delta });
   }
 
   snapshot() {
@@ -1133,6 +1343,7 @@ export class ModelSwitchController {
     return {
       enabled: this.enabled,
       mode: this.mode,
+      judgeEvery: this.judgeEvery,
       totalDownshifts,
       totalUpshifts,
       activeStalls,
