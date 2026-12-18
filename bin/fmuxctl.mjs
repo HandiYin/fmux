@@ -24,7 +24,7 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl tasks <session> [-n LINES] [--task ID] [--json]
                                           show background tasks and task logs of a session (agy)
   fmuxctl gpu ls [--json]                 show live local/gongji GPUs and all registered leases by cluster
-  fmuxctl gpu register --cluster local|gongji|volc --gpus 0|1|8 --session NAME --task DESC [--job-id ID] [--model NAME] [--host HOST] [--ttl 240]
+  fmuxctl gpu register --cluster local|gongji|volc --gpus 0|1|8 --session NAME --task DESC [--job-id ID] [--model NAME] [--host HOST] [--status running|queued] [--ttl 240]
   fmuxctl gpu release <lease-id> | --job-id ID | --session NAME [--cluster C]
   fmuxctl team status [--project P] [--all] [--json]
                                           show project supervisor, workers, task board, and recent events
@@ -226,45 +226,68 @@ async function main() {
         const json = has(args, '--json');
         const snap = await call('gpu.ls');
         if (json) return console.log(JSON.stringify(snap, null, 2));
+        const leaseStatus = (l) => {
+          if (l.expired) return 'EXPIRED';
+          const eff = String(l.effectiveStatus || l.status || 'running').toLowerCase();
+          if (eff === 'queued' && l.liveStatus) return `queued (${l.liveStatus})`;
+          return eff;
+        };
+        const handiQueueText = (runJobs, runGpus, queueJobs, queueGpus) => (
+          `运行=${runJobs ?? 0} (${runGpus ?? 0}G)` + ((queueJobs || queueGpus) ? ` · 排队=${queueJobs ?? 0} (${queueGpus ?? 0}G)` : '')
+        );
         console.log(`=== 本机器 (local · ${snap.hostName}) ===`);
         for (const g of snap.localGpus) {
           console.log(`  GPU ${g.index} ${g.name} | ${g.utilization}% | ${g.memoryUsedMb}/${g.memoryTotalMb} MiB | ${g.temperatureC}C | ${g.powerW}W`);
         }
         for (const l of snap.clusters?.local?.leases || []) {
-          console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
+          console.log(`  [LEASE ${l.id}] GPU:${l.gpus.join(',')} session=${l.session || '-'} task=${l.task} (${leaseStatus(l)})`);
         }
         console.log(`=== 河套集群 (hetao · ${snap.hetaoWorkspace || 'p18-eacv'} · handi* ${snap.hetaoJobs?.length || 0} live · ${snap.clusters?.hetao?.leases?.length || 0} leases) ===`);
         if (snap.hetaoError) console.log(`  [WARN] ${snap.hetaoError}`);
         for (const p of snap.hetaoPools || []) {
           if (p.kind === 'standard') {
-            console.log(`  [QUOTA ${snap.hetaoWorkspace || 'p18-eacv'}] ${p.gpuAllocated}/${p.gpuTotal} standard (H100=${p.h100Used || 0} + 5090=${p.g5090Used || 0}) | ${p.gpuFree} free (${p.freeWorkers8 || 0}x8G) | handi=${p.handiGpus || 0}G${p.spotUsed ? ` | spot=${p.spotUsed}G` : ''}`);
+            console.log(`  [QUOTA ${snap.hetaoWorkspace || 'p18-eacv'}] ${p.gpuAllocated}/${p.gpuTotal} standard (H100=${p.h100Used || 0} + 5090=${p.g5090Used || 0}) | ${p.gpuFree} free (${p.freeWorkers8 || 0}x8G) | handi=${handiQueueText(p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus)}${p.spotUsed ? ` | spot=${p.spotUsed}G` : ''}`);
           } else {
-            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}G running (${p.runningJobs || 0} jobs) | handi=${p.handiJobs || 0} (${p.handiGpus || 0}G)`);
+            console.log(`  [POOL ${p.name}] ${p.gpuAllocated}G running (${p.runningJobs || 0} jobs) | handi=${handiQueueText(p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus)}`);
           }
         }
         for (const j of snap.hetaoJobs || []) {
           console.log(`  [LIVE ${j.jobId}] ${j.model} ${j.status} ${j.gpuCount}x${j.model} — ${j.name}`);
         }
         for (const l of snap.clusters?.hetao?.leases || []) {
-          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
+          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${leaseStatus(l)})`);
         }
-        console.log(`=== 共绩集群 (gongji · handi* ${snap.gongjiJobs?.length || 0} live) ===`);
+        console.log(`=== 华为集群 (huawei · handi* ${snap.huaweiJobs?.length || 0} live · ${snap.clusters?.huawei?.leases?.length || 0} leases) ===`);
+        if (snap.huaweiError) console.log(`  [WARN] ${snap.huaweiError}`);
+        for (const p of snap.huaweiPools || []) {
+          console.log(`  [POOL ${p.name || p.domainId}] ${p.gpuAllocated}/${p.gpuTotal} (${p.gpuFree} free, ${p.freeWorkers8 || 0}x8卡) | cluster_queue=${p.queueingGpus || 0}G | handi=${handiQueueText(p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus)}${p.admissionFrozen ? ' | FROZEN' : ''}`);
+        }
+        for (const j of snap.huaweiJobs || []) {
+          console.log(`  [LIVE ${j.jobId}] ${j.model} ${j.status} ${j.gpuCount}x${j.model} — ${j.name || j.displayName}`);
+        }
+        for (const l of snap.clusters?.huawei?.leases || []) {
+          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${leaseStatus(l)})`);
+        }
+        console.log(`=== 共绩集群 (gongji · handi* ${snap.gongjiJobs?.length || 0} live · ${snap.clusters?.gongji?.leases?.length || 0} leases) ===`);
         for (const j of snap.gongjiJobs || []) {
           console.log(`  [LIVE ${j.taskId}] ${j.status}/${j.jobStatus} ${j.subType} ${j.gpuCount}x${j.model} ¥${j.costYuan} — ${j.name}`);
         }
         for (const l of snap.clusters?.gongji?.leases || []) {
-          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task}`);
+          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${leaseStatus(l)})`);
         }
         console.log(`=== 火山集群 (volc · handi* ${snap.volcJobs?.length || 0} live · ${snap.clusters?.volc?.leases?.length || 0} leases) ===`);
         for (const q of snap.volcQueues || []) {
-          console.log(`  [QUEUE ${q.name}] ${q.gpuAllocated}/${q.gpuTotal} alloc | ${q.gpuFree} free (${q.freeWorkers8}x8G) | handi=${q.handiJobs || 0} | cluster_running=${q.totalRunningJobs || 0} (${q.id})`);
+          console.log(`  [QUEUE ${q.name}] ${q.gpuAllocated}/${q.gpuTotal} alloc | ${q.gpuFree} free (${q.freeWorkers8}x8G) | handi=${handiQueueText(q.handiJobs, q.handiGpus, q.handiQueueingJobs, q.handiQueueingGpus)} | cluster_running=${q.totalRunningJobs || 0} (${q.id})`);
         }
         for (const j of snap.volcJobs || []) {
           console.log(`  [LIVE ${j.jobId}] ${j.queueName} ${j.status} ${j.gpuCount}x${j.model} — ${j.name}`);
         }
         for (const l of snap.clusters?.volc?.leases || []) {
-          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${l.expired ? 'EXPIRED' : l.status})`);
+          console.log(`  [LEASE ${l.id}] job=${l.jobId || '-'} GPU:${l.gpus.join(',')} ${l.model || ''} session=${l.session || '-'} task=${l.task} (${leaseStatus(l)})`);
         }
+        const s = snap.summary || {};
+        console.log(`=== 实时汇总：实际占用 ${s.totalRunningGpus || 0} 卡 · 排队 ${s.totalQueuedGpus || 0} 卡 ===`);
+        console.log(`=== 租约汇总：运行占用 ${s.registeredGpus || 0} 卡 · 排队 ${s.queuedRegisteredGpus || 0} 卡（运行 ${s.runningLeases || 0} 条 · 排队 ${s.queuedLeases || 0} 条）===`);
         return undefined;
       }
       if (sub === 'register') {
@@ -277,7 +300,7 @@ async function main() {
           task: take(args, '--task') || args.join(' '),
           model: take(args, '--model') || '',
           note: take(args, '--note') || '',
-          status: take(args, '--status') || 'running',
+          status: String(take(args, '--status') || 'running').trim().toLowerCase() || 'running',
           ttlMinutes: Number(take(args, '--ttl') || 240),
         };
         return console.log(JSON.stringify(await call('gpu.register', params), null, 2));

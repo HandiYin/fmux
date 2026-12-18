@@ -49,6 +49,30 @@ export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
   return cleanName.startsWith(cleanPrefix);
 }
 
+const GPU_QUEUED_STATUS_RE = /queue|queueing|queued|pending|staging|waiting|submitted|creating|scheduling|init|initializing/i;
+const GPU_RUNNING_STATUS_RE = /running|busy|active|killing/i;
+
+// Distinguish jobs that actually occupy GPUs from jobs merely waiting in queue.
+// Empty/unknown status keeps the historical default of "running" only when absent.
+export function isQueuedGpuStatus(status) {
+  const s = String(status ?? '').trim();
+  if (!s) return false;
+  return GPU_QUEUED_STATUS_RE.test(s);
+}
+
+export function isRunningGpuStatus(status) {
+  const s = String(status ?? '').trim();
+  if (!s) return true;
+  if (isQueuedGpuStatus(s)) return false;
+  return GPU_RUNNING_STATUS_RE.test(s);
+}
+
+export function classifyGpuJobState(status) {
+  if (isQueuedGpuStatus(status)) return 'queued';
+  if (isRunningGpuStatus(status)) return 'running';
+  return 'unknown';
+}
+
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
   if (/huawei|华为|ascend|910c|910b|snt9b|modelarts|huawei-eacv|pool-eacv|\bnpu\b/.test(raw)) return 'huawei';
@@ -216,7 +240,10 @@ export function parseHetaoScoOutput(stdout = '', {
   const queueingGpus = standardQueueing.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
 
   const handiJobs = dedupActive.filter((j) => j.isHandi);
+  const handiRunningJobs = runningJobs.filter((j) => j.isHandi);
+  const handiQueueingJobs = queueingJobs.filter((j) => j.isHandi);
   const handiStandardGpus = standardRunning.filter((j) => j.isHandi).reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+  const handiQueueingGpus = handiQueueingJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
   const handiH100Gpus = standardRunning.filter((j) => j.isHandi && j.poolKind === 'h100').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
   const handi5090Gpus = standardRunning.filter((j) => j.isHandi && j.poolKind === '5090').reduce((sum, j) => sum + (j.gpuCount || 0), 0);
 
@@ -239,8 +266,11 @@ export function parseHetaoScoOutput(stdout = '', {
       freeWorkers8: Math.floor(standardFree / 8),
       runningJobs: standardRunning.length,
       queueingJobs: standardQueueing.length,
-      handiJobs: handiJobs.length,
+      handiJobs: handiRunningJobs.length,
+      handiQueueingJobs: handiQueueingJobs.length,
+      handiTotalJobs: handiJobs.length,
       handiGpus: handiStandardGpus,
+      handiQueueingGpus,
       handiH100Gpus,
       handi5090Gpus,
       physicalH100Total,
@@ -346,7 +376,10 @@ export function parseHuaweiSchedCapacity(data) {
       activeAllJobs: 0,
       activeAllGpus: 0,
       handiJobs: 0,
+      handiQueueingJobs: 0,
+      handiTotalJobs: 0,
       handiGpus: 0,
+      handiQueueingGpus: 0,
     });
   }
   return pools;
@@ -417,15 +450,22 @@ export function combineHuaweiSchedTelemetry(capData, jobsData, { taskPrefix = DE
     if (!pool) continue;
     pool.activeAllJobs += 1;
     pool.activeAllGpus += j.gpuCount || 0;
-    if (j.status === 'RUNNING') {
+    const running = isRunningGpuStatus(j.status);
+    if (running) {
       pool.runningJobs += 1;
     } else {
       pool.queueingJobs += 1;
       pool.queueingGpus += j.gpuCount || 0;
     }
     if (j.isHandi) {
-      pool.handiJobs += 1;
-      pool.handiGpus += j.gpuCount || 0;
+      pool.handiTotalJobs += 1;
+      if (running) {
+        pool.handiJobs += 1;
+        pool.handiGpus += j.gpuCount || 0;
+      } else {
+        pool.handiQueueingJobs += 1;
+        pool.handiQueueingGpus += j.gpuCount || 0;
+      }
     }
   }
 
@@ -805,7 +845,10 @@ export class GpuRegistry extends EventEmitter {
             freeWorkers8: Math.floor(free / 8),
             totalRunningJobs: running.length,
             handiJobs: 0,
+            handiQueueingJobs: 0,
+            handiTotalJobs: 0,
             handiGpus: 0,
+            handiQueueingGpus: 0,
           };
         } catch (err) {
           errors.push(`${q.name}: ${err.message}`);
@@ -878,8 +921,13 @@ export class GpuRegistry extends EventEmitter {
     const volcJobs = [...jobsById.values()];
     for (const q of queueSnaps) {
       const qJobs = volcJobs.filter((j) => j.queueId === q.id || j.queueName.toUpperCase() === q.name.toUpperCase());
-      q.handiJobs = qJobs.length;
-      q.handiGpus = qJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+      const runningJobs = qJobs.filter((j) => classifyGpuJobState(j.status) === 'running');
+      const queueingJobs = qJobs.filter((j) => classifyGpuJobState(j.status) !== 'running');
+      q.handiJobs = runningJobs.length;
+      q.handiGpus = runningJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+      q.handiQueueingJobs = queueingJobs.length;
+      q.handiQueueingGpus = queueingJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
+      q.handiTotalJobs = qJobs.length;
     }
 
     if (succeededQueueIds.size || volcBinOk || !errors.length) {
@@ -996,13 +1044,13 @@ export class GpuRegistry extends EventEmitter {
   emitIfChanged() {
     const sig = JSON.stringify([
       this.localGpus.map((g) => [g.index, g.utilization, g.memoryUsedMb, g.temperatureC, g.processes?.length || 0]),
-      this.hetaoPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.handiGpus]),
+      this.hetaoPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus]),
       this.hetaoJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
-      this.huaweiPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.queueingGpus, p.handiJobs, p.handiGpus, p.admissionFrozen]),
+      this.huaweiPools.map((p) => [p.id, p.gpuAllocated, p.gpuFree, p.gpuTotal, p.runningJobs, p.queueingGpus, p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus, p.admissionFrozen]),
       this.huaweiJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
       this.gongjiJobs.map((j) => [j.taskId, j.status, j.jobStatus, j.costYuan]),
       this.volcJobs.map((j) => [j.jobId, j.status, j.gpuCount]),
-      this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiGpus]),
+      this.volcQueues.map((q) => [q.id, q.gpuAllocated, q.gpuFree, q.gpuTotal, q.handiJobs, q.handiGpus, q.handiQueueingJobs, q.handiQueueingGpus]),
       this.hetaoError,
       this.huaweiError,
       this.gongjiError,
@@ -1221,17 +1269,42 @@ export class GpuRegistry extends EventEmitter {
 
   snapshot() {
     const now = Date.now();
-    const leases = this.leases.map((l) => ({
-      ...l,
-      cluster: normalizeCluster(l.cluster, l.host),
-      expired: Boolean(l.expiresAt && l.expiresAt <= now),
-    }));
+    const liveJobIndex = new Map();
+    const indexLiveJobs = (cluster, list, idKey) => {
+      for (const j of list || []) {
+        const jid = String(j?.[idKey] || '').trim();
+        if (jid) liveJobIndex.set(`${cluster}:${jid}`, j);
+      }
+    };
+    indexLiveJobs('hetao', this.hetaoJobs, 'jobId');
+    indexLiveJobs('huawei', this.huaweiJobs, 'jobId');
+    indexLiveJobs('gongji', this.gongjiJobs, 'taskId');
+    indexLiveJobs('volc', this.volcJobs, 'jobId');
+
+    const leases = this.leases.map((l) => {
+      const cluster = normalizeCluster(l.cluster, l.host);
+      const jobId = String(l.jobId || '').trim();
+      const liveJob = cluster !== 'local' && jobId ? liveJobIndex.get(`${cluster}:${jobId}`) : null;
+      const liveStatus = liveJob ? String(liveJob.status ?? '') : '';
+      const sourceStatus = liveJob ? liveStatus : String(l.status ?? '');
+      const effectiveStatus = classifyGpuJobState(sourceStatus) === 'queued' ? 'queued' : 'running';
+      const out = {
+        ...l,
+        cluster,
+        jobId: String(l.jobId || ''),
+        expired: Boolean(l.expiresAt && l.expiresAt <= now),
+        effectiveStatus,
+      };
+      if (liveJob) out.liveStatus = liveStatus;
+      return out;
+    });
     const active = (list) => list.filter((l) => !l.expired && l.status !== 'done' && l.status !== 'stopped');
     const gpuUnits = (l) => {
-      if (l.gpus.length === 1 && /^x?\d+$/.test(l.gpus[0]) && l.cluster !== 'local' && Number(l.gpus[0].replace(/^x/, '')) > 0) {
-        return Number(l.gpus[0].replace(/^x/, ''));
+      const gpus = Array.isArray(l.gpus) ? l.gpus : [];
+      if (gpus.length === 1 && /^x?\d+$/.test(gpus[0]) && l.cluster !== 'local' && Number(gpus[0].replace(/^x/, '')) > 0) {
+        return Number(gpus[0].replace(/^x/, ''));
       }
-      return l.gpus.length;
+      return gpus.length;
     };
 
     const localLeases = leases.filter((l) => l.cluster === 'local');
@@ -1240,39 +1313,79 @@ export class GpuRegistry extends EventEmitter {
     const gongjiLeases = leases.filter((l) => l.cluster === 'gongji');
     const volcLeases = leases.filter((l) => l.cluster === 'volc');
 
+    // Split every cluster into actually-running GPU cards vs queued cards. Linked leases
+    // are deduplicated against live jobs; unlinked active leases fall back to their own status.
+    const clusterMetrics = (liveJobs, idKey, leaseList, { countFallback = 0 } = {}) => {
+      const liveIds = new Set();
+      let activeGpus = 0;
+      let queuedGpus = 0;
+      let runningJobs = 0;
+      let queuedJobs = 0;
+      for (const j of liveJobs || []) {
+        const jid = String(j?.[idKey] || '').trim();
+        if (jid) liveIds.add(jid);
+        const cnt = Number(j?.gpuCount) || countFallback;
+        if (classifyGpuJobState(j?.status) === 'running') {
+          activeGpus += cnt;
+          runningJobs += 1;
+        } else {
+          queuedGpus += cnt;
+          queuedJobs += 1;
+        }
+      }
+      const activeLeaseList = active(leaseList);
+      for (const l of activeLeaseList) {
+        const jid = String(l.jobId || '').trim();
+        if (jid && liveIds.has(jid)) continue;
+        const cnt = gpuUnits(l);
+        if (l.effectiveStatus === 'queued') {
+          queuedGpus += cnt;
+          queuedJobs += 1;
+        } else {
+          activeGpus += cnt;
+          runningJobs += 1;
+        }
+      }
+      return { activeGpus, queuedGpus, runningJobs, queuedJobs, activeLeases: activeLeaseList.length };
+    };
+
     const activeLeases = active(leases);
     const localBusy = this.localGpus.filter((g) => g.utilization >= 10 || g.processes.length > 0).length;
-    const hetaoLiveIds = new Set(this.hetaoJobs.map((j) => j.jobId));
-    const hetaoExtraLeaseGpus = active(hetaoLeases)
-      .filter((l) => !l.jobId || !hetaoLiveIds.has(l.jobId))
-      .reduce((sum, l) => sum + gpuUnits(l), 0);
-    const hetaoActiveGpus = this.hetaoJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + hetaoExtraLeaseGpus;
     const stdPool = this.hetaoPools.find((p) => p.kind === 'standard') || null;
 
-    const huaweiLiveIds = new Set(this.huaweiJobs.map((j) => j.jobId));
-    const huaweiExtraLeaseGpus = active(huaweiLeases)
-      .filter((l) => !l.jobId || !huaweiLiveIds.has(l.jobId))
-      .reduce((sum, l) => sum + gpuUnits(l), 0);
-    const huaweiHandiGpus = this.huaweiJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0);
-    const huaweiActiveGpus = huaweiHandiGpus + huaweiExtraLeaseGpus;
+    const hetaoMetrics = clusterMetrics(this.hetaoJobs, 'jobId', hetaoLeases);
+    const huaweiMetrics = clusterMetrics(this.huaweiJobs, 'jobId', huaweiLeases);
+    const gongjiMetrics = clusterMetrics(this.gongjiJobs, 'taskId', gongjiLeases, { countFallback: 1 });
+    const volcMetrics = clusterMetrics(this.volcJobs, 'jobId', volcLeases);
+    const localLeaseMetrics = clusterMetrics([], 'jobId', localLeases);
+
+    const huaweiHandiGpus = this.huaweiJobs.reduce(
+      (sum, j) => (classifyGpuJobState(j.status) === 'running' ? sum + (j.gpuCount || 0) : sum),
+      0,
+    );
     const huaweiTotal = this.huaweiPools.reduce((sum, p) => sum + (p.gpuTotal || 0), 0);
     const huaweiUsed = this.huaweiPools.reduce((sum, p) => sum + (p.gpuAllocated || 0), 0);
     const huaweiFree = this.huaweiPools.reduce((sum, p) => sum + (p.gpuFree || 0), 0);
     const huaweiQueueingGpus = this.huaweiPools.reduce((sum, p) => sum + (p.queueingGpus || 0), 0);
 
     const gongjiOwnJobs = this.gongjiJobs.filter((j) => j.own);
-    const gongjiLiveIds = new Set(this.gongjiJobs.map((j) => j.taskId));
-    const gongjiExtraLeaseGpus = active(gongjiLeases)
-      .filter((l) => !l.jobId || !gongjiLiveIds.has(l.jobId))
-      .reduce((sum, l) => sum + gpuUnits(l), 0);
-    const gongjiOwnGpus = gongjiOwnJobs.reduce((sum, j) => sum + (j.gpuCount || 1), 0) + gongjiExtraLeaseGpus;
-
-    const volcLiveIds = new Set(this.volcJobs.map((j) => j.jobId));
-    const volcExtraLeaseGpus = active(volcLeases)
-      .filter((l) => !l.jobId || !volcLiveIds.has(l.jobId))
-      .reduce((sum, l) => sum + gpuUnits(l), 0);
-    const volcActiveGpus = this.volcJobs.reduce((sum, j) => sum + (j.gpuCount || 0), 0) + volcExtraLeaseGpus;
     const a100Queue = this.volcQueues.find((q) => /a100/i.test(q.name)) || null;
+
+    const runningLeases = activeLeases.filter((l) => l.effectiveStatus !== 'queued');
+    const queuedLeases = activeLeases.filter((l) => l.effectiveStatus === 'queued');
+    const registeredGpus = runningLeases.reduce((sum, l) => sum + gpuUnits(l), 0);
+    const queuedRegisteredGpus = queuedLeases.reduce((sum, l) => sum + gpuUnits(l), 0);
+
+    const totalRunningGpus = localBusy
+      + hetaoMetrics.activeGpus
+      + huaweiMetrics.activeGpus
+      + gongjiMetrics.activeGpus
+      + volcMetrics.activeGpus;
+    const totalQueuedGpus = localLeaseMetrics.queuedGpus
+      + hetaoMetrics.queuedGpus
+      + huaweiMetrics.queuedGpus
+      + gongjiMetrics.queuedGpus
+      + volcMetrics.queuedGpus;
 
     return {
       hostName: this.hostName,
@@ -1297,11 +1410,61 @@ export class GpuRegistry extends EventEmitter {
       volcJobs: this.volcJobs,
       leases,
       clusters: {
-        local: { ...CLUSTER_META.local, localGpus: this.localGpus, leases: localLeases, totalGpus: this.localGpus.length, busyGpus: localBusy },
-        hetao: { ...CLUSTER_META.hetao, workspace: this.hetaoWorkspace, pools: this.hetaoPools, liveJobs: this.hetaoJobs, leases: hetaoLeases, activeGpus: hetaoActiveGpus, error: this.hetaoError },
-        huawei: { ...CLUSTER_META.huawei, pools: this.huaweiPools, liveJobs: this.huaweiJobs, leases: huaweiLeases, activeGpus: huaweiActiveGpus, error: this.huaweiError },
-        gongji: { ...CLUSTER_META.gongji, liveJobs: this.gongjiJobs, ownJobs: gongjiOwnJobs.length, totalRaw: this.gongjiTotalRaw, leases: gongjiLeases, activeGpus: gongjiOwnGpus },
-        volc: { ...CLUSTER_META.volc, queues: this.volcQueues, liveJobs: this.volcJobs, leases: volcLeases, activeGpus: volcActiveGpus },
+        local: {
+          ...CLUSTER_META.local,
+          localGpus: this.localGpus,
+          leases: localLeases,
+          totalGpus: this.localGpus.length,
+          busyGpus: localBusy,
+          activeGpus: localBusy,
+          queuedGpus: localLeaseMetrics.queuedGpus,
+          runningJobs: localLeaseMetrics.runningJobs,
+          queuedJobs: localLeaseMetrics.queuedJobs,
+        },
+        hetao: {
+          ...CLUSTER_META.hetao,
+          workspace: this.hetaoWorkspace,
+          pools: this.hetaoPools,
+          liveJobs: this.hetaoJobs,
+          leases: hetaoLeases,
+          activeGpus: hetaoMetrics.activeGpus,
+          queuedGpus: hetaoMetrics.queuedGpus,
+          runningJobs: hetaoMetrics.runningJobs,
+          queuedJobs: hetaoMetrics.queuedJobs,
+          error: this.hetaoError,
+        },
+        huawei: {
+          ...CLUSTER_META.huawei,
+          pools: this.huaweiPools,
+          liveJobs: this.huaweiJobs,
+          leases: huaweiLeases,
+          activeGpus: huaweiMetrics.activeGpus,
+          queuedGpus: huaweiMetrics.queuedGpus,
+          runningJobs: huaweiMetrics.runningJobs,
+          queuedJobs: huaweiMetrics.queuedJobs,
+          error: this.huaweiError,
+        },
+        gongji: {
+          ...CLUSTER_META.gongji,
+          liveJobs: this.gongjiJobs,
+          ownJobs: gongjiOwnJobs.length,
+          totalRaw: this.gongjiTotalRaw,
+          leases: gongjiLeases,
+          activeGpus: gongjiMetrics.activeGpus,
+          queuedGpus: gongjiMetrics.queuedGpus,
+          runningJobs: gongjiMetrics.runningJobs,
+          queuedJobs: gongjiMetrics.queuedJobs,
+        },
+        volc: {
+          ...CLUSTER_META.volc,
+          queues: this.volcQueues,
+          liveJobs: this.volcJobs,
+          leases: volcLeases,
+          activeGpus: volcMetrics.activeGpus,
+          queuedGpus: volcMetrics.queuedGpus,
+          runningJobs: volcMetrics.runningJobs,
+          queuedJobs: volcMetrics.queuedJobs,
+        },
       },
       summary: {
         localCount: this.localGpus.length,
@@ -1314,7 +1477,8 @@ export class GpuRegistry extends EventEmitter {
         hetaoSpotUsed: stdPool?.spotUsed ?? 0,
         hetaoHandiJobs: this.hetaoJobs.length,
         hetaoLeases: active(hetaoLeases).length,
-        hetaoGpus: hetaoActiveGpus,
+        hetaoGpus: hetaoMetrics.activeGpus,
+        hetaoQueuedGpus: hetaoMetrics.queuedGpus,
         huaweiTotal,
         huaweiUsed,
         huaweiFree,
@@ -1322,18 +1486,26 @@ export class GpuRegistry extends EventEmitter {
         huaweiHandiJobs: this.huaweiJobs.length,
         huaweiHandiGpus,
         huaweiLeases: active(huaweiLeases).length,
-        huaweiGpus: huaweiActiveGpus,
+        huaweiGpus: huaweiMetrics.activeGpus,
+        huaweiQueuedGpus: huaweiMetrics.queuedGpus,
         gongjiOwn: gongjiOwnJobs.length,
         gongjiTotal: this.gongjiJobs.length,
-        gongjiGpus: gongjiOwnGpus,
+        gongjiGpus: gongjiMetrics.activeGpus,
+        gongjiQueuedGpus: gongjiMetrics.queuedGpus,
         volcHandiJobs: this.volcJobs.length,
         volcLeases: active(volcLeases).length,
-        volcGpus: volcActiveGpus,
+        volcGpus: volcMetrics.activeGpus,
+        volcQueuedGpus: volcMetrics.queuedGpus,
         volcA100Total: a100Queue?.gpuTotal ?? 0,
         volcA100Free: a100Queue?.gpuFree ?? 0,
         volcA100Alloc: a100Queue?.gpuAllocated ?? 0,
         activeLeases: activeLeases.length,
-        registeredGpus: activeLeases.reduce((sum, l) => sum + gpuUnits(l), 0),
+        runningLeases: runningLeases.length,
+        queuedLeases: queuedLeases.length,
+        registeredGpus,
+        queuedRegisteredGpus,
+        totalRunningGpus,
+        totalQueuedGpus,
       },
     };
   }

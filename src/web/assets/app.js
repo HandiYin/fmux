@@ -2848,6 +2848,29 @@ function shortGpuName(raw) {
     .trim();
 }
 
+function gpuIsQueuedStatus(status) {
+  const s = String(status ?? '').trim();
+  return Boolean(s) && /queue|queueing|queued|pending|staging|waiting|submitted|creating|scheduling|init|initializing/i.test(s);
+}
+
+function gpuIsRunningStatus(status) {
+  const s = String(status ?? '').trim();
+  if (!s) return true;
+  if (gpuIsQueuedStatus(s)) return false;
+  return /running|busy|active|killing/i.test(s);
+}
+
+function gpuJobState(status) {
+  if (gpuIsQueuedStatus(status)) return 'queued';
+  if (gpuIsRunningStatus(status)) return 'running';
+  return 'unknown';
+}
+
+function gpuLeaseState(lease) {
+  if (lease?.effectiveStatus) return lease.effectiveStatus === 'queued' ? 'queued' : 'running';
+  return gpuIsQueuedStatus(lease?.status) ? 'queued' : 'running';
+}
+
 function renderGpu() {
   const g = state.gpu || { localGpus: [], hetaoPools: [], hetaoJobs: [], huaweiPools: [], huaweiJobs: [], gongjiJobs: [], volcQueues: [], volcJobs: [], leases: [], clusters: {}, summary: {} };
   const cl = g.clusters || {};
@@ -2940,7 +2963,7 @@ function renderGpu() {
   const hetaoWrap = $('gpuHetaoList');
   if (hetaoWrap) {
     const hErr = g.hetaoError || cl.hetao?.error || '';
-    const hetaoSig = JSON.stringify([f, animCls, hErr, hetaoPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.h100Used, p.g5090Used, p.spotUsed, p.queueingGpus, p.handiJobs, p.handiGpus])]);
+    const hetaoSig = JSON.stringify([f, animCls, hErr, hetaoPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.h100Used, p.g5090Used, p.spotUsed, p.queueingGpus, p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus])]);
     if (hetaoWrap.dataset.sig !== hetaoSig) {
       hetaoWrap.dataset.sig = hetaoSig;
       if (!hetaoPools.length) {
@@ -2956,6 +2979,7 @@ function renderGpu() {
           const alloc = Math.max(0, Number(p.gpuAllocated) || 0);
           const free = Math.max(0, Number(p.gpuFree) ?? Math.max(0, tot - alloc));
           const mine = Math.max(0, Math.min(alloc, Number(p.handiGpus) || 0));
+          const handiQueue = Math.max(0, Number(p.handiQueueingGpus) || 0);
           const other = Math.max(0, alloc - mine);
           const h100 = Math.max(0, Number(p.h100Used) || 0);
           const g5090 = Math.max(0, Number(p.g5090Used) || 0);
@@ -2984,7 +3008,7 @@ function renderGpu() {
             })}
             <div class="gr-foot">
               <span>H100 <strong>${h100}</strong> · 5090 <strong>${g5090}</strong> (${alloc}/${tot})</span>
-              <span>handi <strong>${mine}G</strong></span>
+              <span>handi 运行 <strong>${mine}G</strong>${handiQueue ? ` · 排队 ${handiQueue}G` : ''}</span>
             </div>
           </div>`;
         }).join('');
@@ -2996,7 +3020,7 @@ function renderGpu() {
   const huaweiWrap = $('gpuHuaweiList');
   if (huaweiWrap) {
     const hwErr = g.huaweiError || cl.huawei?.error || '';
-    const huaweiSig = JSON.stringify([f, animCls, hwErr, huaweiPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.queueingGpus, p.handiJobs, p.handiGpus, p.admissionFrozen, p.freezeReason])]);
+    const huaweiSig = JSON.stringify([f, animCls, hwErr, huaweiPools.map((p) => [p.id, p.gpuTotal, p.gpuAllocated, p.gpuFree, p.queueingGpus, p.handiJobs, p.handiGpus, p.handiQueueingJobs, p.handiQueueingGpus, p.admissionFrozen, p.freezeReason])]);
     if (huaweiWrap.dataset.sig !== huaweiSig) {
       huaweiWrap.dataset.sig = huaweiSig;
       if (!huaweiPools.length) {
@@ -3012,6 +3036,7 @@ function renderGpu() {
           const alloc = Math.max(0, Number(p.gpuAllocated) || 0);
           const free = Math.max(0, Number(p.gpuFree) ?? Math.max(0, tot - alloc));
           const mine = Math.max(0, Math.min(alloc, Number(p.handiGpus) || 0));
+          const handiQueue = Math.max(0, Number(p.handiQueueingGpus) || 0);
           const other = Math.max(0, alloc - mine);
           const queueGpus = Math.max(0, Number(p.queueingGpus) || 0);
           const frozen = Boolean(p.admissionFrozen);
@@ -3049,7 +3074,7 @@ function renderGpu() {
             })}
             <div class="gr-foot">
               <span>${footLeft}</span>
-              <span>handi <strong>${mine}G</strong></span>
+              <span>handi 运行 <strong>${mine}G</strong>${handiQueue ? ` · 排队 ${handiQueue}G` : ''}</span>
             </div>
           </div>`;
         }).join('');
@@ -3069,7 +3094,7 @@ function renderGpu() {
       if (j.taskId) liveTaskIds.add(String(j.taskId));
       const cnt = Math.max(1, Number(j.gpuCount) || 1);
       totalCost += Number(j.costYuan || 0);
-      if (/running/i.test(j.status || '')) runGpus += cnt;
+      if (gpuJobState(j.status) === 'running') runGpus += cnt;
       else pendGpus += cnt;
       const m = String(j.model || 'GPU').trim();
       modelCounts.set(m, (modelCounts.get(m) || 0) + cnt);
@@ -3079,7 +3104,8 @@ function renderGpu() {
       if (l.expired || (l.jobId && liveTaskIds.has(String(l.jobId)))) continue;
       extraLeaseJobs += 1;
       const cnt = Math.max(1, Number(l.gpus?.[0]) || (Array.isArray(l.gpus) ? l.gpus.length : 1));
-      runGpus += cnt;
+      if (gpuLeaseState(l) === 'queued') pendGpus += cnt;
+      else runGpus += cnt;
       const m = String(l.model || 'GPU').trim();
       modelCounts.set(m, (modelCounts.get(m) || 0) + cnt);
     }
@@ -3103,12 +3129,12 @@ function renderGpu() {
         </div>
         ${buildGpuRingSvg({
           rings: [{ r: 47, sw: 8.5, segments: segs }],
-          centerVal: String(totGpus),
-          centerSub: totGpus > 0 ? 'GPUs' : 'IDLE',
-          centerCls: totGpus > 0 ? 'mine' : 'muted',
+          centerVal: String(runGpus),
+          centerSub: pendGpus ? `RUN · +${pendGpus}Q` : (totGpus > 0 ? 'GPUs' : 'IDLE'),
+          centerCls: runGpus > 0 ? 'mine' : (pendGpus > 0 ? 'warn' : 'muted'),
         })}
         <div class="gr-foot">
-          <span>${pendGpus ? `运行 ${runGpus}G · 排队 ${pendGpus}G` : (runGpus ? `运行中 ${runGpus} 卡` : 'handi* 空闲')}</span>
+          <span>${pendGpus ? `运行 ${runGpus} 卡 · 排队 ${pendGpus} 卡` : (runGpus ? `运行中 ${runGpus} 卡` : 'handi* 空闲')}</span>
           <span>${totalCost > 0 ? `<strong>¥${totalCost.toFixed(2)}</strong>` : 'suanli.cn'}</span>
         </div>
       </div>`;
@@ -3118,7 +3144,7 @@ function renderGpu() {
   // 3) Volcano A100 & A800 Ring Cards
   const vqWrap = $('gpuVolcQueues');
   if (vqWrap) {
-    const vqSig = JSON.stringify([f, animCls, volcQueues.map((q) => [q.name, q.model, q.gpuTotal, q.gpuFree, q.gpuAllocated, q.handiGpus, q.freeWorkers8])]);
+    const vqSig = JSON.stringify([f, animCls, volcQueues.map((q) => [q.name, q.model, q.gpuTotal, q.gpuFree, q.gpuAllocated, q.handiJobs, q.handiGpus, q.handiQueueingJobs, q.handiQueueingGpus, q.freeWorkers8])]);
     if (vqWrap.dataset.sig !== vqSig) {
       vqWrap.dataset.sig = vqSig;
       if (!volcQueues.length) {
@@ -3133,6 +3159,7 @@ function renderGpu() {
           const free = Math.max(0, Number(q.gpuFree) || 0);
           const alloc = Math.max(0, Number(q.gpuAllocated) || 0);
           const mine = Math.max(0, Math.min(alloc, Number(q.handiGpus) || 0));
+          const handiQueue = Math.max(0, Number(q.handiQueueingGpus) || 0);
           const other = Math.max(0, alloc - mine);
           const allocPct = Math.round((alloc / tot) * 100);
           const availCls = free >= 8 ? 'st-working' : free > 0 ? 'st-blocked' : 'st-error';
@@ -3160,7 +3187,7 @@ function renderGpu() {
             })}
             <div class="gr-foot">
               <span>已占 <strong>${alloc}/${tot}</strong> (${allocPct}%)</span>
-              <span>handi <strong>${mine}G</strong></span>
+              <span>handi 运行 <strong>${mine}G</strong>${handiQueue ? ` · 排队 ${handiQueue}G` : ''}</span>
             </div>
           </div>`;
         }).join('');
@@ -3195,21 +3222,24 @@ function renderGpu() {
         session: p.session || '',
         meta: `${card.utilization}%`,
         leaseId: '',
+        state: 'running',
       });
     }
   }
   for (const l of localLeases) {
+    const lState = gpuLeaseState(l);
     rows.push({
       cluster: 'local',
       clusterLabel: '本机',
-      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
-      statusCls: l.expired ? 'st-error' : 'st-working',
+      status: l.expired ? 'EXPIRED' : lState.toUpperCase(),
+      statusCls: l.expired ? 'st-error' : (lState === 'queued' ? 'st-blocked' : 'st-working'),
       name: l.task || l.jobId || l.id,
       subId: l.jobId || l.id,
       spec: `GPU ${l.gpus.join(',')}${l.model ? ` · ${l.model}` : ''}`,
       session: l.session || '',
       meta: l.memoryGb ? `${l.memoryGb}GB` : (l.host || 'local'),
       leaseId: l.id,
+      state: lState,
     });
   }
 
@@ -3217,33 +3247,36 @@ function renderGpu() {
   for (const j of hetaoLive) {
     const matchLease = hetaoLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
     if (matchLease) usedLeaseIds.add(matchLease.id);
-    const isRun = /running/i.test(j.status || '');
+    const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
       cluster: 'hetao',
       clusterLabel: `河套 ${j.poolKind === '5090' ? '5090' : 'H100'}`,
       status: String(j.status || 'Running').toUpperCase(),
-      statusCls: isRun ? 'st-working' : 'st-blocked',
+      statusCls: jState === 'running' ? 'st-working' : 'st-blocked',
       name: j.name || j.jobId,
       subId: j.jobId,
       spec: `${j.gpuCount || 1}× ${j.model || 'GPU'}`,
       session: matchLease?.session || '',
       meta: j.elapsedSec > 0 ? fmtSec(j.elapsedSec) : (j.pool || 'p18-eacv'),
       leaseId: matchLease?.id || '',
+      state: jState,
     });
   }
   for (const l of hetaoLeases) {
     if (usedLeaseIds.has(l.id)) continue;
+    const lState = gpuLeaseState(l);
     rows.push({
       cluster: 'hetao',
       clusterLabel: '河套',
-      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
-      statusCls: l.expired ? 'st-error' : 'st-background',
+      status: l.expired ? 'EXPIRED' : lState.toUpperCase(),
+      statusCls: l.expired ? 'st-error' : (lState === 'queued' ? 'st-blocked' : 'st-working'),
       name: l.task || l.jobId || l.id,
       subId: l.jobId || l.id,
       spec: `${l.gpus.join(',')}× ${l.model || 'GPU'}`,
       session: l.session || '',
       meta: l.host || 'p18-eacv',
       leaseId: l.id,
+      state: lState,
     });
   }
 
@@ -3251,33 +3284,36 @@ function renderGpu() {
   for (const j of huaweiLive) {
     const matchLease = huaweiLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
     if (matchLease) usedLeaseIds.add(matchLease.id);
-    const isRun = /running/i.test(j.status || '');
+    const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
       cluster: 'huawei',
       clusterLabel: '华为 910C',
       status: String(j.status || 'RUNNING').toUpperCase(),
-      statusCls: isRun ? 'st-working' : 'st-blocked',
+      statusCls: jState === 'running' ? 'st-working' : 'st-blocked',
       name: j.name || j.displayName || j.jobId,
       subId: j.jobId,
       spec: `${j.gpuCount || 1}× ${j.model || 'Ascend 910C'}`,
       session: matchLease?.session || '',
       meta: j.elapsedSec > 0 ? fmtSec(j.elapsedSec) : (j.domainId || 'huawei-eacv'),
       leaseId: matchLease?.id || '',
+      state: jState,
     });
   }
   for (const l of huaweiLeases) {
     if (usedLeaseIds.has(l.id)) continue;
+    const lState = gpuLeaseState(l);
     rows.push({
       cluster: 'huawei',
       clusterLabel: '华为',
-      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
-      statusCls: l.expired ? 'st-error' : 'st-background',
+      status: l.expired ? 'EXPIRED' : lState.toUpperCase(),
+      statusCls: l.expired ? 'st-error' : (lState === 'queued' ? 'st-blocked' : 'st-working'),
       name: l.task || l.jobId || l.id,
       subId: l.jobId || l.id,
       spec: `${l.gpus.join(',')}× ${l.model || 'Ascend 910C'}`,
       session: l.session || '',
       meta: l.host || 'huawei-eacv',
       leaseId: l.id,
+      state: lState,
     });
   }
 
@@ -3285,33 +3321,36 @@ function renderGpu() {
   for (const j of gongjiLive) {
     const matchLease = gongjiLeases.find((l) => l.jobId && String(l.jobId) === String(j.taskId));
     if (matchLease) usedLeaseIds.add(matchLease.id);
-    const isRun = /running/i.test(j.status || '');
+    const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
       cluster: 'gongji',
       clusterLabel: '共绩',
       status: String(j.status || 'Running').toUpperCase(),
-      statusCls: isRun ? 'st-working' : 'st-blocked',
+      statusCls: jState === 'running' ? 'st-working' : 'st-blocked',
       name: j.name || `#${j.taskId}`,
       subId: `#${j.taskId}${matchLease?.task && matchLease.task !== j.name ? ` · ${matchLease.task}` : ''}`,
       spec: `${j.gpuCount || 1}× ${j.model || 'GPU'}`,
       session: matchLease?.session || '',
       meta: `¥${Number(j.costYuan || 0).toFixed(2)}`,
       leaseId: matchLease?.id || '',
+      state: jState,
     });
   }
   for (const l of gongjiLeases) {
     if (usedLeaseIds.has(l.id)) continue;
+    const lState = gpuLeaseState(l);
     rows.push({
       cluster: 'gongji',
       clusterLabel: '共绩',
-      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
-      statusCls: l.expired ? 'st-error' : 'st-background',
+      status: l.expired ? 'EXPIRED' : lState.toUpperCase(),
+      statusCls: l.expired ? 'st-error' : (lState === 'queued' ? 'st-blocked' : 'st-working'),
       name: l.task || l.jobId || l.id,
       subId: l.jobId || l.id,
       spec: `${l.gpus.join(',')}× ${l.model || 'GPU'}`,
       session: l.session || '',
       meta: l.host || 'gongji',
       leaseId: l.id,
+      state: lState,
     });
   }
 
@@ -3319,38 +3358,43 @@ function renderGpu() {
   for (const j of volcLive) {
     const matchLease = volcLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
     if (matchLease) usedLeaseIds.add(matchLease.id);
-    const isRun = /running/i.test(j.status || '');
+    const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
       cluster: 'volc',
       clusterLabel: `火山 ${j.queueName || 'MLP'}`,
       status: String(j.status || 'Running').toUpperCase(),
-      statusCls: isRun ? 'st-working' : 'st-blocked',
+      statusCls: jState === 'running' ? 'st-working' : 'st-blocked',
       name: j.name || j.jobId,
       subId: j.jobId,
       spec: `${j.gpuCount || 8}× ${j.model || 'GPU'}`,
       session: matchLease?.session || '',
       meta: j.elapsedSec > 0 ? fmtSec(j.elapsedSec) : (j.createTime || '-'),
       leaseId: matchLease?.id || '',
+      state: jState,
     });
   }
   for (const l of volcLeases) {
     if (usedLeaseIds.has(l.id)) continue;
+    const lState = gpuLeaseState(l);
     rows.push({
       cluster: 'volc',
       clusterLabel: '火山',
-      status: l.expired ? 'EXPIRED' : String(l.status || 'running').toUpperCase(),
-      statusCls: l.expired ? 'st-error' : 'st-background',
+      status: l.expired ? 'EXPIRED' : lState.toUpperCase(),
+      statusCls: l.expired ? 'st-error' : (lState === 'queued' ? 'st-blocked' : 'st-working'),
       name: l.task || l.jobId || l.id,
       subId: l.jobId || l.id,
       spec: `${l.gpus.join(',')}× ${l.model || 'GPU'}`,
       session: l.session || '',
       meta: l.host || 'cn-beijing',
       leaseId: l.id,
+      state: lState,
     });
   }
 
   const visibleRows = f === 'all' ? rows : rows.filter((r) => r.cluster === f);
-  if ($('gpuJobsCount')) $('gpuJobsCount').textContent = String(visibleRows.length);
+  const visibleRunning = visibleRows.filter((r) => r.state !== 'queued').length;
+  const visibleQueued = visibleRows.length - visibleRunning;
+  if ($('gpuJobsCount')) $('gpuJobsCount').textContent = `运行 ${visibleRunning} · 排队 ${visibleQueued}`;
 
   const jobsEl = $('gpuVolcLive');
   if (jobsEl) {

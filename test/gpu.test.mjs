@@ -7,8 +7,11 @@ import {
   CLUSTER_META,
   GpuRegistry,
   HUAWEI_DIES_PER_CARD,
+  classifyGpuJobState,
   combineHuaweiSchedTelemetry,
   huaweiDiesToCards,
+  isQueuedGpuStatus,
+  isRunningGpuStatus,
   normalizeCluster,
   parseHuaweiSchedCapacity,
   parseHuaweiSchedJobs,
@@ -282,8 +285,11 @@ test('parseHuaweiSchedJobs filters mixed domains on client, drops terminal state
   assert.equal(combined.pools[0].runningJobs, 2);
   assert.equal(combined.pools[0].queueingJobs, 2);
   assert.equal(combined.pools[0].queueingGpus, 20); // (8 + 32) / 2
-  assert.equal(combined.pools[0].handiJobs, 2);
-  assert.equal(combined.pools[0].handiGpus, 12); // (16 + 8) / 2
+  assert.equal(combined.pools[0].handiJobs, 1);
+  assert.equal(combined.pools[0].handiQueueingJobs, 1);
+  assert.equal(combined.pools[0].handiTotalJobs, 2);
+  assert.equal(combined.pools[0].handiGpus, 8); // only running handi 16 dies / 2
+  assert.equal(combined.pools[0].handiQueueingGpus, 4); // queued handi 8 dies / 2
   assert.deepEqual(combined.jobs.map((j) => j.jobId), ['hw-run-handi', 'hw-queued-handi']);
 });
 
@@ -456,4 +462,214 @@ test('GpuRegistry.pollHuawei + snapshot() end-to-end with mocked sched API and h
   const errSnap = gpu.snapshot();
   assert.ok(errSnap.huaweiError.length > 0);
   assert.equal(errSnap.huaweiError.includes(secretToken), false);
+});
+
+test('classifyGpuJobState separates queued vs running statuses and only defaults empty to running', () => {
+  const queued = ['Queue', 'QUEUEING', 'queued', 'Pending', 'Staging', 'waiting', 'Submitted', 'creating', 'Scheduling', 'init', 'Initializing'];
+  for (const s of queued) {
+    assert.equal(classifyGpuJobState(s), 'queued', `queued: ${s}`);
+    assert.equal(isQueuedGpuStatus(s), true, `isQueued: ${s}`);
+    assert.equal(isRunningGpuStatus(s), false, `isRunning queued: ${s}`);
+  }
+  for (const s of ['Running', 'RUNNING', 'busy', 'Active', 'Killing']) {
+    assert.equal(classifyGpuJobState(s), 'running', `running: ${s}`);
+    assert.equal(isRunningGpuStatus(s), true, `isRunning: ${s}`);
+    assert.equal(isQueuedGpuStatus(s), false, `isQueued running: ${s}`);
+  }
+  assert.equal(classifyGpuJobState(''), 'running');
+  assert.equal(isRunningGpuStatus(''), true);
+  assert.equal(classifyGpuJobState('Starting'), 'unknown');
+  assert.equal(isRunningGpuStatus('Starting'), false);
+});
+
+test('volc A100 queue splits 1 running + 2 queued 8-GPU jobs and resolves lease effectiveStatus', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-volc-split-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const mockExec = async (cmd, args = []) => {
+    if (cmd === 'nvidia-smi') return '';
+    if (cmd === 'python3') {
+      return JSON.stringify({
+        region: 'cn-beijing',
+        queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+        gpu: { total: 48, allocated: 40, available_by_quota: 8 },
+        running_jobs: [
+          { Id: 't-run', Name: 'handi-a100-run', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] } },
+        ],
+      });
+    }
+    if (args[0] === 'ml_task') {
+      const spec = [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }];
+      return JSON.stringify([
+        { JobId: 't-run', JobName: 'handi-a100-run', Status: 'Running', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: spec },
+        { JobId: 't-queue-1', JobName: 'handi-a100-queue-1', Status: 'Queue', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: spec },
+        { JobId: 't-queue-2', JobName: 'handi-a100-queue-2', Status: 'Queue', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: spec },
+      ]);
+    }
+    return '';
+  };
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    exec: mockExec,
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+  await gpu.pollVolc({ force: true });
+
+  assert.equal(gpu.volcQueues.length, 1);
+  const q = gpu.volcQueues[0];
+  assert.equal(q.handiJobs, 1);
+  assert.equal(q.handiGpus, 8);
+  assert.equal(q.handiQueueingJobs, 2);
+  assert.equal(q.handiQueueingGpus, 16);
+  assert.equal(q.handiTotalJobs, 3);
+
+  // All three jobs registered leases with the default status 'running'.
+  for (const [jobId, task] of [['t-run', 'handi-a100-run'], ['t-queue-1', 'handi-a100-queue-1'], ['t-queue-2', 'handi-a100-queue-2']]) {
+    gpu.register({ cluster: 'volc', jobId, gpus: '8', model: 'A100-80G', session: 'train_volc', task });
+  }
+  const snap = gpu.snapshot();
+  const byJob = Object.fromEntries(snap.leases.map((l) => [l.jobId, l]));
+  assert.equal(byJob['t-run'].effectiveStatus, 'running');
+  assert.equal(byJob['t-run'].liveStatus, 'Running');
+  assert.equal(byJob['t-queue-1'].effectiveStatus, 'queued');
+  assert.equal(byJob['t-queue-1'].liveStatus, 'Queue');
+  assert.equal(byJob['t-queue-2'].effectiveStatus, 'queued');
+
+  assert.equal(snap.summary.volcGpus, 8);
+  assert.equal(snap.summary.volcQueuedGpus, 16);
+  assert.equal(snap.summary.registeredGpus, 8);
+  assert.equal(snap.summary.queuedRegisteredGpus, 16);
+  assert.equal(snap.summary.runningLeases, 1);
+  assert.equal(snap.summary.queuedLeases, 2);
+  assert.equal(snap.summary.activeLeases, 3);
+  assert.equal(snap.summary.totalRunningGpus, 8);
+  assert.equal(snap.summary.totalQueuedGpus, 16);
+  assert.equal(snap.clusters.volc.activeGpus, 8);
+  assert.equal(snap.clusters.volc.queuedGpus, 16);
+  assert.equal(snap.clusters.volc.runningJobs, 1);
+  assert.equal(snap.clusters.volc.queuedJobs, 2);
+});
+
+test('gongji, huawei and manual --status queued leases split running vs queued counts', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-gpu-split-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const cfgPath = path.join(tmp, 'client.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ url: 'https://sched.split.test', token: 'tok-split' }));
+  const gjEnv = path.join(tmp, 'gongji.env');
+  fs.writeFileSync(gjEnv, 'SUANLI_TOKEN=fake_tok\nSUANLI_BASE_URL=https://suanli.split.test\nGONGJI_TASK_PREFIX=handi\n');
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/v1/capacity')) {
+      return new Response(JSON.stringify({
+        domains: [{
+          domain_id: 'huawei-eacv:regular',
+          backend_id: 'huawei-modelarts',
+          workspace: 'huawei-eacv',
+          billing_mode: 'regular',
+          capacity_vector: { accel: 512 },
+          effective_used_accel: 272,
+          free_slots: 240,
+          admission_frozen: false,
+          active_reservations: [],
+        }],
+      }), { status: 200 });
+    }
+    if (u.includes('/v1/jobs?limit=200')) {
+      return new Response(JSON.stringify({
+        jobs: [
+          { job_id: 'hw-run', name: 'handi-hw-run', display_name: 'handi-hw-run', domain_id: 'huawei-eacv:regular', accelerator_class: 'ascend-910c', accel_count: 16, state: 'RUNNING', created_at: nowSec - 300, started_at: nowSec - 200 },
+          { job_id: 'hw-queue', name: 'handi-hw-queue', display_name: 'handi-hw-queue', domain_id: 'huawei-eacv:regular', accelerator_class: 'ascend-910c', accel_count: 8, state: 'QUEUED', created_at: nowSec - 100, started_at: null },
+          { job_id: 'hw-other', name: 'other-team-job', display_name: 'other-team-job', domain_id: 'huawei-eacv:regular', accelerator_class: 'ascend-910c', accel_count: 32, state: 'RUNNING', created_at: nowSec - 400, started_at: nowSec - 350 },
+        ],
+      }), { status: 200 });
+    }
+    if (u.includes('suanli.split.test')) {
+      return new Response(JSON.stringify({
+        code: '0000',
+        data: {
+          results: [
+            { task_id: 5001, task_name: 'handi-gj-run', status: 'Running', job_status: { status: 'Running' }, sub_type: '按需', create_time: '2026-12-01 10:00:00', billing_value: 0, forecast_value: 100000, resources: [{ resource: { gpu_count: 2, device_name: 'RTX 5090' }, region_name: 'tj' }] },
+            { task_id: 5002, task_name: 'handi-gj-queue', status: 'Pending', job_status: { status: 'Running' }, sub_type: '按需', create_time: '2026-12-01 10:05:00', billing_value: 0, forecast_value: 200000, resources: [{ resource: { gpu_count: 4, device_name: 'RTX 5090' }, region_name: 'tj' }] },
+          ],
+        },
+      }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    volcEnabled: false,
+    huaweiEnabled: true,
+    huaweiConfigPath: cfgPath,
+    gongjiEnabled: true,
+    gongjiHome: tmp,
+    gongjiEnvFile: gjEnv,
+    exec: async () => '',
+    fetchImpl: mockFetch,
+  });
+  await gpu.pollHuawei({ force: true });
+  await gpu.pollGongji({ force: true });
+
+  assert.equal(gpu.huaweiPools[0].handiGpus, 8);
+  assert.equal(gpu.huaweiPools[0].handiQueueingGpus, 4);
+  assert.equal(gpu.huaweiPools[0].handiJobs, 1);
+  assert.equal(gpu.huaweiPools[0].handiQueueingJobs, 1);
+
+  gpu.register({ cluster: 'huawei', jobId: 'hw-run', gpus: '8', model: 'Ascend 910C', session: 's', task: 'handi-hw-run' });
+  gpu.register({ cluster: 'huawei', jobId: 'hw-queue', gpus: '4', model: 'Ascend 910C', session: 's', task: 'handi-hw-queue' });
+  gpu.register({ cluster: 'huawei', jobId: 'hw-manual-q', gpus: '2', model: 'Ascend 910C', session: 's', task: 'manual queued', status: 'queued' });
+  gpu.register({ cluster: 'huawei', jobId: 'hw-manual-r', gpus: '2', model: 'Ascend 910C', session: 's', task: 'manual running', status: 'running' });
+  gpu.register({ cluster: 'gongji', jobId: '5001', gpus: '2', model: 'RTX 5090', session: 's', task: 'handi-gj-run' });
+  gpu.register({ cluster: 'gongji', jobId: '5002', gpus: '4', model: 'RTX 5090', session: 's', task: 'handi-gj-queue' });
+  gpu.register({ cluster: 'gongji', jobId: 'gj-manual-q', gpus: '3', model: 'RTX 5090', session: 's', task: 'manual queued', status: 'queued' });
+
+  const snap = gpu.snapshot();
+  const byJob = Object.fromEntries(snap.leases.map((l) => [`${l.cluster}:${l.jobId}`, l]));
+  assert.equal(byJob['huawei:hw-run'].effectiveStatus, 'running');
+  assert.equal(byJob['huawei:hw-queue'].effectiveStatus, 'queued');
+  assert.equal(byJob['huawei:hw-queue'].liveStatus, 'QUEUED');
+  assert.equal(byJob['huawei:hw-manual-q'].effectiveStatus, 'queued');
+  assert.equal(byJob['huawei:hw-manual-r'].effectiveStatus, 'running');
+  assert.equal(byJob['gongji:5001'].effectiveStatus, 'running');
+  assert.equal(byJob['gongji:5002'].effectiveStatus, 'queued');
+  assert.equal(byJob['gongji:5002'].liveStatus, 'Pending');
+  assert.equal(byJob['gongji:gj-manual-q'].effectiveStatus, 'queued');
+
+  assert.equal(snap.summary.huaweiGpus, 10); // live running 8 + manual running lease 2
+  assert.equal(snap.summary.huaweiQueuedGpus, 6); // live queued 4 + manual queued lease 2
+  assert.equal(snap.summary.huaweiHandiGpus, 8);
+  assert.equal(snap.summary.gongjiGpus, 2); // live running 2
+  assert.equal(snap.summary.gongjiQueuedGpus, 7); // live queued 4 + manual queued lease 3
+  assert.equal(snap.summary.registeredGpus, 12); // 8 + 2 + 2
+  assert.equal(snap.summary.queuedRegisteredGpus, 13); // 4 + 2 + 4 + 3
+  assert.equal(snap.summary.runningLeases, 3);
+  assert.equal(snap.summary.queuedLeases, 4);
+  assert.equal(snap.summary.activeLeases, 7);
+  assert.equal(snap.summary.totalRunningGpus, 12);
+  assert.equal(snap.summary.totalQueuedGpus, 13);
+
+  assert.equal(snap.clusters.huawei.activeGpus, 10);
+  assert.equal(snap.clusters.huawei.queuedGpus, 6);
+  assert.equal(snap.clusters.huawei.runningJobs, 2);
+  assert.equal(snap.clusters.huawei.queuedJobs, 2);
+  assert.equal(snap.clusters.gongji.activeGpus, 2);
+  assert.equal(snap.clusters.gongji.queuedGpus, 7);
+  assert.equal(snap.clusters.gongji.runningJobs, 1);
+  assert.equal(snap.clusters.gongji.queuedJobs, 2);
 });
