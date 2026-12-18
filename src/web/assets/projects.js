@@ -25,7 +25,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const teamFetchInflight = new Map();
   const teamFetchMeta = new Map(); // projectId -> { fetchedAt, sessSig, rev }
   let projLaunchBusy = false;
-  let teamTab = 'tasks'; // 'tasks' | 'feed'
+  let teamTab = 'tasks'; // 'tasks' | 'council' | 'ledger' | 'feed' | 'swarm'
+  const swarmCache = new Map(); // projectId -> { swarm, fetchedAt, error, teamSwarmRef }
+  const swarmInflight = new Map(); // projectId -> Promise
+  const swarmEvidenceCache = new Map(); // `${projId}:${eid}` -> { detail, expanded, loading, error }
+  const swarmBroadcastDraft = new Map(); // projectId -> text
+  const swarmBroadcastTargets = new Map(); // projectId -> target member name
   const FLOW_POS_KEY = 'fmux_flow_pos_v1';
   const flowState = {
     projectId: '',
@@ -3127,6 +3132,808 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     updateFlowInspector();
   }
 
+  // ---- SWARM Tab (Wave 2): Model Switch / Shared Evidence / Live Broadcast / Worktrees / Timeline ----
+  const SWARM_EVENT_LABEL = {
+    evidence_admitted: '证据入库',
+    evidence_verified: '证据核验',
+    broadcast: '广播',
+    model_switch: '切模型',
+    stall_detected: '卡死告警',
+    worktree_spawned: '建立分支',
+    task_assigned: '派发任务',
+    task_reported: '任务回传',
+  };
+  const SWARM_STALL_LABEL = {
+    repeated_failure: '重复失败',
+    invalid_actions: '无效操作',
+    repeated_action: '重复操作',
+    no_progress: '无进展',
+  };
+  const SWARM_WORKTREE_STATUS = {
+    active: '活跃',
+    running: '运行中',
+    working: '运行中',
+    in_progress: '进行中',
+    idle: '空闲',
+    retired: '已回收',
+    human_takeover: '人工接管',
+    todo: '待办',
+    review: '待验收',
+    blocked: '阻塞',
+    done: '已完成',
+    error: '异常',
+  };
+
+  function fmtSwarmTime(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const hms = d.toTimeString().slice(0, 8);
+    if (d.toDateString() === now.toDateString()) return hms;
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms.slice(0, 5)}`;
+  }
+
+  function normalizeSwarm(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const ev = src.evidence && typeof src.evidence === 'object' ? src.evidence : {};
+    const recentEv = Array.isArray(ev.recent) ? ev.recent.filter((x) => x && typeof x === 'object') : [];
+    const inbox = src.inbox && typeof src.inbox === 'object' ? src.inbox : {};
+    const recentInbox = Array.isArray(inbox.recent) ? inbox.recent.filter((x) => x && typeof x === 'object') : [];
+    const worktrees = Array.isArray(src.worktrees) ? src.worktrees.filter((x) => x && typeof x === 'object') : [];
+    const timeline = Array.isArray(src.timeline) ? src.timeline.filter((x) => x && typeof x === 'object') : [];
+    const roleStats = src.roleStats && typeof src.roleStats === 'object' ? src.roleStats : {};
+    const msRaw = src.modelSwitch && typeof src.modelSwitch === 'object' ? src.modelSwitch : {};
+    const sessions = msRaw.sessions && typeof msRaw.sessions === 'object' ? msRaw.sessions : {};
+    let stalls = [];
+    if (Array.isArray(msRaw.activeStalls)) {
+      stalls = msRaw.activeStalls.filter((x) => x && typeof x === 'object');
+    } else {
+      for (const [sessionKey, sess] of Object.entries(sessions)) {
+        const st = sess && typeof sess === 'object' ? (sess.lastStall || null) : null;
+        if (st) {
+          stalls.push({
+            sessionKey,
+            signal: st.signal || '',
+            detail: st.detail || '',
+            severity: st.severity || '',
+            detectedAt: st.detectedAt || st.at || 0,
+          });
+        }
+      }
+      const stallCount = Number(msRaw.activeStalls);
+      if (!stalls.length && Number.isFinite(stallCount) && stallCount > 0) {
+        stalls = [{ sessionKey: '', signal: 'stalled', detail: `当前有 ${stallCount} 个会话触发卡死告警`, severity: 'warn', detectedAt: 0 }];
+      }
+    }
+    const recentSwitches = Array.isArray(msRaw.recentSwitches)
+      ? msRaw.recentSwitches.filter((x) => x && typeof x === 'object')
+      : [];
+    const numOr = (v, fb) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fb;
+    };
+    const judgeEveryRaw = Number(msRaw.judgeEvery);
+    return {
+      evidence: {
+        total: numOr(ev.total, recentEv.length),
+        verified: numOr(ev.verified, 0),
+        unverified: numOr(ev.unverified, 0),
+        rejected: numOr(ev.rejected, 0),
+        citations: numOr(ev.citations, 0),
+        recent: recentEv,
+      },
+      inbox: {
+        total: numOr(inbox.total, recentInbox.length),
+        recent: recentInbox,
+      },
+      worktrees,
+      roleStats: {
+        supervisorCount: numOr(roleStats.supervisorCount, 0),
+        workerCount: numOr(roleStats.workerCount, 0),
+        reviewerCount: numOr(roleStats.reviewerCount, 0),
+        activeWorkers: numOr(roleStats.activeWorkers, 0),
+        doneTasks: numOr(roleStats.doneTasks, 0),
+        openTasks: numOr(roleStats.openTasks, 0),
+      },
+      modelSwitch: {
+        enabled: msRaw.enabled === true,
+        mode: msRaw.mode === 'bidirectional' ? 'bidirectional' : 'one_way',
+        judgeEvery: Number.isFinite(judgeEveryRaw) && judgeEveryRaw >= 1 ? Math.floor(judgeEveryRaw) : 10,
+        totalDownshifts: numOr(msRaw.totalDownshifts, 0),
+        totalUpshifts: numOr(msRaw.totalUpshifts, 0),
+        activeStalls: stalls,
+        estimatedSavedCalls: numOr(msRaw.estimatedSavedCalls, 0),
+        recentSwitches,
+        sessions,
+      },
+      timeline,
+    };
+  }
+
+  function setSwarmCache(projId, swarm, { fromTeam = false } = {}) {
+    if (!projId || !swarm || typeof swarm !== 'object') return;
+    const prev = swarmCache.get(projId) || {};
+    swarmCache.set(projId, {
+      swarm,
+      fetchedAt: Date.now(),
+      error: '',
+      teamSwarmRef: fromTeam ? swarm : prev.teamSwarmRef,
+    });
+  }
+
+  function getProjectSwarmNorm(projId) {
+    const team = state.teams?.[projId];
+    const teamSwarm = team?.swarm && typeof team.swarm === 'object' ? team.swarm : null;
+    const cached = swarmCache.get(projId);
+    return normalizeSwarm(cached?.swarm || teamSwarm || null);
+  }
+
+  async function fetchProjectSwarm(projId, { force = false } = {}) {
+    if (!projId) return null;
+    const cached = swarmCache.get(projId);
+    if (!force && cached && Date.now() - (cached.fetchedAt || 0) < 8000) return cached.swarm || null;
+    if (swarmInflight.has(projId)) return swarmInflight.get(projId);
+    const req = (async () => {
+      try {
+        const data = await api(`/api/projects/${encodeURIComponent(projId)}/team/swarm`);
+        const swarm = data?.swarm && typeof data.swarm === 'object' ? data.swarm : null;
+        if (swarm) {
+          setSwarmCache(projId, swarm);
+        } else {
+          const prev = swarmCache.get(projId) || {};
+          swarmCache.set(projId, { ...prev, error: '响应中缺少 swarm 数据', fetchedAt: Date.now() });
+        }
+        if (state.selectedProjectId === projId) renderProjectHub();
+        return swarm;
+      } catch (err) {
+        const prev = swarmCache.get(projId) || {};
+        swarmCache.set(projId, { ...prev, error: err?.message || '加载失败', fetchedAt: Date.now() });
+        if (state.selectedProjectId === projId) renderProjectHub();
+        return null;
+      } finally {
+        swarmInflight.delete(projId);
+      }
+    })();
+    swarmInflight.set(projId, req);
+    return req;
+  }
+
+  async function runSwarmAction(btn, fn) {
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } catch (err) {
+      alert(err?.message || String(err));
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
+  }
+
+  function applySwarmMutationResult(projId, res) {
+    if (!res || typeof res !== 'object') return;
+    if (res.team && typeof res.team === 'object') {
+      const curSummaryRev = state.teams?.[projId]?._summaryRev;
+      state.teams = {
+        ...(state.teams || {}),
+        [projId]: {
+          ...res.team,
+          _summaryRev: typeof curSummaryRev === 'number' && curSummaryRev > (res.team.rev || 0) ? curSummaryRev : res.team.rev,
+        },
+      };
+      if (res.team.swarm && typeof res.team.swarm === 'object') {
+        setSwarmCache(projId, res.team.swarm, { fromTeam: true });
+      }
+    }
+    if (res.swarm && typeof res.swarm === 'object') {
+      setSwarmCache(projId, res.swarm);
+    }
+  }
+
+  async function refreshSwarmAfterAction(projId, res) {
+    applySwarmMutationResult(projId, res);
+    const hasSwarm = Boolean(res?.swarm || res?.team?.swarm);
+    if (!hasSwarm) await fetchProjectSwarm(projId, { force: true });
+    if (state.selectedProjectId === projId) renderProjectHub();
+  }
+
+  function handleSwarmEvidenceToggle(projId, eid) {
+    if (!projId || !eid) return;
+    const key = `${projId}:${eid}`;
+    const cur = swarmEvidenceCache.get(key);
+    if (cur?.detail) {
+      cur.expanded = !cur.expanded;
+      if (state.selectedProjectId === projId) renderProjectHub();
+      return;
+    }
+    if (cur?.loading) return;
+    swarmEvidenceCache.set(key, { ...(cur || {}), loading: true, expanded: true, error: '' });
+    if (state.selectedProjectId === projId) renderProjectHub();
+    void (async () => {
+      try {
+        const data = await api(`/api/projects/${encodeURIComponent(projId)}/team/evidence?id=${encodeURIComponent(eid)}&actor=user`);
+        let detail = data?.entry || data?.evidence || null;
+        if (Array.isArray(detail)) detail = detail[0] || null;
+        if (!detail && Array.isArray(data?.entries)) detail = data.entries[0] || null;
+        if (!detail && Array.isArray(data?.result?.entries)) detail = data.result.entries[0] || null;
+        swarmEvidenceCache.set(key, {
+          detail: detail || {},
+          loading: false,
+          expanded: true,
+          error: detail ? '' : '未找到该证据的详情',
+        });
+      } catch (err) {
+        swarmEvidenceCache.set(key, {
+          ...(cur || {}),
+          detail: cur?.detail || null,
+          loading: false,
+          expanded: true,
+          error: err?.message || '展开失败',
+        });
+      }
+      if (state.selectedProjectId === projId) renderProjectHub();
+    })();
+  }
+
+  async function handleSwarmEvidenceVerify(projId, eid, verdict, btn) {
+    if (!projId || !eid || !['verified', 'rejected'].includes(verdict)) return;
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/evidence/${encodeURIComponent(eid)}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verdict, note: '', verifiedBy: 'user' }),
+      });
+      const key = `${projId}:${eid}`;
+      const cachedDetail = swarmEvidenceCache.get(key);
+      if (cachedDetail?.detail) {
+        cachedDetail.detail = {
+          ...cachedDetail.detail,
+          verification: { ...(cachedDetail.detail.verification || {}), status: verdict, verifiedBy: 'user' },
+        };
+      }
+      await refreshSwarmAfterAction(projId, res);
+    } catch (err) {
+      alert(err?.message || String(err));
+      if (btn?.isConnected) btn.disabled = false;
+    }
+  }
+
+  function bindSwarmSkeleton(pane, projId) {
+    const q = (sel) => pane.querySelector(sel);
+
+    const toggleBtn = q('#swarmMsToggle');
+    if (toggleBtn) {
+      toggleBtn.onclick = () => {
+        if (toggleBtn.disabled) return;
+        const nextEnabled = !getProjectSwarmNorm(projId).modelSwitch.enabled;
+        void runSwarmAction(toggleBtn, async () => {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: nextEnabled, action: 'config' }),
+          });
+          await refreshSwarmAfterAction(projId, res);
+        });
+      };
+    }
+
+    const modeSel = q('#swarmMsMode');
+    if (modeSel) {
+      modeSel.onchange = async () => {
+        if (modeSel.disabled) return;
+        const mode = modeSel.value === 'bidirectional' ? 'bidirectional' : 'one_way';
+        modeSel.disabled = true;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode, action: 'config' }),
+          });
+          await refreshSwarmAfterAction(projId, res);
+        } catch (err) {
+          alert(err?.message || String(err));
+        } finally {
+          modeSel.disabled = false;
+          if (modeSel.isConnected) modeSel.value = getProjectSwarmNorm(projId).modelSwitch.mode;
+        }
+      };
+    }
+
+    const judgeSel = q('#swarmMsJudgeEvery');
+    if (judgeSel) {
+      judgeSel.onchange = async () => {
+        if (judgeSel.disabled) return;
+        const judgeEvery = Math.max(1, Math.floor(Number(judgeSel.value) || 10));
+        judgeSel.disabled = true;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ judgeEvery, action: 'config' }),
+          });
+          await refreshSwarmAfterAction(projId, res);
+        } catch (err) {
+          alert(err?.message || String(err));
+        } finally {
+          judgeSel.disabled = false;
+          if (judgeSel.isConnected) judgeSel.value = String(getProjectSwarmNorm(projId).modelSwitch.judgeEvery);
+        }
+      };
+    }
+
+    const evalBtn = q('#swarmMsEvaluate');
+    if (evalBtn) {
+      evalBtn.onclick = () => {
+        if (evalBtn.disabled) return;
+        void runSwarmAction(evalBtn, async () => {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'evaluate' }),
+          });
+          await refreshSwarmAfterAction(projId, res);
+        });
+      };
+    }
+
+    const form = q('#swarmBroadcastForm');
+    if (form) {
+      const textEl = q('#swarmBroadcastText');
+      const targetEl = q('#swarmBroadcastTarget');
+      if (textEl) {
+        textEl.value = swarmBroadcastDraft.get(projId) || '';
+        textEl.oninput = () => { swarmBroadcastDraft.set(projId, textEl.value); };
+      }
+      if (targetEl) {
+        targetEl.onchange = () => { swarmBroadcastTargets.set(projId, targetEl.value); };
+      }
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const text = String(textEl?.value || '').trim();
+        if (!text) { textEl?.focus(); return; }
+        const target = targetEl?.value || '';
+        const submitBtn = form.querySelector('button[type="submit"]');
+        if (submitBtn?.disabled) return;
+        await runSwarmAction(submitBtn, async () => {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/broadcast`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from: 'user', text, target, kind: 'note', push: true }),
+          });
+          swarmBroadcastDraft.set(projId, '');
+          if (textEl) textEl.value = '';
+          await refreshSwarmAfterAction(projId, res);
+        });
+      };
+    }
+
+    const evList = q('#swarmEvidenceList');
+    if (evList) {
+      evList.onclick = (e) => {
+        const t = e.target && typeof e.target.closest === 'function' ? e.target : null;
+        if (!t) return;
+        const toggle = t.closest('[data-swev-toggle]');
+        if (toggle) {
+          handleSwarmEvidenceToggle(projId, toggle.dataset.swevToggle);
+          return;
+        }
+        const verdict = t.closest('[data-swev-verdict]');
+        if (verdict) {
+          void handleSwarmEvidenceVerify(projId, verdict.dataset.swevId, verdict.dataset.swevVerdict, verdict);
+        }
+      };
+    }
+  }
+
+  function ensureSwarmSkeleton(pane, projId) {
+    if (pane.dataset.swarmProj === projId && pane.querySelector('.swarm-root')) return;
+    pane.dataset.swarmProj = projId;
+    pane.innerHTML = `<div class="swarm-root">
+      <div id="swarmLoadNotice" class="swarm-notice" style="display:none"></div>
+      <div class="swarm-grid">
+        <section class="swarm-card swarm-card-ms">
+          <div class="swarm-card-head">
+            <div class="swarm-card-title">
+              <span class="swarm-kicker">MODEL SWITCH // 智能省额切模型</span>
+              <span id="swarmMsStatus" class="u-chip">未加载</span>
+            </div>
+            <span class="swarm-muted">会话卡住时临时切到轻量模型，恢复后回到原模型</span>
+          </div>
+          <div class="swarm-ms-bar">
+            <button id="swarmMsToggle" type="button" class="btn xs solid">开启</button>
+            <label class="swarm-field">模式
+              <select id="swarmMsMode">
+                <option value="one_way">Worker 单向降档</option>
+                <option value="bidirectional">会话双向切换</option>
+              </select>
+            </label>
+            <label class="swarm-field">评估间隔
+              <select id="swarmMsJudgeEvery"></select>
+            </label>
+            <button id="swarmMsEvaluate" type="button" class="btn xs cyan">立即检测</button>
+          </div>
+          <div id="swarmMsKpis" class="swarm-kpis"></div>
+          <div id="swarmMsStalls" class="swarm-stalls"></div>
+          <div id="swarmMsRecent" class="swarm-sw-list"></div>
+        </section>
+        <section class="swarm-card swarm-card-ev">
+          <div class="swarm-card-head">
+            <div class="swarm-card-title"><span class="swarm-kicker">SHARED EVIDENCE // 共享证据库</span></div>
+            <div id="swarmEvidenceStats" class="swarm-badges"></div>
+          </div>
+          <div id="swarmEvidenceList" class="swarm-ev-list"></div>
+        </section>
+        <section class="swarm-card swarm-card-bc">
+          <div class="swarm-card-head">
+            <div class="swarm-card-title"><span class="swarm-kicker">LIVE BROADCAST // 队友实时广播</span></div>
+            <span class="swarm-muted">广播会进入项目内队友的收件箱</span>
+          </div>
+          <form id="swarmBroadcastForm" class="swarm-bc-form">
+            <input id="swarmBroadcastText" type="text" maxlength="600" placeholder="向队友广播一条进展、提醒或决策…" autocomplete="off" />
+            <select id="swarmBroadcastTarget" title="广播目标"><option value="">全体队友</option></select>
+            <button type="submit" class="btn xs solid">发送广播</button>
+          </form>
+          <div id="swarmBroadcastList" class="swarm-bc-list"></div>
+        </section>
+      </div>
+      <div class="swarm-lower">
+        <section class="swarm-card swarm-card-wt">
+          <div class="swarm-card-head">
+            <div class="swarm-card-title"><span class="swarm-kicker">WORKTREES // 隔离分支</span></div>
+            <span class="swarm-muted">按成员展示独立工作分支与当前任务</span>
+          </div>
+          <div id="swarmWorktrees" class="swarm-table-wrap"></div>
+        </section>
+        <section class="swarm-card swarm-card-tl">
+          <div class="swarm-card-head">
+            <div class="swarm-card-title"><span class="swarm-kicker">TIMELINE // 统一事件时间轴</span></div>
+            <span class="swarm-muted">最近 20 条 SWARM 事件</span>
+          </div>
+          <div id="swarmTimeline" class="swarm-tl-list"></div>
+        </section>
+      </div>
+    </div>`;
+    bindSwarmSkeleton(pane, projId);
+  }
+
+  function renderProjectSwarm(projId, team, activeSessions, rawSwarm) {
+    const pane = $('projTeamSwarmPane');
+    if (!pane || !projId) return;
+    ensureSwarmSkeleton(pane, projId);
+    const cached = swarmCache.get(projId) || null;
+    const raw = rawSwarm || cached?.swarm || null;
+    const sw = normalizeSwarm(raw);
+    const ms = sw.modelSwitch;
+    const stalls = ms.activeStalls;
+
+    // Load / error notice (graceful degradation when team.swarm is not yet available)
+    const notice = pane.querySelector('#swarmLoadNotice');
+    if (notice) {
+      if (raw) {
+        notice.style.display = 'none';
+        notice.innerHTML = '';
+      } else {
+        const isLoading = swarmInflight.has(projId);
+        const err = cached?.error || '';
+        const msg = isLoading
+          ? '正在加载 SWARM 摘要…'
+          : (err ? `暂时无法读取 SWARM 摘要：${err}` : '暂无 SWARM 摘要数据');
+        notice.style.display = '';
+        notice.innerHTML = `<div class="swarm-notice-body"><span>${esc(msg)}</span><button type="button" class="btn xs ghost" id="swarmRetryBtn">重新加载</button></div>`;
+        const retryBtn = notice.querySelector('#swarmRetryBtn');
+        if (retryBtn) {
+          retryBtn.onclick = () => runSwarmAction(retryBtn, () => fetchProjectSwarm(projId, { force: true }));
+        }
+      }
+    }
+
+    // (a) Model Switch card
+    const statusEl = pane.querySelector('#swarmMsStatus');
+    if (statusEl) {
+      statusEl.textContent = ms.enabled ? '运行中' : '已关闭';
+      statusEl.className = `u-chip ${ms.enabled ? 'st-idle' : 'st-blocked'}`;
+    }
+    const toggleBtn = pane.querySelector('#swarmMsToggle');
+    if (toggleBtn) {
+      toggleBtn.textContent = ms.enabled ? '关闭' : '开启';
+      toggleBtn.className = `btn xs ${ms.enabled ? 'ghost' : 'solid'}`;
+      toggleBtn.title = ms.enabled ? '点击关闭自动省额切模型' : '点击开启自动省额切模型';
+    }
+    const modeSel = pane.querySelector('#swarmMsMode');
+    if (modeSel && document.activeElement !== modeSel) modeSel.value = ms.mode;
+    const judgeSel = pane.querySelector('#swarmMsJudgeEvery');
+    if (judgeSel) {
+      const vals = [5, 10, 15, 20, 30];
+      if (!vals.includes(ms.judgeEvery)) vals.push(ms.judgeEvery);
+      vals.sort((a, b) => a - b);
+      const jSig = vals.join(',');
+      if (judgeSel.dataset.sig !== jSig) {
+        judgeSel.dataset.sig = jSig;
+        judgeSel.innerHTML = vals.map((v) => `<option value="${esc(String(v))}">每 ${esc(String(v))} 步</option>`).join('');
+      }
+      if (document.activeElement !== judgeSel) judgeSel.value = String(ms.judgeEvery);
+    }
+    const kpiEl = pane.querySelector('#swarmMsKpis');
+    if (kpiEl) {
+      kpiEl.innerHTML = `
+        <div class="swarm-kpi"><span class="swarm-kpi-lbl">已降档次数</span><strong class="swarm-kpi-val">${esc(String(ms.totalDownshifts))}</strong></div>
+        <div class="swarm-kpi"><span class="swarm-kpi-lbl">已回升次数</span><strong class="swarm-kpi-val">${esc(String(ms.totalUpshifts))}</strong></div>
+        <div class="swarm-kpi"><span class="swarm-kpi-lbl">估算节省调用数</span><strong class="swarm-kpi-val">${esc(String(ms.estimatedSavedCalls))}</strong></div>
+        <div class="swarm-kpi${stalls.length ? ' is-alert' : ''}"><span class="swarm-kpi-lbl">卡死告警数</span><strong class="swarm-kpi-val">${esc(String(stalls.length))}</strong></div>`;
+    }
+    const stallsEl = pane.querySelector('#swarmMsStalls');
+    if (stallsEl) {
+      if (!stalls.length) {
+        stallsEl.style.display = 'none';
+        stallsEl.innerHTML = '';
+      } else {
+        stallsEl.style.display = '';
+        stallsEl.innerHTML = `<div class="swarm-stall-bar" role="alert">
+          <div class="swarm-stall-head"><strong>卡死告警 (${esc(String(stalls.length))})</strong><span class="swarm-muted">检测到会话停滞，请检查或切换模型</span></div>
+          ${stalls.map((st) => `<div class="swarm-stall-row">
+            <span class="swarm-stall-signal">${esc(SWARM_STALL_LABEL[st.signal] || st.signal || '卡死')}</span>
+            ${st.signal ? `<code class="swarm-stall-code">${esc(String(st.signal))}</code>` : ''}
+            ${st.severity ? `<span class="swarm-badge st-warn">${esc(String(st.severity).toUpperCase())}</span>` : ''}
+            ${st.sessionKey ? `<span class="swarm-stall-sess">${esc(st.sessionKey)}</span>` : ''}
+            <span class="swarm-stall-detail">${esc(String(st.detail || ''))}</span>
+            <span class="swarm-ts">${esc(fmtSwarmTime(st.detectedAt || st.at || st.ts))}</span>
+          </div>`).join('')}
+        </div>`;
+      }
+    }
+    const recentEl = pane.querySelector('#swarmMsRecent');
+    if (recentEl) {
+      const switches = [...ms.recentSwitches]
+        .sort((a, b) => (Number(b.ts ?? b.at ?? 0) || 0) - (Number(a.ts ?? a.at ?? 0) || 0))
+        .slice(0, 10);
+      if (!switches.length) {
+        recentEl.innerHTML = '<div class="swarm-empty">暂无切模型记录</div>';
+      } else {
+        recentEl.innerHTML = '<div class="swarm-subhead">最近切模型记录</div>' + switches.map((item) => {
+          const dir = String(item.direction || item.action || '');
+          const dirCls = dir === 'downshift' ? 'downshift' : (dir === 'upshift' ? 'upshift' : 'other');
+          const from = String(item.fromModel || item.from || '');
+          const to = String(item.toModel || item.to || '');
+          const dirLbl = dir === 'downshift' ? '↓ 降档' : (dir === 'upshift' ? '↑ 回升' : '切换');
+          return `<div class="swarm-sw-row dir-${dirCls}">
+            <span class="swarm-sw-dir">${esc(dirLbl)}</span>
+            <span class="swarm-sw-models">${esc(from || '—')} → ${esc(to || '—')}</span>
+            ${item.sessionKey ? `<span class="swarm-sw-sess">${esc(item.sessionKey)}</span>` : ''}
+            ${item.phase ? `<span class="swarm-sw-phase">${esc(item.phase)}</span>` : ''}
+            <span class="swarm-sw-reason">${esc(String(item.reason || ''))}</span>
+            <span class="swarm-ts">${esc(fmtSwarmTime(item.ts ?? item.at))}</span>
+          </div>`;
+        }).join('');
+      }
+    }
+
+    // (b) Shared Evidence card
+    const evStatsEl = pane.querySelector('#swarmEvidenceStats');
+    if (evStatsEl) {
+      evStatsEl.innerHTML = `
+        <span class="swarm-stat">总条目 <strong>${esc(String(sw.evidence.total))}</strong></span>
+        <span class="swarm-stat st-verified">已核验 <strong>${esc(String(sw.evidence.verified))}</strong></span>
+        <span class="swarm-stat st-unverified">待核验 <strong>${esc(String(sw.evidence.unverified))}</strong></span>
+        <span class="swarm-stat">引用次数 <strong>${esc(String(sw.evidence.citations))}</strong></span>`;
+    }
+    const evListEl = pane.querySelector('#swarmEvidenceList');
+    if (evListEl) {
+      const evRows = sw.evidence.recent;
+      const evSig = JSON.stringify([
+        projId,
+        evRows.map((ev) => [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, ev.verification?.status, ev.verification?.verifiedBy, ev.ts]),
+        evRows.map((ev) => {
+          const c = swarmEvidenceCache.get(`${projId}:${ev.id}`);
+          if (!c) return null;
+          return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, c.detail?.verification?.status, c.detail?.verification?.verifiedBy, c.detail?.verification?.verifyNote];
+        }),
+      ]);
+      if (evListEl.dataset.sig !== evSig) {
+        evListEl.dataset.sig = evSig;
+        if (!evRows.length) {
+          evListEl.innerHTML = '<div class="team-empty">暂无共享证据 · Worker 回传任务后会自动入库</div>';
+        } else {
+          evListEl.innerHTML = evRows.map((ev) => {
+            const eid = String(ev.id || '');
+            const key = `${projId}:${eid}`;
+            const cachedEv = swarmEvidenceCache.get(key);
+            const vStatus = String(ev.verification?.status || 'unverified');
+            const vCls = vStatus === 'verified' ? 'st-verified' : (vStatus === 'rejected' ? 'st-rejected' : 'st-unverified');
+            const vLbl = vStatus === 'verified' ? '已核验' : (vStatus === 'rejected' ? '已驳回' : '未核验');
+            const pChars = Array.from(String(ev.preview || ''));
+            const previewTrunc = pChars.length > 300 || Boolean(ev.previewTruncated);
+            const previewText = pChars.length > 300 ? pChars.slice(0, 300).join('') : pChars.join('');
+            const expanded = Boolean(cachedEv?.expanded);
+            const toggleLbl = cachedEv?.loading ? '加载中…' : (cachedEv?.error && !cachedEv?.detail ? '重试展开' : (expanded && cachedEv?.detail ? '收起' : '展开全文'));
+            let detailHtml = '';
+            if (expanded) {
+              if (cachedEv?.loading) {
+                detailHtml = '<div class="swarm-ev-detail"><div class="swarm-muted">正在加载完整内容…</div></div>';
+              } else if (cachedEv?.error && !cachedEv?.detail) {
+                detailHtml = `<div class="swarm-ev-detail"><div class="swarm-ev-err">${esc(cachedEv.error)}</div></div>`;
+              } else if (cachedEv?.detail) {
+                const d = cachedEv.detail;
+                const summary = String(d.summary || '');
+                const evidenceText = String(d.evidenceText || '');
+                const artifacts = Array.isArray(d.artifacts) ? d.artifacts : [];
+                const dv = d.verification && typeof d.verification === 'object' ? d.verification : {};
+                const artifactHtml = artifacts.map((a) => {
+                  let text = '';
+                  if (typeof a === 'string') text = a;
+                  else {
+                    try { text = JSON.stringify(a); } catch { text = String(a); }
+                  }
+                  return `<code class="swarm-ev-artifact">${esc(text)}</code>`;
+                }).join('');
+                const metaBits = [];
+                if (d.outcome) metaBits.push(`结果: ${esc(String(d.outcome))}`);
+                if (d.branch) metaBits.push(`分支: ${esc(String(d.branch))}`);
+                if (d.commitRef) metaBits.push(`提交: ${esc(String(d.commitRef))}`);
+                if (d.worktree) metaBits.push(`Worktree: ${esc(String(d.worktree))}`);
+                if (dv.verifiedBy) metaBits.push(`核验人: ${esc(String(dv.verifiedBy))}`);
+                if (dv.verifyNote) metaBits.push(`批注: ${esc(String(dv.verifyNote))}`);
+                detailHtml = `<div class="swarm-ev-detail">
+                  ${summary ? `<div class="swarm-ev-sec"><div class="swarm-ev-sec-h">摘要</div><div class="swarm-ev-full">${esc(summary)}</div></div>` : ''}
+                  ${evidenceText ? `<div class="swarm-ev-sec"><div class="swarm-ev-sec-h">证据文本</div><div class="swarm-ev-full">${esc(evidenceText)}</div></div>` : ''}
+                  ${artifacts.length ? `<div class="swarm-ev-sec"><div class="swarm-ev-sec-h">产物文件 (${esc(String(artifacts.length))})</div><div class="swarm-ev-artifacts">${artifactHtml}</div></div>` : ''}
+                  ${metaBits.length ? `<div class="swarm-ev-meta">${metaBits.map((b) => `<span>${b}</span>`).join('')}</div>` : ''}
+                  ${!summary && !evidenceText && !artifacts.length ? '<div class="swarm-muted">该证据暂无更多正文。</div>' : ''}
+                </div>`;
+              }
+            }
+            return `<div class="swarm-ev-row ${esc(vCls)}">
+              <div class="swarm-ev-top">
+                <span class="swarm-ev-id">${esc(eid)}</span>
+                ${ev.taskId ? `<span class="swarm-tag">${esc(String(ev.taskId))}</span>` : ''}
+                <span class="swarm-ev-owner">@${esc(String(ev.owner || '未知'))}</span>
+                <span class="swarm-badge ${esc(vCls)}">${esc(vLbl)}</span>
+                <span class="swarm-ts">${esc(fmtSwarmTime(ev.ts))}</span>
+              </div>
+              ${ev.title ? `<div class="swarm-ev-title">${esc(String(ev.title))}</div>` : ''}
+              <div class="swarm-ev-preview">${previewText ? `${esc(previewText)}${previewTrunc ? '…' : ''}` : '<span class="swarm-muted">暂无预览</span>'}</div>
+              <div class="swarm-ev-actions">
+                <button type="button" class="btn xs ghost" data-swev-toggle="${esc(eid)}"${cachedEv?.loading ? ' disabled' : ''}>${esc(toggleLbl)}</button>
+                <button type="button" class="btn xs green" data-swev-verdict="verified" data-swev-id="${esc(eid)}">✓ 核验</button>
+                <button type="button" class="btn xs danger" data-swev-verdict="rejected" data-swev-id="${esc(eid)}">✗ 驳回</button>
+              </div>
+              ${detailHtml}
+            </div>`;
+          }).join('');
+        }
+      }
+    }
+
+    // (c) Live Broadcast card
+    const targetSel = pane.querySelector('#swarmBroadcastTarget');
+    if (targetSel) {
+      const names = [];
+      const seen = new Set();
+      const addName = (n) => {
+        const s = String(n || '').trim();
+        if (!s) return;
+        const k = s.toLowerCase();
+        if (seen.has(k)) return;
+        seen.add(k);
+        names.push(s);
+      };
+      for (const s of (activeSessions || [])) {
+        if (s && s.kind !== 'shell') addName(s.name);
+      }
+      for (const m of (Array.isArray(team?.members) ? team.members : [])) addName(m?.name);
+      const optSig = names.join('|');
+      if (targetSel.dataset.sig !== optSig) {
+        targetSel.dataset.sig = optSig;
+        const curVal = targetSel.value;
+        targetSel.innerHTML = '<option value="">全体队友</option>'
+          + names.map((n) => `<option value="${esc(n)}">@${esc(n)}</option>`).join('');
+        const wanted = swarmBroadcastTargets.get(projId) || curVal;
+        const match = wanted ? names.find((n) => n.toLowerCase() === wanted.toLowerCase()) : '';
+        targetSel.value = match || '';
+        if (!match) swarmBroadcastTargets.delete(projId);
+      }
+    }
+    const bcListEl = pane.querySelector('#swarmBroadcastList');
+    if (bcListEl) {
+      const recentInbox = [...sw.inbox.recent]
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => {
+          const byTs = (Number(b.item.ts) || 0) - (Number(a.item.ts) || 0);
+          if (byTs) return byTs;
+          const bySeq = (Number(b.item.seq) || 0) - (Number(a.item.seq) || 0);
+          return bySeq || (a.index - b.index);
+        })
+        .slice(0, 15)
+        .map(({ item }) => item);
+      const bcSig = JSON.stringify([projId, recentInbox.map((m) => [m.seq, m.from, m.target, m.kind, m.text, m.ts])]);
+      if (bcListEl.dataset.sig !== bcSig) {
+        bcListEl.dataset.sig = bcSig;
+        if (!recentInbox.length) {
+          bcListEl.innerHTML = '<div class="team-empty">暂无广播记录</div>';
+        } else {
+          bcListEl.innerHTML = recentInbox.map((m) => `<div class="swarm-bc-row">
+            <div class="swarm-bc-meta">
+              <span class="swarm-kind-tag">[${esc(String(m.kind || 'note').toUpperCase())}]</span>
+              <strong>@${esc(String(m.from || 'unknown'))}</strong>
+              <span class="swarm-bc-arrow">→</span>
+              <span class="swarm-bc-target">${m.target ? `@${esc(String(m.target))}` : '全体队友'}</span>
+              <span class="swarm-ts">${esc(fmtSwarmTime(m.ts))}</span>
+            </div>
+            <div class="swarm-bc-text">${esc(String(m.text || ''))}</div>
+          </div>`).join('');
+        }
+      }
+    }
+
+    // (d) Worktrees table + Timeline
+    const wtEl = pane.querySelector('#swarmWorktrees');
+    if (wtEl) {
+      const wtSig = JSON.stringify([projId, sw.worktrees.map((w) => [w.member, w.sid, w.role, w.branch, w.worktree, w.status, w.activeTaskId, w.spawnedBy])]);
+      if (wtEl.dataset.sig !== wtSig) {
+        wtEl.dataset.sig = wtSig;
+        if (!sw.worktrees.length) {
+          wtEl.innerHTML = '<div class="team-empty">暂无隔离分支记录</div>';
+        } else {
+          wtEl.innerHTML = `<table class="swarm-table">
+            <thead><tr><th>成员</th><th>角色</th><th>分支</th><th>当前任务</th><th>状态</th></tr></thead>
+            <tbody>${sw.worktrees.map((w) => {
+              const st = String(w.status || '').toLowerCase();
+              const stLbl = SWARM_WORKTREE_STATUS[st] || w.status || '—';
+              const stCls = st && /^[a-z_]+$/.test(st) ? `st-${st}` : '';
+              return `<tr>
+                <td><div class="swarm-wt-member"><strong>${esc(String(w.member || w.sid || '—'))}</strong>${w.spawnedBy ? `<span class="swarm-sub">${esc(String(w.spawnedBy))}</span>` : ''}</div></td>
+                <td>${esc(String(w.role || 'Worker'))}</td>
+                <td><code class="swarm-wt-branch" title="${esc(String(w.branch || ''))}">${esc(String(w.branch || '—'))}</code>${w.worktree ? `<span class="swarm-wt-path" title="${esc(String(w.worktree))}">${esc(String(w.worktree))}</span>` : ''}</td>
+                <td>${esc(String(w.activeTaskId || '—'))}</td>
+                <td><span class="swarm-badge ${stCls}">${esc(String(stLbl))}</span></td>
+              </tr>`;
+            }).join('')}</tbody></table>`;
+        }
+      }
+    }
+    const tlEl = pane.querySelector('#swarmTimeline');
+    if (tlEl) {
+      const events = [...sw.timeline]
+        .map((ev, index) => ({ ev, index }))
+        .sort((a, b) => {
+          const byTs = (Number(b.ev.ts) || 0) - (Number(a.ev.ts) || 0);
+          return byTs || (a.index - b.index);
+        })
+        .slice(0, 20)
+        .map(({ ev }) => ev);
+      const tlSig = JSON.stringify([projId, events.map((ev) => [ev.kind, ev.actor, ev.summary, ev.ts])]);
+      if (tlEl.dataset.sig !== tlSig) {
+        tlEl.dataset.sig = tlSig;
+        if (!events.length) {
+          tlEl.innerHTML = '<div class="team-empty">暂无 SWARM 事件</div>';
+        } else {
+          const kindCls = (kind) => {
+            const k = String(kind || '');
+            if (k.startsWith('evidence')) return 'k-evidence';
+            if (k === 'broadcast') return 'k-broadcast';
+            if (k.includes('stall')) return 'k-stall';
+            if (k.includes('switch')) return 'k-switch';
+            return 'k-other';
+          };
+          tlEl.innerHTML = events.map((ev) => `<div class="swarm-tl-row">
+            <span class="swarm-tl-dot ${kindCls(ev.kind)}"></span>
+            <div class="swarm-tl-main">
+              <div class="swarm-tl-top">
+                <span class="swarm-badge swarm-tl-kind">${esc(SWARM_EVENT_LABEL[ev.kind] || ev.kind || '事件')}</span>
+                <span class="swarm-tl-actor">@${esc(String(ev.actor || 'system'))}</span>
+                <span class="swarm-ts">${esc(fmtSwarmTime(ev.ts))}</span>
+              </div>
+              <div class="swarm-tl-sum">${esc(String(ev.summary || ''))}</div>
+            </div>
+          </div>`).join('');
+        }
+      }
+    }
+  }
+
   function renderProjectTeam(projId, project, activeSessions) {
     const card = $('projTeamCard');
     if (!card || !projId) return;
@@ -3156,6 +3963,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const councilPane = $('projTeamCouncilPane');
     const ledgerPane = $('projTeamLedgerPane');
     const feedPane = $('projTeamFeedPane');
+    const swarmPane = $('projTeamSwarmPane');
 
     const tasks = Array.isArray(team.tasks) ? team.tasks : [];
     const councils = Array.isArray(team.councils) ? team.councils : [];
@@ -3163,7 +3971,17 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const feed = Array.isArray(team.feed) ? team.feed : [];
     const escs = Array.isArray(team.escalations) ? team.escalations : [];
     const graphNodes = Array.isArray(team.graph?.nodes) ? team.graph.nodes : [];
-    const isExpanded = Boolean(team.supervisorId || tasks.length || councils.length || ledger.length || escs.length || graphNodes.length || (activeSessions || []).length);
+    const teamSwarmObj = team.swarm && typeof team.swarm === 'object' ? team.swarm : null;
+    if (teamSwarmObj) {
+      const cachedSwarm = swarmCache.get(projId);
+      if (!cachedSwarm || cachedSwarm.teamSwarmRef !== teamSwarmObj) {
+        setSwarmCache(projId, teamSwarmObj, { fromTeam: true });
+      }
+    }
+    const swarmRawNow = swarmCache.get(projId)?.swarm || teamSwarmObj || null;
+    const swarmNormNow = normalizeSwarm(swarmRawNow);
+    const swarmStallsNow = swarmNormNow.modelSwitch.activeStalls;
+    const isExpanded = Boolean(team.supervisorId || tasks.length || councils.length || ledger.length || escs.length || graphNodes.length || swarmRawNow || (activeSessions || []).length);
 
     card.classList.toggle('collapsed', !isExpanded);
     if (bodyEl) bodyEl.style.display = isExpanded ? '' : 'none';
@@ -3224,10 +4042,20 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (councilPane) councilPane.style.display = teamTab === 'council' ? '' : 'none';
     if (ledgerPane) ledgerPane.style.display = teamTab === 'ledger' ? '' : 'none';
     if (feedPane) feedPane.style.display = teamTab === 'feed' ? '' : 'none';
+    if (swarmPane) swarmPane.style.display = teamTab === 'swarm' ? '' : 'none';
     tabsEl?.querySelectorAll('.team-tab').forEach((b) => {
       b.classList.toggle('active', b.dataset.ttab === teamTab);
       b.onclick = () => { teamTab = b.dataset.ttab; renderProjectHub(); };
     });
+    const swarmStatEl = $('projTeamSwarmStat');
+    if (swarmStatEl) {
+      swarmStatEl.textContent = String((Number(swarmNormNow.evidence.total) || 0) + swarmStallsNow.length);
+    }
+    const swarmTabBtn = tabsEl?.querySelector('[data-ttab="swarm"]');
+    if (swarmTabBtn) {
+      swarmTabBtn.classList.toggle('has-alert', swarmStallsNow.length > 0);
+      swarmTabBtn.title = swarmStallsNow.length > 0 ? `有 ${swarmStallsNow.length} 条卡死告警` : 'SWARM 协作面板';
+    }
 
     if (leadChip) {
       if (team.supervisorName) {
@@ -3818,6 +4646,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           });
         }
       }
+    }
+
+    // SWARM tab: Model Switch / Shared Evidence / Live Broadcast / Worktrees / Timeline
+    if (teamTab === 'swarm') {
+      const cachedSwarm = swarmCache.get(projId);
+      if (!swarmRawNow && !swarmInflight.has(projId)) {
+        const failedRecently = Boolean(cachedSwarm?.error) && Date.now() - (cachedSwarm?.fetchedAt || 0) < 15000;
+        if (!failedRecently) fetchProjectSwarm(projId, { force: true });
+      }
+      renderProjectSwarm(projId, team, activeSessions, swarmRawNow);
     }
   }
 
