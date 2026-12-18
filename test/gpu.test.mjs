@@ -12,6 +12,7 @@ import {
   huaweiDiesToCards,
   isQueuedGpuStatus,
   isRunningGpuStatus,
+  matchLeaseToLiveJob,
   normalizeCluster,
   parseHuaweiSchedCapacity,
   parseHuaweiSchedJobs,
@@ -672,4 +673,134 @@ test('gongji, huawei and manual --status queued leases split running vs queued c
   assert.equal(snap.clusters.gongji.queuedGpus, 7);
   assert.equal(snap.clusters.gongji.runningJobs, 1);
   assert.equal(snap.clusters.gongji.queuedJobs, 2);
+});
+
+test('matchLeaseToLiveJob links Primatix leases to Volcano/Gongji jobs by normalized task name without double counting', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-primatix-match-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const volcLive = {
+    jobId: 't-20261218181741-hzw5t',
+    name: 'Handi-handi-p33-s1-wide-refiner-df91c7db4dccefdbae64bb-9bceef26',
+    own: true,
+    queueId: 'q-20260723185157-pwvrx',
+    queueName: 'A100',
+    status: 'Queue',
+    gpuCount: 8,
+    model: 'A100-80G',
+  };
+  const volcLive2 = {
+    jobId: 't-20261218181742-queue2',
+    name: 'Handi-handi-p33-s2-hr384-deep-df91c7db4dccefdbae64bb-a1b2c3d4',
+    own: true,
+    queueId: 'q-20260723185157-pwvrx',
+    queueName: 'A100',
+    status: 'Queue',
+    gpuCount: 8,
+    model: 'A100-80G',
+  };
+  const volcLiveRun = {
+    jobId: 't-20261218181743-run1',
+    name: 'Handi-handi-p33-s1-wide-refiner-run-df91c7db4dccefdbae64bb-11223344',
+    own: true,
+    queueId: 'q-20260723185157-pwvrx',
+    queueName: 'A100',
+    status: 'Running',
+    gpuCount: 8,
+    model: 'A100-80G',
+  };
+  const gongjiLive = {
+    taskId: '4223714',
+    name: 'Handi-handi-p32-c39-v47-r2-85a88b-aa598f43',
+    own: true,
+    status: 'Running',
+    gpuCount: 4,
+    model: 'RTX 5090',
+    costYuan: 1.23,
+  };
+
+  const leaseVolc = {
+    cluster: 'volc',
+    jobId: 'job_a6dbc2635089f44564f319408a14876e',
+    task: 'handi-p33-s1-wide-refiner-df91c7db4dccefdbae64bba1',
+    gpus: ['8'],
+  };
+  const leaseVolc2 = {
+    cluster: 'volc',
+    jobId: 'job_volc_queue2',
+    task: 'handi-p33-s2-hr384-deep-df91c7db4dccefdbae64bbaa',
+    gpus: ['8'],
+  };
+  const leaseVolcRun = {
+    cluster: 'volc',
+    jobId: 'job_volc_run1',
+    task: 'handi-p33-s1-wide-refiner-run-df91c7db4dccefdbae64bbaa',
+    gpus: ['8'],
+  };
+  const leaseGongji = {
+    cluster: 'gongji',
+    jobId: 'job_gongji_prim32',
+    task: 'handi-p32-c39-v47-r2-85a88b',
+    gpus: ['4'],
+  };
+
+  assert.equal(matchLeaseToLiveJob(leaseVolc, [volcLive]), volcLive);
+  assert.equal(matchLeaseToLiveJob(leaseVolc2, [volcLive2]), volcLive2);
+  assert.equal(matchLeaseToLiveJob(leaseGongji, [gongjiLive]), gongjiLive);
+  // Short task names skip fuzzy prefix matching to avoid accidental links.
+  assert.equal(matchLeaseToLiveJob({ task: 'handi-short' }, [volcLive]), null);
+  // Ambiguous equal-length best candidates are rejected instead of guessed.
+  const twinA = { jobId: 't-a', name: 'Handi-handi-abcdefghijklmnop-11111111', status: 'Queue' };
+  const twinB = { jobId: 't-b', name: 'Handi-handi-abcdefghijklmnop-22222222', status: 'Queue' };
+  assert.equal(matchLeaseToLiveJob({ task: 'handi-abcdefghijklmnop' }, [twinA, twinB]), null);
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: false,
+    exec: async () => '',
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+  gpu.volcJobs = [volcLive, volcLive2, volcLiveRun];
+  gpu.gongjiJobs = [gongjiLive];
+  gpu.register({ cluster: 'volc', jobId: leaseVolc.jobId, gpus: '8', task: leaseVolc.task, session: 'train_volc', model: 'A100-80G' });
+  gpu.register({ cluster: 'volc', jobId: leaseVolc2.jobId, gpus: '8', task: leaseVolc2.task, session: 'train_volc', model: 'A100-80G' });
+  gpu.register({ cluster: 'volc', jobId: leaseVolcRun.jobId, gpus: '8', task: leaseVolcRun.task, session: 'train_volc', model: 'A100-80G' });
+  gpu.register({ cluster: 'gongji', jobId: leaseGongji.jobId, gpus: '4', task: leaseGongji.task, session: 'train_gj', model: 'RTX 5090' });
+
+  const snap = gpu.snapshot();
+  const volcByJob = Object.fromEntries(snap.leases.filter((l) => l.cluster === 'volc').map((l) => [l.jobId, l]));
+  const matched = volcByJob[leaseVolc.jobId];
+  assert.equal(matched.matchedJobId, 't-20261218181741-hzw5t');
+  assert.equal(matched.effectiveStatus, 'queued');
+  assert.equal(matched.liveStatus, 'Queue');
+  assert.equal(volcByJob[leaseVolc2.jobId].matchedJobId, 't-20261218181742-queue2');
+  assert.equal(volcByJob[leaseVolc2.jobId].effectiveStatus, 'queued');
+  assert.equal(volcByJob[leaseVolcRun.jobId].matchedJobId, 't-20261218181743-run1');
+  assert.equal(volcByJob[leaseVolcRun.jobId].effectiveStatus, 'running');
+
+  const gongjiLease = snap.leases.find((l) => l.cluster === 'gongji');
+  assert.equal(gongjiLease.matchedJobId, '4223714');
+  assert.equal(gongjiLease.effectiveStatus, 'running');
+
+  // Matched leases must never be counted again on top of their live jobs.
+  assert.equal(snap.summary.volcGpus, 8); // 1 running live job; matched lease skipped
+  assert.equal(snap.summary.volcQueuedGpus, 16); // 2 queued live jobs; matched leases skipped
+  assert.equal(snap.summary.gongjiGpus, 4); // 1 running live job; matched lease skipped
+  assert.equal(snap.summary.totalRunningGpus, 12); // 8 volc + 4 gongji
+  assert.equal(snap.summary.totalQueuedGpus, 16);
+  assert.equal(snap.summary.registeredGpus, 12); // 8 running volc lease + 4 running gongji lease
+  assert.equal(snap.summary.queuedRegisteredGpus, 16);
+  assert.equal(snap.clusters.volc.activeGpus, 8);
+  assert.equal(snap.clusters.volc.queuedGpus, 16);
+  assert.equal(snap.clusters.volc.extraLeaseRunningGpus, 0);
+  assert.equal(snap.clusters.volc.extraLeaseQueuedGpus, 0);
+  assert.equal(snap.clusters.gongji.activeGpus, 4);
+  assert.equal(snap.clusters.gongji.queuedGpus, 0);
+  assert.equal(snap.clusters.gongji.extraLeaseRunningGpus, 0);
+  assert.equal(snap.clusters.gongji.extraLeaseQueuedGpus, 0);
 });

@@ -73,6 +73,60 @@ export function classifyGpuJobState(status) {
   return 'unknown';
 }
 
+const LIVE_NAME_REPEATED_HANDI_RE = /^(?:handi-)+/;
+const LIVE_NAME_RANDOM_SUFFIX_RE = /-[0-9a-f]{6,10}$/;
+
+function normalizeGpuLiveName(name) {
+  const raw = String(name ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  return raw.replace(LIVE_NAME_REPEATED_HANDI_RE, 'handi-');
+}
+
+// Primatix leases carry Primatix job IDs and task names, while the underlying
+// Volcano/Gongji job lists expose cluster IDs and decorated names
+// (`Handi-handi-<task prefix>-<hex suffix>`). Match exact IDs first, then fall
+// back to normalized task-name matching so queued jobs and GPU counts line up.
+export function matchLeaseToLiveJob(lease, liveJobs) {
+  const jobs = Array.isArray(liveJobs) ? liveJobs.filter(Boolean) : [];
+  if (!jobs.length) return null;
+  const leaseJobId = String(lease?.jobId ?? '').trim();
+  if (leaseJobId) {
+    const exact = jobs.find((j) => {
+      const liveId = String(j.jobId || j.taskId || '').trim();
+      return liveId && liveId === leaseJobId;
+    });
+    if (exact) return exact;
+  }
+  const taskNorm = String(lease?.task ?? '').trim().toLowerCase();
+  if (!taskNorm) return null;
+  const candidates = [];
+  for (const j of jobs) {
+    const liveNorm = normalizeGpuLiveName(j.name);
+    if (!liveNorm) continue;
+    const liveBase = liveNorm.replace(LIVE_NAME_RANDOM_SUFFIX_RE, '');
+    let hit = liveNorm === taskNorm || liveBase === taskNorm;
+    if (!hit && taskNorm.length >= 12) {
+      hit = liveBase.startsWith(`${taskNorm}-`)
+        || (liveBase.length >= 20 && taskNorm.startsWith(liveBase));
+    }
+    if (hit) candidates.push({ job: j, liveBaseLen: liveBase.length });
+  }
+  if (!candidates.length) return null;
+  let best = null;
+  let bestLen = -1;
+  let ties = 0;
+  for (const c of candidates) {
+    if (c.liveBaseLen > bestLen) {
+      best = c;
+      bestLen = c.liveBaseLen;
+      ties = 1;
+    } else if (c.liveBaseLen === bestLen) {
+      ties += 1;
+    }
+  }
+  return ties === 1 ? best.job : null;
+}
+
 export function normalizeCluster(cluster = '', host = '') {
   const raw = `${cluster || ''} ${host || ''}`.toLowerCase();
   if (/huawei|华为|ascend|910c|910b|snt9b|modelarts|huawei-eacv|pool-eacv|\bnpu\b/.test(raw)) return 'huawei';
@@ -1269,22 +1323,17 @@ export class GpuRegistry extends EventEmitter {
 
   snapshot() {
     const now = Date.now();
-    const liveJobIndex = new Map();
-    const indexLiveJobs = (cluster, list, idKey) => {
-      for (const j of list || []) {
-        const jid = String(j?.[idKey] || '').trim();
-        if (jid) liveJobIndex.set(`${cluster}:${jid}`, j);
-      }
+    const liveJobsByCluster = {
+      hetao: this.hetaoJobs,
+      huawei: this.huaweiJobs,
+      gongji: this.gongjiJobs,
+      volc: this.volcJobs,
     };
-    indexLiveJobs('hetao', this.hetaoJobs, 'jobId');
-    indexLiveJobs('huawei', this.huaweiJobs, 'jobId');
-    indexLiveJobs('gongji', this.gongjiJobs, 'taskId');
-    indexLiveJobs('volc', this.volcJobs, 'jobId');
 
     const leases = this.leases.map((l) => {
       const cluster = normalizeCluster(l.cluster, l.host);
-      const jobId = String(l.jobId || '').trim();
-      const liveJob = cluster !== 'local' && jobId ? liveJobIndex.get(`${cluster}:${jobId}`) : null;
+      const liveJob = cluster !== 'local' ? matchLeaseToLiveJob(l, liveJobsByCluster[cluster]) : null;
+      const matchedJobId = liveJob ? String(liveJob.jobId || liveJob.taskId || '') : '';
       const liveStatus = liveJob ? String(liveJob.status ?? '') : '';
       const sourceStatus = liveJob ? liveStatus : String(l.status ?? '');
       const effectiveStatus = classifyGpuJobState(sourceStatus) === 'queued' ? 'queued' : 'running';
@@ -1292,6 +1341,7 @@ export class GpuRegistry extends EventEmitter {
         ...l,
         cluster,
         jobId: String(l.jobId || ''),
+        matchedJobId,
         expired: Boolean(l.expiresAt && l.expiresAt <= now),
         effectiveStatus,
       };
@@ -1316,14 +1366,11 @@ export class GpuRegistry extends EventEmitter {
     // Split every cluster into actually-running GPU cards vs queued cards. Linked leases
     // are deduplicated against live jobs; unlinked active leases fall back to their own status.
     const clusterMetrics = (liveJobs, idKey, leaseList, { countFallback = 0 } = {}) => {
-      const liveIds = new Set();
       let activeGpus = 0;
       let queuedGpus = 0;
       let runningJobs = 0;
       let queuedJobs = 0;
       for (const j of liveJobs || []) {
-        const jid = String(j?.[idKey] || '').trim();
-        if (jid) liveIds.add(jid);
         const cnt = Number(j?.gpuCount) || countFallback;
         if (classifyGpuJobState(j?.status) === 'running') {
           activeGpus += cnt;
@@ -1333,20 +1380,33 @@ export class GpuRegistry extends EventEmitter {
           queuedJobs += 1;
         }
       }
+      let extraLeaseRunningGpus = 0;
+      let extraLeaseQueuedGpus = 0;
       const activeLeaseList = active(leaseList);
       for (const l of activeLeaseList) {
-        const jid = String(l.jobId || '').trim();
-        if (jid && liveIds.has(jid)) continue;
+        // Any lease linked to a live job is already counted by the live-job loop,
+        // whether matched by exact cluster ID or by normalized task name.
+        if (l.matchedJobId) continue;
         const cnt = gpuUnits(l);
         if (l.effectiveStatus === 'queued') {
           queuedGpus += cnt;
+          extraLeaseQueuedGpus += cnt;
           queuedJobs += 1;
         } else {
           activeGpus += cnt;
+          extraLeaseRunningGpus += cnt;
           runningJobs += 1;
         }
       }
-      return { activeGpus, queuedGpus, runningJobs, queuedJobs, activeLeases: activeLeaseList.length };
+      return {
+        activeGpus,
+        queuedGpus,
+        runningJobs,
+        queuedJobs,
+        activeLeases: activeLeaseList.length,
+        extraLeaseRunningGpus,
+        extraLeaseQueuedGpus,
+      };
     };
 
     const activeLeases = active(leases);
@@ -1420,6 +1480,8 @@ export class GpuRegistry extends EventEmitter {
           queuedGpus: localLeaseMetrics.queuedGpus,
           runningJobs: localLeaseMetrics.runningJobs,
           queuedJobs: localLeaseMetrics.queuedJobs,
+          extraLeaseRunningGpus: localLeaseMetrics.extraLeaseRunningGpus,
+          extraLeaseQueuedGpus: localLeaseMetrics.extraLeaseQueuedGpus,
         },
         hetao: {
           ...CLUSTER_META.hetao,
@@ -1431,6 +1493,8 @@ export class GpuRegistry extends EventEmitter {
           queuedGpus: hetaoMetrics.queuedGpus,
           runningJobs: hetaoMetrics.runningJobs,
           queuedJobs: hetaoMetrics.queuedJobs,
+          extraLeaseRunningGpus: hetaoMetrics.extraLeaseRunningGpus,
+          extraLeaseQueuedGpus: hetaoMetrics.extraLeaseQueuedGpus,
           error: this.hetaoError,
         },
         huawei: {
@@ -1442,6 +1506,8 @@ export class GpuRegistry extends EventEmitter {
           queuedGpus: huaweiMetrics.queuedGpus,
           runningJobs: huaweiMetrics.runningJobs,
           queuedJobs: huaweiMetrics.queuedJobs,
+          extraLeaseRunningGpus: huaweiMetrics.extraLeaseRunningGpus,
+          extraLeaseQueuedGpus: huaweiMetrics.extraLeaseQueuedGpus,
           error: this.huaweiError,
         },
         gongji: {
@@ -1454,6 +1520,8 @@ export class GpuRegistry extends EventEmitter {
           queuedGpus: gongjiMetrics.queuedGpus,
           runningJobs: gongjiMetrics.runningJobs,
           queuedJobs: gongjiMetrics.queuedJobs,
+          extraLeaseRunningGpus: gongjiMetrics.extraLeaseRunningGpus,
+          extraLeaseQueuedGpus: gongjiMetrics.extraLeaseQueuedGpus,
         },
         volc: {
           ...CLUSTER_META.volc,
@@ -1464,6 +1532,8 @@ export class GpuRegistry extends EventEmitter {
           queuedGpus: volcMetrics.queuedGpus,
           runningJobs: volcMetrics.runningJobs,
           queuedJobs: volcMetrics.queuedJobs,
+          extraLeaseRunningGpus: volcMetrics.extraLeaseRunningGpus,
+          extraLeaseQueuedGpus: volcMetrics.extraLeaseQueuedGpus,
         },
       },
       summary: {

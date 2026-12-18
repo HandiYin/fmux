@@ -3101,7 +3101,7 @@ function renderGpu() {
     }
     let extraLeaseJobs = 0;
     for (const l of gongjiLeases) {
-      if (l.expired || (l.jobId && liveTaskIds.has(String(l.jobId)))) continue;
+      if (l.expired || (l.matchedJobId && liveTaskIds.has(String(l.matchedJobId))) || (l.jobId && liveTaskIds.has(String(l.jobId)))) continue;
       extraLeaseJobs += 1;
       const cnt = Math.max(1, Number(l.gpus?.[0]) || (Array.isArray(l.gpus) ? l.gpus.length : 1));
       if (gpuLeaseState(l) === 'queued') pendGpus += cnt;
@@ -3245,7 +3245,7 @@ function renderGpu() {
 
   // Hetao SenseCore live handi* jobs merged with registered leases by jobId
   for (const j of hetaoLive) {
-    const matchLease = hetaoLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
+    const matchLease = hetaoLeases.find((l) => (l.matchedJobId && String(l.matchedJobId) === String(j.jobId || j.taskId)) || (l.jobId && String(l.jobId) === String(j.jobId || j.taskId)));
     if (matchLease) usedLeaseIds.add(matchLease.id);
     const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
@@ -3282,7 +3282,7 @@ function renderGpu() {
 
   // Huawei Ascend 910C live handi* jobs merged with registered leases by jobId
   for (const j of huaweiLive) {
-    const matchLease = huaweiLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
+    const matchLease = huaweiLeases.find((l) => (l.matchedJobId && String(l.matchedJobId) === String(j.jobId || j.taskId)) || (l.jobId && String(l.jobId) === String(j.jobId || j.taskId)));
     if (matchLease) usedLeaseIds.add(matchLease.id);
     const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
@@ -3319,7 +3319,7 @@ function renderGpu() {
 
   // Gongji live jobs merged with registered leases by jobId
   for (const j of gongjiLive) {
-    const matchLease = gongjiLeases.find((l) => l.jobId && String(l.jobId) === String(j.taskId));
+    const matchLease = gongjiLeases.find((l) => (l.matchedJobId && String(l.matchedJobId) === String(j.jobId || j.taskId)) || (l.jobId && String(l.jobId) === String(j.jobId || j.taskId)));
     if (matchLease) usedLeaseIds.add(matchLease.id);
     const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
@@ -3356,7 +3356,7 @@ function renderGpu() {
 
   // Volcano live jobs merged with registered leases by jobId
   for (const j of volcLive) {
-    const matchLease = volcLeases.find((l) => l.jobId && String(l.jobId) === String(j.jobId));
+    const matchLease = volcLeases.find((l) => (l.matchedJobId && String(l.matchedJobId) === String(j.jobId || j.taskId)) || (l.jobId && String(l.jobId) === String(j.jobId || j.taskId)));
     if (matchLease) usedLeaseIds.add(matchLease.id);
     const jState = gpuJobState(j.status) === 'running' ? 'running' : 'queued';
     rows.push({
