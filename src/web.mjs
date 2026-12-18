@@ -1812,11 +1812,18 @@ export function startWebServer({
           if (verdict !== 'verified' && verdict !== 'rejected') {
             return sendJson(res, 400, { error: 'verdict must be explicitly "verified" or "rejected"' });
           }
+          const authUser = auth && typeof auth === 'object' ? auth.user : null;
+          let verifiedBy = 'operator';
+          if (auth && auth.mode === 'oidc' && authUser && typeof authUser === 'object') {
+            const authName = String(authUser.name || '').trim();
+            const authOpenId = String(authUser.openId || '').trim();
+            verifiedBy = authName || authOpenId || 'operator';
+          }
           const out = teamCoordinator.verifyEvidence(projId, {
             id: itemId,
             verdict,
             note: body.note || '',
-            verifiedBy: 'operator',
+            verifiedBy,
           });
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, entry: out });
@@ -1853,7 +1860,13 @@ export function startWebServer({
         }
         if (sub === 'modelswitch' && req.method === 'POST') {
           const body = await readJsonBody(req, 128 * 1024);
-          const action = String(body.action || '').trim().toLowerCase();
+          const rawAction = body.action === undefined || body.action === null
+            ? ''
+            : String(body.action).trim().toLowerCase();
+          if (!['', 'config', 'check', 'check_stalls', 'evaluate'].includes(rawAction)) {
+            return sendJson(res, 400, { error: 'invalid action' });
+          }
+          const action = rawAction || 'config';
           const hasConfig = body.enabled !== undefined || body.mode !== undefined || body.judgeEvery !== undefined;
           let modelSwitch = null;
           let actions;
@@ -1864,11 +1877,11 @@ export function startWebServer({
               judgeEvery: body.judgeEvery,
             });
           }
-          if (action === 'check' || action === 'stalls' || action === 'check-stalls') {
+          if (action === 'check' || action === 'check_stalls') {
             const out = await teamCoordinator.evaluateModelSwitch(projId, { checkStallsOnly: true });
             modelSwitch = out.modelSwitch;
             actions = out.actions;
-          } else if (action === 'eval' || action === 'evaluate' || action === 'full') {
+          } else if (action === 'evaluate') {
             const out = await teamCoordinator.evaluateModelSwitch(projId, {});
             modelSwitch = out.modelSwitch;
             actions = out.actions;
@@ -2132,44 +2145,68 @@ export function startWebServer({
           if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
           if (effort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
 
-          if (session.kind === 'codex') {
-            const targetModel = model
-              || session.modelFamily
-              || String(session.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim();
-            if (!targetModel) {
-              return sendJson(res, 400, { error: 'Codex 切换思考档位需先确定当前模型' });
+          const runManualSwitch = async () => {
+            const targetSession = router.registry?.sessions?.get?.(session.key) || session;
+            if (targetSession.kind === 'shell') return { status: 400, body: { error: 'shell 会话不支持切换模型' } };
+            if (targetSession.status === 'working' || targetSession.status === 'blocked') {
+              return { status: 409, body: { error: '当前会话正在思考/等待确认中，请先等待完成或点击 STOP 后再切换' } };
             }
-            const cmdSlug = targetModel.toLowerCase();
-            const cmd = effort ? `/model ${cmdSlug} --reasoning=${effort}` : `/model ${cmdSlug}`;
-            await router.tmux.sendText(session.key, cmd, { keys: true });
-            session.modelFamily = cmdSlug;
-            if (effort) {
-              session.effort = effort;
-            } else if (model) {
-              const inferred = inferEffortFromModel(model);
-              if (inferred) session.effort = inferred;
+            if (targetSession.kind === 'codex') {
+              const targetModel = model
+                || targetSession.modelFamily
+                || String(targetSession.model || '').replace(/\s*·\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)\s*$/i, '').trim();
+              if (!targetModel) {
+                return { status: 400, body: { error: 'Codex 切换思考档位需先确定当前模型' } };
+              }
+              const cmdSlug = targetModel.toLowerCase();
+              const cmd = effort ? `/model ${cmdSlug} --reasoning=${effort}` : `/model ${cmdSlug}`;
+              await router.tmux.sendText(targetSession.key, cmd, { keys: true });
+              targetSession.modelFamily = cmdSlug;
+              if (effort) {
+                targetSession.effort = effort;
+              } else if (model) {
+                const inferred = inferEffortFromModel(model);
+                if (inferred) targetSession.effort = inferred;
+              }
+              targetSession.model = formatCodexModelDisplay(targetSession.modelFamily, targetSession.effort);
+            } else {
+              if (model) {
+                await router.tmux.sendText(targetSession.key, `/model ${model}`, { keys: true });
+                targetSession.model = model;
+                const inferred = inferEffortFromModel(model);
+                if (inferred) targetSession.effort = inferred;
+              }
+              const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
+              if (effort && !modelAlreadyHasEffort) {
+                if (model) await new Promise((r) => setTimeout(r, 420));
+                await router.tmux.sendText(targetSession.key, `/effort ${effort}`, { keys: true });
+                targetSession.effort = effort;
+              }
             }
-            session.model = formatCodexModelDisplay(session.modelFamily, session.effort);
-          } else {
-            if (model) {
-              await router.tmux.sendText(session.key, `/model ${model}`, { keys: true });
-              session.model = model;
-              const inferred = inferEffortFromModel(model);
-              if (inferred) session.effort = inferred;
-            }
-            const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
-            if (effort && !modelAlreadyHasEffort) {
-              if (model) await new Promise((r) => setTimeout(r, 420));
-              await router.tmux.sendText(session.key, `/effort ${effort}`, { keys: true });
-              session.effort = effort;
-            }
+            router.touchAttached(targetSession);
+            teamCoordinator.markManualModelOverride(targetSession, { model, effort });
+            await new Promise((r) => setTimeout(r, 550));
+            await router.registry.poll().catch(() => {});
+            broadcast();
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                model: targetSession.model,
+                modelFamily: targetSession.modelFamily,
+                effort: targetSession.effort,
+              },
+            };
+          };
+          let lockedResult;
+          try {
+            lockedResult = typeof teamCoordinator.withSessionSwitchLock === 'function'
+              ? await teamCoordinator.withSessionSwitchLock(session.key, runManualSwitch)
+              : await runManualSwitch();
+          } catch (err) {
+            return sendJson(res, 500, { error: err?.message || String(err) });
           }
-          router.touchAttached(session);
-          teamCoordinator.markManualModelOverride(session, { model, effort });
-          await new Promise((r) => setTimeout(r, 550));
-          await router.registry.poll().catch(() => {});
-          broadcast();
-          sendJson(res, 200, { ok: true, model: session.model, modelFamily: session.modelFamily, effort: session.effort });
+          sendJson(res, lockedResult.status, lockedResult.body);
           return;
         }
         if (req.method === 'POST' && action === 'send') {

@@ -81,22 +81,41 @@ function tsOf(obj) {
 function isTurnLike(item) {
   if (!item || typeof item !== 'object') return false;
   return Array.isArray(item.tools)
+    || Array.isArray(item.toolCalls)
     || 'prompt' in item
     || Array.isArray(item.texts)
-    || Array.isArray(item.thoughts);
+    || Array.isArray(item.thoughts)
+    || Number.isFinite(Number(item.toolCount));
+}
+
+function declaredToolCount(item) {
+  if (!item || typeof item !== 'object') return 0;
+  const values = [item.toolCount, item.toolsCount, item.tool_calls_count]
+    .map((v) => Math.floor(Number(v)))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return values.length ? Math.max(...values) : 0;
 }
 
 // Flatten both fmux transcript turns and flat tool-event arrays into normalized calls.
-function collectCalls(input) {
+function collectCalls(input, { fallbackTs = null } = {}) {
   const calls = [];
   const turnTimestamps = [];
+  const turnStats = [];
+  const promptOccurrences = new Map();
   const arr = Array.isArray(input) ? input : [];
+  const fallback = fallbackTs != null && Number.isFinite(Number(fallbackTs)) ? Number(fallbackTs) : null;
+  let totalCalls = 0;
+  let omittedCalls = 0;
+  let turnIndex = 0;
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
     if (isTurnLike(item)) {
-      const turnTs = tsOf(item);
+      const rawTurnTs = tsOf(item);
+      const turnTs = rawTurnTs != null ? rawTurnTs : fallback;
       if (turnTs != null) turnTimestamps.push(turnTs);
-      const tools = Array.isArray(item.tools) ? item.tools : [];
+      const tools = Array.isArray(item.tools)
+        ? item.tools
+        : (Array.isArray(item.toolCalls) ? item.toolCalls : []);
       for (const tl of tools) {
         if (!tl || typeof tl !== 'object') continue;
         const name = tl.name ?? tl.tool ?? tl.toolName ?? '';
@@ -112,6 +131,35 @@ function collectCalls(input) {
         call.progress = isProgressCall(call);
         calls.push(call);
       }
+      const declared = declaredToolCount(item);
+      const count = Math.max(tools.length, declared);
+      totalCalls += count;
+      if (count > tools.length) omittedCalls += count - tools.length;
+
+      let explicitKey = '';
+      for (const k of ['id', 'turnId', 'turnKey', 'uuid']) {
+        if (item[k] != null && String(item[k]).trim()) {
+          explicitKey = `id:${String(item[k]).trim()}`;
+          break;
+        }
+      }
+      let key = explicitKey;
+      if (!key) {
+        const prompt = normalizeSummary(item.prompt).slice(0, 160);
+        if (prompt) {
+          const occ = promptOccurrences.get(prompt) || 0;
+          promptOccurrences.set(prompt, occ + 1);
+          key = `p:${prompt}#${occ}`;
+        } else if (rawTurnTs != null) {
+          key = `ts:${rawTurnTs}`;
+        } else {
+          const texts = Array.isArray(item.texts) ? item.texts : [];
+          const seed = normalizeSummary(texts[0] || '').slice(0, 80);
+          key = `idx:${turnIndex}:${seed}`;
+        }
+      }
+      turnStats.push({ key, count, ts: turnTs });
+      turnIndex += 1;
     } else if (typeof item.name === 'string' || item.type === 'tool' || item.tool) {
       const name = item.name ?? item.tool ?? item.toolName ?? '';
       const summary = item.summary ?? item.output ?? item.args ?? item.command ?? '';
@@ -121,13 +169,17 @@ function collectCalls(input) {
         summary: normalizeSummary(summary),
         key: callKey(name, summary),
         failed: isFailedToolCall(item),
-        ts: tsOf(item),
+        ts: tsOf(item) ?? fallback,
       };
       call.progress = isProgressCall(call);
       calls.push(call);
+      totalCalls += 1;
     }
   }
-  return { calls, turnTimestamps };
+  if (!turnStats.length && totalCalls > 0) {
+    turnStats.push({ key: 'flat', count: totalCalls, ts: tsOf(arr[0]) ?? fallback });
+  }
+  return { calls, turnTimestamps, totalCalls, omittedCalls, turnStats };
 }
 
 export function detectTrajectoryStall(turns = [], options = {}) {
@@ -140,8 +192,9 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   const stallMinutes = toNumber(options.stallMinutes, STALL_MINUTES);
   const stallCalls = toNumber(options.stallCalls, STALL_CALLS);
 
-  const { calls, turnTimestamps } = collectCalls(turns);
-  const totalCalls = calls.length;
+  const { calls, turnTimestamps, totalCalls, omittedCalls } = collectCalls(turns, {
+    fallbackTs: options.fallbackTs != null ? options.fallbackTs : null,
+  });
 
   // A later successful execution of the same command or any newer valid progress call
   // supersedes old failures so they neither stick nor raise stale alerts.
@@ -219,6 +272,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
       ?? null;
     callsSinceProgress = calls.length;
   }
+  callsSinceProgress += omittedCalls;
   if (lastProgressAt == null && lastProgressIdx < 0 && turnTimestamps.length) {
     lastProgressAt = Math.min(...turnTimestamps);
   }
@@ -433,7 +487,7 @@ export function resolveSwitchTarget(kind, currentModel = '', currentEffort = '',
       );
     }
     const baseFlash = slug.replace(/-(minimal|low|medium|high|xhigh|max|ultra|persistent)$/i, '');
-    const targetModel = baseFlash ? `${baseFlash}-medium` : 'gemini-3.8-flash-medium';
+    const targetModel = baseFlash ? `${baseFlash}-low` : 'gemini-3.8-flash-low';
     return makeSwitchTarget(targetModel, 'low', ['/effort low'], 'Flash · low');
   }
   if (k === 'codex') {
@@ -484,7 +538,8 @@ function redactSecrets(value) {
   return String(value ?? '')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9._~+/=-]{4,}/gi, '[REDACTED]')
-    .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]');
+    .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
+    .replace(/(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*['"]?[^\s'",;]{4,}['"]?/gi, '<KEY>=[REDACTED]');
 }
 
 export function sanitizeTaskPrompt(value, maxChars = MAX_TASK_PROMPT_CHARS) {
@@ -871,12 +926,23 @@ function deepClone(value) {
 
 function normalizeSession(raw) {
   const s = raw && typeof raw === 'object' ? raw : {};
+  const turnCounts = {};
+  if (s.turnCounts && typeof s.turnCounts === 'object' && !Array.isArray(s.turnCounts)) {
+    for (const [k, v] of Object.entries(s.turnCounts)) {
+      const n = Number(v);
+      if (k && Number.isFinite(n) && n >= 0) turnCounts[String(k)] = n;
+    }
+  }
   return {
+    paneInstanceId: typeof s.paneInstanceId === 'string' ? s.paneInstanceId : '',
     switchedDown: s.switchedDown === true,
     originalModel: typeof s.originalModel === 'string' ? s.originalModel : '',
     originalEffort: typeof s.originalEffort === 'string' ? s.originalEffort : '',
     currentTarget: s.currentTarget && typeof s.currentTarget === 'object' ? deepClone(s.currentTarget) : null,
     lastJudgedCalls: Number.isFinite(Number(s.lastJudgedCalls)) ? Number(s.lastJudgedCalls) : 0,
+    stepTotal: Number.isFinite(Number(s.stepTotal)) ? Math.max(0, Number(s.stepTotal)) : 0,
+    turnCounts,
+    fallbackStartAt: Number.isFinite(Number(s.fallbackStartAt)) ? Number(s.fallbackStartAt) : 0,
     lastStall: s.lastStall && typeof s.lastStall === 'object' ? deepClone(s.lastStall) : null,
     switches: Array.isArray(s.switches) ? s.switches.map((x) => deepClone(x)) : [],
     estimatedSavedCalls: Number.isFinite(Number(s.estimatedSavedCalls)) ? Number(s.estimatedSavedCalls) : 0,
@@ -937,12 +1003,65 @@ export class ModelSwitchController {
     return this.getConfig();
   }
 
-  _session(sessionKey) {
+  _session(sessionKey, paneInstanceId = '') {
     const key = String(sessionKey || 'default');
-    if (!this.sessions[key]) {
-      this.sessions[key] = normalizeSession({});
+    const pane = String(paneInstanceId || '').trim();
+    const existing = this.sessions[key];
+    if (!existing) {
+      this.sessions[key] = normalizeSession({ paneInstanceId: pane });
+      return this.sessions[key];
     }
-    return this.sessions[key];
+    if (pane) {
+      const prevPane = String(existing.paneInstanceId || '').trim();
+      if (prevPane && prevPane !== pane) {
+        // Same pane key reused by a brand-new pane/session instance: never inherit old switch/stall state.
+        this.sessions[key] = normalizeSession({ paneInstanceId: pane });
+        return this.sessions[key];
+      }
+      if (!prevPane) existing.paneInstanceId = pane;
+    }
+    return existing;
+  }
+
+  syncPaneInstance(sessionKey, paneInstanceId = '') {
+    const key = String(sessionKey || 'default');
+    const pane = String(paneInstanceId || '').trim();
+    const existing = this.sessions[key];
+    if (!existing || !pane) return false;
+    const prev = String(existing.paneInstanceId || '').trim();
+    if (prev && prev !== pane) {
+      this.sessions[key] = normalizeSession({ paneInstanceId: pane });
+      return true;
+    }
+    if (!prev) existing.paneInstanceId = pane;
+    return false;
+  }
+
+  _trackSteps(session, turns = []) {
+    const { turnStats, totalCalls } = collectCalls(turns);
+    const counts = { ...(session.turnCounts || {}) };
+    let steps = Number(session.stepTotal) || 0;
+    if (Array.isArray(turnStats) && turnStats.length) {
+      for (const stat of turnStats) {
+        if (!stat || !stat.key) continue;
+        const key = String(stat.key);
+        const prev = Number(counts[key]) || 0;
+        const count = Math.max(0, Number(stat.count) || 0);
+        if (count > prev) {
+          steps += count - prev;
+          counts[key] = count;
+        }
+      }
+    } else if (totalCalls > steps) {
+      steps = totalCalls;
+    }
+    const keys = Object.keys(counts);
+    if (keys.length > 200) {
+      for (const k of keys.slice(0, keys.length - 200)) delete counts[k];
+    }
+    session.turnCounts = counts;
+    session.stepTotal = steps;
+    return steps;
   }
 
   _pushSwitch(session, record) {
@@ -952,9 +1071,10 @@ export class ModelSwitchController {
     }
   }
 
-  checkStall(sessionKey, turns = [], { now = Date.now() } = {}) {
-    const session = this._session(sessionKey);
-    const result = detectTrajectoryStall(turns, { now });
+  checkStall(sessionKey, turns = [], { now = Date.now(), paneInstanceId = '' } = {}) {
+    const session = this._session(sessionKey, paneInstanceId);
+    if (!session.fallbackStartAt) session.fallbackStartAt = now;
+    const result = detectTrajectoryStall(turns, { now, fallbackTs: session.fallbackStartAt });
     if (!result) {
       session.lastStall = null;
       return result;
@@ -963,8 +1083,7 @@ export class ModelSwitchController {
     const same = prev
       && prev.signal === result.signal
       && prev.detail === result.detail
-      && prev.severity === result.severity
-      && JSON.stringify(prev.stats) === JSON.stringify(result.stats);
+      && prev.severity === result.severity;
     if (!same) {
       session.lastStall = {
         signal: result.signal,
@@ -1046,10 +1165,16 @@ export class ModelSwitchController {
     return false;
   }
 
-  commitSwitch(sessionKey, decision, { now = Date.now() } = {}) {
+  commitSwitch(sessionKey, decision, { now = Date.now(), paneInstanceId = '' } = {}) {
     const key = String(sessionKey || 'default');
     const session = this.sessions[key];
     if (!session) return false;
+    const pane = String(paneInstanceId || '').trim();
+    if (pane) {
+      const prevPane = String(session.paneInstanceId || '').trim();
+      if (prevPane && prevPane !== pane) return false;
+      if (!prevPane) session.paneInstanceId = pane;
+    }
     const raw = decision?.pendingCommit || decision?.commit || decision;
     if (!raw || typeof raw !== 'object' || !raw.action) return false;
     const commit = {
@@ -1092,11 +1217,11 @@ export class ModelSwitchController {
     turns = [],
     now = Date.now(),
     dryCommit = false,
+    paneInstanceId = '',
   } = {}) {
     const key = String(sessionKey || 'default');
-    const session = this._session(key);
-    const stall = this.checkStall(key, turns, { now });
-    const steps = collectCalls(turns).calls.length;
+    const stall = this.checkStall(key, turns, { now, paneInstanceId });
+    const session = this._session(key, paneInstanceId);
     const finish = (result, commit) => {
       if (dryCommit) {
         if (commit) result.pendingCommit = commit;
@@ -1113,6 +1238,7 @@ export class ModelSwitchController {
           effort: session.originalEffort,
         });
         if (target) {
+          const steps = Math.max(Number(session.stepTotal) || 0, collectCalls(turns).totalCalls);
           const handbackNote = await buildHandbackNote({
             turns,
             brief: '',
@@ -1166,6 +1292,7 @@ export class ModelSwitchController {
       };
     }
 
+    const steps = this._trackSteps(session, turns);
     if (steps < this.judgeEvery || steps - session.lastJudgedCalls < this.judgeEvery) {
       return {
         action: 'none',

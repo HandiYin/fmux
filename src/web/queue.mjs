@@ -229,6 +229,28 @@ function currentTranscriptMarker(session) {
   return safeFileSize(session.transcript);
 }
 
+function sanitizeGuard(guard) {
+  if (!guard || typeof guard !== 'object') return null;
+  const out = {};
+  for (const k of ['projectId', 'sid', 'sessionKey', 'paneInstanceId']) {
+    if (guard[k] !== undefined && guard[k] !== null && String(guard[k]).trim() !== '') out[k] = String(guard[k]);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function fallbackPaneInstanceId(session) {
+  if (!session || typeof session !== 'object') return '';
+  const explicit = String(session.paneInstanceId || '').trim();
+  if (explicit) return explicit;
+  const key = String(session.paneId || session.key || '').trim();
+  const sessionCreated = Number(session.sessionCreated || 0);
+  const panePid = Number(session.panePid || 0);
+  if (key && (sessionCreated > 0 || panePid > 0)) return `${key}:${sessionCreated}:${panePid}`;
+  const createdAt = Number(session.createdAt || session.firstSeenAt || 0);
+  if (key && createdAt > 0) return `${key}:at:${createdAt}`;
+  return key;
+}
+
 // Per-session FIFO candidate message queue: holds prompts while a session is busy/blocked,
 // persists queued items across daemon restarts, auto-dispatches on turn completion, pauses on
 // manual STOP, and reconciles injected prompts strictly against real USER_INPUT transcript
@@ -276,6 +298,7 @@ export class SessionQueueManager {
             failedNote: String(x.failedNote || ''),
             retries: 0,
             enterRetries: 0,
+            ...(x.guard && typeof x.guard === 'object' ? { guard: sanitizeGuard(x.guard) } : {}),
           }));
         if (cleanItems.length) {
           this.restoredById.set(sid, { items: cleanItems, paused: Boolean(entry.paused) });
@@ -307,6 +330,7 @@ export class SessionQueueManager {
               ...(x.humanOrigin ? { humanOrigin: true } : {}),
               createdAt: x.createdAt,
               failedNote: x.failedNote || '',
+              ...(x.guard && sanitizeGuard(x.guard) ? { guard: sanitizeGuard(x.guard) } : {}),
             })),
           };
         } else {
@@ -683,7 +707,88 @@ export class SessionQueueManager {
     this.broadcast();
   }
 
+  setBeforeDeliver(fn) {
+    this.beforeDeliver = typeof fn === 'function' ? fn : null;
+  }
+
+  async checkDeliveryGuard(session, item) {
+    const guard = item?.guard && (typeof item.guard === 'function' || typeof item.guard === 'object') ? item.guard : null;
+    const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+    const hasMetaGuard = Boolean(meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid);
+    if (!guard && !hasMetaGuard) return { ok: true };
+    let live = session;
+    try {
+      const sessions = this.router?.registry?.sessions;
+      if (sessions && typeof sessions.get === 'function') {
+        const current = sessions.get(session.key);
+        if (current) live = current;
+      }
+    } catch {}
+    const verifier = typeof guard === 'function'
+      ? guard
+      : (guard && typeof guard.verify === 'function'
+        ? guard.verify.bind(guard)
+        : (guard && typeof guard.check === 'function' ? guard.check.bind(guard) : null));
+    try {
+      if (verifier) {
+        const res = await verifier(live, item);
+        if (res === false) return { ok: false, reason: 'guard_rejected' };
+        if (res && typeof res === 'object' && res.ok === false) return { ok: false, reason: res.reason || 'guard_rejected' };
+        return { ok: true };
+      }
+      const projectId = String(
+        (guard && (guard.projectId || guard.expectedProjectId)) || meta.expectedProjectId || '',
+      ).trim();
+      const expectedPane = String(
+        (guard && (guard.paneInstanceId || guard.expectedPaneInstanceId)) || meta.expectedPaneInstanceId || '',
+      ).trim();
+      const expectedSid = String(
+        (guard && (guard.sid || guard.expectedSid)) || meta.expectedSid || '',
+      ).trim();
+      if (expectedSid && sessionProjectIdentity(live) !== expectedSid) return { ok: false, reason: 'session_changed' };
+      const teamApi = this.router?.team;
+      if (projectId) {
+        if (!teamApi || typeof teamApi.sessionBelongsToProject !== 'function') {
+          return { ok: false, reason: 'project_mismatch' };
+        }
+        const team = typeof teamApi.getTeam === 'function' ? teamApi.getTeam(projectId) : null;
+        if (!team || !teamApi.sessionBelongsToProject(projectId, team, live)) {
+          return { ok: false, reason: 'project_mismatch' };
+        }
+        const sidNow = sessionProjectIdentity(live);
+        if (team.supervisorId && sidNow === team.supervisorId) return { ok: false, reason: 'supervisor' };
+        const member = team.members?.[sidNow] || null;
+        if (member?.retired) return { ok: false, reason: 'retired' };
+        if (member?.humanTakeover) return { ok: false, reason: 'human_takeover' };
+        if (member?.isReviewer || member?.isReviewerName) return { ok: false, reason: 'reviewer' };
+      }
+      if (expectedPane && fallbackPaneInstanceId(live) !== expectedPane) return { ok: false, reason: 'pane_changed' };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, reason: `guard_error:${err?.message || String(err)}` };
+    }
+  }
+
+  dropGuardedItem(session, item, reason) {
+    const q = this.queues.get(session.key);
+    if (q) {
+      const idx = q.items.indexOf(item);
+      if (idx >= 0) q.items.splice(idx, 1);
+    }
+    item.state = 'dropped';
+    item.failedNote = `delivery guard dropped: ${reason || 'rejected'}`;
+    this.save();
+    this.broadcast();
+  }
+
   async inject(session, item) {
+    if (item?.guard || item?.meta?.expectedProjectId || item?.meta?.expectedPaneInstanceId || item?.meta?.expectedSid) {
+      const guardRes = await this.checkDeliveryGuard(session, item);
+      if (!guardRes.ok) {
+        this.dropGuardedItem(session, item, guardRes.reason);
+        return false;
+      }
+    }
     // Live pre-injection guard: never paste a message into a freshly-appeared confirmation/ask dialog.
     if (session.kind !== 'shell' && this.router.tmux?.capture) {
       try {
@@ -712,6 +817,25 @@ export class SessionQueueManager {
         item._deliveredText = deliverText;
       } catch (err) {
         log('warn', 'web.queue_before_inject', { session: session.name, message: err.message });
+      }
+    }
+    if (item?.guard || item?.meta?.expectedProjectId || item?.meta?.expectedPaneInstanceId) {
+      const guardRes = await this.checkDeliveryGuard(session, item);
+      if (!guardRes.ok) {
+        this.dropGuardedItem(session, item, guardRes.reason);
+        return false;
+      }
+    }
+    if (this.beforeDeliver) {
+      try {
+        const hookRes = await this.beforeDeliver(session, item);
+        if (hookRes === false || (hookRes && typeof hookRes === 'object' && hookRes.ok === false)) {
+          this.dropGuardedItem(session, item, hookRes?.reason || 'before_deliver_rejected');
+          return false;
+        }
+      } catch (err) {
+        this.dropGuardedItem(session, item, `before_deliver_error:${err?.message || String(err)}`);
+        return false;
       }
     }
     let sent = false;
@@ -814,11 +938,12 @@ export class SessionQueueManager {
     });
   }
 
-  async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false } = {}) {
+  async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false, deliveryGuard = null, meta = null } = {}) {
     this.hydrateSession(session);
     this.reconcile(session);
     const q = this.get(session.key);
     q.paused = false;
+    const guard = deliveryGuard || session?.__fmuxDeliveryGuard || null;
     const item = {
       id: `q-${Date.now().toString(36)}-${q.nextSeq++}`,
       text,
@@ -829,7 +954,25 @@ export class SessionQueueManager {
       injectedAt: 0,
       baseSize: 0,
       injectedWhileBusy: false,
+      ...(guard ? { guard } : {}),
+      ...(meta && typeof meta === 'object' ? { meta } : {}),
     };
+    if (item.guard || item.meta?.expectedProjectId || item.meta?.expectedPaneInstanceId || item.meta?.expectedSid) {
+      const guardRes = await this.checkDeliveryGuard(session, item);
+      if (!guardRes.ok) {
+        this.broadcast();
+        return {
+          ok: false,
+          dropped: true,
+          reason: guardRes.reason || 'guard_rejected',
+          queued: false,
+          injected: false,
+          item: null,
+          pendingQueue: this.serialize(session),
+          queuePaused: false,
+        };
+      }
+    }
     const hasQueuedAhead = q.flushing
       || q.items.some((x) => x.state === 'queued' || x.state === 'injecting')
       || (session.kind !== 'shell' && q.items.some((x) => x.state === 'injected' && Date.now() - x.injectedAt < 2500));

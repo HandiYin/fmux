@@ -870,14 +870,21 @@ async function main() {
         const taskId = take(args, '--task') || '';
         const actor = take(args, '--actor') || '';
         const limit = take(args, '--limit') || '';
-        const pid = await resolveTeamProjectId();
         if (verifyId) {
+          if (!verdict) {
+            throw new Error('usage: fmuxctl team evidence --verify <eid> --verdict verified|rejected [--note TEXT]');
+          }
+          if (verdict !== 'verified' && verdict !== 'rejected') {
+            throw new Error(`invalid --verdict: ${verdict} (expected verified or rejected)`);
+          }
+          const pid = await resolveTeamProjectId();
           return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/evidence/${encodeURIComponent(verifyId)}/verify`, {
-            verdict: verdict || 'verified',
+            verdict,
             note,
             verifiedBy: actor || envSession || 'supervisor',
           }));
         }
+        const pid = await resolveTeamProjectId();
         if (citeRaw) {
           const ids = citeRaw.split(',').map((s) => s.trim()).filter(Boolean);
           return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/evidence`, {
@@ -907,7 +914,7 @@ async function main() {
         if (op === 'on') body.enabled = true;
         else if (op === 'off') body.enabled = false;
         else if (op === 'check') body.action = 'check';
-        else if (op === 'eval') body.action = 'eval';
+        else if (op === 'eval') body.action = 'evaluate';
         if (modeRaw !== undefined) body.mode = modeRaw;
         if (judgeEveryRaw !== undefined) {
           const n = Number(judgeEveryRaw);

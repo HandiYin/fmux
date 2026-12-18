@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
+import { SessionQueueManager } from '../src/web/queue.mjs';
 import { harness, session } from './helpers.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const HEADERS = { Authorization: 'Bearer swarm-tok', 'Content-Type': 'application/json' };
 
@@ -379,7 +384,7 @@ test('swarm HTTP end-to-end: swarm summary, evidence lifecycle, broadcast/inbox,
 
   ({ res, data } = await json(`/api/projects/${ctx.pid}/team/modelswitch`, {
     method: 'POST',
-    body: { action: 'eval', judgeEvery: 99 },
+    body: { action: 'evaluate', judgeEvery: 99 },
   }));
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
@@ -924,4 +929,494 @@ test('swarm: reportProgress maps member worktree path to evidence.worktree and b
   assert.equal(latest.worktree, '/tmp/fmux-worktrees/T-70');
   assert.equal(latest.branch, 'wt/T-70');
   assert.equal(latest.verification.provenance, 'controller_authenticated_task_report');
+});
+
+test('broadcast target validation rejects missing/ambiguous online targets before writing inbox or swarmEvents', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%200', name: 'bt-w1', kind: 'claude' },
+      { key: '%201', name: 'bt-w2', kind: 'claude' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  await coordinator.postBroadcast(ctx.pid, { from: 'user', text: 'init team', kind: 'note' });
+  const team = coordinator.getTeam(ctx.pid);
+  assert.ok(team);
+  team.members = {
+    'bt-w1': { id: 'bt-w1', name: 'bt-w1', role: 'Worker' },
+    'bt-w2': { id: 'bt-w2', name: 'bt-w2', role: 'Worker' },
+  };
+  const beforeInbox = team.inbox.length;
+  const beforeEvents = team.swarmEvents.length;
+
+  const missing = await coordinator.postBroadcast(ctx.pid, {
+    from: 'user',
+    text: 'ghost target',
+    target: 'nobody-online',
+    push: true,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.targetMissing, true);
+  assert.equal(typeof missing.error, 'string');
+  assert.ok(missing.error.length > 0);
+  assert.deepEqual(missing.pushedTo, []);
+  assert.equal(team.inbox.length, beforeInbox, 'missing target must not be written into inbox');
+  assert.equal(team.swarmEvents.length, beforeEvents, 'missing target must not append swarmEvents');
+
+  const res = await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/broadcast`, {
+    method: 'POST',
+    headers: ctx.headers,
+    body: JSON.stringify({ from: 'user', text: 'ghost http', target: 'nobody-online', push: true }),
+  });
+  const httpData = await res.json().catch(() => ({}));
+  assert.equal(httpData.ok, false);
+  assert.equal(httpData.targetMissing, true);
+  assert.equal(team.inbox.length, beforeInbox);
+  assert.equal(team.swarmEvents.length, beforeEvents);
+  assert.equal(ctx.h.tmux.sent.length, 0);
+
+  // Duplicate display names produce an ambiguous target and also must not write anything.
+  ctx.sessions['bt-w1'].name = 'dup-target';
+  ctx.sessions['bt-w2'].name = 'dup-target';
+  const ambiguous = await coordinator.postBroadcast(ctx.pid, {
+    from: 'user',
+    text: 'dup target',
+    target: 'dup-target',
+    push: true,
+  });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.targetMissing, true);
+  assert.match(ambiguous.error, /ambiguous/i);
+  assert.deepEqual(ambiguous.pushedTo, []);
+  assert.equal(team.inbox.length, beforeInbox);
+  assert.equal(team.swarmEvents.length, beforeEvents);
+});
+
+test('queue delivery guard drops queued broadcasts on dequeue when project/pane/takeover changes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-qguard-'));
+  const h = harness({ sessions: [session({ key: '%90', name: 'qg-worker', tmuxSession: 'qg-worker', status: 'working' })] });
+  h.cfg.stateDir = dir;
+  const qm = new SessionQueueManager({ router: h.router, broadcast: () => {}, verifyDelayMs: 60_000, stateDir: dir });
+  t.after(() => {
+    qm.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sess = h.router.registry.sessions.get('%90');
+  let allowed = true;
+  let reason = 'pane_changed';
+  let checks = 0;
+  const guard = {
+    verify: () => {
+      checks += 1;
+      return allowed ? { ok: true } : { ok: false, reason };
+    },
+  };
+  const queued = await qm.enqueueOrSend(sess, '[BROADCAST] queued payload', { deliveryGuard: guard });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.injected, false);
+  assert.equal(h.tmux.sent.length, 0);
+  assert.ok(checks >= 1, 'guard must be checked on enqueue');
+
+  // Session changes instance/takeover before flush -> queued item is dropped, never injected.
+  allowed = false;
+  reason = 'human_takeover';
+  sess.status = 'idle';
+  await qm.maybeFlush(sess);
+  assert.equal(h.tmux.sent.filter(([key]) => key === '%90').length, 0);
+  assert.equal(qm.get('%90').items.filter((x) => x.state === 'queued').length, 0);
+  assert.equal(qm.get('%90').items.filter((x) => x.state === 'dropped').length, 0);
+
+  // Immediate delivery path also refuses to enqueue/inject when the guard fails.
+  const dropped = await qm.enqueueOrSend(sess, '[BROADCAST] immediate rejected', { immediate: true, deliveryGuard: guard });
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.dropped, true);
+  assert.equal(dropped.injected, false);
+  assert.equal(dropped.reason, 'human_takeover');
+  assert.equal(h.tmux.sent.filter(([key]) => key === '%90').length, 0);
+
+  // Metadata-based guard fallback works against a TeamCoordinator-like owner.
+  allowed = true;
+  sess.status = 'working';
+  sess.paneInstanceId = 'pane-A';
+  h.router.team = {
+    getTeam: () => ({ supervisorId: '', members: { 'qg-worker': { name: 'qg-worker', role: 'Worker' } } }),
+    sessionBelongsToProject: () => true,
+  };
+  const guardMeta = { projectId: 'proj-x', sid: 'qg-worker', paneInstanceId: 'pane-A' };
+  const queued2 = await qm.enqueueOrSend(sess, '[BROADCAST] meta payload', { deliveryGuard: guardMeta });
+  assert.equal(queued2.queued, true);
+  sess.paneInstanceId = 'pane-B';
+  sess.status = 'idle';
+  await qm.maybeFlush(sess);
+  assert.equal(h.tmux.sent.filter(([key]) => key === '%90').length, 0);
+});
+
+test('broadcast push drops queued target that left the project before flush', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%91', name: 'qgb-w', kind: 'claude', status: 'working' }],
+  });
+  const coordinator = ctx.web.team;
+  await coordinator.postBroadcast(ctx.pid, { from: 'user', text: 'init team', kind: 'note' });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = { 'qgb-w': { id: 'qgb-w', name: 'qgb-w', role: 'Worker' } };
+  const out = await coordinator.postBroadcast(ctx.pid, {
+    from: 'user',
+    text: 'queued guarded broadcast',
+    target: 'qgb-w',
+    push: true,
+  });
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.pushedTo, ['qgb-w']);
+
+  ctx.projectStore.assign(ctx.sessions['qgb-w'], null);
+  ctx.sessions['qgb-w'].status = 'idle';
+  ctx.h.router.registry.emit('status', ctx.sessions['qgb-w']);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ctx.h.tmux.sent.filter(([key]) => key === '%91').length, 0);
+});
+
+test('model switch blocks Codex prompt drafts (›) but ignores placeholder prompts', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%92', name: 'ms-codex', kind: 'codex', model: 'gpt-6.3-astra', effort: 'high' },
+      { key: '%93', name: 'ms-codex-ok', kind: 'codex', model: 'gpt-6.3-astra', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-codex': { id: 'ms-codex', name: 'ms-codex', role: 'Worker' },
+    'ms-codex-ok': { id: 'ms-codex-ok', name: 'ms-codex-ok', role: 'Worker' },
+  };
+  ctx.h.tmux.screens.set('%92', 'Codex v0.1\n────────\n› fix this failing test draft\n────────\n');
+  ctx.h.tmux.screens.set('%93', 'Codex v0.1\n────────\n› Ask Codex to do anything\n────────\n');
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  let fetchCalls = 0;
+  ctrl.fetchImpl = async () => {
+    fetchCalls += 1;
+    return handoffFetch()();
+  };
+  let hookCalls = 0;
+  const out = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+    switchModel: async () => {
+      hookCalls += 1;
+      return { switched: true };
+    },
+  });
+  const draftAction = out.actions.find((a) => a.sessionName === 'ms-codex');
+  const okAction = out.actions.find((a) => a.sessionName === 'ms-codex-ok');
+  assert.ok(draftAction);
+  assert.equal(draftAction.skipReason, 'prompt_draft');
+  assert.equal(draftAction.switched, false);
+  assert.equal(draftAction.committed, false);
+  assert.ok(okAction);
+  assert.equal(okAction.action, 'downshift');
+  assert.equal(okAction.switched, true);
+  assert.equal(okAction.committed, true);
+  assert.equal(fetchCalls, 1, 'draft session must not trigger external judge');
+  assert.equal(hookCalls, 1);
+  const state = coordinator.getTeam(ctx.pid).modelSwitchState;
+  assert.equal(state.sessions['%92'].switchedDown, false);
+  assert.equal(state.sessions['%93'].switchedDown, true);
+});
+
+test('model switch Claude multi-command aborts before second command on takeover or disable and calibrates live model', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%94', name: 'ms-c2', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%95', name: 'ms-c3', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-c2': { id: 'ms-c2', name: 'ms-c2', role: 'Worker' },
+    'ms-c3': { id: 'ms-c3', name: 'ms-c3', role: 'Worker' },
+  };
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  ctrl.fetchImpl = async () => handoffFetch()();
+
+  const origSend = ctx.h.tmux.sendText;
+  const sentTakeover = [];
+  ctx.h.tmux.sendText = async (id, text, opts) => {
+    if (id === '%94') {
+      sentTakeover.push(text);
+      await origSend(id, text, opts);
+      if (sentTakeover.length === 1) {
+        ctx.sessions['ms-c2'].model = 'sonnet';
+        ctx.sessions['ms-c2'].status = 'working';
+      }
+      return;
+    }
+    return origSend(id, text, opts);
+  };
+  const outTakeover = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-c2']],
+    turnsProvider: () => simpleTurns(2, 'c2'),
+  });
+  const takeoverAction = outTakeover.actions.find((a) => a.sessionName === 'ms-c2');
+  assert.ok(takeoverAction);
+  assert.equal(takeoverAction.switched, false);
+  assert.equal(takeoverAction.skipReason, 'not_idle');
+  assert.equal(takeoverAction.committed, false);
+  assert.deepEqual(sentTakeover, ['/model sonnet'], 'second command must not be sent after takeover');
+  assert.equal(ctx.sessions['ms-c2'].model, 'sonnet', 'model state is calibrated from live session');
+  assert.equal(coordinator.getTeam(ctx.pid).modelSwitchState.sessions['%94'].switchedDown, false);
+
+  // Disable during first command -> second command aborts with disabled and does not commit.
+  ctx.sessions['ms-c3'].status = 'idle';
+  const sentDisabled = [];
+  ctx.h.tmux.sendText = async (id, text, opts) => {
+    if (id === '%95') {
+      sentDisabled.push(text);
+      await origSend(id, text, opts);
+      if (sentDisabled.length === 1) {
+        coordinator.configureModelSwitch(ctx.pid, { enabled: false });
+        ctx.sessions['ms-c3'].model = 'sonnet';
+      }
+      return;
+    }
+    return origSend(id, text, opts);
+  };
+  const outDisabled = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-c3']],
+    turnsProvider: () => simpleTurns(2, 'c3'),
+  });
+  const disabledAction = outDisabled.actions.find((a) => a.sessionName === 'ms-c3');
+  assert.ok(disabledAction);
+  assert.equal(disabledAction.switched, false);
+  assert.equal(disabledAction.skipReason, 'disabled');
+  assert.equal(disabledAction.committed, false);
+  assert.deepEqual(sentDisabled, ['/model sonnet']);
+  assert.equal(coordinator.getTeam(ctx.pid).modelSwitchState.sessions['%95'].switchedDown, false);
+});
+
+test('model switch revalidates every candidate live before external judge', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%96', name: 'ms-r1', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%97', name: 'ms-r2', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-r1': { id: 'ms-r1', name: 'ms-r1', role: 'Worker' },
+    'ms-r2': { id: 'ms-r2', name: 'ms-r2', role: 'Worker' },
+  };
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  let fetchCalls = 0;
+  ctrl.fetchImpl = async (_url, init) => {
+    fetchCalls += 1;
+    const content = String(JSON.parse(init.body).messages?.[1]?.content || '');
+    for (const name of ['ms-r1', 'ms-r2']) {
+      if (!content.includes(name)) {
+        const other = ctx.sessions[name];
+        if (other) other.paneInstanceId = 'pane-moved-mid-batch';
+      }
+    }
+    return handoffFetch()();
+  };
+  let hookCalls = 0;
+  const out = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => simpleTurns(2, `batch ${s.name}`),
+    switchModel: async () => {
+      hookCalls += 1;
+      return { switched: true };
+    },
+  });
+  assert.equal(fetchCalls, 1, 'only the first live-verified candidate may call external judge');
+  assert.equal(hookCalls, 1);
+  assert.equal(out.actions.length, 1);
+  assert.equal(out.actions[0].action, 'downshift');
+  assert.equal(out.actions[0].switched, true);
+  const trackedKeys = Object.keys(coordinator.getTeam(ctx.pid).modelSwitchState.sessions || {});
+  assert.equal(trackedKeys.length, 1);
+});
+
+test('model switch resets coordinator state on paneInstanceId reuse (no stale switch/stall inheritance)', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%98', name: 'ms-pane', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  ctx.sessions['ms-pane'].paneInstanceId = 'pane-A';
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = { 'ms-pane': { id: 'ms-pane', name: 'ms-pane', role: 'Worker' } };
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  ctrl.fetchImpl = async () => handoffFetch()();
+  const out = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: () => simpleTurns(2, 'pane test'),
+    switchModel: async () => ({ switched: true }),
+  });
+  assert.equal(out.actions[0].action, 'downshift');
+  assert.equal(out.actions[0].committed, true);
+  const downSnap = coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%98'];
+  assert.equal(downSnap.switchedDown, true);
+  assert.equal(downSnap.originalModel, 'opus');
+
+  // Add a stall to pane A, then reuse the same pane key with a new pane instance.
+  const stallTurns = [{
+    prompt: 'stall pane A',
+    tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'npm test failed', failed: true })),
+  }];
+  await coordinator.evaluateModelSwitch(ctx.pid, { checkStallsOnly: true, turnsProvider: () => stallTurns });
+  assert.ok(coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%98'].lastStall);
+  ctx.sessions['ms-pane'].paneInstanceId = 'pane-B';
+  const freshSnap = coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%98'];
+  assert.equal(freshSnap.paneInstanceId, 'pane-B');
+  assert.equal(freshSnap.switchedDown, false);
+  assert.equal(freshSnap.originalModel, '');
+  assert.equal(freshSnap.originalEffort, '');
+  assert.equal(freshSnap.lastStall, null);
+});
+
+test('duplicate stall alerts do not duplicate swarmEvents or repeatedly save state', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%99', name: 'ms-dup', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: false });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = { 'ms-dup': { id: 'ms-dup', name: 'ms-dup', role: 'Worker' } };
+  const stallTurns = [{
+    prompt: 'stuck',
+    tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'pytest', failed: true })),
+  }];
+  const first = await coordinator.evaluateModelSwitch(ctx.pid, {
+    checkStallsOnly: true,
+    turnsProvider: () => stallTurns,
+  });
+  assert.equal(first.actions.filter((a) => a.action === 'stall_alert').length, 1);
+  assert.equal(team.swarmEvents.filter((e) => e.kind === 'stall_alert').length, 1);
+
+  let saves = 0;
+  const origSave = coordinator.save.bind(coordinator);
+  coordinator.save = (...args) => {
+    saves += 1;
+    return origSave(...args);
+  };
+  const second = await coordinator.evaluateModelSwitch(ctx.pid, {
+    checkStallsOnly: true,
+    turnsProvider: () => stallTurns,
+  });
+  const alerts = second.actions.filter((a) => a.action === 'stall_alert');
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].duplicate, true);
+  assert.equal(team.swarmEvents.filter((e) => e.kind === 'stall_alert').length, 1);
+  assert.equal(saves, 0, 'duplicate stall alert must not call save()');
+});
+
+test('20-project snapshots group live sessions and call projectStore.snapshot once (no N×M storm)', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%210', name: 'sum-s1', kind: 'claude' },
+      { key: '%211', name: 'sum-s2', kind: 'claude' },
+    ],
+  });
+  const projectIds = [ctx.pid];
+  for (let i = 0; i < 19; i += 1) {
+    const dir = path.join(ctx.tmp, `proj-extra-${i}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const res = await fetch(`${ctx.base}/api/projects`, {
+      method: 'POST',
+      headers: ctx.headers,
+      body: JSON.stringify({ name: `SumProj${i}`, rootCwd: dir }),
+    });
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    projectIds.push(data.project.id);
+  }
+  assert.equal(projectIds.length, 20);
+  ctx.projectStore.assign(ctx.sessions['sum-s2'], projectIds[1]);
+
+  let snapCalls = 0;
+  const origSnapshot = ctx.projectStore.snapshot.bind(ctx.projectStore);
+  ctx.projectStore.snapshot = (...args) => {
+    snapCalls += 1;
+    return origSnapshot(...args);
+  };
+  const summaries = ctx.web.team.snapshotAllSummary();
+  assert.equal(Object.keys(summaries).length, 20);
+  assert.equal(snapCalls, 1, 'multi-project summary must not repeatedly snapshot projectStore');
+  for (const pid of projectIds) {
+    assert.ok(summaries[pid].swarmStats);
+    assert.equal(typeof summaries[pid].swarmStats.evidenceTotal, 'number');
+  }
+
+  snapCalls = 0;
+  const full = ctx.web.team.snapshotAll();
+  assert.equal(Object.keys(full).length, 20);
+  assert.equal(snapCalls, 1, 'full multi-project snapshot must not repeatedly snapshot projectStore');
+});
+
+test('modelswitch action whitelist returns 400 for unknown actions; check and check_stalls both detect stalls', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%212', name: 'ms-http', kind: 'claude', transcript: stallTranscript() }],
+  });
+  const post = async (body) => {
+    const res = await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/modelswitch`, {
+      method: 'POST',
+      headers: ctx.headers,
+      body: JSON.stringify(body),
+    });
+    return { res, data: await res.json().catch(() => ({})) };
+  };
+  let { res, data } = await post({ action: 'bogus-action' });
+  assert.equal(res.status, 400);
+  assert.equal(data.error, 'invalid action');
+  ({ res, data } = await post({ action: 'eval' }));
+  assert.equal(res.status, 400);
+  assert.equal(data.error, 'invalid action');
+
+  ({ res, data } = await post({ action: 'check_stalls' }));
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, true);
+  assert.ok(data.actions.some((a) => a.action === 'stall_alert' && a.sessionName === 'ms-http'));
+
+  ({ res, data } = await post({ action: 'check' }));
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, true);
+  assert.ok(data.actions.some((a) => a.action === 'stall_alert' && a.sessionName === 'ms-http'));
+});
+
+test('detached sessions are excluded from activeWorkers in swarm summary', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%213', name: 'ms-act', kind: 'claude' }],
+  });
+  const coordinator = ctx.web.team;
+  await coordinator.postBroadcast(ctx.pid, { from: 'user', text: 'init team', kind: 'note' });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = { 'ms-act': { id: 'ms-act', name: 'ms-act', role: 'Worker' } };
+  assert.equal(coordinator.getSwarmSummary(ctx.pid).roleStats.activeWorkers, 1);
+  ctx.projectStore.assign(ctx.sessions['ms-act'], null);
+  assert.equal(coordinator.getSwarmSummary(ctx.pid).roleStats.activeWorkers, 0);
+  assert.equal(coordinator.snapshotProject(ctx.pid).swarm.roleStats.activeWorkers, 0);
+});
+
+test('fmuxctl team evidence --verify requires an explicit valid --verdict', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-ctl-verdict-'));
+  const env = { ...process.env, FMUX_CONFIG: path.join(tmp, 'config.json'), HOME: tmp };
+  try {
+    const missing = spawnSync(process.execPath, [path.join(HERE, '..', 'bin', 'fmuxctl.mjs'), 'team', 'evidence', '--verify', 'e-1'], {
+      cwd: path.join(HERE, '..'),
+      env,
+      encoding: 'utf8',
+    });
+    assert.notEqual(missing.status, 0, 'missing --verdict must fail with non-zero exit');
+    assert.match(missing.stderr, /--verdict/);
+    const invalid = spawnSync(process.execPath, [path.join(HERE, '..', 'bin', 'fmuxctl.mjs'), 'team', 'evidence', '--verify', 'e-1', '--verdict', 'maybe'], {
+      cwd: path.join(HERE, '..'),
+      env,
+      encoding: 'utf8',
+    });
+    assert.notEqual(invalid.status, 0, 'invalid --verdict must fail with non-zero exit');
+    assert.match(invalid.stderr, /invalid --verdict/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

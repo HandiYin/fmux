@@ -228,7 +228,7 @@ test('resolveSwitchTarget generates downshift commands for every agent kind', ()
   assert.deepEqual(
     resolveSwitchTarget('agy', 'gemini-3.8-flash-medium', 'medium', 'downshift'),
     {
-      model: 'gemini-3.8-flash-medium',
+      model: 'gemini-3.8-flash-low',
       effort: 'low',
       command: '/effort low',
       commands: ['/effort low'],
@@ -951,4 +951,134 @@ test('static guard: src/model-switch.mjs never uses content hashing', () => {
   assert.equal(/sha256/i.test(source), false, 'must not contain sha256');
   assert.equal(/createHash/i.test(source), false, 'must not contain createHash');
   assert.equal(/node:crypto|crypto\./.test(source), false, 'must not import or call crypto');
+});
+
+test('credential assignment redaction masks API_KEY/PASSWORD/TOKEN/ACCESS_KEY values', () => {
+  const secret = 'API_KEY=supersecret123 PASSWORD: "hunter2pass" TOKEN=abcd1234 ACCESS_KEY=AKIA1234';
+  const turns = [{
+    prompt: `请执行任务 ${secret}`,
+    texts: [`输出 ${secret}`],
+    tools: [{ name: 'bash', summary: `env ${secret}`, output: secret }],
+  }];
+  const compact = renderCompactTrajectory(turns);
+  for (const value of ['supersecret123', 'hunter2pass', 'abcd1234', 'AKIA1234']) {
+    assert.ok(!compact.includes(value), `secret value ${value} must be redacted`);
+  }
+  assert.ok(compact.includes('<KEY>=[REDACTED]'));
+});
+
+test('step counting honors turn.toolCount, incremental turn growth, and missing-timestamp fallback', async () => {
+  const { fetchImpl, requests } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '方案已定',
+  }));
+  const t0 = 2_500_000_000_000;
+  const ctrl = new ModelSwitchController({ judgeEvery: 20, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 20 });
+  const truncatedTurn = (declared) => [{
+    prompt: 'truncated turn',
+    tools: Array.from({ length: 5 }, (_, i) => ({ name: 'read_file', summary: `f-${i}` })),
+    toolCount: declared,
+  }];
+  const first = await ctrl.evaluateSession({
+    sessionKey: 'tc-1',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: truncatedTurn(19),
+    now: t0,
+  });
+  assert.equal(first.action, 'none');
+  assert.equal(first.phase, 'below_threshold');
+  assert.equal(requests.length, 0);
+  const second = await ctrl.evaluateSession({
+    sessionKey: 'tc-1',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: truncatedTurn(22),
+    now: t0 + 100,
+  });
+  assert.equal(second.action, 'downshift');
+  assert.equal(requests.length, 1);
+  assert.equal(ctrl.snapshot().sessions['tc-1'].stepTotal, 22);
+
+  // Incremental delta across turn growth, even when turn.updatedAt changes or is absent.
+  const { fetchImpl: fetchImpl2, requests: requests2 } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '可降档',
+  }));
+  const ctrl2 = new ModelSwitchController({ judgeEvery: 8, cooldownMs: 0, apiKey: 'test-key', fetchImpl: fetchImpl2 });
+  ctrl2.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 8 });
+  const growTurns = (n) => [{
+    prompt: 'incremental growth',
+    updatedAt: t0 + n * 1000,
+    tools: Array.from({ length: n }, (_, i) => ({ name: 'read_file', summary: `g-${i}` })),
+  }];
+  const g1 = await ctrl2.evaluateSession({ sessionKey: 'grow-1', kind: 'claude', model: 'opus', effort: 'high', turns: growTurns(3), now: t0 });
+  assert.equal(g1.phase, 'below_threshold');
+  assert.equal(requests2.length, 0);
+  const g2 = await ctrl2.evaluateSession({ sessionKey: 'grow-1', kind: 'claude', model: 'opus', effort: 'high', turns: growTurns(6), now: t0 + 1000 });
+  assert.equal(g2.action, 'none');
+  assert.equal(requests2.length, 0);
+  const g3 = await ctrl2.evaluateSession({ sessionKey: 'grow-1', kind: 'claude', model: 'opus', effort: 'high', turns: growTurns(9), now: t0 + 2000 });
+  assert.equal(g3.action, 'downshift');
+  assert.equal(requests2.length, 1);
+  assert.equal(ctrl2.snapshot().sessions['grow-1'].stepTotal, 9);
+
+  // Missing ts everywhere still uses a monotonic evaluation clock so progression is not stuck.
+  const ctrl3 = new ModelSwitchController({ judgeEvery: 10 });
+  const noTsCalls = Array.from({ length: STALL_CALLS }, (_, i) => ({ name: 'read_file', summary: `no-ts-${i}` }));
+  assert.equal(ctrl3.checkStall('ts-fallback', noTsCalls, { now: t0 }), null);
+  const stalled = ctrl3.checkStall('ts-fallback', noTsCalls, { now: t0 + (STALL_MINUTES + 1) * 60_000 });
+  assert.ok(stalled);
+  assert.equal(stalled.signal, 'no_progress');
+});
+
+test('ModelSwitchController isolates per-pane-instance state when a pane key is reused', async () => {
+  const { fetchImpl, requests } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '可降档',
+  }));
+  const ctrl = new ModelSwitchController({ judgeEvery: 1, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const t0 = 2_600_000_000_000;
+  const down = await ctrl.evaluateSession({
+    sessionKey: '%70',
+    paneInstanceId: 'pane-A',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: healthyTurns(1),
+    now: t0,
+  });
+  assert.equal(down.action, 'downshift');
+  assert.equal(ctrl.snapshot().sessions['%70'].switchedDown, true);
+  assert.equal(ctrl.snapshot().sessions['%70'].originalModel, 'opus');
+
+  // Same pane key reused by a brand-new pane instance: old state/stall must be discarded.
+  const stalled = ctrl.checkStall('%70', stalledTurns(), { paneInstanceId: 'pane-B', now: t0 + 1000 });
+  assert.ok(stalled);
+  const fresh = ctrl.snapshot().sessions['%70'];
+  assert.equal(fresh.paneInstanceId, 'pane-B');
+  assert.equal(fresh.switchedDown, false);
+  assert.equal(fresh.originalModel, '');
+  assert.equal(fresh.originalEffort, '');
+  assert.equal(fresh.currentTarget, null);
+  assert.ok(fresh.lastStall, 'new pane keeps its own fresh stall state');
+
+  const again = await ctrl.evaluateSession({
+    sessionKey: '%70',
+    paneInstanceId: 'pane-B',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: healthyTurns(1),
+    now: t0 + 2000,
+  });
+  assert.equal(again.action, 'downshift', 'new pane must be judged from scratch, not inherit old cooldown/original model');
+  assert.equal(requests.length, 2);
 });
