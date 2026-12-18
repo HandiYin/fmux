@@ -30,7 +30,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const swarmInflight = new Map(); // projectId -> Promise
   const swarmEvidenceCache = new Map(); // `${projId}:${eid}` -> { detail, expanded, loading, error }
   const swarmBroadcastDraft = new Map(); // projectId -> text
-  const swarmBroadcastTargets = new Map(); // projectId -> target member name
+  const swarmBroadcastTargets = new Map(); // projectId -> explicitly selected target ('' = all teammates, non-empty = specific member)
+  const swarmBroadcastRosters = new Map(); // projectId -> latest rendered target names (fallback when live state unavailable)
   const FLOW_POS_KEY = 'fmux_flow_pos_v1';
   const flowState = {
     projectId: '',
@@ -3214,7 +3215,9 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       const n = Number(v);
       return Number.isFinite(n) ? n : fb;
     };
-    const judgeEveryRaw = Number(msRaw.judgeEvery);
+    const judgeEvery = (Number.isFinite(Number(msRaw.judgeEvery)) && Number(msRaw.judgeEvery) > 0)
+      ? Number(msRaw.judgeEvery)
+      : 10;
     return {
       evidence: {
         total: numOr(ev.total, recentEv.length),
@@ -3240,7 +3243,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       modelSwitch: {
         enabled: msRaw.enabled === true,
         mode: msRaw.mode === 'bidirectional' ? 'bidirectional' : 'one_way',
-        judgeEvery: Number.isFinite(judgeEveryRaw) && judgeEveryRaw >= 1 ? Math.floor(judgeEveryRaw) : 10,
+        judgeEvery,
         totalDownshifts: numOr(msRaw.totalDownshifts, 0),
         totalUpshifts: numOr(msRaw.totalUpshifts, 0),
         activeStalls: stalls,
@@ -3250,6 +3253,31 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       },
       timeline,
     };
+  }
+
+  function collectSwarmBroadcastTargetNames(projId, teamOverride = null, activeSessionsOverride = null) {
+    const names = [];
+    const seen = new Set();
+    const addName = (n) => {
+      const str = String(n || '').trim();
+      if (!str) return;
+      const key = str.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      names.push(str);
+    };
+    const sessions = Array.isArray(activeSessionsOverride)
+      ? activeSessionsOverride
+      : (Array.isArray(state.sessions)
+        ? state.sessions.filter((s) => s && s.projectId === projId && !s.hidden)
+        : []);
+    const team = teamOverride || state.teams?.[projId] || null;
+    for (const s of sessions) {
+      if (s && s.kind !== 'shell') addName(s.name);
+    }
+    const members = team && Array.isArray(team.members) ? team.members : [];
+    for (const m of members) addName(m?.name);
+    return names;
   }
 
   function setSwarmCache(projId, swarm, { fromTeam = false } = {}) {
@@ -3280,7 +3308,18 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         const data = await api(`/api/projects/${encodeURIComponent(projId)}/team/swarm`);
         const swarm = data?.swarm && typeof data.swarm === 'object' ? data.swarm : null;
         if (swarm) {
-          setSwarmCache(projId, swarm);
+          // Some /team/swarm snapshots omit modelSwitch.judgeEvery; keep the last value
+          // confirmed by a mutation response so user-configured intervals are not overwritten by 10.
+          const prevSwarm = swarmCache.get(projId)?.swarm || state.teams?.[projId]?.swarm || null;
+          const prevMs = prevSwarm?.modelSwitch && typeof prevSwarm.modelSwitch === 'object' ? prevSwarm.modelSwitch : null;
+          const nextMs = swarm.modelSwitch && typeof swarm.modelSwitch === 'object' ? swarm.modelSwitch : null;
+          const nextJudge = nextMs ? Number(nextMs.judgeEvery) : NaN;
+          const prevJudge = prevMs ? Number(prevMs.judgeEvery) : NaN;
+          if (!(Number.isFinite(nextJudge) && nextJudge > 0) && Number.isFinite(prevJudge) && prevJudge > 0) {
+            setSwarmCache(projId, { ...swarm, modelSwitch: { ...(nextMs || {}), judgeEvery: prevJudge } });
+          } else {
+            setSwarmCache(projId, swarm);
+          }
         } else {
           const prev = swarmCache.get(projId) || {};
           swarmCache.set(projId, { ...prev, error: '响应中缺少 swarm 数据', fetchedAt: Date.now() });
@@ -3329,6 +3368,17 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
     if (res.swarm && typeof res.swarm === 'object') {
       setSwarmCache(projId, res.swarm);
+    }
+    if (res.modelSwitch && typeof res.modelSwitch === 'object') {
+      const cached = swarmCache.get(projId);
+      const prevSwarm = cached?.swarm && typeof cached.swarm === 'object'
+        ? cached.swarm
+        : (state.teams?.[projId]?.swarm && typeof state.teams[projId].swarm === 'object' ? state.teams[projId].swarm : {});
+      const prevMs = prevSwarm.modelSwitch && typeof prevSwarm.modelSwitch === 'object' ? prevSwarm.modelSwitch : {};
+      setSwarmCache(projId, {
+        ...prevSwarm,
+        modelSwitch: { ...prevMs, ...res.modelSwitch },
+      });
     }
   }
 
@@ -3388,12 +3438,33 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         body: JSON.stringify({ verdict, note: '', verifiedBy: 'user' }),
       });
       const key = `${projId}:${eid}`;
-      const cachedDetail = swarmEvidenceCache.get(key);
-      if (cachedDetail?.detail) {
-        cachedDetail.detail = {
-          ...cachedDetail.detail,
-          verification: { ...(cachedDetail.detail.verification || {}), status: verdict, verifiedBy: 'user' },
-        };
+      const cur = swarmEvidenceCache.get(key) || {};
+      const updatedEntry = res?.entry && typeof res.entry === 'object'
+        ? res.entry
+        : (res?.evidence && typeof res.evidence === 'object' ? res.evidence : null);
+      if (updatedEntry) {
+        const prevDetail = cur.detail && typeof cur.detail === 'object' ? cur.detail : {};
+        const prevVerification = prevDetail.verification && typeof prevDetail.verification === 'object' ? prevDetail.verification : {};
+        const nextVerification = updatedEntry.verification && typeof updatedEntry.verification === 'object' ? updatedEntry.verification : {};
+        swarmEvidenceCache.set(key, {
+          ...cur,
+          detail: {
+            ...prevDetail,
+            ...updatedEntry,
+            verification: { ...prevVerification, ...nextVerification },
+          },
+          loading: false,
+          error: '',
+        });
+      } else if (cur.detail) {
+        const prevVerification = cur.detail.verification && typeof cur.detail.verification === 'object' ? cur.detail.verification : {};
+        swarmEvidenceCache.set(key, {
+          ...cur,
+          detail: {
+            ...cur.detail,
+            verification: { ...prevVerification, status: verdict, verifiedBy: 'user', verifiedAt: Date.now() },
+          },
+        });
       }
       await refreshSwarmAfterAction(projId, res);
     } catch (err) {
@@ -3465,6 +3536,21 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       };
     }
 
+    const checkBtn = q('#swarmMsCheckStalls');
+    if (checkBtn) {
+      checkBtn.onclick = () => {
+        if (checkBtn.disabled) return;
+        void runSwarmAction(checkBtn, async () => {
+          const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'check_stalls' }),
+          });
+          await refreshSwarmAfterAction(projId, res);
+        });
+      };
+    }
+
     const evalBtn = q('#swarmMsEvaluate');
     if (evalBtn) {
       evalBtn.onclick = () => {
@@ -3484,18 +3570,56 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (form) {
       const textEl = q('#swarmBroadcastText');
       const targetEl = q('#swarmBroadcastTarget');
+      const errEl = q('#swarmBroadcastError');
+      const clearFormError = () => {
+        if (errEl) {
+          errEl.textContent = '';
+          errEl.style.display = 'none';
+        }
+      };
+      const showFormError = (msg) => {
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.style.display = '';
+        } else {
+          alert(msg);
+        }
+      };
       if (textEl) {
         textEl.value = swarmBroadcastDraft.get(projId) || '';
-        textEl.oninput = () => { swarmBroadcastDraft.set(projId, textEl.value); };
+        textEl.oninput = () => {
+          swarmBroadcastDraft.set(projId, textEl.value);
+          clearFormError();
+        };
       }
       if (targetEl) {
-        targetEl.onchange = () => { swarmBroadcastTargets.set(projId, targetEl.value); };
+        targetEl.onchange = () => {
+          // Explicitly persist '' for "all teammates" instead of treating it as "no choice".
+          swarmBroadcastTargets.set(projId, String(targetEl.value || ''));
+          clearFormError();
+        };
       }
       form.onsubmit = async (e) => {
         e.preventDefault();
         const text = String(textEl?.value || '').trim();
         if (!text) { textEl?.focus(); return; }
-        const target = targetEl?.value || '';
+        clearFormError();
+        let target = swarmBroadcastTargets.has(projId)
+          ? String(swarmBroadcastTargets.get(projId) || '')
+          : String(targetEl?.value || '');
+        if (target) {
+          const liveNames = (Array.isArray(state.sessions) || Boolean(state.teams?.[projId]))
+            ? collectSwarmBroadcastTargetNames(projId)
+            : (swarmBroadcastRosters.get(projId) || []);
+          const liveMatch = liveNames.find((n) => n.toLowerCase() === target.toLowerCase());
+          if (!liveMatch) {
+            // Never silently downgrade a missing specific target to an all-teammates broadcast.
+            swarmBroadcastTargets.set(projId, target);
+            showFormError(`目标成员已离线或移出项目，请重新选择后再发送（@${target}）`);
+            return;
+          }
+          target = liveMatch;
+        }
         const submitBtn = form.querySelector('button[type="submit"]');
         if (submitBtn?.disabled) return;
         await runSwarmAction(submitBtn, async () => {
@@ -3504,8 +3628,16 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ from: 'user', text, target, kind: 'note', push: true }),
           });
+          if (res && res.targetMissing) {
+            const missingRaw = typeof res.targetMissing === 'string' ? res.targetMissing.trim() : '';
+            const missingName = missingRaw || target || '';
+            if (missingName) swarmBroadcastTargets.set(projId, missingName);
+            showFormError(`目标成员已离线或移出项目，请重新选择后再发送${missingName ? `（@${missingName}）` : ''}`);
+            return;
+          }
           swarmBroadcastDraft.set(projId, '');
           if (textEl) textEl.value = '';
+          clearFormError();
           await refreshSwarmAfterAction(projId, res);
         });
       };
@@ -3541,7 +3673,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               <span class="swarm-kicker">MODEL SWITCH // 智能省额切模型</span>
               <span id="swarmMsStatus" class="u-chip">未加载</span>
             </div>
-            <span class="swarm-muted">会话卡住时临时切到轻量模型，恢复后回到原模型</span>
+            <span class="swarm-muted">常规执行降档省额（强模型 → 轻量模型），卡死回切强模（轻量模型 → 强模型）</span>
           </div>
           <div class="swarm-ms-bar">
             <button id="swarmMsToggle" type="button" class="btn xs solid">开启</button>
@@ -3554,7 +3686,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             <label class="swarm-field">评估间隔
               <select id="swarmMsJudgeEvery"></select>
             </label>
-            <button id="swarmMsEvaluate" type="button" class="btn xs cyan">立即检测</button>
+            <button id="swarmMsCheckStalls" type="button" class="btn xs ghost" title="纯只读卡死检查：不调用裁判、不切换模型">仅检查卡死</button>
+            <button id="swarmMsEvaluate" type="button" class="btn xs cyan" title="按当前开关与评估间隔运行裁判，可能触发实际切模型">运行切模评估</button>
           </div>
           <div id="swarmMsKpis" class="swarm-kpis"></div>
           <div id="swarmMsStalls" class="swarm-stalls"></div>
@@ -3577,6 +3710,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             <select id="swarmBroadcastTarget" title="广播目标"><option value="">全体队友</option></select>
             <button type="submit" class="btn xs solid">发送广播</button>
           </form>
+          <div id="swarmBroadcastError" class="swarm-bc-err swarm-ev-err" role="alert" style="display:none;margin-top:4px"></div>
           <div id="swarmBroadcastList" class="swarm-bc-list"></div>
         </section>
       </div>
@@ -3698,9 +3832,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           const dirCls = dir === 'downshift' ? 'downshift' : (dir === 'upshift' ? 'upshift' : 'other');
           const from = String(item.fromModel || item.from || '');
           const to = String(item.toModel || item.to || '');
-          const dirLbl = dir === 'downshift' ? '↓ 降档' : (dir === 'upshift' ? '↑ 回升' : '切换');
+          const dirLbl = dir === 'downshift' ? '↓ 降档省额' : (dir === 'upshift' ? '↑ 回切强模' : '切换');
+          const dirTitle = dir === 'downshift'
+            ? '降档省额：强模型 → 轻量模型'
+            : (dir === 'upshift' ? '回切强模：轻量模型 → 强模型' : '');
           return `<div class="swarm-sw-row dir-${dirCls}">
-            <span class="swarm-sw-dir">${esc(dirLbl)}</span>
+            <span class="swarm-sw-dir"${dirTitle ? ` title="${esc(dirTitle)}"` : ''}>${esc(dirLbl)}</span>
             <span class="swarm-sw-models">${esc(from || '—')} → ${esc(to || '—')}</span>
             ${item.sessionKey ? `<span class="swarm-sw-sess">${esc(item.sessionKey)}</span>` : ''}
             ${item.phase ? `<span class="swarm-sw-phase">${esc(item.phase)}</span>` : ''}
@@ -3723,13 +3860,34 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const evListEl = pane.querySelector('#swarmEvidenceList');
     if (evListEl) {
       const evRows = sw.evidence.recent;
+      // Reconcile expanded detail cache against the newest server verification record.
+      for (const ev of evRows) {
+        const eid = String(ev?.id || '');
+        if (!eid) continue;
+        const key = `${projId}:${eid}`;
+        const cachedEv = swarmEvidenceCache.get(key);
+        if (!cachedEv?.detail) continue;
+        const remoteV = ev.verification && typeof ev.verification === 'object' ? ev.verification : null;
+        if (!remoteV) continue;
+        const localV = cachedEv.detail.verification && typeof cachedEv.detail.verification === 'object' ? cachedEv.detail.verification : {};
+        const localAt = Number(localV.verifiedAt) || 0;
+        const remoteAt = Number(remoteV.verifiedAt) || 0;
+        const localStatus = String(localV.status || 'unverified');
+        const remoteStatus = String(remoteV.status || 'unverified');
+        if (remoteAt > localAt || remoteStatus !== localStatus) {
+          cachedEv.detail = {
+            ...cachedEv.detail,
+            verification: { ...localV, ...remoteV },
+          };
+        }
+      }
       const evSig = JSON.stringify([
         projId,
-        evRows.map((ev) => [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, ev.verification?.status, ev.verification?.verifiedBy, ev.ts]),
+        evRows.map((ev) => [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, ev.verification?.status, ev.verification?.verifiedBy, ev.verification?.verifiedAt, ev.ts]),
         evRows.map((ev) => {
           const c = swarmEvidenceCache.get(`${projId}:${ev.id}`);
           if (!c) return null;
-          return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, c.detail?.verification?.status, c.detail?.verification?.verifiedBy, c.detail?.verification?.verifyNote];
+          return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, c.detail?.verification?.status, c.detail?.verification?.verifiedBy, c.detail?.verification?.verifiedAt, c.detail?.verification?.verifyNote];
         }),
       ]);
       if (evListEl.dataset.sig !== evSig) {
@@ -3810,30 +3968,28 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     // (c) Live Broadcast card
     const targetSel = pane.querySelector('#swarmBroadcastTarget');
     if (targetSel) {
-      const names = [];
-      const seen = new Set();
-      const addName = (n) => {
-        const s = String(n || '').trim();
-        if (!s) return;
-        const k = s.toLowerCase();
-        if (seen.has(k)) return;
-        seen.add(k);
-        names.push(s);
-      };
-      for (const s of (activeSessions || [])) {
-        if (s && s.kind !== 'shell') addName(s.name);
-      }
-      for (const m of (Array.isArray(team?.members) ? team.members : [])) addName(m?.name);
-      const optSig = names.join('|');
+      const names = collectSwarmBroadcastTargetNames(projId, team, activeSessions);
+      swarmBroadcastRosters.set(projId, names);
+      const savedTarget = swarmBroadcastTargets.has(projId)
+        ? String(swarmBroadcastTargets.get(projId) || '')
+        : '';
+      const matchedTarget = savedTarget ? names.find((n) => n.toLowerCase() === savedTarget.toLowerCase()) : '';
+      const missingTarget = savedTarget && !matchedTarget ? savedTarget : '';
+      const optSig = JSON.stringify([names, missingTarget]);
       if (targetSel.dataset.sig !== optSig) {
         targetSel.dataset.sig = optSig;
-        const curVal = targetSel.value;
         targetSel.innerHTML = '<option value="">全体队友</option>'
+          + (missingTarget ? `<option value="${esc(missingTarget)}">@${esc(missingTarget)}（已离线或移出项目）</option>` : '')
           + names.map((n) => `<option value="${esc(n)}">@${esc(n)}</option>`).join('');
-        const wanted = swarmBroadcastTargets.get(projId) || curVal;
-        const match = wanted ? names.find((n) => n.toLowerCase() === wanted.toLowerCase()) : '';
-        targetSel.value = match || '';
-        if (!match) swarmBroadcastTargets.delete(projId);
+        if (missingTarget) {
+          // Keep the explicit selected target visible and selected so it can never fall back to all.
+          targetSel.value = missingTarget;
+        } else if (matchedTarget) {
+          targetSel.value = matchedTarget;
+          if (matchedTarget !== savedTarget) swarmBroadcastTargets.set(projId, matchedTarget);
+        } else {
+          targetSel.value = '';
+        }
       }
     }
     const bcListEl = pane.querySelector('#swarmBroadcastList');
