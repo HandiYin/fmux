@@ -275,7 +275,8 @@ export class ProjectContextRefresher {
         body: JSON.stringify({
           model: m,
           temperature: 0.2,
-          max_tokens: 2600,
+          max_tokens: 4000,
+          ...(m === 'deepseek-flash' ? { thinking: { type: 'disabled' } } : {}),
           messages: [
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user', content: userPrompt },
