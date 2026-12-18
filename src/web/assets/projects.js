@@ -31,7 +31,6 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const swarmEvidenceCache = new Map(); // `${projId}:${eid}` -> { detail, expanded, loading, error }
   const swarmBroadcastDraft = new Map(); // projectId -> text
   const swarmBroadcastTargets = new Map(); // projectId -> explicitly selected target ('' = all teammates, non-empty = specific member)
-  const swarmBroadcastRosters = new Map(); // projectId -> latest rendered target names (fallback when live state unavailable)
   const FLOW_POS_KEY = 'fmux_flow_pos_v1';
   const flowState = {
     projectId: '',
@@ -3255,7 +3254,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     };
   }
 
-  function collectSwarmBroadcastTargetNames(projId, teamOverride = null, activeSessionsOverride = null) {
+  function collectSwarmBroadcastTargetNames(projId) {
     const names = [];
     const seen = new Set();
     const addName = (n) => {
@@ -3266,17 +3265,14 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       seen.add(key);
       names.push(str);
     };
-    const sessions = Array.isArray(activeSessionsOverride)
-      ? activeSessionsOverride
-      : (Array.isArray(state.sessions)
-        ? state.sessions.filter((s) => s && s.projectId === projId && !s.hidden)
-        : []);
-    const team = teamOverride || state.teams?.[projId] || null;
+    // Strict realtime online membership: derive targets only from current project live sessions,
+    // never from stale team.members rows (offline/removed members must not be selectable or pass submit validation).
+    const sessions = Array.isArray(state.sessions) ? state.sessions : [];
     for (const s of sessions) {
-      if (s && s.kind !== 'shell') addName(s.name);
+      if (!s || s.projectId !== projId || s.hidden || s.dormant) continue;
+      if (s.kind === 'shell') continue;
+      addName(s.name);
     }
-    const members = team && Array.isArray(team.members) ? team.members : [];
-    for (const m of members) addName(m?.name);
     return names;
   }
 
@@ -3544,7 +3540,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'check_stalls' }),
+            body: JSON.stringify({ action: 'check' }),
           });
           await refreshSwarmAfterAction(projId, res);
         });
@@ -3608,9 +3604,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           ? String(swarmBroadcastTargets.get(projId) || '')
           : String(targetEl?.value || '');
         if (target) {
-          const liveNames = (Array.isArray(state.sessions) || Boolean(state.teams?.[projId]))
-            ? collectSwarmBroadcastTargetNames(projId)
-            : (swarmBroadcastRosters.get(projId) || []);
+          // Always validate against current realtime online sessions (fail closed, no stale roster fallback).
+          const liveNames = collectSwarmBroadcastTargetNames(projId);
           const liveMatch = liveNames.find((n) => n.toLowerCase() === target.toLowerCase());
           if (!liveMatch) {
             // Never silently downgrade a missing specific target to an all-teammates broadcast.
@@ -3872,9 +3867,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         const localV = cachedEv.detail.verification && typeof cachedEv.detail.verification === 'object' ? cachedEv.detail.verification : {};
         const localAt = Number(localV.verifiedAt) || 0;
         const remoteAt = Number(remoteV.verifiedAt) || 0;
+        const localHasVerifiedAt = localAt > 0;
         const localStatus = String(localV.status || 'unverified');
         const remoteStatus = String(remoteV.status || 'unverified');
-        if (remoteAt > localAt || remoteStatus !== localStatus) {
+        // Never let an older server snapshot overwrite a newer local verification result.
+        if (remoteAt > localAt || (!localHasVerifiedAt && remoteStatus !== localStatus)) {
           cachedEv.detail = {
             ...cachedEv.detail,
             verification: { ...localV, ...remoteV },
@@ -3968,8 +3965,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     // (c) Live Broadcast card
     const targetSel = pane.querySelector('#swarmBroadcastTarget');
     if (targetSel) {
-      const names = collectSwarmBroadcastTargetNames(projId, team, activeSessions);
-      swarmBroadcastRosters.set(projId, names);
+      const names = collectSwarmBroadcastTargetNames(projId);
       const savedTarget = swarmBroadcastTargets.has(projId)
         ? String(swarmBroadcastTargets.get(projId) || '')
         : '';
