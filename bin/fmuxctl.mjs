@@ -31,7 +31,7 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team init <session> [--project P] [--no-inject]
                                           designate an existing session as project Supervisor
   fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--task T-01] [--force] [--prompt TEXT]
-                                          launch a temporary worker session (auto-retired when done, resumable on demand)
+                                          launch a temporary worker session (default --agent dsh, auto-retired when done, resumable on demand)
   fmuxctl team retire <worker> [--project P] [--reason TEXT] [--force]
                                           kill a Lead-spawned temporary worker & save its conversation ID (user sessions protected)
   fmuxctl team revive <worker> [--project P] [--force] [--prompt TEXT]
@@ -394,7 +394,7 @@ async function main() {
         if (json || all) return console.log(JSON.stringify(snap, null, 2));
         const cMode = String(snap.autoCouncilMode || 'commit_pr').toUpperCase();
         console.log(`=== TEAM: ${snap.projectName || snap.projectId} (${snap.autoDispatch ? 'AUTO' : 'PAUSED'} · Council-Auto: ${cMode}) ===`);
-        console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'} · Reviewer: ${snap.reviewerModel || 'gemini-4-carbon-high'} (max ${snap.councilMaxRounds || 5}R)`);
+        console.log(`Supervisor: ${snap.supervisorName ? `👑 ${snap.supervisorName}` : '(未指定)'} · Reviewer: ${snap.reviewerModel || 'codex:gpt-6.3-astra'} (max ${snap.councilMaxRounds || 5}R)`);
         if (snap.activeProposition) {
           const pr = snap.activeProposition;
           console.log(`Proposition: ${pr.id} [${String(pr.stage || '').toUpperCase()}] ${String(pr.prompt || '').replace(/\s+/g, ' ').slice(0, 88)}`);
@@ -453,7 +453,7 @@ async function main() {
         return printAck(await call('team.supervisor', { project, cwd, sessionRef, spawn, name: sessionRef, agent, prompt, injectProtocol }));
       }
       if (sub === 'spawn') {
-        const agent = take(args, '--agent') || 'codex';
+        const agent = take(args, '--agent') || 'dsh';
         const role = take(args, '--role') || '';
         const taskId = take(args, '--task') || '';
         const taskTitle = take(args, '--title') || '';

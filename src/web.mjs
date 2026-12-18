@@ -14,7 +14,7 @@ import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
-import { DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
+import { DEFAULT_WORKER_AGENT, DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
@@ -1558,7 +1558,7 @@ export function startWebServer({
           const body = await readJsonBody(req, 512 * 1024);
           const out = await teamCoordinator.spawnWorker(projId, {
             name: body.name || '',
-            agent: body.agent || 'codex',
+            agent: body.agent || DEFAULT_WORKER_AGENT,
             role: body.role || '',
             prompt: body.prompt || '',
             taskId: body.taskId || '',

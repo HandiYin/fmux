@@ -867,15 +867,18 @@ test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict 
   h.router.tmux.newSession = async (opts) => {
     createdCommands.push(opts);
     const key = `%${++seqKey}`;
+    const isCodex = /^\s*codex\b/.test(opts.command || '');
     const next = session({
       key,
       name: opts.name,
       tmuxSession: opts.name,
-      kind: 'agy',
+      kind: isCodex ? 'codex' : 'agy',
       cwd: opts.cwd,
       status: 'idle',
-      model: opts.command.includes('hydrogen-xhigh') ? 'Gemini 4 Hydrogen · xhigh' : 'Gemini 4 Carbon · high',
-      effort: opts.command.includes('hydrogen-xhigh') ? 'xhigh' : 'high',
+      model: isCodex
+        ? 'gpt-6.3-astra'
+        : (opts.command.includes('hydrogen-xhigh') ? 'Gemini 4 Hydrogen · xhigh' : 'Gemini 4 Carbon · high'),
+      effort: isCodex ? 'high' : (opts.command.includes('hydrogen-xhigh') ? 'xhigh' : 'high'),
       unitId: createdCommands.length + 10,
     });
     h.router.registry.sessions.set(next.key, next);
@@ -927,14 +930,17 @@ test('Team 2.0 end-to-end: Dual-Leader Council (5-round cap, hard gate, verdict 
   await h.router.api['team.board.add']({ cwd: repoDir, title: '构建训练数据包', deliverable: 'npz数据包', assignee: 'w-alpha' });
   await h.router.api['team.board.add']({ cwd: repoDir, title: '打包回归验收', assignee: 'w-beta', dependsOn: ['T-01'] });
 
-  // 3) Open Dual-Leader Council C-01 gating T-01 (default gemini-4-carbon-high)
+  // 3) Open Dual-Leader Council C-01 gating T-01 (default reviewer is Codex GPT-6.3-Astra · high)
   const c1 = await h.router.api['team.council.open']({
     cwd: repoDir, topic: '数据包结构与验证方案评审', brief: '生成 6 条样本 npz 并跑零依赖校验', taskIds: ['T-01'],
   });
   assert.equal(c1.ok, true);
   assert.equal(c1.council.id, 'C-01');
-  assert.equal(c1.council.reviewerModel, 'gemini-4-carbon-high');
-  assert.match(createdCommands.at(-1).command, /--model\s+'?gemini-4-carbon-high'?/);
+  assert.equal(c1.council.reviewerModel, 'codex:gpt-6.3-astra');
+  assert.equal(c1.reviewers.length, 1, 'default codex reviewer must be single primary (no duplicate parallel codex)');
+  assert.match(createdCommands.at(-1).command, /^\s*codex\b/);
+  assert.match(createdCommands.at(-1).command, /--model\s+'?gpt-6\.3-astra'?/);
+  assert.match(createdCommands.at(-1).command, /model_reasoning_effort="high"/);
   assert.match(createdCommands.at(-1).command, /DUAL_LEADER_REVIEWER_PROTOCOL/);
   assert.match(createdCommands.at(-1).command, /RealGT 共 34 物体/);
 
@@ -1243,14 +1249,15 @@ test('Council button & Commit/PR auto-trigger lifecycle: normal chat stays unblo
   h.router.tmux.newSession = async (opts) => {
     createdCommands.push(opts);
     const key = `%${++seqKey}`;
+    const isCodex = /^\s*codex\b/.test(opts.command || '');
     const next = session({
       key,
       name: opts.name,
       tmuxSession: opts.name,
-      kind: 'agy',
+      kind: isCodex ? 'codex' : 'agy',
       cwd: opts.cwd,
       status: 'idle',
-      model: 'Gemini 4 Carbon · high',
+      model: isCodex ? 'gpt-6.3-astra' : 'Gemini 4 Carbon · high',
       effort: 'high',
       unitId: seqKey,
     });
@@ -1805,13 +1812,15 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
     method: 'POST', headers, body: JSON.stringify({ sessionRef: '%1', injectProtocol: false }),
   });
 
-  // 1) Open Plan Council -> spawns BOTH Gemini Carbon (agy) AND Codex Astra (codex --model gpt-6.3-astra) in parallel!
+  // 1) Explicit non-codex primary (gemini-4-carbon-high) stays backward-compatible:
+  //    spawns BOTH Gemini Carbon (agy) AND Codex Astra (codex --model gpt-6.3-astra · high) in parallel!
   const cPlan = await h.router.api['team.council.open']({
     project: pid,
     topic: '双模型架构评审',
     brief: '核查新方案',
     phase: 'plan',
     propositionId: 'P-01',
+    model: 'gemini-4-carbon-high',
   });
   assert.equal(cPlan.reviewers.length, 2, 'dual-reviewer council must launch both agy and codex reviewers');
   const agyRev = cPlan.reviewers.find((r) => r.agent === 'agy');
@@ -1819,7 +1828,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
   assert.ok(agyRev && codexRev, 'both agy and codex reviewers must be present');
   const codexSpawn = spawned.find((s) => s.name === codexRev.name);
   assert.match(codexSpawn.command, /--model 'gpt-6\.3-astra'/);
-  assert.match(codexSpawn.command, /model_reasoning_effort="xhigh"/);
+  assert.match(codexSpawn.command, /model_reasoning_effort="high"/);
 
   // 2) First reviewer approves -> waits for peer reviewer!
   const v1 = await h.router.api['team.council.verdict']({
@@ -1860,6 +1869,7 @@ test('Parallel Codex Astra + Gemini Carbon dual-reviewer Council, Plan->Accept R
     brief: '核查最终交付',
     phase: 'accept',
     propositionId: 'P-01',
+    model: 'gemini-4-carbon-high',
   });
   assert.equal(cAccept.reusedReviewer, true, 'Acceptance Council must reuse Plan Reviewers');
   assert.equal(spawned.length, spawnCountBeforeAccept, 'reusing live Plan Reviewers must NOT cold-spawn new sessions');

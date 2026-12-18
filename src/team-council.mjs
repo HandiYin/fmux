@@ -1,16 +1,16 @@
 import { oneLine } from './util.mjs';
 
-export const DEFAULT_REVIEWER_MODEL = 'gemini-4-carbon-high';
+export const DEFAULT_REVIEWER_MODEL = 'codex:gpt-6.3-astra';
 export const DEFAULT_CODEX_REVIEWER_MODEL = 'gpt-6.3-astra';
-export const DEFAULT_CODEX_REVIEWER_EFFORT = 'xhigh';
+export const DEFAULT_CODEX_REVIEWER_EFFORT = 'high';
 export const DEFAULT_COUNCIL_MAX_ROUNDS = 5;
 export const MAX_COUNCIL_ROUNDS_CAP = 8;
 export const REVIEWER_MODEL_CHOICES = [
-  { id: 'gemini-4-carbon-high', label: 'Carbon · high (默认)' },
+  { id: 'codex:gpt-6.3-astra', label: 'Codex · gpt-6.3-astra · high (默认验收裁判)' },
+  { id: 'gemini-4-carbon-high', label: 'Carbon · high' },
   { id: 'gemini-4-hydrogen-xhigh', label: 'Hydrogen · xhigh' },
   { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 · high' },
   { id: 'gemini-4-neon-xhigh', label: 'Neon · xhigh' },
-  { id: 'codex:gpt-6.3-astra', label: 'Codex · gpt-6.3-astra · xhigh (并行第二审)' },
   { id: 'codex:gpt-6.2-astra', label: 'Codex · gpt-6.2-astra (备选)' },
 ];
 

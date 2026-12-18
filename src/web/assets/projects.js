@@ -4175,20 +4175,28 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         if (!sw.worktrees.length) {
           wtEl.innerHTML = '<div class="team-empty">暂无隔离分支记录</div>';
         } else {
-          wtEl.innerHTML = `<table class="swarm-table">
+          const activeWt = sw.worktrees.filter((w) => String(w.status || '').toLowerCase() !== 'retired');
+          const retiredWt = sw.worktrees.filter((w) => String(w.status || '').toLowerCase() === 'retired');
+          const renderRows = (list) => list.map((w) => {
+            const st = String(w.status || '').toLowerCase();
+            const stLbl = SWARM_WORKTREE_STATUS[st] || w.status || '—';
+            const stCls = st && /^[a-z_]+$/.test(st) ? `st-${st}` : '';
+            return `<tr>
+              <td><div class="swarm-wt-member"><strong>${esc(String(w.member || w.sid || '—'))}</strong>${w.spawnedBy ? `<span class="swarm-sub">${esc(String(w.spawnedBy))}</span>` : ''}</div></td>
+              <td>${esc(String(w.role || 'Worker'))}</td>
+              <td><code class="swarm-wt-branch" title="${esc(String(w.branch || ''))}">${esc(String(w.branch || '—'))}</code>${w.worktree ? `<span class="swarm-wt-path" title="${esc(String(w.worktree))}">${esc(String(w.worktree))}</span>` : ''}</td>
+              <td>${esc(String(w.activeTaskId || '—'))}</td>
+              <td><span class="swarm-badge ${stCls}">${esc(String(stLbl))}</span></td>
+            </tr>`;
+          }).join('');
+          const renderTable = (list) => `<table class="swarm-table">
             <thead><tr><th>成员</th><th>角色</th><th>分支</th><th>当前任务</th><th>状态</th></tr></thead>
-            <tbody>${sw.worktrees.map((w) => {
-              const st = String(w.status || '').toLowerCase();
-              const stLbl = SWARM_WORKTREE_STATUS[st] || w.status || '—';
-              const stCls = st && /^[a-z_]+$/.test(st) ? `st-${st}` : '';
-              return `<tr>
-                <td><div class="swarm-wt-member"><strong>${esc(String(w.member || w.sid || '—'))}</strong>${w.spawnedBy ? `<span class="swarm-sub">${esc(String(w.spawnedBy))}</span>` : ''}</div></td>
-                <td>${esc(String(w.role || 'Worker'))}</td>
-                <td><code class="swarm-wt-branch" title="${esc(String(w.branch || ''))}">${esc(String(w.branch || '—'))}</code>${w.worktree ? `<span class="swarm-wt-path" title="${esc(String(w.worktree))}">${esc(String(w.worktree))}</span>` : ''}</td>
-                <td>${esc(String(w.activeTaskId || '—'))}</td>
-                <td><span class="swarm-badge ${stCls}">${esc(String(stLbl))}</span></td>
-              </tr>`;
-            }).join('')}</tbody></table>`;
+            <tbody>${renderRows(list)}</tbody></table>`;
+          const activeHtml = activeWt.length ? renderTable(activeWt) : '<div class="team-empty">暂无活跃隔离分支记录</div>';
+          const retiredHtml = retiredWt.length
+            ? `<details class="swarm-retired-fold"><summary>历史已回收 Worktree (${retiredWt.length})</summary>${renderTable(retiredWt)}</details>`
+            : '';
+          wtEl.innerHTML = `${activeHtml}${retiredHtml}`;
         }
       }
     }
@@ -4729,11 +4737,12 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const modelSel = $('projCouncilModelSel');
     if (modelSel) {
       const choices = team.reviewerModelChoices || [
-        { id: 'gemini-4-carbon-high', label: 'Carbon · high (默认)' },
+        { id: 'codex:gpt-6.3-astra', label: 'Codex · gpt-6.3-astra · high (默认验收裁判)' },
+        { id: 'gemini-4-carbon-high', label: 'Carbon · high' },
         { id: 'gemini-4-hydrogen-xhigh', label: 'Hydrogen · xhigh' },
         { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 · high' },
       ];
-      const serverModel = team.reviewerModel || 'gemini-4-carbon-high';
+      const serverModel = team.reviewerModel || 'codex:gpt-6.3-astra';
       const mSig = JSON.stringify([projId, choices, serverModel]);
       if (modelSel.dataset.sig !== mSig) {
         modelSel.dataset.sig = mSig;
@@ -4744,7 +4753,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         modelSel.value = serverModel;
       }
       modelSel.onchange = async () => {
-        const prev = (state.teams || {})[projId]?.reviewerModel || 'gemini-4-carbon-high';
+        const prev = (state.teams || {})[projId]?.reviewerModel || 'codex:gpt-6.3-astra';
         try {
           const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/config`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -5003,7 +5012,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/spawn`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent: hubAgent || 'codex', role: role.trim(), prompt: task.trim(), useWorktree, spawnedBy: 'user' }),
+          body: JSON.stringify({ agent: 'dsh', role: role.trim(), prompt: task.trim(), useWorktree, spawnedBy: 'user' }),
         });
         if (res.team) state.teams = { ...(state.teams || {}), [projId]: res.team };
         if (res.session?.key) registerRecentlyCreated?.(res.session);
@@ -5029,7 +5038,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (tasksRaw === null) return;
     const taskIds = tasksRaw.split(',').map((s) => s.trim()).filter(Boolean);
     const teamNow = (state.teams || {})[projId];
-    const model = $('projCouncilModelSel')?.value || teamNow?.reviewerModel || 'gemini-4-carbon-high';
+    const model = $('projCouncilModelSel')?.value || teamNow?.reviewerModel || 'codex:gpt-6.3-astra';
     const b1 = $('projTeamOpenCouncil');
     const b2 = $('projCouncilNewBtn');
     councilOpenBusy = true;

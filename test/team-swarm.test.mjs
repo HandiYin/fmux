@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { SessionQueueManager } from '../src/web/queue.mjs';
-import { hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
+import { buildSupervisorProtocolPrompt, DEFAULT_CODEX_REVIEWER_EFFORT, DEFAULT_CODEX_REVIEWER_MODEL, DEFAULT_REVIEWER_MODEL, DEFAULT_WORKER_AGENT, hasAgyPromptDraft, REVIEWER_MODEL_CHOICES, TeamCoordinator } from '../src/team.mjs';
 import { harness, session } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2089,4 +2089,156 @@ test('team.load sanitizes legacy lastStall and stall_alert swarmEvents before sn
   for (const leaked of ['legacytok_123456', 'PASSWORD', 'curl -d']) {
     assert.ok(!persistedAfter.includes(leaked), `saved teams.json leaked ${leaked}`);
   }
+});
+
+test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default reviewer, protocol prompt, fallback & dual-reviewer compatibility', async (t) => {
+  assert.equal(DEFAULT_WORKER_AGENT, 'dsh');
+  assert.equal(DEFAULT_REVIEWER_MODEL, 'codex:gpt-6.3-astra');
+  assert.equal(DEFAULT_CODEX_REVIEWER_MODEL, 'gpt-6.3-astra');
+  assert.equal(DEFAULT_CODEX_REVIEWER_EFFORT, 'high');
+  assert.equal(REVIEWER_MODEL_CHOICES[0].id, 'codex:gpt-6.3-astra');
+  assert.match(REVIEWER_MODEL_CHOICES[0].label, /gpt-6\.3-astra.*high.*默认验收裁判/);
+
+  const ctx = await setupSwarmTest(t);
+  ctx.h.cfg.agents.dsh = { flags: '', command: 'dsh-tui', continue: 'dsh-tui -c', resume: 'dsh-tui --resume {id}', promptFlag: '--' };
+  ctx.h.cfg.agents.codex = {
+    flags: '--dangerously-bypass-approvals-and-sandbox',
+    command: 'codex {flags}',
+    continue: 'codex {flags} resume --last',
+    resume: 'codex {flags} resume {id}',
+    promptFlag: null,
+  };
+  const created = [];
+  let seq = 300;
+  ctx.h.router.tmux.newSession = async (opts) => {
+    created.push({ name: opts.name, command: opts.command || '', cwd: opts.cwd });
+    const key = `%${++seq}`;
+    const kind = /^\s*codex\b/.test(opts.command || '')
+      ? 'codex'
+      : /^\s*dsh-tui\b/.test(opts.command || '')
+        ? 'dsh'
+        : /^\s*claude\b/.test(opts.command || '')
+          ? 'claude'
+          : 'agy';
+    const next = session({
+      key,
+      name: opts.name,
+      tmuxSession: opts.name,
+      kind,
+      cwd: opts.cwd,
+      status: 'idle',
+      unitId: seq,
+    });
+    ctx.h.router.registry.sessions.set(key, next);
+  };
+
+  // (a) spawnWorker without explicit agent launches dsh; explicit --agent codex override still works.
+  const dshSpawn = await ctx.web.team.spawnWorker(ctx.pid, {
+    name: 'triad-dsh-default',
+    role: '常规实现',
+    cwd: ctx.projDir,
+    injectContext: false,
+  });
+  assert.equal(dshSpawn.session.kind, 'dsh');
+  assert.match(created.at(-1).command, /^\s*dsh-tui\b/);
+  const dshMember = Object.values(ctx.web.team.getTeam(ctx.pid).members).find((m) => m.name === 'triad-dsh-default');
+  assert.equal(dshMember?.agent, 'dsh');
+
+  const explicitCodex = await ctx.web.team.spawnWorker(ctx.pid, {
+    name: 'triad-explicit-codex',
+    agent: 'codex',
+    role: '高难算法',
+    cwd: ctx.projDir,
+    injectContext: false,
+  });
+  assert.equal(explicitCodex.session.kind, 'codex');
+  assert.match(created.at(-1).command, /^\s*codex\b/);
+
+  // Web endpoint also defaults to dsh when agent is omitted.
+  const webSpawnRes = await (await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/spawn`, {
+    method: 'POST',
+    headers: ctx.headers,
+    body: JSON.stringify({ name: 'triad-web-dsh', cwd: ctx.projDir, injectContext: false }),
+  })).json();
+  assert.equal(webSpawnRes.ok, true);
+  assert.equal(webSpawnRes.session.kind, 'dsh');
+  assert.match(created.at(-1).command, /^\s*dsh-tui\b/);
+
+  // (b) openCouncil with default model runs a SINGLE Codex GPT-6.3-Astra · high primary reviewer.
+  const teamRec = ctx.web.team.getTeam(ctx.pid);
+  teamRec.codexReviewerEnabled = true;
+  teamRec.reviewerModel = DEFAULT_REVIEWER_MODEL;
+  const beforeDefault = created.length;
+  const defaultCouncil = await ctx.web.team.openCouncil(ctx.pid, {
+    topic: '默认验收裁判',
+    brief: '请独立审查默认验收链路。',
+  });
+  const defaultSpawns = created.slice(beforeDefault);
+  assert.equal(defaultCouncil.reviewers.length, 1, 'default codex primary must NOT spawn a duplicate parallel codex reviewer');
+  assert.equal(defaultCouncil.council.reviewerModel, 'codex:gpt-6.3-astra');
+  const defaultRev = defaultCouncil.reviewers[0];
+  assert.equal(defaultRev.agent, 'codex');
+  assert.equal(defaultRev.model, 'gpt-6.3-astra');
+  assert.equal(defaultSpawns.length, 1);
+  assert.match(defaultSpawns[0].command, /^\s*codex\b/);
+  assert.match(defaultSpawns[0].command, /--model\s+'?gpt-6\.3-astra'?/);
+  assert.match(defaultSpawns[0].command, /model_reasoning_effort="high"/);
+
+  // Graceful fallback when codex command is not configured: agy + gemini-4-carbon-high, still single reviewer.
+  const savedCodex = ctx.h.cfg.agents.codex;
+  delete ctx.h.cfg.agents.codex;
+  const beforeFallback = created.length;
+  const fallbackCouncil = await ctx.web.team.openCouncil(ctx.pid, {
+    topic: '无 codex 环境回退',
+    brief: '验证优雅回退到 AGY Carbon-high。',
+  });
+  const fallbackSpawns = created.slice(beforeFallback);
+  assert.equal(fallbackCouncil.reviewers.length, 1);
+  assert.equal(fallbackCouncil.reviewers[0].agent, 'agy');
+  assert.equal(fallbackCouncil.reviewers[0].model, 'gemini-4-carbon-high');
+  assert.equal(fallbackSpawns.length, 1);
+  assert.match(fallbackSpawns[0].command, /^\s*agy\b/);
+  assert.match(fallbackSpawns[0].command, /--model\s+'?gemini-4-carbon-high'?/);
+  ctx.h.cfg.agents.codex = savedCodex;
+
+  // (d) Explicit non-codex primary (gemini-4-carbon-high) keeps legacy dual-reviewer (AGY + Codex Astra high).
+  const beforeDual = created.length;
+  const dualCouncil = await ctx.web.team.openCouncil(ctx.pid, {
+    topic: '显式双审兼容',
+    brief: '显式指定 Carbon-high 主审时保留双审。',
+    model: 'gemini-4-carbon-high',
+  });
+  const dualSpawns = created.slice(beforeDual);
+  assert.equal(dualCouncil.reviewers.length, 2, 'explicit gemini-4-carbon-high must remain compatible with dual reviewers');
+  const agyRev = dualCouncil.reviewers.find((r) => r.agent === 'agy');
+  const codexRev = dualCouncil.reviewers.find((r) => r.agent === 'codex');
+  assert.ok(agyRev && codexRev);
+  assert.equal(agyRev.model, 'gemini-4-carbon-high');
+  assert.equal(codexRev.model, 'gpt-6.3-astra');
+  assert.equal(dualSpawns.length, 2);
+  const codexCmd = dualSpawns.find((x) => /^\s*codex\b/.test(x.command));
+  const agyCmd = dualSpawns.find((x) => /^\s*agy\b/.test(x.command));
+  assert.ok(codexCmd && agyCmd);
+  assert.match(codexCmd.command, /model_reasoning_effort="high"/);
+  assert.match(agyCmd.command, /--model\s+'?gemini-4-carbon-high'?/);
+
+  // (c) Supervisor protocol prompt spells out the default triad: Neon lead, dsh default worker, Codex Astra reviewer.
+  const proto = buildSupervisorProtocolPrompt({
+    project: { id: ctx.pid, name: 'SwarmProj', rootCwd: ctx.projDir },
+    team: { tasks: [], reviewerModel: DEFAULT_REVIEWER_MODEL },
+    members: [],
+  });
+  assert.match(proto, /gemini-4-neon-high/);
+  assert.match(proto, /Neon.*指挥拆解与合入/);
+  assert.match(proto, /DeepSeek 1214 Flash/);
+  assert.match(proto, /fmuxctl team spawn` 默认即 `dsh`/);
+  assert.match(proto, /Codex GPT-6\.3-Astra · high/);
+  assert.match(proto, /codex:gpt-6\.3-astra/);
+
+  // Frontend default worker button uses dsh and retired worktrees fold into <details>; fmuxctl spawn help matches.
+  const projectsAsset = fs.readFileSync(path.resolve('src/web/assets/projects.js'), 'utf8');
+  assert.match(projectsAsset, /agent: 'dsh'/);
+  assert.match(projectsAsset, /<details class="swarm-retired-fold"><summary>历史已回收 Worktree \(/);
+  const ctlAsset = fs.readFileSync(path.resolve('bin/fmuxctl.mjs'), 'utf8');
+  assert.match(ctlAsset, /take\(args, '--agent'\) \|\| 'dsh'/);
 });
