@@ -20,6 +20,29 @@ const PROGRESS_TOOL_NAMES = new Set([
   'edit',
 ]);
 
+// Pure bookkeeping/wait/schedule tools that never edit files but are legitimate repeated
+// calls (progress checklists, task boundaries, waiting/scheduling). Never treat them as
+// repeated_action stuck loops.
+const NON_ACTION_REPEAT_TOOL_NAMES = new Set([
+  'update_steps',
+  'todo_write',
+  'todowrite',
+  'update_plan',
+  'task_boundary',
+  'manage_task',
+  'schedule',
+  'wait',
+]);
+
+function isNonActionRepeatToolName(name) {
+  const n = normalizeName(name);
+  if (!n) return false;
+  if (NON_ACTION_REPEAT_TOOL_NAMES.has(n)) return true;
+  const parts = n.split(/::|__|[.:/\\]/).filter(Boolean);
+  const tail = parts.length ? parts[parts.length - 1] : n;
+  return NON_ACTION_REPEAT_TOOL_NAMES.has(tail);
+}
+
 const FAILURE_RE = /error|failed|exit code [1-9]|exception|traceback|ENOENT|ERR_/i;
 const BENIGN_ZERO_RE = /\b0\s+(?:failed|failures?|errors?)\b|\bfail(?:ed|s)?\s*[:=]?\s*0\b|\berrors?\s*[:=]?\s*0\b/i;
 
@@ -249,6 +272,8 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   let topRepeatCount = 0;
   let topRepeatKey = '';
   for (const call of recentForRepeat) {
+    // Ignore pure checklist/wait/schedule tool names (namespace prefixes stripped).
+    if (isNonActionRepeatToolName(call.name)) continue;
     const n = (counts.get(call.key) || 0) + 1;
     counts.set(call.key, n);
     if (n > topRepeatCount) {
@@ -1436,7 +1461,7 @@ export class ModelSwitchController {
     }
   }
 
-  checkStall(sessionKey, turns = [], { now = Date.now(), paneInstanceId = '' } = {}) {
+  checkStall(sessionKey, turns = [], { now = Date.now(), paneInstanceId = '', persist = true } = {}) {
     const session = this._session(sessionKey, paneInstanceId);
     if (!session.fallbackStartAt) session.fallbackStartAt = now;
     const result = detectTrajectoryStall(turns, { now, fallbackTs: session.fallbackStartAt });
@@ -1444,6 +1469,7 @@ export class ModelSwitchController {
       session.lastStall = null;
       return result;
     }
+    if (!persist) return result;
     const prev = session.lastStall;
     const resultDedupeKey = String(result.dedupeKey || `${result.signal}:${result.detail}`);
     const prevDedupeKey = prev
@@ -1461,6 +1487,41 @@ export class ModelSwitchController {
       };
     }
     return result;
+  }
+
+  clearStall(sessionKey = '') {
+    const key = String(sessionKey ?? '').trim();
+    if (key) {
+      const session = this.sessions[key];
+      if (!session || !session.lastStall) return false;
+      session.lastStall = null;
+      return true;
+    }
+    let cleared = 0;
+    for (const session of Object.values(this.sessions || {})) {
+      if (session && session.lastStall) {
+        session.lastStall = null;
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  clearInactiveStalls(workingSessionKeys) {
+    const source = workingSessionKeys instanceof Set
+      ? workingSessionKeys
+      : (Array.isArray(workingSessionKeys)
+        ? workingSessionKeys
+        : (workingSessionKeys && typeof workingSessionKeys === 'object' ? Object.keys(workingSessionKeys) : []));
+    const working = new Set([...source].map((x) => String(x)));
+    let changed = false;
+    for (const [key, session] of Object.entries(this.sessions || {})) {
+      if (session && session.lastStall && !working.has(String(key))) {
+        session.lastStall = null;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   _switchRecord({ at = Date.now(), action, fromModel = '', fromEffort = '', target = null, reason = '', phase = '', signal = null } = {}) {
@@ -1586,6 +1647,7 @@ export class ModelSwitchController {
     dryCommit = false,
     paneInstanceId = '',
     canProceed = null,
+    persistStall = true,
   } = {}) {
     const key = String(sessionKey || 'default');
     const allowProceed = () => proceedAllowed(canProceed);
@@ -1599,7 +1661,7 @@ export class ModelSwitchController {
       ...extra,
     });
     if (!allowProceed()) return abortedResult();
-    const stall = this.checkStall(key, turns, { now, paneInstanceId });
+    const stall = this.checkStall(key, turns, { now, paneInstanceId, persist: persistStall });
     const session = this._session(key, paneInstanceId);
     const finish = (result, commit) => {
       if (dryCommit) {

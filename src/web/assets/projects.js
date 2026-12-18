@@ -3218,6 +3218,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     broadcast: '广播',
     model_switch: '切模型',
     stall_detected: '卡死告警',
+    stall_cleared: '清除告警',
     worktree_spawned: '建立分支',
     task_assigned: '派发任务',
     task_reported: '任务回传',
@@ -3242,6 +3243,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     done: '已完成',
     error: '异常',
   };
+
+  function swarmSessionDisplayName(sessionKey) {
+    const key = String(sessionKey || '').trim();
+    if (!key) return '';
+    const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+    const hit = sessions.find((s) => s && (String(s.key || '') === key || String(s.id || '') === key));
+    const name = hit && String(hit.name || '').trim();
+    return name || key;
+  }
 
   function fmtSwarmTime(ts) {
     const n = Number(ts);
@@ -3952,17 +3962,51 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         stallsEl.innerHTML = '';
       } else {
         stallsEl.style.display = '';
+        const clearAllLabel = '全部清除';
         stallsEl.innerHTML = `<div class="swarm-stall-bar" role="alert">
-          <div class="swarm-stall-head"><strong>卡死告警 (${esc(String(stalls.length))})</strong><span class="swarm-muted">检测到会话停滞，请检查或切换模型</span></div>
-          ${stalls.map((st) => `<div class="swarm-stall-row">
+          <div class="swarm-stall-head"><strong>卡死告警 (${esc(String(stalls.length))})</strong><span class="swarm-muted">检测到会话停滞，请检查或切换模型</span><button type="button" class="btn xs ghost" data-swarm-clear-stalls="1">${clearAllLabel}</button></div>
+          ${stalls.map((st) => {
+            const sk = String(st.sessionKey || '').trim();
+            const sesLbl = sk ? swarmSessionDisplayName(sk) : '';
+            return `<div class="swarm-stall-row">
             <span class="swarm-stall-signal">${esc(SWARM_STALL_LABEL[st.signal] || st.signal || '卡死')}</span>
             ${st.signal ? `<code class="swarm-stall-code">${esc(String(st.signal))}</code>` : ''}
             ${st.severity ? `<span class="swarm-badge st-warn">${esc(String(st.severity).toUpperCase())}</span>` : ''}
-            ${st.sessionKey ? `<span class="swarm-stall-sess">${esc(st.sessionKey)}</span>` : ''}
+            ${sesLbl ? `<span class="swarm-stall-sess" title="${esc(sk)}">${esc(sesLbl)}</span>` : ''}
             <span class="swarm-stall-detail">${esc(String(st.detail || ''))}</span>
             <span class="swarm-ts">${esc(fmtSwarmTime(st.detectedAt || st.at || st.ts))}</span>
-          </div>`).join('')}
+            <button type="button" class="btn xs ghost swarm-stall-clear" data-swarm-clear-stall="1" data-session-key="${esc(sk)}">清除</button>
+          </div>`;
+          }).join('')}
         </div>`;
+        const clearAllBtn = stallsEl.querySelector('[data-swarm-clear-stalls]');
+        if (clearAllBtn) {
+          clearAllBtn.onclick = () => {
+            if (clearAllBtn.disabled) return;
+            void runSwarmAction(clearAllBtn, async () => {
+              const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'clear_stalls' }),
+              });
+              await refreshSwarmAfterAction(projId, res);
+            });
+          };
+        }
+        stallsEl.querySelectorAll('[data-swarm-clear-stall]').forEach((btn) => {
+          btn.onclick = () => {
+            if (btn.disabled) return;
+            const sessionKey = String(btn.dataset.sessionKey || '');
+            void runSwarmAction(btn, async () => {
+              const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/modelswitch`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'clear_stalls', sessionKey }),
+              });
+              await refreshSwarmAfterAction(projId, res);
+            });
+          };
+        });
       }
     }
     const recentEl = pane.querySelector('#swarmMsRecent');

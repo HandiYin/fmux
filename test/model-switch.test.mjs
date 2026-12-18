@@ -1697,3 +1697,46 @@ test('agy created_at JSONL 2MiB sliding window credits 10 new turns (21 + 10 = 3
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('repeated_action ignores progress checklist / wait / schedule tools (with namespace prefixes)', () => {
+  for (const toolName of ['update_steps', 'functions.update_steps', 'todo_write', 'mcp__tools__todo_write', 'todowrite', 'update_plan', 'task_boundary', 'manage_task', 'schedule', 'Wait']) {
+    const turns = [{
+      prompt: '更新进度清单',
+      tools: Array.from({ length: 4 }, () => ({ name: toolName, summary: 'same args' })),
+    }];
+    assert.equal(detectTrajectoryStall(turns), null, `${toolName} must not trigger repeated_action`);
+  }
+  // Genuine repeated file reads still fire.
+  const reads = [{
+    prompt: 'loop',
+    tools: Array.from({ length: 4 }, () => ({ name: 'read_file', summary: 'src/a.mjs' })),
+  }];
+  const stall = detectTrajectoryStall(reads);
+  assert.ok(stall);
+  assert.equal(stall.signal, 'repeated_action');
+});
+
+test('clearStall and clearInactiveStalls clear exact stall set and report changes', () => {
+  const ctrl = new ModelSwitchController();
+  ctrl.checkStall('s1', stalledTurns());
+  ctrl.checkStall('s2', stalledTurns());
+  ctrl.checkStall('s3', stalledTurns());
+  assert.equal(ctrl.snapshot().activeStalls, 3);
+  assert.equal(ctrl.clearStall('s1'), true);
+  assert.equal(ctrl.clearStall('s1'), false);
+  assert.equal(ctrl.clearStall('missing'), false);
+  assert.equal(ctrl.snapshot().activeStalls, 2);
+
+  assert.equal(ctrl.clearInactiveStalls(new Set(['s2'])), true);
+  assert.equal(ctrl.snapshot().activeStalls, 1);
+  assert.ok(ctrl.snapshot().sessions.s2.lastStall);
+  assert.equal(ctrl.snapshot().sessions.s3.lastStall, null);
+  assert.equal(ctrl.clearInactiveStalls(['s2']), false);
+
+  // Repopulate and clear all sessions with empty sessionKey.
+  ctrl.checkStall('s4', stalledTurns());
+  assert.equal(ctrl.snapshot().activeStalls, 2);
+  assert.equal(ctrl.clearStall(''), 2);
+  assert.equal(ctrl.snapshot().activeStalls, 0);
+  assert.equal(ctrl.clearStall(''), 0);
+});

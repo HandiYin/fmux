@@ -5479,6 +5479,21 @@ export class TeamCoordinator extends EventEmitter {
     }
     const removed = typeof ctrl?.pruneOfflineSessions === 'function' ? ctrl.pruneOfflineSessions(activeKeys) : [];
     for (const key of removed) touched.add(key);
+    // Only sessions currently in status === 'working' may retain an active stall alert;
+    // idle/background/offline sessions automatically lose stale lastStall markers.
+    const workingKeys = new Set(
+      activeSessions
+        .filter((active) => String(active?.session?.status || '').trim() === 'working')
+        .map((active) => active.key),
+    );
+    if (ctrl && typeof ctrl.clearInactiveStalls === 'function') {
+      const staleKeys = Object.entries(ctrl.sessions || {})
+        .filter(([key, session]) => session?.lastStall && !workingKeys.has(key))
+        .map(([key]) => key);
+      if (ctrl.clearInactiveStalls(workingKeys)) {
+        for (const key of staleKeys) touched.add(key);
+      }
+    }
     if (touched.size) {
       for (const key of touched) this.swarmTurnsCache.delete(key);
       if (team) {
@@ -5509,7 +5524,7 @@ export class TeamCoordinator extends EventEmitter {
     return this._withProjectSnapshotContext(() => {
       const team = this.data.teams?.[projectId] || null;
       const ctrl = this.getModelSwitchController(projectId, team);
-      this._pruneModelSwitchController(projectId, team, ctrl, null, { save: false });
+      this._pruneModelSwitchController(projectId, team, ctrl, null, { save: true });
       return { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery };
     });
   }
@@ -5531,7 +5546,7 @@ export class TeamCoordinator extends EventEmitter {
     const inboxTotal = Array.isArray(team?.inbox) ? team.inbox.length : 0;
     const ctrl = this.getModelSwitchController(projectId, team);
     const liveAll = Array.isArray(liveOverride) ? liveOverride : null;
-    this._pruneModelSwitchController(projectId, team, ctrl, liveAll, { save: false });
+    this._pruneModelSwitchController(projectId, team, ctrl, liveAll, { save: true });
     let activeStallsCount = 0;
     let estimatedSavedCalls = 0;
     for (const session of Object.values(ctrl.sessions || {})) {
@@ -5575,7 +5590,7 @@ export class TeamCoordinator extends EventEmitter {
       if (!sid) return false;
       return this.sessionBelongsToProject(projectId, realTeam, sess);
     });
-    this._pruneModelSwitchController(projectId, realTeam, ctrl, liveAll, { save: false });
+    this._pruneModelSwitchController(projectId, realTeam, ctrl, liveAll, { save: true });
     return buildSwarmSummary(team, {
       liveSessions: liveAll,
       modelSwitchSnapshot: ctrl.snapshot(),
@@ -5810,6 +5825,25 @@ export class TeamCoordinator extends EventEmitter {
     return { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery };
   }
 
+  clearModelSwitchStalls(projectId, { sessionKey = '' } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    const ctrl = this.getModelSwitchController(project.id, team);
+    const key = String(sessionKey || '').trim();
+    const cleared = ctrl.clearStall(key);
+    team.modelSwitchState = ctrl.serialize();
+    recordSwarmEvent(team, {
+      kind: 'stall_cleared',
+      actor: 'user',
+      summary: key
+        ? `手动清除卡死告警 [${key}]${cleared ? '' : '（无匹配告警）'}`
+        : `手动清除全部卡死告警（清除 ${cleared} 条）`,
+      meta: { sessionKey: key, cleared },
+    });
+    this.save();
+    return { ok: true, cleared, modelSwitch: ctrl.snapshot() };
+  }
+
   _swarmTurnsForSession(session, opts = {}) {
     if (opts?.turnsBySession && typeof opts.turnsBySession === 'object') {
       const provided = opts.turnsBySession[session.key] ?? opts.turnsBySession[session.name];
@@ -5885,7 +5919,8 @@ export class TeamCoordinator extends EventEmitter {
       if (member?.isReviewer || member?.isReviewerName || this.isReviewerIdentity(team, sid, sess, member)) continue;
       if (this.isCouncilLeadIdentity(team, sid, sess, member)) continue;
       if (this.isManualModelOverride(sess, member, team)) continue;
-      if (sess.status !== 'idle') continue;
+      const statusNow = String(sess.status || '').trim();
+      if (statusNow !== 'idle' && statusNow !== 'working') continue;
       out.push({ session: sess, sid, member });
     }
     return out;
@@ -6224,6 +6259,48 @@ export class TeamCoordinator extends EventEmitter {
       });
       // Always re-resolve the live session from the registry right before evaluating/judging this person.
       let liveNow = resolveFreshLive();
+      if (!liveNow) {
+        if (ctrl.clearStall(sessionKey)) stateChanged = true;
+        continue;
+      }
+      const liveStatusNow = String(liveNow.status || '').trim();
+      if (liveStatusNow !== 'working') {
+        // Only status === 'working' sessions may keep or raise an active stall alert.
+        // Idle/background/offline sessions immediately drop any residual alert.
+        if (ctrl.clearStall(sessionKey)) stateChanged = true;
+        if (checkStallsOnly) continue;
+      } else {
+        // Working session: run zero-cost stall detection only (never model-switch judge/command).
+        const beforeStallSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+        const prevStallRaw = ctrl.sessions?.[sessionKey]?.lastStall || null;
+        const prevStall = prevStallRaw && typeof prevStallRaw === 'object'
+          ? {
+            signal: String(prevStallRaw.signal || ''),
+            detail: String(prevStallRaw.detail || ''),
+            dedupeKey: String(prevStallRaw.dedupeKey || ''),
+          }
+          : null;
+        const stallTurns = this._swarmTurnsForSession(liveNow, opts);
+        try {
+          const stall = ctrl.checkStall(sessionKey, stallTurns, { now, paneInstanceId: expected.paneInstanceId });
+          const afterStallSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+          if (afterStallSession !== beforeStallSession) stateChanged = true;
+          if (stall) {
+            const signal = String(stall.signal || 'stall');
+            const detail = String(stall.detail || stall.reason || '检测到轨迹卡死');
+            const dedupeKey = String(stall.dedupeKey || `${signal}:${detail}`);
+            const duplicate = Boolean(prevStall && (
+              prevStall.dedupeKey
+                ? prevStall.dedupeKey === dedupeKey
+                : (prevStall.signal === signal && prevStall.detail === detail)
+            ));
+            recordStallAlert(liveNow, sessionKey, stall, { duplicate });
+          }
+        } catch (err) {
+          log('warn', 'team.model_switch_eval', { projectId: project.id, session: liveNow.name || sessionKey, message: err?.message || String(err) });
+        }
+        continue;
+      }
       const elig = this._verifyModelSwitchEligible(project.id, team, liveNow, expected);
       if (!elig.ok) {
         log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: expected.name || sessionKey, reason: elig.reason });
@@ -6314,6 +6391,8 @@ export class TeamCoordinator extends EventEmitter {
           now,
           dryCommit: true,
           paneInstanceId: expected.paneInstanceId,
+          // Non-working session: keep judge-based downshift/upshift, but never persist a stall alert.
+          persistStall: false,
           canProceed: () => {
             try {
               if (!ctrlEnabled()) return false;
@@ -6356,19 +6435,8 @@ export class TeamCoordinator extends EventEmitter {
           continue;
         }
         if (result.action === 'stall_alert') {
-          const signal = String(result.signal || 'stall');
-          const detail = String(result.reason || '检测到轨迹卡死');
-          const dedupeKey = String(result.dedupeKey || `${signal}:${detail}`);
-          const duplicate = Boolean(prevStall && (
-            prevStall.dedupeKey
-              ? prevStall.dedupeKey === dedupeKey
-              : (prevStall.signal === signal && prevStall.detail === detail)
-          ));
-          recordStallAlert(session, sessionKey, {
-            signal: result.signal,
-            severity: 'high',
-            detail: result.reason,
-          }, { duplicate });
+          // Non-working sessions (idle/background) must never raise active stall alerts.
+          if (ctrl.clearStall(sessionKey)) stateChanged = true;
           continue;
         }
         if ((result.action === 'downshift' || result.action === 'upshift') && result.target?.command) {

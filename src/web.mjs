@@ -1863,7 +1863,7 @@ export function startWebServer({
           const rawAction = body.action === undefined || body.action === null
             ? ''
             : String(body.action).trim().toLowerCase();
-          if (!['', 'config', 'check', 'check_stalls', 'evaluate'].includes(rawAction)) {
+          if (!['', 'config', 'check', 'check_stalls', 'evaluate', 'clear_stalls'].includes(rawAction)) {
             return sendJson(res, 400, { error: 'invalid action' });
           }
           const action = rawAction || 'config';
@@ -1885,6 +1885,13 @@ export function startWebServer({
             const out = await teamCoordinator.evaluateModelSwitch(projId, {});
             modelSwitch = out.modelSwitch;
             actions = out.actions;
+          } else if (action === 'clear_stalls') {
+            const out = await teamCoordinator.clearModelSwitchStalls(projId, {
+              sessionKey: String(body.sessionKey || '').trim(),
+            });
+            broadcast({ immediate: true });
+            sendJson(res, 200, { ok: true, cleared: out.cleared, modelSwitch: out.modelSwitch });
+            return;
           }
           if (!modelSwitch) modelSwitch = teamCoordinator.getModelSwitchSnapshot(projId);
           if (hasConfig || actions !== undefined) broadcast({ immediate: true });

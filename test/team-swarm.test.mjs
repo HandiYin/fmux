@@ -200,7 +200,7 @@ test('swarm: reportProgress auto-admits evidence and broadcasts to teammate inbo
 test('swarm HTTP end-to-end: swarm summary, evidence lifecycle, broadcast/inbox, modelswitch', async (t) => {
   const ctx = await setupSwarmTest(t, {
     sessions: [
-      { key: '%11', name: 'swarm-w1', kind: 'claude', transcript: stallTranscript() },
+      { key: '%11', name: 'swarm-w1', kind: 'claude', status: 'working', transcript: stallTranscript() },
       { key: '%12', name: 'swarm-w2', kind: 'claude', transcript: healthyTranscript() },
     ],
   });
@@ -643,7 +643,7 @@ test('model switch authorization excludes supervisor, reviewer, manual override,
     },
   });
 
-  assert.deepEqual(seenTurns, ['ms-worker']);
+  assert.deepEqual(seenTurns, ['ms-busy', 'ms-worker']);
   assert.equal(fetchCalls, 1);
   assert.deepEqual(out.actions.map((a) => a.sessionName), ['ms-worker']);
   assert.equal(out.actions[0].action, 'downshift');
@@ -654,9 +654,13 @@ test('model switch authorization excludes supervisor, reviewer, manual override,
   assert.equal(switchCalls[0].command, '/model sonnet');
   const state = coordinator.getTeam(ctx.pid).modelSwitchState;
   assert.equal(state.sessions['%36'].switchedDown, true);
-  for (const excluded of ['%30', '%31', '%32', '%33', '%34', '%35']) {
+  for (const excluded of ['%30', '%31', '%32', '%33', '%35']) {
     assert.equal(state.sessions[excluded], undefined, `excluded session ${excluded} must not be tracked`);
   }
+  // Working session only enters stall detection; it must never be model-switched.
+  assert.equal(state.sessions['%34'].switchedDown, false);
+  assert.equal(state.sessions['%34'].switches.length, 0);
+  assert.equal(state.sessions['%34'].lastStall, null);
 });
 
 test('model switch race defenses: draft, capture failure, and busy race fail closed without committing or saving calls', async (t) => {
@@ -806,6 +810,7 @@ test('model switch prunes offline/detached sessions, skips disabled empty scans,
   coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 5 });
   const team = coordinator.getTeam(ctx.pid);
   team.members = { 'ms-prune': { id: 'ms-prune', name: 'ms-prune', role: 'Worker' } };
+  ctx.sessions['ms-prune'].status = 'working';
   const stallTurns = [{
     prompt: 'stuck',
     tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'pytest', failed: true })),
@@ -835,6 +840,7 @@ test('model switch prunes offline/detached sessions, skips disabled empty scans,
 
   // Re-add an idle worker with healthy below-threshold turns: repeated clean evaluations do not save.
   const clean = ctx.sessions['ms-prune'];
+  clean.status = 'idle';
   ctx.h.router.registry.sessions.set('%50', clean);
   let saves = 0;
   const origSave = coordinator.save.bind(coordinator);
@@ -1262,6 +1268,7 @@ test('model switch resets coordinator state on paneInstanceId reuse (no stale sw
   assert.equal(downSnap.originalModel, 'opus');
 
   // Add a stall to pane A, then reuse the same pane key with a new pane instance.
+  ctx.sessions['ms-pane'].status = 'working';
   const stallTurns = [{
     prompt: 'stall pane A',
     tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'npm test failed', failed: true })),
@@ -1285,6 +1292,7 @@ test('duplicate stall alerts do not duplicate swarmEvents or repeatedly save sta
   coordinator.configureModelSwitch(ctx.pid, { enabled: false });
   const team = coordinator.getTeam(ctx.pid);
   team.members = { 'ms-dup': { id: 'ms-dup', name: 'ms-dup', role: 'Worker' } };
+  ctx.sessions['ms-dup'].status = 'working';
   const stallTurns = [{
     prompt: 'stuck',
     tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'pytest', failed: true })),
@@ -1358,7 +1366,7 @@ test('20-project snapshots group live sessions and call projectStore.snapshot on
 
 test('modelswitch action whitelist returns 400 for unknown actions; check and check_stalls both detect stalls', async (t) => {
   const ctx = await setupSwarmTest(t, {
-    sessions: [{ key: '%212', name: 'ms-http', kind: 'claude', transcript: stallTranscript() }],
+    sessions: [{ key: '%212', name: 'ms-http', kind: 'claude', status: 'working', transcript: stallTranscript() }],
   });
   const post = async (body) => {
     const res = await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/modelswitch`, {
@@ -1717,7 +1725,7 @@ test('prompt draft detection uses exact placeholder lines and still blocks real 
 
 test('no_progress stall across minutes does not duplicate swarmEvents or save state', async (t) => {
   const ctx = await setupSwarmTest(t, {
-    sessions: [{ key: '%180', name: 'ms-np', kind: 'claude', model: 'opus', effort: 'high' }],
+    sessions: [{ key: '%180', name: 'ms-np', kind: 'claude', status: 'working', model: 'opus', effort: 'high' }],
   });
   const coordinator = ctx.web.team;
   coordinator.configureModelSwitch(ctx.pid, { enabled: false });
@@ -2241,4 +2249,101 @@ test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default
   assert.match(projectsAsset, /<details class="swarm-retired-fold"><summary>历史已回收 Worktree \(/);
   const ctlAsset = fs.readFileSync(path.resolve('bin/fmuxctl.mjs'), 'utf8');
   assert.match(ctlAsset, /take\(args, '--agent'\) \|\| 'dsh'/);
+});
+
+test('stall alerts only fire for working sessions and auto-clear on idle/background transitions', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%220', name: 'ms-idle', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%221', name: 'ms-bg', kind: 'claude', model: 'opus', effort: 'high', status: 'background' },
+      { key: '%222', name: 'ms-working', kind: 'claude', model: 'opus', effort: 'high', status: 'working' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: false });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-idle': { id: 'ms-idle', name: 'ms-idle', role: 'Worker' },
+    'ms-bg': { id: 'ms-bg', name: 'ms-bg', role: 'Worker' },
+    'ms-working': { id: 'ms-working', name: 'ms-working', role: 'Worker' },
+  };
+  const stallTurns = [{
+    prompt: 'stuck',
+    tools: Array.from({ length: 4 }, () => ({ name: 'bash', summary: 'pytest', failed: true })),
+  }];
+
+  const first = await coordinator.evaluateModelSwitch(ctx.pid, {
+    checkStallsOnly: true,
+    turnsProvider: () => stallTurns,
+  });
+  const alerts = first.actions.filter((a) => a.action === 'stall_alert');
+  assert.deepEqual(alerts.map((a) => a.sessionName), ['ms-working']);
+  assert.equal(first.modelSwitch.activeStalls, 1);
+  assert.equal(first.modelSwitch.sessions['%220']?.lastStall || null, null);
+  assert.equal(first.modelSwitch.sessions['%221']?.lastStall || null, null);
+
+  // Working -> idle: old stall alert must disappear on next check and snapshot.
+  ctx.sessions['ms-working'].status = 'idle';
+  const cleared = await coordinator.evaluateModelSwitch(ctx.pid, { checkStallsOnly: true, turnsProvider: () => stallTurns });
+  assert.equal(cleared.actions.filter((a) => a.action === 'stall_alert').length, 0);
+  const snapAfterIdle = coordinator.getModelSwitchSnapshot(ctx.pid);
+  assert.equal(snapAfterIdle.activeStalls, 0);
+  assert.equal(snapAfterIdle.sessions['%222'].lastStall, null);
+
+  // Working again -> alert; then background -> auto-clear.
+  ctx.sessions['ms-working'].status = 'working';
+  const again = await coordinator.evaluateModelSwitch(ctx.pid, { checkStallsOnly: true, turnsProvider: () => stallTurns });
+  assert.equal(again.actions.filter((a) => a.action === 'stall_alert').length, 1);
+  assert.equal(coordinator.getModelSwitchSnapshot(ctx.pid).activeStalls, 1);
+  ctx.sessions['ms-working'].status = 'background';
+  const snapAfterBg = coordinator.getSwarmSummary(ctx.pid);
+  assert.equal(snapAfterBg.modelSwitch.activeStalls, 0);
+  assert.equal(coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%222'].lastStall, null);
+});
+
+test('HTTP modelswitch clear_stalls clears all or one stall, records stall_cleared event, and persists', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%230', name: 'ms-clear-a', kind: 'claude', status: 'working', transcript: stallTranscript() },
+      { key: '%231', name: 'ms-clear-b', kind: 'claude', status: 'working', transcript: stallTranscript() },
+    ],
+  });
+  const post = async (body) => {
+    const res = await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/modelswitch`, {
+      method: 'POST',
+      headers: ctx.headers,
+      body: JSON.stringify(body),
+    });
+    return { res, data: await res.json().catch(() => ({})) };
+  };
+  let { res, data } = await post({ action: 'check_stalls' });
+  assert.equal(res.status, 200);
+  assert.equal(data.modelSwitch.activeStalls, 2);
+
+  ({ res, data } = await post({ action: 'clear_stalls', sessionKey: '%230' }));
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, true);
+  assert.equal(data.cleared, true);
+  assert.equal(data.modelSwitch.activeStalls, 1);
+  assert.equal(data.modelSwitch.sessions['%230'].lastStall, null);
+  assert.ok(data.modelSwitch.sessions['%231'].lastStall);
+
+  const team = ctx.web.team.getTeam(ctx.pid);
+  assert.ok(team.swarmEvents.some((e) => e.kind === 'stall_cleared'));
+
+  ({ res, data } = await post({ action: 'clear_stalls' }));
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, true);
+  assert.equal(data.cleared, 1);
+  assert.equal(data.modelSwitch.activeStalls, 0);
+  for (const sess of Object.values(data.modelSwitch.sessions)) {
+    assert.equal(sess.lastStall, null);
+  }
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(ctx.stateDir, 'teams.json'), 'utf8'));
+  assert.ok(persisted.teams[ctx.pid].swarmEvents.some((e) => e.kind === 'stall_cleared'));
+  assert.ok(Object.values(persisted.teams[ctx.pid].modelSwitchState.sessions).every((s) => !s.lastStall));
+
+  const swarm = await (await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/swarm`, { headers: ctx.headers })).json();
+  assert.equal(swarm.swarm.modelSwitch.activeStalls, 0);
 });
