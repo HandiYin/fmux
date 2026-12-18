@@ -67,6 +67,7 @@ async function createSessionOnce(router, {
   model = '',
   effort = '',
   keepDefaultModel = false,
+  assertAllowedCwd = null,
 }) {
   const cleanModel = String(model || '').trim();
   const cleanEffort = String(effort || '').trim().toLowerCase();
@@ -104,6 +105,9 @@ async function createSessionOnce(router, {
       throw new Error(`找不到要恢复的对话：${resume}`);
     }
   }
+  // Resume/title lookup can replace cwd with a conversation's directory from global history, so the
+  // caller's scope check must run on the final cwd before any tmux session is created.
+  if (typeof assertAllowedCwd === 'function') assertAllowedCwd(cwd);
   const spec = router.cfg.agents[agent];
   if (!spec) throw new Error(`未知类型：${agent}（可选 ${Object.keys(router.cfg.agents).join(' / ')}）`);
   if (resume === 'last') {

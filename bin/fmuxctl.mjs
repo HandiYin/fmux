@@ -99,6 +99,7 @@ async function main() {
   const { socket } = cfg;
   const callerMeta = {
     _callerPane: process.env.FMUX_SESSION || process.env.TMUX_PANE || '',
+    _callerPid: process.pid,
     _callerCwd: process.cwd(),
     ...(crossProject ? { _crossProject: true } : {}),
   };

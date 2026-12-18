@@ -7,6 +7,52 @@ import { extractActiveSubagents } from '../registry.mjs';
 import { expandHome } from '../util.mjs';
 import { resolveGitCommonRoot, sessionProjectIdentity } from '../web/projects.mjs';
 
+const MAX_ANCESTOR_DEPTH = 16;
+
+// Read a process's parent PID straight from /proc/<pid>/stat (no external commands, no content hashes).
+export function readProcPpid(pid) {
+  const id = Number(pid);
+  if (!Number.isInteger(id) || id <= 0) return 0;
+  try {
+    const stat = fs.readFileSync(`/proc/${id}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    if (close < 0) return 0;
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const ppid = Number(fields[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Walk from `pid` up through ppid at most maxDepth times (self + maxDepth ancestors), stopping on
+// cycles/dead pids. `readPpid` is injectable so unit tests can cover deep/cyclic process trees.
+export function collectAncestorPids(pid, { maxDepth = MAX_ANCESTOR_DEPTH, readPpid = readProcPpid } = {}) {
+  const out = [];
+  const seen = new Set();
+  let cur = Number(pid);
+  for (let depth = 0; depth <= maxDepth; depth++) {
+    if (!Number.isInteger(cur) || cur <= 0 || seen.has(cur)) break;
+    seen.add(cur);
+    out.push(cur);
+    if (depth === maxDepth) break;
+    cur = Number(readPpid(cur)) || 0;
+  }
+  return out;
+}
+
+// Match the nearest ancestor PID (including the starting PID) against live sessions' pane/agent PIDs.
+export function findSessionByAncestorPid(pid, sessions = [], opts = {}) {
+  const pids = collectAncestorPids(pid, opts);
+  for (const candidate of pids) {
+    const match = (Array.isArray(sessions) ? sessions : []).find(
+      (s) => Number(s?.panePid) === candidate || Number(s?.agentPid) === candidate,
+    );
+    if (match) return match;
+  }
+  return null;
+}
+
 // Local control API exposed over the Unix socket / named pipe for fmuxctl and the concierge.
 export function createControlApi(router) {
   const summary = (s) => {
@@ -88,13 +134,10 @@ export function createControlApi(router) {
     return false;
   };
 
-  const resolveCallerScope = (params = {}) => {
-    if (!params) return null;
-    const pane = String(params._callerPane || '').trim();
-    if (!pane || !router.projectStore?.resolveForSession) return null;
-    const all = router.registry?.list ? router.registry.list() : [];
-    const caller = all.find((s) => s.key === pane || s.paneId === pane || s.tmuxSession === pane || s.name === pane);
-    if (!caller) return null;
+  const forbidden = (message) => Object.assign(new Error(message), { statusCode: 403 });
+
+  const scopeFromSession = (caller) => {
+    if (!caller || !router.projectStore?.resolveForSession) return null;
     const res = router.projectStore.resolveForSession(caller);
     if (!res?.projectId) return null;
     const proj = router.projectStore.get?.(res.projectId) || null;
@@ -104,6 +147,54 @@ export function createControlApi(router) {
       rootCwd: proj?.rootCwd || '',
       callerSession: caller,
     };
+  };
+
+  const scopeFromCwd = (rawCwd) => {
+    const cwd = String(rawCwd || '').trim();
+    if (!cwd || !router.projectStore?.resolveForSession) return null;
+    const res = router.projectStore.resolveForSession({ cwd });
+    if (!res?.projectId) return null;
+    const proj = router.projectStore.get?.(res.projectId) || null;
+    return {
+      projectId: res.projectId,
+      projectName: proj?.name || res.projectId,
+      rootCwd: proj?.rootCwd || '',
+      callerSession: null,
+    };
+  };
+
+  const resolveCallerScope = (params = {}) => {
+    if (!params) return null;
+    const pane = String(params._callerPane || '').trim();
+    const all = router.registry?.list ? router.registry.list() : [];
+
+    // Unknown/forged _callerPane must fail closed instead of being treated as a privileged host caller.
+    let claimed = null;
+    if (pane) {
+      claimed = all.find((s) => s.key === pane || s.paneId === pane || s.tmuxSession === pane || s.name === pane) || null;
+      if (!claimed) {
+        throw forbidden(`严格项目隔离拦截：调用者窗格「${pane}」不是当前运行的已知会话，拒绝按宿主权限放行。`);
+      }
+    }
+
+    // The client PID lets us verify real ancestry via /proc (blocks `env -u TMUX_PANE -u FMUX_SESSION`).
+    const callerPid = Number(params._callerPid);
+    const ancestor = Number.isInteger(callerPid) && callerPid > 0
+      ? findSessionByAncestorPid(callerPid, all)
+      : null;
+    if (ancestor && claimed && ancestor.key !== claimed.key) {
+      throw forbidden(`严格项目隔离拦截：声称的窗格「${claimed.name || claimed.key}」与进程祖先所属会话「${ancestor.name || ancestor.key}」不一致，拒绝伪造调用者身份。`);
+    }
+
+    const caller = claimed || ancestor;
+    if (caller) return scopeFromSession(caller);
+
+    // Fallback: with no pane and no matching ancestor session, a cwd inside a registered project root
+    // (or one of its git worktrees) still binds the caller to that project.
+    if (!pane && !ancestor && params._callerCwd) {
+      return scopeFromCwd(params._callerCwd);
+    }
+    return null;
   };
 
   const isSessionInScope = (scope, session) => {
@@ -318,7 +409,22 @@ export function createControlApi(router) {
           : router.team.defaultNonLeadEffort({ agent: normAgent }))
         : '';
       const finalEffort = effort || autoEffort;
-      const session = await router.createSession({ name, agent, cwd: effectiveCwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo });
+      // `--resume` may replace cwd with a conversation's own directory from global history; validate
+      // the final resolved cwd inside createSession before any tmux session or attach occurs.
+      const assertAllowedCwd = (targetCwd) => {
+        if (!scope) return;
+        if (scope.rootCwd) {
+          if (!isCwdAllowedInScope(scope, targetCwd, { allowWorktree: true })) {
+            throw forbidden(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止恢复到其他目录 (${targetCwd}) 的会话。`);
+          }
+        } else {
+          const otherPid = router.projectStore?.resolveForSession?.({ cwd: targetCwd })?.projectId || '';
+          if (otherPid && otherPid !== scope.projectId) {
+            throw forbidden(`严格项目隔离拦截：当前会话属于项目「${scope.projectName}」，禁止恢复到其他项目目录 (${targetCwd}) 的会话。`);
+          }
+        }
+      };
+      const session = await router.createSession({ name, agent, cwd: effectiveCwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo, assertAllowedCwd });
       if (scope && router.projectStore?.assign) {
         router.projectStore.assign(session, scope.projectId);
       }
