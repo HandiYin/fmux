@@ -28,6 +28,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   let teamTab = 'tasks'; // 'tasks' | 'council' | 'ledger' | 'feed' | 'swarm'
   const swarmCache = new Map(); // projectId -> { swarm, fetchedAt, error, teamSwarmRef }
   const swarmInflight = new Map(); // projectId -> Promise
+  const swarmSequence = new Map(); // projectId -> monotonic snapshot/fetch sequence
   const swarmEvidenceCache = new Map(); // `${projId}:${eid}` -> { detail, expanded, loading, error }
   const swarmLatestVerification = new Map(); // `${projId}:${eid}` -> newest verification by verifiedAt (max 200)
   const SWARM_LATEST_VERIFICATION_MAX = 200;
@@ -3354,8 +3355,65 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     return names;
   }
 
+  function bumpSwarmSequence(projId) {
+    const next = (swarmSequence.get(projId) || 0) + 1;
+    swarmSequence.set(projId, next);
+    return next;
+  }
+
+  // Before replacing a cached swarm snapshot, keep the newest verification per evidence id across
+  // the old snapshot cache, the bounded global map, and any expanded detail. This protects users
+  // from an older snapshot rolling back rejected(30) to verified(20) after the 200-entry map evicts.
+  function mergeSwarmSnapshotVerifications(projId, swarm) {
+    if (!projId || !swarm || typeof swarm !== 'object') return swarm;
+    const recent = swarm.evidence && Array.isArray(swarm.evidence.recent) ? swarm.evidence.recent : null;
+    if (!recent || !recent.length) return swarm;
+    const prevSwarm = swarmCache.get(projId)?.swarm;
+    const oldById = new Map();
+    if (prevSwarm && prevSwarm !== swarm) {
+      const oldRecent = prevSwarm.evidence && Array.isArray(prevSwarm.evidence.recent)
+        ? prevSwarm.evidence.recent
+        : [];
+      for (const oldEntry of oldRecent) {
+        if (!oldEntry || typeof oldEntry !== 'object') continue;
+        const oldId = String(oldEntry.id || '');
+        if (!oldId) continue;
+        const oldV = oldEntry.verification && typeof oldEntry.verification === 'object'
+          ? oldEntry.verification
+          : null;
+        if (oldV) oldById.set(oldId, oldV);
+      }
+    }
+    for (const entry of recent) {
+      if (!entry || typeof entry !== 'object') continue;
+      const eid = String(entry.id || '');
+      if (!eid) continue;
+      const key = `${projId}:${eid}`;
+      const cachedEv = swarmEvidenceCache.get(key) || null;
+      const unfoldedEntry = cachedEv?.detail && typeof cachedEv.detail === 'object' ? cachedEv.detail : null;
+      const unfoldedV = unfoldedEntry?.verification && typeof unfoldedEntry.verification === 'object'
+        ? unfoldedEntry.verification
+        : null;
+      const latestV = swarmLatestVerification.get(key) || null;
+      const prevV = oldById.get(eid) || null;
+      const snapshotV = entry.verification && typeof entry.verification === 'object'
+        ? entry.verification
+        : null;
+      const winner = pickNewerVerification(
+        pickNewerVerification(pickNewerVerification(prevV, latestV), unfoldedV),
+        snapshotV,
+      );
+      if (!winner) continue;
+      entry.verification = { ...winner };
+      rememberSwarmVerification(key, winner);
+    }
+    return swarm;
+  }
+
   function setSwarmCache(projId, swarm, { fromTeam = false } = {}) {
     if (!projId || !swarm || typeof swarm !== 'object') return;
+    mergeSwarmSnapshotVerifications(projId, swarm);
+    bumpSwarmSequence(projId);
     const prev = swarmCache.get(projId) || {};
     swarmCache.set(projId, {
       swarm,
@@ -3377,9 +3435,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const cached = swarmCache.get(projId);
     if (!force && cached && Date.now() - (cached.fetchedAt || 0) < 8000) return cached.swarm || null;
     if (swarmInflight.has(projId)) return swarmInflight.get(projId);
-    const req = (async () => {
+    const seq = bumpSwarmSequence(projId);
+    let req = null;
+    req = (async () => {
       try {
         const data = await api(`/api/projects/${encodeURIComponent(projId)}/team/swarm`);
+        // Drop stale late responses if a newer snapshot/fetch superseded this request.
+        if (seq !== (swarmSequence.get(projId) || 0)) return null;
         const swarm = data?.swarm && typeof data.swarm === 'object' ? data.swarm : null;
         if (swarm) {
           // Some /team/swarm snapshots omit modelSwitch.judgeEvery; keep the last value
@@ -3401,12 +3463,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         if (state.selectedProjectId === projId) renderProjectHub();
         return swarm;
       } catch (err) {
+        if (seq !== (swarmSequence.get(projId) || 0)) return null;
         const prev = swarmCache.get(projId) || {};
         swarmCache.set(projId, { ...prev, error: err?.message || '加载失败', fetchedAt: Date.now() });
         if (state.selectedProjectId === projId) renderProjectHub();
         return null;
       } finally {
-        swarmInflight.delete(projId);
+        if (swarmInflight.get(projId) === req) swarmInflight.delete(projId);
       }
     })();
     swarmInflight.set(projId, req);

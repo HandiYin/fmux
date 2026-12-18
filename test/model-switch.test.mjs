@@ -12,6 +12,7 @@ import {
   ModelSwitchController,
   renderCompactTrajectory,
   resolveSwitchTarget,
+  sanitizeTaskPrompt,
   STALL_CALLS,
   STALL_ERROR_COUNT,
   STALL_ERROR_WINDOW,
@@ -1531,4 +1532,168 @@ test('no_progress only counts calls strictly after the last successful progress'
   assert.ok(hit);
   assert.equal(hit.signal, 'no_progress');
   assert.equal(hit.stats.callsSinceProgress, 20);
+});
+
+
+test('credential redaction handles dangling backslash before missing closing quote', () => {
+  for (const raw of [
+    'PASSWORD="abc\\',
+    'cmd PASSWORD="abc\\',
+    "API_KEY='abc\\",
+    'bash -c echo "x" && TOKEN="dangling\\',
+  ]) {
+    const out = sanitizeTaskPrompt(raw);
+    assert.ok(!out.includes('abc'), `dangling quoted value must not leak: ${raw}`);
+    assert.ok(out.includes('<KEY>=[REDACTED]'), `credential must be redacted as a whole: ${raw}`);
+  }
+  // Escaped quotes inside a closed quoted value still redact the whole value.
+  const closed = sanitizeTaskPrompt('PASSWORD="a\\"b secret" TOKEN=tail');
+  assert.ok(!closed.includes('secret'));
+  assert.ok(!closed.includes('tail'));
+  assert.ok(closed.includes('<KEY>=[REDACTED]'));
+});
+
+test('legacy lastStall with raw command/credential is whitelist-rebuilt on controller load', () => {
+  const rawCommand = 'curl -H "Authorization: Bearer supersecrettoken123" -d PASSWORD="abc\\';
+  const ctrl = new ModelSwitchController({
+    state: {
+      enabled: true,
+      mode: 'one_way',
+      judgeEvery: 10,
+      sessions: {
+        legacy: {
+          paneInstanceId: 'pane-A',
+          stepTotal: 9,
+          lastStall: {
+            signal: 'repeated_failure',
+            detail: `${rawCommand} 连续失败 4 次`,
+            dedupeKey: `repeated_failure:${rawCommand}`,
+            severity: 'high',
+            stats: { maxFailureStreak: 4, totalCalls: 5, command: rawCommand },
+            at: 123456789,
+            rawOutput: rawCommand,
+          },
+        },
+      },
+    },
+  });
+  const snap = ctrl.snapshot();
+  const stall = snap.sessions.legacy.lastStall;
+  assert.ok(stall);
+  assert.equal(stall.signal, 'repeated_failure');
+  assert.equal(stall.detail, 'tool 连续失败 4 次');
+  assert.equal(stall.dedupeKey, 'repeated_failure:tool');
+  assert.deepEqual(Object.keys(stall.stats).sort(), ['maxFailureStreak', 'totalCalls']);
+  const blob = JSON.stringify(snap);
+  for (const leaked of ['supersecrettoken123', 'PASSWORD', 'curl -H', 'Authorization']) {
+    assert.ok(!blob.includes(leaked), `legacy secret/command must not survive load: ${leaked}`);
+  }
+  // Legacy state with no parseable count/whitelisted stats is cleared rather than guessing from raw text.
+  const cleared = new ModelSwitchController({
+    state: {
+      sessions: {
+        blank: {
+          lastStall: { signal: 'repeated_failure', detail: rawCommand, dedupeKey: rawCommand, at: 1 },
+        },
+      },
+    },
+  });
+  assert.equal(cleared.snapshot().sessions.blank.lastStall, null);
+});
+
+test('same-length single-turn window with newer tail timestamp counts full replacement turn (16 -> 32)', async () => {
+  const t0 = 3_200_000_000_000;
+  const { fetchImpl, requests } = mockFetchRouter(() => new Error('must not judge'));
+  const ctrl = new ModelSwitchController({ judgeEvery: 1000, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 1000 });
+  const oneTurn = (count, ts) => [{
+    prompt: 'single turn',
+    ts,
+    toolCount: count,
+    tools: Array.from({ length: count }, (_, i) => ({
+      name: 'read_file',
+      summary: `src/single-${ts}-${i}.mjs`,
+      ts,
+    })),
+  }];
+  const evalTurns = (turns, now) => ctrl.evaluateSession({
+    sessionKey: 'single-replace',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns,
+    now,
+  });
+  await evalTurns(oneTurn(16, t0), t0 + 1000);
+  assert.equal(ctrl.snapshot().sessions['single-replace'].stepTotal, 16);
+  await evalTurns(oneTurn(16, t0 + 1000), t0 + 2000);
+  assert.equal(ctrl.snapshot().sessions['single-replace'].stepTotal, 32);
+  assert.equal(requests.length, 0);
+});
+
+test('agy created_at JSONL 2MiB sliding window credits 10 new turns (21 + 10 = 31) and triggers 30-step judge', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-agy-created-'));
+  try {
+    const file = path.join(dir, 'transcript_full.jsonl');
+    const t0 = 3_300_000_000_000;
+    const agyTurnLines = (idx) => {
+      const ts = t0 + idx * 1000;
+      return [
+        {
+          type: 'USER_INPUT',
+          content: `<USER_REQUEST>\nturn ${idx}\n</USER_REQUEST>`,
+          created_at: new Date(ts).toISOString(),
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(ts + 100).toISOString(),
+          content: 'ok',
+          tool_calls: [{ name: 'read_file', args: { Path: `/tmp/file-${idx}.txt` } }],
+        },
+      ];
+    };
+    let initial = [];
+    for (let i = 0; i < 21; i += 1) initial.push(...agyTurnLines(i));
+    fs.writeFileSync(file, initial.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const turnsA = lastTurns(file, adapters.agy);
+    assert.equal(turnsA.length, 21);
+    assert.equal(turnsA[0].ts, new Date(t0).toISOString(), 'created_at must be carried as turn ts');
+
+    const { fetchImpl, requests } = mockFetchRouter(() => ({
+      handoff: false,
+      phase: 'routine_execution',
+      reason: '继续执行',
+    }));
+    const ctrl = new ModelSwitchController({ judgeEvery: 30, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+    ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 30 });
+    const evalTurns = (turns, now) => ctrl.evaluateSession({
+      sessionKey: 'agy-slide',
+      kind: 'agy',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      turns,
+      now,
+    });
+    await evalTurns(turnsA, t0 + 20 * 1000 + 500);
+    assert.equal(ctrl.snapshot().sessions['agy-slide'].stepTotal, 21);
+    assert.equal(requests.length, 0, '21 steps must stay below judgeEvery=30');
+
+    // Push the 21 old turns beyond the 2MiB tail window, then append 10 new created_at turns.
+    const filler = JSON.stringify({ type: 'NOOP', pad: 'x'.repeat(2 * 1024 * 1024) }) + '\n';
+    const appended = [];
+    for (let i = 21; i < 31; i += 1) appended.push(...agyTurnLines(i));
+    fs.appendFileSync(file, filler + appended.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const turnsB = lastTurns(file, adapters.agy);
+    assert.equal(turnsB.length, 10, '2MiB tail window must contain only the 10 appended turns');
+    assert.equal(turnsB[0].ts, new Date(t0 + 21 * 1000).toISOString());
+
+    await evalTurns(turnsB, t0 + 30 * 1000 + 500);
+    assert.equal(ctrl.snapshot().sessions['agy-slide'].stepTotal, 31);
+    assert.equal(requests.length, 1, '31 steps must cross judgeEvery=30 and invoke the judge once');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

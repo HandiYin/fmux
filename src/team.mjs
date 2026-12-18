@@ -61,7 +61,7 @@ import {
   VALID_LEDGER_KINDS,
   WATCHDOG_ALERT_COOLDOWN_MS,
 } from './team-ledger.mjs';
-import { detectTrajectoryStall, ModelSwitchController } from './model-switch.mjs';
+import { detectTrajectoryStall, ModelSwitchController, sanitizeLastStall, sanitizeStallAlertEvent } from './model-switch.mjs';
 import {
   admitEvidence,
   buildSwarmSummary,
@@ -1277,6 +1277,12 @@ export class TeamCoordinator extends EventEmitter {
             if (m.manualModelOverride) this.manualModelOverrides.add(sid);
           }
           ensureSwarmContainers(t);
+          // Sanitize legacy persisted stall alerts before any snapshot/save can expose them.
+          for (let i = 0; i < t.swarmEvents.length; i += 1) {
+            if (t.swarmEvents[i]?.kind === 'stall_alert') {
+              t.swarmEvents[i] = sanitizeStallAlertEvent(t.swarmEvents[i]);
+            }
+          }
           if (!t.modelSwitchState || typeof t.modelSwitchState !== 'object' || Array.isArray(t.modelSwitchState)) {
             t.modelSwitchState = new ModelSwitchController().serialize();
           } else {
@@ -1292,6 +1298,16 @@ export class TeamCoordinator extends EventEmitter {
               for (const value of Object.values(node)) scrubLegacyCounts(value);
             };
             scrubLegacyCounts(t.modelSwitchState.sessions);
+            // Rebuild legacy lastStall via whitelist so raw commands/credentials never survive load.
+            const sessions = t.modelSwitchState.sessions;
+            if (sessions && typeof sessions === 'object' && !Array.isArray(sessions)) {
+              for (const sess of Object.values(sessions)) {
+                if (!sess || typeof sess !== 'object' || Array.isArray(sess)) continue;
+                if (Object.prototype.hasOwnProperty.call(sess, 'lastStall')) {
+                  sess.lastStall = sanitizeLastStall(sess.lastStall);
+                }
+              }
+            }
           }
         }
       }

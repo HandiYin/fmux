@@ -66,7 +66,7 @@ function isProgressCall(call) {
 
 function tsOf(obj) {
   if (!obj || typeof obj !== 'object') return null;
-  for (const k of ['ts', 'timestamp', 'time', 'at', 'updatedAt', 'createdAt']) {
+  for (const k of ['ts', 'timestamp', 'time', 'at', 'updatedAt', 'created_at', 'createdAt']) {
     const v = obj[k];
     if (v instanceof Date && Number.isFinite(v.getTime())) return v.getTime();
     if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -76,6 +76,20 @@ function tsOf(obj) {
     }
   }
   return null;
+}
+
+// `updatedAt` moves while the same turn is still growing; stable first-touch timestamps
+// (`ts`/`created_at`/...) identify which turn a window entry belongs to.
+function hasStableTurnTs(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  for (const k of ['ts', 'timestamp', 'time', 'at', 'created_at', 'createdAt']) {
+    const v = obj[k];
+    if (v == null || v === '') continue;
+    if (v instanceof Date && Number.isFinite(v.getTime())) return true;
+    if (typeof v === 'number' && Number.isFinite(v)) return true;
+    if (typeof v === 'string' && v.trim() && Number.isFinite(Date.parse(v))) return true;
+  }
+  return false;
 }
 
 function isTurnLike(item) {
@@ -148,7 +162,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
       }
       // Internal stats only need a positional ordinal; never embed prompt/text content.
       const key = explicitKey || `idx:${turnIndex}`;
-      turnStats.push({ key, count, omitted, callStart, callEnd, ts: turnTs });
+      turnStats.push({ key, count, omitted, callStart, callEnd, ts: turnTs, stableTs: hasStableTurnTs(item) });
       turnIndex += 1;
     } else if (typeof item.name === 'string' || item.type === 'tool' || item.tool) {
       const name = item.name ?? item.tool ?? item.toolName ?? '';
@@ -168,7 +182,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
     }
   }
   if (!turnStats.length && totalCalls > 0) {
-    turnStats.push({ key: 'flat', count: totalCalls, omitted: 0, callStart: 0, callEnd: calls.length, ts: tsOf(arr[0]) ?? fallback });
+    turnStats.push({ key: 'flat', count: totalCalls, omitted: 0, callStart: 0, callEnd: calls.length, ts: tsOf(arr[0]) ?? fallback, stableTs: hasStableTurnTs(arr[0]) });
   }
   return { calls, turnTimestamps, totalCalls, omittedCalls, turnStats };
 }
@@ -543,9 +557,208 @@ function redactSecrets(value) {
     .replace(/\bsk-[A-Za-z0-9._~+/=-]{4,}/gi, '[REDACTED]')
     .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
     .replace(
-      /(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*(?:"(?:[^"\\\r\n]|\\.)*(?:"|(?=\r?\n|$))|'(?:[^'\\\r\n]|\\.)*(?:'|(?=\r?\n|$))|[^\s'",;]+)/gi,
+      /(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*(?:"(?:\\(?:[\s\S]|$)|[^"\\\r\n])*(?:"|(?=\r?\n|$))|'(?:\\(?:[\s\S]|$)|[^'\\\r\n])*(?:'|(?=\r?\n|$))|[^\s'",;]+)/gi,
       '<KEY>=[REDACTED]',
     );
+}
+
+const STALL_SIGNAL_SET = new Set(['repeated_failure', 'invalid_actions', 'repeated_action', 'no_progress']);
+const STALL_SEVERITY_SET = new Set(['high', 'medium', 'low']);
+const STALL_STAT_KEYS = [
+  'totalCalls',
+  'failedCalls',
+  'progressCalls',
+  'maxFailureStreak',
+  'recentFailureCount',
+  'recentProgressCount',
+  'topRepeatCount',
+  'lastProgressAt',
+  'callsSinceProgress',
+  'elapsedMs',
+];
+const SAFE_STALL_TOKEN_RE = /^[A-Za-z0-9_.:\/-]{1,40}$/;
+
+function sanitizeStallStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const key of STALL_STAT_KEYS) {
+    const n = Number(raw[key]);
+    if (Number.isFinite(n) && n >= 0) out[key] = n;
+  }
+  return out;
+}
+
+function safeStallToolToken(value) {
+  const s = String(value ?? '').trim();
+  if (!SAFE_STALL_TOKEN_RE.test(s)) return '';
+  if (redactSecrets(s) !== s) return '';
+  return s;
+}
+
+// Rebuild stall detail/dedupeKey strictly from whitelisted counts and a short tool token.
+// Legacy states could embed raw shell commands or credentials in detail/dedupeKey; anything
+// that does not match the canonical safe templates is reduced to safe fields only.
+function rebuildSafeStallFields(signal, rawDetail, rawKey, stats) {
+  const detailText = String(rawDetail ?? '').trim();
+  const keyText = String(rawKey ?? '').trim();
+  if (signal === 'repeated_failure') {
+    let tool = '';
+    let count = 0;
+    const m = /^(\S+)\s+连续失败\s+(\d+)\s+次$/.exec(detailText);
+    if (m) {
+      tool = safeStallToolToken(m[1]);
+      if (tool) count = Number(m[2]);
+    }
+    if (!Number.isFinite(count) || count <= 0) {
+      const c = /连续失败\s*(\d+)\s*次/.exec(detailText);
+      count = c ? Number(c[1]) : 0;
+    }
+    if (!tool) {
+      const km = /^repeated_failure:(\S+)$/.exec(keyText);
+      if (km) tool = safeStallToolToken(km[1]);
+    }
+    if (!tool) tool = 'tool';
+    if (!Number.isFinite(count) || count <= 0) count = Number(stats.maxFailureStreak) || 0;
+    if (!Number.isFinite(count) || count <= 0) return null;
+    return {
+      detail: redactSecrets(`${tool} 连续失败 ${count} 次`),
+      dedupeKey: redactSecrets(`repeated_failure:${tool}`),
+    };
+  }
+  if (signal === 'invalid_actions') {
+    let total = 0;
+    let fails = 0;
+    const m = /^最近\s*(\d+)\s*次工具调用中有\s*(\d+)\s*次失败$/.exec(detailText);
+    if (m) {
+      total = Number(m[1]);
+      fails = Number(m[2]);
+    }
+    const km = /^invalid_actions:(\d*):(\d+)$/.exec(keyText);
+    if (!Number.isFinite(fails) || fails <= 0) fails = Number(stats.recentFailureCount) || 0;
+    if (!Number.isFinite(total) || total <= 0) total = (km ? Number(km[2]) : 0) || fails;
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(fails) || fails <= 0) return null;
+    let lastProgressAt = '';
+    if (stats.lastProgressAt !== undefined && stats.lastProgressAt !== null && Number.isFinite(Number(stats.lastProgressAt))) {
+      lastProgressAt = String(Number(stats.lastProgressAt));
+    } else if (km && km[1]) {
+      lastProgressAt = km[1];
+    }
+    return {
+      detail: redactSecrets(`最近 ${total} 次工具调用中有 ${fails} 次失败`),
+      dedupeKey: redactSecrets(`invalid_actions:${lastProgressAt}:${total}`),
+    };
+  }
+  if (signal === 'repeated_action') {
+    let tool = '';
+    let count = 0;
+    const m = /^(\S+)\s+重复调用\s+(\d+)\s+次且无文件进展$/.exec(detailText);
+    if (m) {
+      tool = safeStallToolToken(m[1]);
+      if (tool) count = Number(m[2]);
+    }
+    if (!Number.isFinite(count) || count <= 0) {
+      const c = /重复调用\s*(\d+)\s*次/.exec(detailText);
+      count = c ? Number(c[1]) : 0;
+    }
+    if (!tool) {
+      const km = /^repeated_action:(\S+)$/.exec(keyText);
+      if (km) tool = safeStallToolToken(km[1]);
+    }
+    if (!tool) tool = 'tool';
+    if (!Number.isFinite(count) || count <= 0) count = Number(stats.topRepeatCount) || 0;
+    if (!Number.isFinite(count) || count <= 0) return null;
+    return {
+      detail: redactSecrets(`${tool} 重复调用 ${count} 次且无文件进展`),
+      dedupeKey: redactSecrets(`repeated_action:${tool}`),
+    };
+  }
+  if (signal === 'no_progress') {
+    let minutes = null;
+    let calls = 0;
+    const m = /^已\s*(\d+)\s*分钟无文件改动或提交，期间累计\s*(\d+)\s*次工具调用$/.exec(detailText);
+    if (m) {
+      minutes = Number(m[1]);
+      calls = Number(m[2]);
+    }
+    const km = /^no_progress:(\d+)$/.exec(keyText);
+    if (!Number.isFinite(calls) || calls <= 0) calls = Number(stats.callsSinceProgress) || 0;
+    if (minutes == null || !Number.isFinite(minutes)) {
+      const fallback = Math.max(0, Math.floor((Number(stats.elapsedMs) || 0) / 60000));
+      minutes = fallback;
+    }
+    if (!Number.isFinite(calls) || calls <= 0) return null;
+    let lastProgressAt = '';
+    if (stats.lastProgressAt !== undefined && stats.lastProgressAt !== null && Number.isFinite(Number(stats.lastProgressAt))) {
+      lastProgressAt = String(Number(stats.lastProgressAt));
+    } else if (km) {
+      lastProgressAt = km[1];
+    }
+    return {
+      detail: redactSecrets(`已 ${minutes} 分钟无文件改动或提交，期间累计 ${calls} 次工具调用`),
+      dedupeKey: redactSecrets(`no_progress:${lastProgressAt}`),
+    };
+  }
+  return null;
+}
+
+export function sanitizeLastStall(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const signal = String(raw.signal || '');
+  if (!STALL_SIGNAL_SET.has(signal)) return null;
+  const stats = sanitizeStallStats(raw.stats);
+  const fields = rebuildSafeStallFields(
+    signal,
+    String(raw.detail ?? raw.reason ?? ''),
+    String(raw.dedupeKey ?? ''),
+    stats,
+  );
+  if (!fields) return null;
+  const severity = STALL_SEVERITY_SET.has(String(raw.severity || ''))
+    ? String(raw.severity)
+    : ((signal === 'repeated_failure' || signal === 'invalid_actions') ? 'high' : 'medium');
+  const rawAt = Number(raw.at);
+  const at = Number.isFinite(rawAt) && rawAt > 0 ? rawAt : 0;
+  return {
+    signal,
+    detail: fields.detail,
+    severity,
+    dedupeKey: fields.dedupeKey,
+    stats,
+    at,
+  };
+}
+
+export function sanitizeStallAlertEvent(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return event;
+  const meta = event.meta && typeof event.meta === 'object' && !Array.isArray(event.meta) ? event.meta : {};
+  let signal = STALL_SIGNAL_SET.has(String(meta.signal || '')) ? String(meta.signal) : '';
+  if (!signal) {
+    const m = /\b(repeated_failure|invalid_actions|repeated_action|no_progress)\b/.exec(String(event.summary || ''));
+    if (m) signal = m[1];
+  }
+  if (!signal) signal = 'stall';
+  const stats = sanitizeStallStats(meta.stats);
+  const rawDetail = String(meta.detail ?? meta.reason ?? event.summary ?? '');
+  const fields = rebuildSafeStallFields(signal, rawDetail, String(meta.dedupeKey ?? ''), stats);
+  const detail = fields ? fields.detail : `检测到轨迹卡死信号 ${signal}`;
+  const severity = STALL_SEVERITY_SET.has(String(meta.severity || ''))
+    ? String(meta.severity)
+    : ((signal === 'repeated_failure' || signal === 'invalid_actions') ? 'high' : 'medium');
+  const sessionName = redactSecrets(String(meta.sessionName || '').trim()).slice(0, 120);
+  const sessionKey = redactSecrets(String(meta.sessionKey || '').trim()).slice(0, 120);
+  const actor = redactSecrets(String(event.actor || sessionName || sessionKey || '').trim()).slice(0, 120);
+  return {
+    ...event,
+    actor,
+    summary: `轨迹卡死告警 [${sessionName || sessionKey || 'session'}] ${signal}: ${detail}`,
+    meta: {
+      sessionKey,
+      sessionName,
+      signal,
+      severity,
+      detail,
+    },
+  };
 }
 
 export function sanitizeTaskPrompt(value, maxChars = MAX_TASK_PROMPT_CHARS) {
@@ -1026,7 +1239,7 @@ function normalizeSession(raw) {
     lastTurnToolCount: nonNegInt(s.lastTurnToolCount),
     lastTurnCount,
     fallbackStartAt: Number.isFinite(Number(s.fallbackStartAt)) ? Number(s.fallbackStartAt) : 0,
-    lastStall: s.lastStall && typeof s.lastStall === 'object' ? deepClone(s.lastStall) : null,
+    lastStall: sanitizeLastStall(s.lastStall),
     switches: Array.isArray(s.switches) ? s.switches.map((x) => deepClone(x)) : [],
     estimatedSavedCalls: Number.isFinite(Number(s.estimatedSavedCalls)) ? Number(s.estimatedSavedCalls) : 0,
     cooldownUntil: Number.isFinite(Number(s.cooldownUntil)) ? Number(s.cooldownUntil) : 0,
@@ -1129,7 +1342,7 @@ export class ModelSwitchController {
       const count = Math.max(0, Number(stat?.count) || 0);
       const rawTs = Number(stat?.ts);
       const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0;
-      return { count, ts };
+      return { count, ts, stableTs: stat?.stableTs === true };
     });
     const newCount = stats.length;
     const counts = stats.map((s) => s.count);
@@ -1184,11 +1397,13 @@ export class ModelSwitchController {
             if (anchorIdx >= 0) {
               delta += Math.max(0, counts[anchorIdx] - oldLast);
               for (let i = anchorIdx + 1; i < newCount; i += 1) delta += counts[i];
-            } else if (newCount === 1 && oldCount === 1) {
-              // A single turn whose timestamp was refreshed is the same growing turn.
+            } else if (newCount === 1 && oldCount === 1 && !stats[newCount - 1].stableTs && curLastCount > oldLast) {
+              // A single growing turn whose only timestamp is its moving updatedAt: count only its growth.
               delta = Math.max(0, curLastCount - oldLast);
             } else {
-              // Old tail rotated out of a fixed-size window: count only turns newer than the anchor.
+              // Old tail rotated out of a fixed-size window, or a same-length window (including a
+              // single-turn window with a stable newer timestamp) was replaced by newer turns:
+              // count every turn newer than the previous tail anchor, including the full tail turn.
               for (let i = 0; i < newCount; i += 1) {
                 if (stats[i].ts > oldTs) delta += counts[i];
               }

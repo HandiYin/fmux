@@ -189,7 +189,7 @@ const adaptLines = (text, adapter) => parseJsonLines(text).flatMap((raw) => {
   const events = adapter(raw) || [];
   if (!events.length) return events;
   const rawTs = raw && typeof raw === 'object'
-    ? (raw.ts ?? raw.timestamp ?? raw.updatedAt ?? raw.createdAt ?? raw.time ?? null)
+    ? (raw.ts ?? raw.timestamp ?? raw.created_at ?? raw.createdAt ?? raw.updatedAt ?? raw.time ?? null)
     : null;
   if (rawTs == null || rawTs === '') return events;
   return events.map((ev) => {

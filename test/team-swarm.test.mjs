@@ -2006,3 +2006,87 @@ test('model switch canProceed revalidates live session before 404 fallback and b
   assert.equal(retOut.actions.some((a) => a.sessionName === 'ms-cp-note' && a.action === 'upshift'), false);
   assert.equal(ctrl.snapshot().sessions['%198'].switchedDown, true);
 });
+
+
+test('team.load sanitizes legacy lastStall and stall_alert swarmEvents before snapshot/save', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%199', name: 'ms-legacy-stall', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  const { team } = ctx.web.team.ensureTeam(ctx.pid);
+  const rawCommand = 'curl -d TOKEN=legacytok_123456 -d PASSWORD="abc\\';
+  team.modelSwitchState = {
+    enabled: true,
+    mode: 'one_way',
+    judgeEvery: 10,
+    sessions: {
+      '%199': {
+        paneInstanceId: 'pane-A',
+        stepTotal: 12,
+        turnCounts: { 'p:LEGACY_STALL': 12 },
+        lastStall: {
+          signal: 'repeated_failure',
+          detail: `${rawCommand} 连续失败 4 次`,
+          dedupeKey: `repeated_failure:${rawCommand}`,
+          severity: 'high',
+          stats: { maxFailureStreak: 4, totalCalls: 5, leaked: { command: rawCommand } },
+          at: 123456789,
+          rawOutput: rawCommand,
+        },
+      },
+    },
+  };
+  team.swarmEvents = [
+    {
+      kind: 'stall_alert',
+      actor: 'ms-legacy-stall',
+      summary: `轨迹卡死告警 [ms-legacy-stall] repeated_failure: ${rawCommand} 连续失败 4 次`,
+      meta: {
+        sessionKey: '%199',
+        sessionName: 'ms-legacy-stall',
+        signal: 'repeated_failure',
+        severity: 'high',
+        detail: `${rawCommand} 连续失败 4 次`,
+        leaked: rawCommand,
+      },
+      ts: 123456790,
+    },
+    { kind: 'broadcast', actor: 'ms-legacy-stall', summary: 'ordinary broadcast', meta: { seq: 1 }, ts: 123456791 },
+  ];
+  ctx.web.team.save();
+  const teamsFile = path.join(ctx.stateDir, 'teams.json');
+  assert.ok(fs.readFileSync(teamsFile, 'utf8').includes('legacytok_123456'), 'fixture must start with legacy secret on disk');
+
+  const loaded = new TeamCoordinator({
+    router: ctx.h.router,
+    projectStore: ctx.projectStore,
+    stateDir: ctx.stateDir,
+  });
+  const loadedTeam = loaded.getTeam(ctx.pid);
+  const loadedSession = loadedTeam.modelSwitchState.sessions['%199'];
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedSession, 'turnCounts'), false);
+  assert.ok(loadedSession.lastStall);
+  const stallBlob = JSON.stringify(loadedSession.lastStall);
+  for (const leaked of ['legacytok_123456', 'PASSWORD', 'rawOutput', 'leaked', 'curl -d']) {
+    assert.ok(!stallBlob.includes(leaked), `legacy lastStall leaked ${leaked}`);
+  }
+  const stallEvents = loadedTeam.swarmEvents.filter((e) => e.kind === 'stall_alert');
+  assert.equal(stallEvents.length, 1);
+  const eventBlob = JSON.stringify(stallEvents[0]);
+  for (const leaked of ['legacytok_123456', 'PASSWORD', 'rawOutput', 'leaked', 'curl -d']) {
+    assert.ok(!eventBlob.includes(leaked), `legacy stall_alert event leaked ${leaked}`);
+  }
+  assert.equal(loadedTeam.swarmEvents.filter((e) => e.kind === 'broadcast').length, 1);
+
+  const swarmBlob = JSON.stringify(loaded.getSwarmSummary(ctx.pid));
+  assert.ok(!swarmBlob.includes('legacytok_123456'));
+  assert.ok(!swarmBlob.includes('PASSWORD'));
+  const msBlob = JSON.stringify(loaded.getModelSwitchSnapshot(ctx.pid));
+  assert.ok(!msBlob.includes('legacytok_123456'));
+  assert.ok(!msBlob.includes('PASSWORD'));
+
+  loaded.save();
+  const persistedAfter = fs.readFileSync(teamsFile, 'utf8');
+  for (const leaked of ['legacytok_123456', 'PASSWORD', 'curl -d']) {
+    assert.ok(!persistedAfter.includes(leaked), `saved teams.json leaked ${leaked}`);
+  }
+});
