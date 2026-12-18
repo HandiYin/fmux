@@ -1279,6 +1279,19 @@ export class TeamCoordinator extends EventEmitter {
           ensureSwarmContainers(t);
           if (!t.modelSwitchState || typeof t.modelSwitchState !== 'object' || Array.isArray(t.modelSwitchState)) {
             t.modelSwitchState = new ModelSwitchController().serialize();
+          } else {
+            // Deep-scrub legacy prompt-keyed counter tables on load so they never survive snapshot/save.
+            const scrubLegacyCounts = (node) => {
+              if (!node || typeof node !== 'object') return;
+              if (Array.isArray(node)) {
+                for (const item of node) scrubLegacyCounts(item);
+                return;
+              }
+              delete node.turnCounts;
+              delete node.turnToolCounts;
+              for (const value of Object.values(node)) scrubLegacyCounts(value);
+            };
+            scrubLegacyCounts(t.modelSwitchState.sessions);
           }
         }
       }
@@ -6260,10 +6273,35 @@ export class TeamCoordinator extends EventEmitter {
           now,
           dryCommit: true,
           paneInstanceId: expected.paneInstanceId,
+          canProceed: () => {
+            try {
+              if (!ctrlEnabled()) return false;
+              const latestLive = resolveFreshLive();
+              if (!latestLive) return false;
+              const latestElig = this._verifyModelSwitchEligible(project.id, team, latestLive, expected);
+              return Boolean(latestElig.ok && ctrlEnabled());
+            } catch {
+              return false;
+            }
+          },
         });
         const afterEval = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
         if (afterEval !== beforeSession) stateChanged = true;
         if (!result || result.action === 'none') {
+          if (result?.phase === 'aborted') {
+            const abortLive = resolveFreshLive();
+            const abortElig = this._verifyModelSwitchEligible(project.id, team, abortLive, expected);
+            const skipReason = !ctrlEnabled() ? 'disabled' : (abortElig.ok ? 'aborted' : abortElig.reason);
+            log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: session.name || sessionKey, reason: skipReason });
+            actions.push({
+              sessionKey,
+              sessionName: session.name || '',
+              action: 'skip',
+              switched: false,
+              committed: false,
+              skipReason,
+            });
+          }
           if (result?.pendingCommit) {
             const commitLive = resolveFreshLive();
             const commitElig = this._verifyModelSwitchEligible(project.id, team, commitLive, expected);

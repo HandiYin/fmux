@@ -1298,3 +1298,237 @@ test('lastTurns preserves true toolCount and timestamps for 35-tool turns while 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('canProceed gates 404 backup retries and handback-note fetch after eligibility loss', async () => {
+  // (a) 404 fallback: canProceed flips false after first request -> no second backup-model fetch.
+  let closed = false;
+  const models = [];
+  const fetchImpl404 = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    models.push(body?.model || '');
+    closed = true;
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const res404 = await judgeModelHandoff({
+    taskPrompt: 'fallback task',
+    turns: healthyTurns(2),
+    kind: 'claude',
+    currentModel: 'opus',
+    apiKey: 'test-key',
+    fetchImpl: fetchImpl404,
+    canProceed: () => !closed,
+  });
+  assert.equal(models.length, 1, 'backup model must not be fetched once canProceed is false');
+  assert.equal(models[0], 'deepseek-flash');
+  assert.equal(res404.handoff, false);
+  assert.equal(res404.aborted, true);
+
+  // (b) bidirectional return: judge says handback, then eligibility flips false before handbackNote.
+  const seq = [];
+  let blocked = false;
+  const fetchImpl = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    const system = body?.messages?.[0]?.content || '';
+    let content;
+    if (system.includes('模型回升裁判')) {
+      blocked = true;
+      content = JSON.stringify({ handback: true, phase: 'quality_degraded', reason: '需回切强模型' });
+      seq.push('return');
+    } else if (system.includes('交接摘要助手')) {
+      content = '已完成：x\n当前状态：y\n未解决：z\n未核验项：w';
+      seq.push('note');
+    } else {
+      content = JSON.stringify({ handoff: true, phase: 'routine_execution', reason: '可降档' });
+      seq.push('handoff');
+    }
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) };
+  };
+  const ctrl = new ModelSwitchController({ judgeEvery: 2, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'bidirectional', judgeEvery: 2 });
+  const t0 = 2_900_000_000_000;
+  const down = await ctrl.evaluateSession({
+    sessionKey: 'cp-bidir',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: healthyTurns(2),
+    now: t0,
+    canProceed: () => !blocked,
+  });
+  assert.equal(down.action, 'downshift');
+  assert.deepEqual(seq, ['handoff']);
+
+  const ret = await ctrl.evaluateSession({
+    sessionKey: 'cp-bidir',
+    kind: 'claude',
+    model: 'sonnet',
+    effort: 'medium',
+    turns: healthyTurns(4),
+    now: t0 + 1000,
+    canProceed: () => !blocked,
+  });
+  assert.equal(ret.action, 'none');
+  assert.equal(ret.phase, 'aborted');
+  assert.deepEqual(seq, ['handoff', 'return'], 'handbackNote fetch must be aborted after eligibility loss');
+  assert.equal(ctrl.snapshot().sessions['cp-bidir'].switchedDown, true, 'aborted return must not commit upshift');
+});
+
+test('unclosed quoted secrets are fully redacted and stall alerts never store raw command text', () => {
+  const truncated = `cmd PASSWORD="super secret value ${'long'.repeat(30)}`.slice(0, 90);
+  assert.ok(truncated.includes('PASSWORD="'), 'fixture must contain an unclosed quote');
+  const compact = renderCompactTrajectory([{
+    prompt: `run ${truncated}`,
+    texts: [`output ${truncated}`],
+    tools: [{ name: 'bash', summary: truncated, output: truncated }],
+  }]);
+  assert.ok(!compact.includes('super secret value'));
+  assert.ok(!compact.includes('secret'));
+  assert.ok(compact.includes('<KEY>=[REDACTED]'));
+
+  const secretCmd = 'curl -d PASSWORD="super secret value';
+  const calls = Array.from({ length: STALL_FAIL_REPEATS }, () => ({
+    name: 'bash',
+    summary: secretCmd,
+    output: 'PASSWORD="super secret value',
+    failed: true,
+  }));
+  const stall = detectTrajectoryStall(calls);
+  assert.ok(stall);
+  assert.equal(stall.signal, 'repeated_failure');
+  assert.equal(stall.detail, 'bash 连续失败 4 次');
+  assert.equal(stall.dedupeKey, 'repeated_failure:bash');
+  assert.ok(!JSON.stringify(stall).includes('super secret value'));
+  assert.ok(!JSON.stringify(stall).includes('curl'));
+
+  const ctrl = new ModelSwitchController({ judgeEvery: 10 });
+  ctrl.checkStall('secret-cmd', calls, { now: 2_950_000_000_000 });
+  const snapBlob = JSON.stringify(ctrl.snapshot());
+  assert.ok(!snapBlob.includes('super secret value'));
+  assert.ok(!snapBlob.includes('curl'));
+
+  const repeated = [
+    ...Array.from({ length: 12 }, (_, i) => ({ name: 'read_file', summary: `src/u-${i}.mjs` })),
+    ...Array.from({ length: 3 }, () => ({ name: 'read_file', summary: secretCmd })),
+  ];
+  const repeatStall = detectTrajectoryStall(repeated);
+  assert.ok(repeatStall);
+  assert.equal(repeatStall.signal, 'repeated_action');
+  assert.equal(repeatStall.dedupeKey, 'repeated_action:read_file');
+  assert.ok(!JSON.stringify(repeatStall).includes('super secret value'));
+});
+
+test('step cursor reload baseline avoids 35->70 and fixed sliding windows count only new tail turns', async () => {
+  const t0 = 3_000_000_000_000;
+  const turnWithTools = (n, ts) => [{
+    prompt: 'reload baseline',
+    ts,
+    tools: Array.from({ length: n }, (_, i) => ({ name: 'read_file', summary: `src/r-${i}.mjs` })),
+  }];
+  const { fetchImpl, requests } = mockFetchRouter(() => new Error('must not judge'));
+
+  // Legacy state with 35 counted steps but no cursorBaselineSet: align baseline, never double to 70.
+  const legacy = new ModelSwitchController({
+    state: {
+      enabled: true,
+      mode: 'one_way',
+      judgeEvery: 1000,
+      sessions: { 'old-35': { stepTotal: 35, lastJudgedCalls: 30 } },
+    },
+    judgeEvery: 1000,
+    cooldownMs: 0,
+    apiKey: 'test-key',
+    fetchImpl,
+  });
+  legacy.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 1000 });
+  await legacy.evaluateSession({
+    sessionKey: 'old-35',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: turnWithTools(35, t0),
+    now: t0,
+  });
+  assert.equal(legacy.snapshot().sessions['old-35'].stepTotal, 35);
+  const legacySer = legacy.serialize().sessions['old-35'];
+  assert.equal(legacySer.cursorBaselineSet, true);
+  assert.equal(legacySer.lastTurnTs, t0);
+  assert.equal(legacySer.lastTurnCount, 1);
+
+  // Reloading the newly persisted cursor does not double-count the same 35-step history.
+  const restored = new ModelSwitchController({ state: legacy.serialize(), fetchImpl });
+  await restored.evaluateSession({
+    sessionKey: 'old-35',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: turnWithTools(35, t0),
+    now: t0 + 1000,
+  });
+  assert.equal(restored.snapshot().sessions['old-35'].stepTotal, 35);
+
+  // Fixed 21-turn sliding window: 10 newly appended tail turns add exactly 10 steps.
+  const ctrl = new ModelSwitchController({ judgeEvery: 100000, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 100000 });
+  const windowTurns = (start, count = 21) => Array.from({ length: count }, (_, i) => {
+    const idx = start + i;
+    return {
+      prompt: `turn-${idx}`,
+      ts: t0 + idx * 1000,
+      toolCount: 1,
+      tools: [{ name: 'read_file', summary: `src/w-${idx}.mjs` }],
+    };
+  });
+  const evalSlide = (start, now) => ctrl.evaluateSession({
+    sessionKey: 'slide-21',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: windowTurns(start),
+    now,
+  });
+  await evalSlide(0, t0 + 100_000);
+  assert.equal(ctrl.snapshot().sessions['slide-21'].stepTotal, 21);
+  await evalSlide(10, t0 + 101_000);
+  assert.equal(ctrl.snapshot().sessions['slide-21'].stepTotal, 31);
+  await evalSlide(10, t0 + 102_000);
+  assert.equal(ctrl.snapshot().sessions['slide-21'].stepTotal, 31);
+  await evalSlide(20, t0 + 103_000);
+  assert.equal(ctrl.snapshot().sessions['slide-21'].stepTotal, 41);
+  assert.equal(requests.length, 0);
+});
+
+test('no_progress only counts calls strictly after the last successful progress', () => {
+  const t0 = 3_100_000_000_000;
+  const preReads = Array.from({ length: 19 }, (_, i) => ({
+    name: 'read_file',
+    summary: `src/pre-${i}.mjs`,
+    ts: t0 - 60_000,
+  }));
+  const edit = { name: 'Edit', summary: 'src/fix.mjs', ts: t0 };
+  const truncatedTurn = {
+    prompt: 'fix build',
+    ts: t0 - 60_000,
+    toolCount: 40,
+    tools: [...preReads, edit],
+  };
+  // 40 calls total, 20 omitted all before the 40th successful Edit -> 0 calls after progress.
+  assert.equal(
+    detectTrajectoryStall([truncatedTurn], { now: t0 + 11 * 60_000 }),
+    null,
+    'omitted pre-progress calls must not trigger no_progress',
+  );
+
+  // 20 calls strictly after the successful Edit -> fires with callsSinceProgress=20.
+  const after = Array.from({ length: 20 }, (_, i) => ({
+    name: 'read_file',
+    summary: `src/post-${i}.mjs`,
+    ts: t0 + 1000 + i,
+  }));
+  const hit = detectTrajectoryStall([
+    { prompt: 'fix build', ts: t0 - 60_000, toolCount: 40, tools: [edit] },
+    { prompt: 'continue', ts: t0 + 1000, toolCount: 20, tools: after },
+  ], { now: t0 + 11 * 60_000 });
+  assert.ok(hit);
+  assert.equal(hit.signal, 'no_progress');
+  assert.equal(hit.stats.callsSinceProgress, 20);
+});

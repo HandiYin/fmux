@@ -115,6 +115,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
       const tools = Array.isArray(item.tools)
         ? item.tools
         : (Array.isArray(item.toolCalls) ? item.toolCalls : []);
+      const callStart = calls.length;
       for (const tl of tools) {
         if (!tl || typeof tl !== 'object') continue;
         const name = tl.name ?? tl.tool ?? tl.toolName ?? '';
@@ -126,14 +127,17 @@ function collectCalls(input, { fallbackTs = null } = {}) {
           key: callKey(name, summary),
           failed: isFailedToolCall(tl),
           ts: tsOf(tl) ?? turnTs,
+          turnIndex,
         };
         call.progress = isProgressCall(call);
         calls.push(call);
       }
+      const callEnd = calls.length;
       const declared = declaredToolCount(item);
       const count = Math.max(tools.length, declared);
+      const omitted = Math.max(0, count - tools.length);
       totalCalls += count;
-      if (count > tools.length) omittedCalls += count - tools.length;
+      if (omitted > 0) omittedCalls += omitted;
 
       let explicitKey = '';
       for (const k of ['id', 'turnId', 'turnKey', 'uuid']) {
@@ -144,7 +148,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
       }
       // Internal stats only need a positional ordinal; never embed prompt/text content.
       const key = explicitKey || `idx:${turnIndex}`;
-      turnStats.push({ key, count, ts: turnTs });
+      turnStats.push({ key, count, omitted, callStart, callEnd, ts: turnTs });
       turnIndex += 1;
     } else if (typeof item.name === 'string' || item.type === 'tool' || item.tool) {
       const name = item.name ?? item.tool ?? item.toolName ?? '';
@@ -156,6 +160,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
         key: callKey(name, summary),
         failed: isFailedToolCall(item),
         ts: tsOf(item) ?? fallback,
+        turnIndex: -1,
       };
       call.progress = isProgressCall(call);
       calls.push(call);
@@ -163,7 +168,7 @@ function collectCalls(input, { fallbackTs = null } = {}) {
     }
   }
   if (!turnStats.length && totalCalls > 0) {
-    turnStats.push({ key: 'flat', count: totalCalls, ts: tsOf(arr[0]) ?? fallback });
+    turnStats.push({ key: 'flat', count: totalCalls, omitted: 0, callStart: 0, callEnd: calls.length, ts: tsOf(arr[0]) ?? fallback });
   }
   return { calls, turnTimestamps, totalCalls, omittedCalls, turnStats };
 }
@@ -178,7 +183,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   const stallMinutes = toNumber(options.stallMinutes, STALL_MINUTES);
   const stallCalls = toNumber(options.stallCalls, STALL_CALLS);
 
-  const { calls, turnTimestamps, totalCalls, omittedCalls } = collectCalls(turns, {
+  const { calls, turnTimestamps, turnStats, totalCalls } = collectCalls(turns, {
     fallbackTs: options.fallbackTs != null ? options.fallbackTs : null,
   });
 
@@ -252,13 +257,19 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   if (lastProgressIdx >= 0) {
     lastProgressAt = calls[lastProgressIdx].ts;
     callsSinceProgress = calls.length - lastProgressIdx - 1;
+    // Strictly count only calls that happened after the last successful progress. Omitted/truncated
+    // calls in the same or earlier turns precede the retained tail tools and must never be added.
+    for (const stat of turnStats) {
+      if (!stat || !stat.count || !stat.omitted) continue;
+      const start = Number.isFinite(Number(stat.callStart)) ? Number(stat.callStart) : 0;
+      if (start > lastProgressIdx) callsSinceProgress += stat.omitted;
+    }
   } else {
     lastProgressAt = calls.find((c) => c.ts != null)?.ts
       ?? turnTimestamps.find((t) => t != null)
       ?? null;
-    callsSinceProgress = calls.length;
+    callsSinceProgress = Math.max(calls.length, totalCalls);
   }
-  callsSinceProgress += omittedCalls;
   if (lastProgressAt == null && lastProgressIdx < 0 && turnTimestamps.length) {
     lastProgressAt = Math.min(...turnTimestamps);
   }
@@ -283,44 +294,46 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   };
 
   if (maxFailureStreak >= failRepeats) {
-    const [name, summary] = String(repeatedFailureKey || '').split('\u0000');
+    const toolName = String(repeatedFailureKey || '').split('\u0000')[0] || 'tool';
     return {
       signal: 'repeated_failure',
-      detail: `同一工具调用连续失败 ${maxFailureStreak} 次（${name}${summary ? `: ${summary}` : ''}）`,
+      detail: redactSecrets(`${toolName} 连续失败 ${maxFailureStreak} 次`),
       severity: 'high',
       stats,
-      dedupeKey: `repeated_failure:${repeatedFailureKey || ''}`,
+      dedupeKey: redactSecrets(`repeated_failure:${toolName}`),
     };
   }
 
   if (recentFailureCount >= errorCount) {
+    const detail = `最近 ${recentForErrors.length} 次工具调用中有 ${recentFailureCount} 次失败`;
     return {
       signal: 'invalid_actions',
-      detail: `最近 ${recentForErrors.length} 次工具调用中有 ${recentFailureCount} 次失败`,
+      detail: redactSecrets(detail),
       severity: 'high',
       stats,
-      dedupeKey: `invalid_actions:${lastProgressAt ?? ''}:${recentForErrors.length}`,
+      dedupeKey: redactSecrets(`invalid_actions:${lastProgressAt ?? ''}:${recentForErrors.length}`),
     };
   }
 
   if (recentForRepeat.length > 0 && recentProgressCount === 0 && topRepeatCount >= repeatCount) {
-    const [name, summary] = String(topRepeatKey || '').split('\u0000');
+    const toolName = String(topRepeatKey || '').split('\u0000')[0] || 'tool';
     return {
       signal: 'repeated_action',
-      detail: `最近 ${recentForRepeat.length} 次工具调用无进展，相同调用重复 ${topRepeatCount} 次（${name}${summary ? `: ${summary}` : ''}）`,
+      detail: redactSecrets(`${toolName} 重复调用 ${topRepeatCount} 次且无文件进展`),
       severity: 'medium',
       stats,
-      dedupeKey: `repeated_action:${topRepeatKey || ''}`,
+      dedupeKey: redactSecrets(`repeated_action:${toolName}`),
     };
   }
 
   if (lastProgressAt != null && elapsedMs >= stallMinutes * 60_000 && callsSinceProgress >= stallCalls) {
+    const detail = `已 ${Math.floor(elapsedMs / 60_000)} 分钟无文件改动或提交，期间累计 ${callsSinceProgress} 次工具调用`;
     return {
       signal: 'no_progress',
-      detail: `已 ${Math.floor(elapsedMs / 60_000)} 分钟无文件改动或提交，期间累计 ${callsSinceProgress} 次工具调用`,
+      detail: redactSecrets(detail),
       severity: 'medium',
       stats,
-      dedupeKey: `no_progress:${lastProgressAt}`,
+      dedupeKey: redactSecrets(`no_progress:${lastProgressAt}`),
     };
   }
 
@@ -530,7 +543,7 @@ function redactSecrets(value) {
     .replace(/\bsk-[A-Za-z0-9._~+/=-]{4,}/gi, '[REDACTED]')
     .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
     .replace(
-      /(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s'",;]+)/gi,
+      /(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*(?:"(?:[^"\\\r\n]|\\.)*(?:"|(?=\r?\n|$))|'(?:[^'\\\r\n]|\\.)*(?:'|(?=\r?\n|$))|[^\s'",;]+)/gi,
       '<KEY>=[REDACTED]',
     );
 }
@@ -603,6 +616,21 @@ function resolveApiKeyFor(apiKey) {
   return resolveDeepSeekKey(apiKey || '');
 }
 
+function abortError() {
+  const err = new Error('模型切换条件已变化，中止外派请求');
+  err.code = 'MODEL_SWITCH_ABORTED';
+  return err;
+}
+
+function proceedAllowed(canProceed) {
+  if (typeof canProceed !== 'function') return true;
+  try {
+    return Boolean(canProceed());
+  } catch {
+    return false;
+  }
+}
+
 async function requestDeepSeek({
   apiKey,
   baseUrl = 'https://api.deepseek.com/v1',
@@ -612,6 +640,7 @@ async function requestDeepSeek({
   user,
   maxTokens = 600,
   json = true,
+  canProceed = null,
 }) {
   const key = resolveApiKeyFor(apiKey);
   if (!key) throw new Error('缺少 DeepSeek API Key');
@@ -623,6 +652,10 @@ async function requestDeepSeek({
   let lastErr = null;
 
   for (const m of tryModels) {
+    if (!proceedAllowed(canProceed)) {
+      lastErr = abortError();
+      break;
+    }
     const payload = {
       model: m,
       temperature: 0.1,
@@ -652,6 +685,8 @@ async function requestDeepSeek({
         body: JSON.stringify(payload),
       };
       if (controller) init.signal = controller.signal;
+      // Re-check immediately before every outbound request (including 404 backup-model fallback).
+      if (!proceedAllowed(canProceed)) throw abortError();
       const res = await fetcher(url, init);
       if (res && res.ok) {
         const data = typeof res.json === 'function' ? await res.json() : res;
@@ -666,6 +701,7 @@ async function requestDeepSeek({
       if (status !== 400 && status !== 404) break;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
+      if (lastErr?.code === 'MODEL_SWITCH_ABORTED') break;
       break;
     } finally {
       if (timer) clearTimeout(timer);
@@ -711,8 +747,18 @@ export async function judgeModelHandoff({
   baseUrl = 'https://api.deepseek.com/v1',
   model = 'deepseek-flash',
   fetchImpl = globalThis.fetch,
+  canProceed = null,
 } = {}) {
   try {
+    if (!proceedAllowed(canProceed)) {
+      return {
+        handoff: false,
+        phase: 'aborted',
+        reason: '模型切换条件已变化，中止裁判',
+        source: 'aborted',
+        aborted: true,
+      };
+    }
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 40, maxChars: 16000 });
     const taskPrompt = sanitizeTaskPrompt(rawTaskPrompt, MAX_TASK_PROMPT_CHARS);
     const prompt = [
@@ -734,6 +780,7 @@ export async function judgeModelHandoff({
       user: prompt,
       maxTokens: 500,
       json: true,
+      canProceed,
     });
     const parsed = parseJsonObject(content);
     const handoff = coerceBool(parsed.handoff);
@@ -745,6 +792,15 @@ export async function judgeModelHandoff({
       source: `deepseek:${usedModel}`,
     };
   } catch (err) {
+    if (err?.code === 'MODEL_SWITCH_ABORTED') {
+      return {
+        handoff: false,
+        phase: 'aborted',
+        reason: '模型切换条件已变化，中止裁判',
+        source: 'aborted',
+        aborted: true,
+      };
+    }
     return {
       handoff: false,
       phase: 'fallback',
@@ -764,8 +820,18 @@ export async function judgeModelReturn({
   baseUrl = 'https://api.deepseek.com/v1',
   model = 'deepseek-flash',
   fetchImpl = globalThis.fetch,
+  canProceed = null,
 } = {}) {
   try {
+    if (!proceedAllowed(canProceed)) {
+      return {
+        handback: false,
+        phase: 'aborted',
+        reason: '模型切换条件已变化，中止裁判',
+        source: 'aborted',
+        aborted: true,
+      };
+    }
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 40, maxChars: 16000 });
     const taskPrompt = sanitizeTaskPrompt(rawTaskPrompt, MAX_TASK_PROMPT_CHARS);
     const prompt = [
@@ -788,6 +854,7 @@ export async function judgeModelReturn({
       user: prompt,
       maxTokens: 500,
       json: true,
+      canProceed,
     });
     const parsed = parseJsonObject(content);
     const handback = coerceBool(parsed.handback);
@@ -799,6 +866,15 @@ export async function judgeModelReturn({
       source: `deepseek:${usedModel}`,
     };
   } catch (err) {
+    if (err?.code === 'MODEL_SWITCH_ABORTED') {
+      return {
+        handback: false,
+        phase: 'aborted',
+        reason: '模型切换条件已变化，中止裁判',
+        source: 'aborted',
+        aborted: true,
+      };
+    }
     return {
       handback: true,
       phase: 'fallback',
@@ -856,8 +932,10 @@ export async function buildHandbackNote({
   baseUrl = 'https://api.deepseek.com/v1',
   model = 'deepseek-flash',
   fetchImpl = globalThis.fetch,
+  canProceed = null,
 } = {}) {
   try {
+    if (!proceedAllowed(canProceed)) return localHandbackNote({ turns, brief: rawBrief });
     const taskPrompt = sanitizeTaskPrompt(extractTaskPrompt(turns), MAX_TASK_PROMPT_CHARS);
     const brief = redactSecrets(rawBrief);
     const trajectory = renderCompactTrajectory(turns, { maxSteps: 30, maxChars: 10000 });
@@ -880,6 +958,7 @@ export async function buildHandbackNote({
       user: prompt,
       maxTokens: 450,
       json: false,
+      canProceed,
     });
     let text = '';
     if (content && typeof content === 'object') {
@@ -924,6 +1003,12 @@ function normalizeSession(raw) {
     return Number.isFinite(n) && n >= 0 ? n : 0;
   };
   const lastIndex = Number.isFinite(Number(s.lastTurnIndex)) ? Math.floor(Number(s.lastTurnIndex)) : -1;
+  const rawStepTotal = Number.isFinite(Number(s.stepTotal))
+    ? Number(s.stepTotal)
+    : (Number.isFinite(Number(s.totalSteps)) ? Number(s.totalSteps) : 0);
+  const seenTurnCount = nonNegInt(s.seenTurnCount ?? s.lastTurnCount);
+  const lastTurnCount = nonNegInt(s.lastTurnCount ?? s.seenTurnCount);
+  const lastTurnTs = Number.isFinite(Number(s.lastTurnTs)) && Number(s.lastTurnTs) > 0 ? Number(s.lastTurnTs) : 0;
   // Pure positional/integer cursor state only: legacy prompt-keyed count tables (turnCounts /
   // turnToolCounts / any string key) are intentionally dropped and never persisted or snapshotted.
   return {
@@ -933,10 +1018,13 @@ function normalizeSession(raw) {
     originalEffort: typeof s.originalEffort === 'string' ? s.originalEffort : '',
     currentTarget: s.currentTarget && typeof s.currentTarget === 'object' ? deepClone(s.currentTarget) : null,
     lastJudgedCalls: Number.isFinite(Number(s.lastJudgedCalls)) ? Number(s.lastJudgedCalls) : 0,
-    stepTotal: Number.isFinite(Number(s.stepTotal)) ? Math.max(0, Number(s.stepTotal)) : 0,
-    seenTurnCount: nonNegInt(s.seenTurnCount),
+    stepTotal: Math.max(0, rawStepTotal),
+    cursorBaselineSet: s.cursorBaselineSet === true,
+    seenTurnCount,
     lastTurnIndex: lastIndex >= 0 ? lastIndex : -1,
+    lastTurnTs,
     lastTurnToolCount: nonNegInt(s.lastTurnToolCount),
+    lastTurnCount,
     fallbackStartAt: Number.isFinite(Number(s.fallbackStartAt)) ? Number(s.fallbackStartAt) : 0,
     lastStall: s.lastStall && typeof s.lastStall === 'object' ? deepClone(s.lastStall) : null,
     switches: Array.isArray(s.switches) ? s.switches.map((x) => deepClone(x)) : [],
@@ -1037,32 +1125,89 @@ export class ModelSwitchController {
 
   _trackSteps(session, turns = []) {
     const { turnStats } = collectCalls(turns);
-    const counts = (Array.isArray(turnStats) ? turnStats : [])
-      .map((stat) => Math.max(0, Number(stat?.count) || 0));
-    const newCount = counts.length;
-    const oldCount = Math.max(0, Math.floor(Number(session.seenTurnCount) || 0));
-    const oldLast = Math.max(0, Math.floor(Number(session.lastTurnToolCount) || 0));
-    let delta = 0;
+    const stats = (Array.isArray(turnStats) ? turnStats : []).map((stat) => {
+      const count = Math.max(0, Number(stat?.count) || 0);
+      const rawTs = Number(stat?.ts);
+      const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0;
+      return { count, ts };
+    });
+    const newCount = stats.length;
+    const counts = stats.map((s) => s.count);
+    const observedSum = counts.reduce((a, b) => a + b, 0);
     if (newCount > 0) {
-      if (oldCount <= 0) {
-        delta = counts.reduce((a, b) => a + b, 0);
-      } else if (newCount === oldCount) {
-        // Only the final turn may still be growing; earlier turns are finalized.
-        delta = Math.max(0, counts[newCount - 1] - oldLast);
-      } else if (newCount > oldCount) {
-        const oldLastIdx = oldCount - 1;
-        if (oldLastIdx >= 0 && oldLastIdx < counts.length) {
-          delta += Math.max(0, counts[oldLastIdx] - oldLast);
-        }
-        for (let i = oldCount; i < newCount; i += 1) delta += counts[i];
+      const oldCount = Math.max(0, Math.floor(Number(session.seenTurnCount) || 0));
+      const oldLast = Math.max(0, Math.floor(Number(session.lastTurnToolCount) || 0));
+      const rawOldTs = Number(session.lastTurnTs);
+      const oldTs = Number.isFinite(rawOldTs) && rawOldTs > 0 ? rawOldTs : 0;
+      const baselineSet = session.cursorBaselineSet === true && (oldCount > 0 || oldTs > 0);
+      const curLastCount = counts[newCount - 1];
+      const curLastTs = stats[newCount - 1].ts;
+      if (!baselineSet) {
+        // First observation after load/upgrade (or legacy state without cursor anchors):
+        // align the baseline to the observed window instead of re-adding already counted steps.
+        const existing = Math.max(0, Number(session.stepTotal) || 0);
+        session.stepTotal = Math.max(existing, observedSum);
+        session.cursorBaselineSet = true;
       } else {
-        // Shrunk/rotated turn window: only credit growth of the current last turn.
-        delta = Math.max(0, counts[newCount - 1] - oldLast);
+        const byCounts = () => {
+          if (oldCount <= 0) return observedSum;
+          if (newCount === oldCount) {
+            // Only the final turn may still be growing; earlier turns are finalized.
+            return Math.max(0, curLastCount - oldLast);
+          }
+          if (newCount > oldCount) {
+            let d = 0;
+            const oldLastIdx = oldCount - 1;
+            if (oldLastIdx >= 0 && oldLastIdx < counts.length) {
+              d += Math.max(0, counts[oldLastIdx] - oldLast);
+            }
+            for (let i = oldCount; i < newCount; i += 1) d += counts[i];
+            return d;
+          }
+          // Shrunk/rotated window: only credit growth of the current last turn.
+          return Math.max(0, curLastCount - oldLast);
+        };
+        let delta = 0;
+        if (oldTs > 0 && curLastTs > 0 && (curLastTs !== oldTs || newCount !== oldCount)) {
+          if (curLastTs === oldTs) {
+            // Same tail turn anchor; only its own tool count may grow.
+            delta = Math.max(0, curLastCount - oldLast);
+          } else if (curLastTs > oldTs) {
+            // Sliding window / appended turns: anchor by the stable tail timestamp.
+            let anchorIdx = -1;
+            for (let i = newCount - 1; i >= 0; i -= 1) {
+              if (stats[i].ts === oldTs) {
+                anchorIdx = i;
+                break;
+              }
+            }
+            if (anchorIdx >= 0) {
+              delta += Math.max(0, counts[anchorIdx] - oldLast);
+              for (let i = anchorIdx + 1; i < newCount; i += 1) delta += counts[i];
+            } else if (newCount === 1 && oldCount === 1) {
+              // A single turn whose timestamp was refreshed is the same growing turn.
+              delta = Math.max(0, curLastCount - oldLast);
+            } else {
+              // Old tail rotated out of a fixed-size window: count only turns newer than the anchor.
+              for (let i = 0; i < newCount; i += 1) {
+                if (stats[i].ts > oldTs) delta += counts[i];
+              }
+            }
+          } else {
+            delta = byCounts();
+          }
+        } else if (oldTs > 0 && curLastTs === oldTs) {
+          delta = Math.max(0, curLastCount - oldLast);
+        } else {
+          delta = byCounts();
+        }
+        session.stepTotal = (Number(session.stepTotal) || 0) + delta;
       }
       session.seenTurnCount = newCount;
       session.lastTurnIndex = newCount - 1;
-      session.lastTurnToolCount = counts[newCount - 1];
-      session.stepTotal = (Number(session.stepTotal) || 0) + delta;
+      session.lastTurnTs = curLastTs;
+      session.lastTurnToolCount = curLastCount;
+      session.lastTurnCount = newCount;
     }
     delete session.turnCounts;
     delete session.turnToolCounts;
@@ -1225,8 +1370,20 @@ export class ModelSwitchController {
     now = Date.now(),
     dryCommit = false,
     paneInstanceId = '',
+    canProceed = null,
   } = {}) {
     const key = String(sessionKey || 'default');
+    const allowProceed = () => proceedAllowed(canProceed);
+    const abortedResult = (extra = {}) => ({
+      action: 'none',
+      target: null,
+      reason: '模型切换条件已变化，中止自动切换',
+      phase: 'aborted',
+      signal: null,
+      handbackNote: null,
+      ...extra,
+    });
+    if (!allowProceed()) return abortedResult();
     const stall = this.checkStall(key, turns, { now, paneInstanceId });
     const session = this._session(key, paneInstanceId);
     const finish = (result, commit) => {
@@ -1245,6 +1402,7 @@ export class ModelSwitchController {
           effort: session.originalEffort,
         });
         if (target) {
+          if (!allowProceed()) return abortedResult({ signal: stall.signal });
           const steps = Math.max(Number(session.stepTotal) || 0, collectCalls(turns).totalCalls);
           const handbackNote = await buildHandbackNote({
             turns,
@@ -1253,7 +1411,9 @@ export class ModelSwitchController {
             baseUrl: this.baseUrl,
             model: this.model,
             fetchImpl: this.fetchImpl,
+            canProceed,
           });
+          if (!allowProceed()) return abortedResult({ signal: stall.signal });
           const reason = `检测到轨迹卡死信号 ${stall.signal}，自动回切强模型`;
           session.cooldownUntil = now + this.cooldownMs;
           session.lastJudgedCalls = Math.max(session.lastJudgedCalls, steps);
@@ -1327,6 +1487,7 @@ export class ModelSwitchController {
     const prevJudged = session.lastJudgedCalls || 0;
 
     if (!session.switchedDown) {
+      if (!allowProceed()) return abortedResult();
       const judged = await judgeModelHandoff({
         taskPrompt,
         turns,
@@ -1336,7 +1497,9 @@ export class ModelSwitchController {
         baseUrl: this.baseUrl,
         model: this.model,
         fetchImpl: this.fetchImpl,
+        canProceed,
       });
+      if (judged?.aborted || !allowProceed()) return abortedResult();
       session.lastJudgedCalls = steps;
       session.cooldownUntil = now + this.cooldownMs;
       if (judged.handoff) {
@@ -1397,6 +1560,7 @@ export class ModelSwitchController {
       }, { action: 'saved', savedDelta: delta });
     }
 
+    if (!allowProceed()) return abortedResult();
     const judged = await judgeModelReturn({
       taskPrompt,
       turns,
@@ -1407,10 +1571,10 @@ export class ModelSwitchController {
       baseUrl: this.baseUrl,
       model: this.model,
       fetchImpl: this.fetchImpl,
+      canProceed,
     });
+    if (judged?.aborted || !allowProceed()) return abortedResult();
     const delta = Math.max(0, steps - prevJudged);
-    session.lastJudgedCalls = steps;
-    session.cooldownUntil = now + this.cooldownMs;
 
     if (judged.handback) {
       const target = resolveSwitchTarget(kind, model, effort, 'upshift', {
@@ -1418,6 +1582,7 @@ export class ModelSwitchController {
         effort: session.originalEffort,
       });
       if (target) {
+        if (!allowProceed()) return abortedResult();
         const handbackNote = await buildHandbackNote({
           turns,
           brief: session.brief || '',
@@ -1425,7 +1590,11 @@ export class ModelSwitchController {
           baseUrl: this.baseUrl,
           model: this.model,
           fetchImpl: this.fetchImpl,
+          canProceed,
         });
+        if (!allowProceed()) return abortedResult();
+        session.lastJudgedCalls = steps;
+        session.cooldownUntil = now + this.cooldownMs;
         const reason = judged.reason || `裁判判定需回切强模型（${judged.phase}）`;
         const commit = {
           action: 'upshift',
@@ -1448,6 +1617,8 @@ export class ModelSwitchController {
         }, commit);
       }
     }
+    session.lastJudgedCalls = steps;
+    session.cooldownUntil = now + this.cooldownMs;
     return finish({
       action: 'none',
       target: null,
@@ -1468,9 +1639,12 @@ export class ModelSwitchController {
     for (const [key, session] of Object.entries(this.sessions)) {
       const visible = normalizeSession(session);
       // Internal positional counters stay private; never expose count tables in snapshots.
+      delete visible.cursorBaselineSet;
       delete visible.seenTurnCount;
       delete visible.lastTurnIndex;
+      delete visible.lastTurnTs;
       delete visible.lastTurnToolCount;
+      delete visible.lastTurnCount;
       delete visible.turnCounts;
       delete visible.turnToolCounts;
       sessions[key] = visible;

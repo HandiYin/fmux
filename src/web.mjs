@@ -2138,13 +2138,6 @@ export function startWebServer({
           if (session.status === 'working' || session.status === 'blocked') {
             return sendJson(res, 409, { error: '当前会话正在思考/等待确认中，请先等待完成或点击 STOP 后再切换' });
           }
-          const body = await readJsonBody(req);
-          const model = String(body.model || '').trim();
-          const effort = String(body.effort || '').trim().toLowerCase();
-          if (!model && !effort) return sendJson(res, 400, { error: 'model or effort required' });
-          if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
-          if (effort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
-
           const snapshotInstanceIdentity = (sess) => {
             if (!sess) return null;
             const projRes = projectStore.resolveForSession(sess);
@@ -2154,23 +2147,40 @@ export function startWebServer({
               projectId: projRes?.projectId || '',
             };
           };
-          const initialIdentity = snapshotInstanceIdentity(router.registry?.sessions?.get?.(session.key) || session);
+          const lookupFreshSession = () => {
+            const reg = router.registry;
+            if (!reg) return null;
+            return reg.sessions?.get?.(session.key)
+              || reg.sessions?.get?.(key)
+              || reg.resolve?.(key)
+              || null;
+          };
+          // Fix the session identity synchronously BEFORE awaiting the request body.
+          const initialIdentity = snapshotInstanceIdentity(lookupFreshSession() || session);
+          const resolveSameInstance = () => {
+            const fresh = lookupFreshSession();
+            if (!fresh || !initialIdentity) {
+              return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
+            }
+            const nowIdentity = snapshotInstanceIdentity(fresh);
+            if (!nowIdentity
+              || nowIdentity.sid !== initialIdentity.sid
+              || nowIdentity.paneInstanceId !== initialIdentity.paneInstanceId
+              || nowIdentity.projectId !== initialIdentity.projectId) {
+              return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
+            }
+            return { ok: true, session: fresh };
+          };
+          const body = await readJsonBody(req);
+          const postBodyIdentity = resolveSameInstance();
+          if (!postBodyIdentity.ok) return sendJson(res, postBodyIdentity.result.status, postBodyIdentity.result.body);
+          const model = String(body.model || '').trim();
+          const effort = String(body.effort || '').trim().toLowerCase();
+          if (!model && !effort) return sendJson(res, 400, { error: 'model or effort required' });
+          if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
+          if (effort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
 
           const runManualSwitch = async () => {
-            const resolveSameInstance = () => {
-              const fresh = router.registry?.sessions?.get?.(session.key) || null;
-              if (!fresh || !initialIdentity) {
-                return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
-              }
-              const nowIdentity = snapshotInstanceIdentity(fresh);
-              if (!nowIdentity
-                || nowIdentity.sid !== initialIdentity.sid
-                || nowIdentity.paneInstanceId !== initialIdentity.paneInstanceId
-                || nowIdentity.projectId !== initialIdentity.projectId) {
-                return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
-              }
-              return { ok: true, session: fresh };
-            };
             const locked = resolveSameInstance();
             if (!locked.ok) return locked.result;
             let targetSession = locked.session;

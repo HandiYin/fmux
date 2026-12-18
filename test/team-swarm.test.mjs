@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { SessionQueueManager } from '../src/web/queue.mjs';
-import { hasAgyPromptDraft } from '../src/team.mjs';
+import { hasAgyPromptDraft, TeamCoordinator } from '../src/team.mjs';
 import { harness, session } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1810,4 +1811,198 @@ test('manual model switch returns 409 when session instance changes while waitin
   assert.equal(stepBody.error, 'session instance changed during model switch');
   const stepSent = ctx.h.tmux.sent.filter(([k]) => k === '%191').map(([, text]) => text);
   assert.deepEqual(stepSent, ['/model sonnet'], 'second command must not be sent after instance change');
+});
+
+test('team.load scrubs legacy turnCounts/turnToolCounts immediately before snapshot or save', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%195', name: 'ms-legacy-counts', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  const { team } = ctx.web.team.ensureTeam(ctx.pid);
+  team.modelSwitchState = {
+    enabled: true,
+    mode: 'one_way',
+    judgeEvery: 10,
+    sessions: {
+      '%195': {
+        paneInstanceId: 'pane-A',
+        stepTotal: 35,
+        turnCounts: { 'p:LEGACY_PROMPT': 35 },
+        turnToolCounts: { LEGACY_PROMPT: 35 },
+        nested: { turnCounts: { x: 1 }, turnToolCounts: { y: 2 }, keep: 7 },
+      },
+    },
+  };
+  ctx.web.team.save();
+  const teamsFile = path.join(ctx.stateDir, 'teams.json');
+  const persistedBefore = fs.readFileSync(teamsFile, 'utf8');
+  assert.ok(persistedBefore.includes('turnToolCounts'));
+
+  const loaded = new TeamCoordinator({
+    router: ctx.h.router,
+    projectStore: ctx.projectStore,
+    stateDir: ctx.stateDir,
+  });
+  const loadedTeam = loaded.getTeam(ctx.pid);
+  const loadedSession = loadedTeam.modelSwitchState.sessions['%195'];
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedSession, 'turnCounts'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedSession, 'turnToolCounts'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedSession.nested, 'turnCounts'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(loadedSession.nested, 'turnToolCounts'), false);
+  assert.equal(loadedSession.nested.keep, 7);
+  const snapBlob = JSON.stringify(loaded.getModelSwitchSnapshot(ctx.pid));
+  assert.ok(!snapBlob.includes('turnCounts'));
+  assert.ok(!snapBlob.includes('turnToolCounts'));
+  assert.ok(!snapBlob.includes('LEGACY_PROMPT'));
+
+  loaded.save();
+  const persistedAfter = fs.readFileSync(teamsFile, 'utf8');
+  assert.ok(!persistedAfter.includes('turnCounts'));
+  assert.ok(!persistedAfter.includes('turnToolCounts'));
+  assert.ok(!persistedAfter.includes('LEGACY_PROMPT'));
+});
+
+test('manual model switch fixes identity before awaiting body and returns 409 if session swaps mid-body', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%196', name: 'ms-body', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  ctx.sessions['ms-body'].paneInstanceId = 'pane-body-A';
+  const sessionsMap = ctx.h.router.registry.sessions;
+  const origGet = sessionsMap.get.bind(sessionsMap);
+  let lookupCount = 0;
+  let markCaptured;
+  const initialCaptured = new Promise((resolve) => { markCaptured = resolve; });
+  sessionsMap.get = (k) => {
+    const value = origGet(k);
+    if (k === '%196') {
+      lookupCount += 1;
+      if (lookupCount >= 2) markCaptured();
+    }
+    return value;
+  };
+  const pending = new Promise((resolve, reject) => {
+    const req = http.request(`${ctx.base}/api/session/%25196/model`, {
+      method: 'POST',
+      headers: ctx.headers,
+    }, (res) => {
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { raw += chunk; });
+      res.on('end', () => {
+        try {
+          resolve({ status: res.statusCode, body: raw ? JSON.parse(raw) : {} });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.write('{"model":"sonnet","effort":"medium"');
+    initialCaptured.then(() => {
+      const old = origGet('%196');
+      const replacement = session({
+        key: '%196',
+        name: 'ms-body',
+        tmuxSession: 'ms-body',
+        kind: 'claude',
+        status: 'idle',
+        cwd: old.cwd,
+        transcript: old.transcript,
+        model: 'opus',
+        effort: 'high',
+      });
+      replacement.paneInstanceId = 'pane-body-B';
+      sessionsMap.set('%196', replacement);
+      ctx.sessions['ms-body'] = replacement;
+      sessionsMap.get = origGet;
+      req.end('}');
+    });
+  });
+  const result = await pending;
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error, 'session instance changed during model switch');
+  assert.equal(ctx.h.tmux.sent.filter(([k]) => k === '%196').length, 0);
+});
+
+test('model switch canProceed revalidates live session before 404 fallback and before handback note', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%197', name: 'ms-cp-404', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%198', name: 'ms-cp-note', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-cp-404': { id: 'ms-cp-404', name: 'ms-cp-404', role: 'Worker' },
+    'ms-cp-note': { id: 'ms-cp-note', name: 'ms-cp-note', role: 'Worker' },
+  };
+  ctx.sessions['ms-cp-404'].paneInstanceId = 'pane-404-A';
+  ctx.sessions['ms-cp-note'].paneInstanceId = 'pane-note-A';
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  ctrl.cooldownMs = 0;
+
+  // 404 fallback: session is removed from the registry during the first fetch -> no backup-model retry.
+  const fetch404Models = [];
+  ctrl.fetchImpl = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    fetch404Models.push(body?.model || '');
+    ctx.h.router.registry.sessions.delete('%197');
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const switchCalls404 = [];
+  const out404 = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => (s.name === 'ms-cp-404' ? simpleTurns(2, '404 task') : []),
+    switchModel: async ({ session, command }) => {
+      switchCalls404.push({ name: session.name, command });
+      return { switched: true };
+    },
+  });
+  assert.deepEqual(fetch404Models, ['deepseek-flash'], 'backup model must not be called after session removal');
+  assert.equal(switchCalls404.length, 0);
+  assert.equal(out404.actions.some((a) => a.sessionName === 'ms-cp-404' && a.action === 'downshift'), false);
+
+  // Bidirectional return: session removed during return-judge fetch -> handbackNote fetch is skipped.
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'bidirectional', judgeEvery: 1 });
+  const fetchLog = [];
+  ctrl.fetchImpl = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    const system = body?.messages?.[0]?.content || '';
+    let content;
+    if (system.includes('模型回升裁判')) {
+      fetchLog.push('return');
+      ctx.h.router.registry.sessions.delete('%198');
+      content = JSON.stringify({ handback: true, phase: 'quality_degraded', reason: '需回切强模型' });
+    } else if (system.includes('交接摘要助手')) {
+      fetchLog.push('note');
+      content = '已完成：x\n当前状态：y\n未解决：z\n未核验项：w';
+    } else {
+      fetchLog.push('handoff');
+      content = JSON.stringify({ handoff: true, phase: 'routine_execution', reason: '可降档' });
+    }
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) };
+  };
+  let noteTurnsCount = 2;
+  const switchCalls = [];
+  const downOut = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => (s.name === 'ms-cp-note' ? simpleTurns(noteTurnsCount, 'note task') : []),
+    switchModel: async ({ session, command }) => {
+      switchCalls.push({ name: session.name, command });
+      return { switched: true };
+    },
+  });
+  assert.ok(downOut.actions.some((a) => a.sessionName === 'ms-cp-note' && a.action === 'downshift' && a.committed));
+  assert.deepEqual(fetchLog, ['handoff']);
+  noteTurnsCount = 4;
+  const retOut = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => (s.name === 'ms-cp-note' ? simpleTurns(noteTurnsCount, 'note task') : []),
+    switchModel: async ({ session, command }) => {
+      switchCalls.push({ name: session.name, command });
+      return { switched: true };
+    },
+  });
+  assert.deepEqual(fetchLog, ['handoff', 'return'], 'handback note must not be requested after eligibility loss');
+  assert.equal(switchCalls.length, 1, 'aborted upshift must not inject /model');
+  assert.equal(retOut.actions.some((a) => a.sessionName === 'ms-cp-note' && a.action === 'upshift'), false);
+  assert.equal(ctrl.snapshot().sessions['%198'].switchedDown, true);
 });
