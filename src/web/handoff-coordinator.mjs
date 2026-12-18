@@ -99,6 +99,7 @@ export class HandoffCoordinator {
     saveHiddenSet,
     sessionHideId,
     broadcast = () => {},
+    onHandoffCompleted = null,
   }) {
     this.router = router;
     this.projectStore = projectStore;
@@ -114,6 +115,7 @@ export class HandoffCoordinator {
     this.saveHiddenSet = saveHiddenSet;
     this.sessionHideId = sessionHideId;
     this.broadcast = broadcast;
+    this.onHandoffCompleted = typeof onHandoffCompleted === 'function' ? onHandoffCompleted : null;
 
     this.autoHandoffEnabled = webCfg.autoHandoff === true;
     this.autoHandoffDelayMs = typeof webCfg.autoHandoffDelayMs === 'number'
@@ -574,7 +576,20 @@ export class HandoffCoordinator {
       }
     }
     this.broadcast({ immediate: true });
+    if (targetProject) this.notifyHandoffCompleted(targetProject, { handoverId: '', mode: 'direct' });
     return { created: launched.created, liveNew: launched.liveNew, worktree: launched.worktree, archivedOld, checkpointPath: snap.checkpointPath || '' };
+  }
+
+  notifyHandoffCompleted(project, meta = {}) {
+    if (!project || !this.onHandoffCompleted) return;
+    try {
+      const ret = this.onHandoffCompleted(project, meta);
+      if (ret && typeof ret.catch === 'function') {
+        ret.catch((err) => log('warn', 'handoff.completed_hook', { projectId: project.id, message: err?.message || String(err) }));
+      }
+    } catch (err) {
+      log('warn', 'handoff.completed_hook', { projectId: project.id, message: err?.message || String(err) });
+    }
   }
 
   async startInteractiveHandoff(session, {
@@ -1019,6 +1034,8 @@ export class HandoffCoordinator {
       if (projectId && typeof this.teamCoordinator?.recordAutorunHandoff === 'function') {
         this.teamCoordinator.recordAutorunHandoff(projectId, state.id);
       }
+      const completedProject = state.targetProject || (projectId ? this.projectStore.get(projectId) : null);
+      if (completedProject) this.notifyHandoffCompleted(completedProject, { handoverId: state.id, mode: 'interactive', reason });
       log('info', 'handoff.interactive.completed', {
         id: state.id,
         reason,

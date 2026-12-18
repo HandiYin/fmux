@@ -18,6 +18,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const savedCollapsed = LS.get(COLLAPSE_KEY, []);
   const collapsedProjects = new Set(Array.isArray(savedCollapsed) ? savedCollapsed : []);
   const hubCache = new Map(); // projectId -> { content, path, updatedAt, gitInfo, fetchedAt }
+  const hubRefreshNotices = new Map(); // projectId -> short status text shown beside AI refresh button
   let hubEditMode = false;
   let hubAgent = LS.get('fmux_deploy_agent', 'agy') || 'agy';
   let hubFetchSeq = 0;
@@ -1195,6 +1196,8 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (ctxPathEl) {
       ctxPathEl.textContent = (ctxData?.path || project.contextPath || 'PROJECT.md').replace(/^\/home\/[^/]+/, '~');
     }
+    const refreshNoteEl = $('projCtxRefreshStatus');
+    if (refreshNoteEl) refreshNoteEl.textContent = hubRefreshNotices.get(projId) || '';
     const viewEl = $('projCtxPreview');
     const editWrap = $('projCtxEditWrap');
     const editBtn = $('projCtxEditBtn');
@@ -1277,6 +1280,37 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     }
   }
   if ($('projCtxSaveBtn')) $('projCtxSaveBtn').onclick = saveProjectContext;
+  async function refreshProjectContextByAI() {
+    const projId = state.selectedProjectId;
+    if (!projId) return;
+    const btn = $('projCtxRefreshBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(projId)}/context/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const prev = hubCache.get(projId) || {};
+      const content = res.content || '';
+      hubCache.set(projId, {
+        ...prev,
+        content,
+        path: res.path || prev.path || '',
+        updatedAt: res.updatedAt || Date.now(),
+        fetchedAt: Date.now(),
+      });
+      if ($('projCtxTextarea')) $('projCtxTextarea').value = content;
+      const timeText = res.updatedAt ? ` · ${new Date(res.updatedAt).toLocaleTimeString()}` : '';
+      hubRefreshNotices.set(projId, `已刷新 ${fmtBytesShort(res.bytes)}${timeText}`);
+      if (state.selectedProjectId === projId) renderProjectHub();
+    } catch (err) {
+      alert(err.message || 'PROJECT.md 刷新失败');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⚡ AI 刷新'; }
+    }
+  }
+  if ($('projCtxRefreshBtn')) $('projCtxRefreshBtn').onclick = refreshProjectContextByAI;
   if ($('projCtxTextarea')) {
     $('projCtxTextarea').addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {

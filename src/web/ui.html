@@ -306,7 +306,11 @@
         <div class="proj-hub-col proj-ctx-col">
           <div class="proj-col-head">
             <span><code id="projCtxPath">PROJECT.md</code></span>
-            <button id="projCtxEditBtn" type="button" class="btn xs ghost">EDIT</button>
+            <span style="display:flex;align-items:center;gap:6px">
+              <span id="projCtxRefreshStatus" class="proj-ctx-hint"></span>
+              <button id="projCtxRefreshBtn" type="button" class="btn xs ghost" title="用 DeepSeek Flash 根据最新任务板、账本与提交记录自动整合 PROJECT.md">⚡ AI 刷新</button>
+              <button id="projCtxEditBtn" type="button" class="btn xs ghost">EDIT</button>
+            </span>
           </div>
           <div id="projCtxPreview" class="proj-ctx-preview msg-bot-body"></div>
           <div id="projCtxEditWrap" class="proj-ctx-edit-wrap" style="display:none">

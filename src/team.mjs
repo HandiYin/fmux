@@ -579,10 +579,12 @@ export class TeamCoordinator extends EventEmitter {
     deliverToSession = null,
     wakeupDebounceMs = DEFAULT_WAKEUP_DEBOUNCE_MS,
     retireGraceMs = null,
+    onProjectContextTrigger = null,
   }) {
     super();
     this.router = router;
     this.projectStore = projectStore;
+    this.onProjectContextTrigger = typeof onProjectContextTrigger === 'function' ? onProjectContextTrigger : null;
     this.file = (stateDir && stateDir !== '/nonexistent') ? path.join(stateDir, 'teams.json') : '';
     this.deliverToSession = deliverToSession;
     this.defaultDebounceMs = Math.max(0, Number(wakeupDebounceMs) || 0);
@@ -678,6 +680,22 @@ export class TeamCoordinator extends EventEmitter {
 
   setQueueChecker(fn) {
     this.hasPendingQueue = typeof fn === 'function' ? fn : null;
+  }
+
+  setProjectContextTrigger(fn) {
+    this.onProjectContextTrigger = typeof fn === 'function' ? fn : null;
+  }
+
+  notifyProjectContext(projectId, opts = {}) {
+    if (!this.onProjectContextTrigger || !projectId) return;
+    try {
+      const ret = this.onProjectContextTrigger(projectId, opts);
+      if (ret && typeof ret.catch === 'function') {
+        ret.catch((err) => log('warn', 'team.project_context_trigger', { projectId, message: err?.message || String(err) }));
+      }
+    } catch (err) {
+      log('warn', 'team.project_context_trigger', { projectId, message: err?.message || String(err) });
+    }
   }
 
   trackPendingManualModelName(name, active = true) {
@@ -3378,6 +3396,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     this.changed(project.id);
     if (task.status === 'done' && prevStatus !== 'done') {
+      this.notifyProjectContext(project.id, { reason: 'task_done', doneTaskDelta: 1 });
       void this.maybeTriggerAcceptanceCouncil(project.id).catch((err) => log('warn', 'team.auto_accept_update', { projectId: project.id, message: err.message }));
     }
     return { task, unblocked: unblocked.map((x) => x.id), team: this.snapshotProject(project.id) };
@@ -4030,6 +4049,9 @@ export class TeamCoordinator extends EventEmitter {
       unblocked = this.checkUnblockedDownstreamTasks(project.id, team, task.id);
     }
     this.changed(project.id);
+    if (task && normStatus === 'done' && prevStatus !== 'done') {
+      this.notifyProjectContext(project.id, { reason: 'task_done', doneTaskDelta: 1 });
+    }
 
     let acceptanceCouncilOpened = false;
     if (task && normStatus === 'done' && prevStatus !== 'done') {
@@ -5028,6 +5050,7 @@ export class TeamCoordinator extends EventEmitter {
         sessionKey: supLive?.key || '',
       });
       this.changed(project.id);
+      this.notifyProjectContext(project.id, { reason: 'council_approved' });
       this.scheduleReviewerRetire(project.id, council, `商议 ${council.id} 已一致通过，自动回收独立 Reviewer`);
       if (supLive) {
         const unlocked = council.taskIds.length ? `已解锁任务: ${council.taskIds.join(', ')}` : '项目门控已解除';

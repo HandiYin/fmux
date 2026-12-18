@@ -25,6 +25,7 @@ import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
 import { createPaperLibrary, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_PAPERS_DIR, PaperError } from './web/papers.mjs';
 import { createPaperJobManager } from './web/paper-jobs.mjs';
+import { ProjectContextRefresher } from './web/project-context-refresh.mjs';
 import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
@@ -180,6 +181,7 @@ export function startWebServer({
   getAppSecret,
   oidc: customOidc = null,
   highlighter: customHighlighter = null,
+  projectContextRefresher: customProjectContextRefresher = null,
   fetchImpl,
   paperJobSpawnFn = null,
   paperJobReadMemPct = null,
@@ -495,6 +497,31 @@ export function startWebServer({
     broadcast();
   };
   const staticAssetCache = new Map();
+  const projectContextRefresher = customProjectContextRefresher || new ProjectContextRefresher({
+    projectStore,
+    fetchImpl,
+    apiKey: hlCfg.apiKey || '',
+    baseUrl: hlCfg.baseUrl || '',
+    model: hlCfg.model || 'deepseek-flash',
+    cooldownMs: typeof webCfg.projectContextCooldownMs === 'number' ? webCfg.projectContextCooldownMs : undefined,
+    staleMs: typeof webCfg.projectContextStaleMs === 'number' ? webCfg.projectContextStaleMs : undefined,
+    autoEnabled: hlCfg.enabled !== false && webCfg.projectContextAutoRefresh !== false,
+    onChange: () => broadcast(),
+  });
+  if (typeof teamCoordinator.setProjectContextTrigger === 'function') {
+    teamCoordinator.setProjectContextTrigger((projectId, opts = {}) => {
+      const proj = projectStore.get(projectId);
+      if (proj) projectContextRefresher.maybeTrigger(proj, opts);
+    });
+  }
+  const projectContextSweepTimer = setInterval(() => {
+    const hiddenSet = getHiddenProjectsSet();
+    const projects = projectStore.snapshot().projects.filter((p) => !hiddenSet.has(p.id));
+    void projectContextRefresher.sweepStaleProjects(projects).catch((err) => {
+      log('warn', 'web.project_context_sweep', { message: err?.message || String(err) });
+    });
+  }, 30 * 60 * 1000);
+  projectContextSweepTimer.unref?.();
   const handoffMgr = new HandoffCoordinator({
     router,
     projectStore,
@@ -510,6 +537,10 @@ export function startWebServer({
     saveHiddenSet,
     sessionHideId,
     broadcast,
+    onHandoffCompleted: (proj) => {
+      const liveProj = projectStore.get(proj?.id) || proj;
+      if (liveProj) projectContextRefresher.maybeTrigger(liveProj, { reason: 'handoff_completed' });
+    },
   });
   teamCoordinator.setGpuRegistry(gpuRegistry);
   teamCoordinator.setHandoffGuard(
@@ -1496,7 +1527,7 @@ export function startWebServer({
         sendJson(res, 200, { ok: true, hiddenProjects: [...getHiddenProjectsSet()] });
         return;
       }
-      const projMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/(context|session|hide))?$/);
+      const projMatch = url.pathname.match(/^\/api\/projects\/([a-f0-9-]+)(?:\/(context\/refresh|context|session|hide))?$/);
       if (projMatch) {
         const projId = projMatch[1];
         const sub = projMatch[2] || '';
@@ -1527,6 +1558,28 @@ export function startWebServer({
           saveHiddenProjectsSet(hid);
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, id: projId, hidden: nextHidden, hiddenProjects: [...hid] });
+          return;
+        }
+        if (sub === 'context/refresh' && req.method === 'POST') {
+          if (!verifySameOriginWrite(req, res)) return;
+          const project = projectStore.get(projId);
+          if (!project) return sendJson(res, 404, { error: '找不到该项目。' });
+          const out = await projectContextRefresher.refreshProjectContext(project, { reason: 'manual', force: true });
+          if (!out?.ok) {
+            const status = out?.skipped ? 409 : 502;
+            return sendJson(res, status, { ok: false, error: out?.error || out?.reason || 'PROJECT.md 刷新失败' });
+          }
+          broadcast({ immediate: true });
+          const ctxPath = out.path || projectStore.contextPathFor(project);
+          const exists = Boolean(ctxPath && fs.existsSync(ctxPath));
+          sendJson(res, 200, {
+            ok: true,
+            content: out.content,
+            path: ctxPath,
+            exists,
+            bytes: out.bytes,
+            updatedAt: out.updatedAt,
+          });
           return;
         }
         if (sub === 'context' && req.method === 'GET') {
@@ -2745,6 +2798,7 @@ export function startWebServer({
         team: teamCoordinator,
         close: async () => {
           clearInterval(keepalive);
+          clearInterval(projectContextSweepTimer);
           clearTimeout(pushTimer);
           handoffMgr.close();
           queueMgr.close();
