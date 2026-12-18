@@ -185,7 +185,19 @@ export const adapters = {
   dsh: dshAdapter,
 };
 
-const adaptLines = (text, adapter) => parseJsonLines(text).flatMap(adapter);
+const adaptLines = (text, adapter) => parseJsonLines(text).flatMap((raw) => {
+  const events = adapter(raw) || [];
+  if (!events.length) return events;
+  const rawTs = raw && typeof raw === 'object'
+    ? (raw.ts ?? raw.timestamp ?? raw.updatedAt ?? raw.createdAt ?? raw.time ?? null)
+    : null;
+  if (rawTs == null || rawTs === '') return events;
+  return events.map((ev) => {
+    if (!ev || typeof ev !== 'object') return ev;
+    if (ev.ts != null || ev.timestamp != null) return ev;
+    return { ...ev, ts: rawTs };
+  });
+});
 
 function readTranscriptText(file, maxBytes) {
   if (String(file || '').endsWith('.zstd')) {
@@ -288,6 +300,17 @@ export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
   if (text === null) return [];
   const turns = [];
   let current = null;
+  const eventTs = (ev) => {
+    if (!ev || typeof ev !== 'object') return null;
+    if (ev.ts != null && ev.ts !== '') return ev.ts;
+    if (ev.timestamp != null && ev.timestamp !== '') return ev.timestamp;
+    return null;
+  };
+  const touchTurnTs = (turn, ts) => {
+    if (!turn || ts == null || ts === '') return;
+    if (turn.ts == null) turn.ts = ts;
+    turn.updatedAt = ts;
+  };
   const ensure = () => {
     if (!current || current.done) {
       current = { prompt: '', texts: [], thoughts: [], tools: [], done: false };
@@ -296,22 +319,32 @@ export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
     return current;
   };
   for (const ev of adaptLines(text, adapter)) {
+    const ts = eventTs(ev);
     if (ev.type === 'user') {
       if (current) current.done = true;
       current = { prompt: ev.text, texts: [], thoughts: [], tools: [], done: false };
+      touchTurnTs(current, ts);
       turns.push(current);
     } else if (ev.type === 'thinking') {
       const t = ensure();
       t.thoughts.push(ev.text.slice(0, 2000));
       if (t.thoughts.length > 8) t.thoughts.shift();
+      touchTurnTs(t, ts);
     } else if (ev.type === 'tool') {
       const t = ensure();
-      t.tools.push({ name: ev.name || 'tool', summary: ev.summary || '' });
+      t.toolCount = (Number(t.toolCount) || 0) + 1;
+      const tool = { name: ev.name || 'tool', summary: ev.summary || '' };
+      if (ts != null) tool.ts = ts;
+      t.tools.push(tool);
       if (t.tools.length > 20) t.tools.shift();
+      touchTurnTs(t, ts);
     } else if (ev.type === 'text') {
-      ensure().texts.push(ev.text);
+      const t = ensure();
+      t.texts.push(ev.text);
+      touchTurnTs(t, ts);
     } else if (ev.type === 'turn_end' && current) {
       current.done = true;
+      touchTurnTs(current, ts);
     }
   }
   return turns;

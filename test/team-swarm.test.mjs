@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { startWebServer } from '../src/web.mjs';
 import { createProjectStore } from '../src/web/projects.mjs';
 import { SessionQueueManager } from '../src/web/queue.mjs';
+import { hasAgyPromptDraft } from '../src/team.mjs';
 import { harness, session } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1419,4 +1420,394 @@ test('fmuxctl team evidence --verify requires an explicit valid --verdict', () =
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('queue guarded delivery fails closed on missing registry session, rechecks before recovery Enter, and returns dropped on flush', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-qguard2-'));
+  const transcript = path.join(dir, 'tr.jsonl');
+  fs.writeFileSync(transcript, '');
+  const h = harness({ sessions: [session({ key: '%120', name: 'qg2-worker', tmuxSession: 'qg2-worker', kind: 'claude', status: 'idle', transcript })] });
+  h.cfg.stateDir = dir;
+  const qm = new SessionQueueManager({ router: h.router, broadcast: () => {}, verifyDelayMs: 60_000, stateDir: dir });
+  t.after(() => {
+    qm.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const delivered = [];
+  h.router.deliver = async (s, text) => { delivered.push([s.key, text]); return true; };
+  const sess = h.router.registry.sessions.get('%120');
+
+  const guard = { verify: (live) => (live ? { ok: true } : { ok: false, reason: 'session_offline' }) };
+  // 1) Guarded item whose registry key is missing must be rejected and dropped, never falling back to cached session.
+  h.router.registry.sessions.delete('%120');
+  const missing = await qm.enqueueOrSend(sess, '[BROADCAST] missing session', { immediate: true, deliveryGuard: guard });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.dropped, true);
+  assert.equal(missing.queued, false);
+  assert.equal(missing.reason, 'session_offline');
+  assert.equal(delivered.length, 0);
+
+  h.router.registry.sessions.set('%120', sess);
+  // 2) Guard failure during the immediate inject path returns dropped:true (never queued:true).
+  let checks = 0;
+  const flaky = {
+    verify: () => {
+      checks += 1;
+      return checks === 1 ? { ok: true } : { ok: false, reason: 'human_takeover' };
+    },
+  };
+  const dropped = await qm.enqueueOrSend(sess, '[BROADCAST] flaky guard', { immediate: true, deliveryGuard: flaky });
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.dropped, true);
+  assert.equal(dropped.queued, false);
+  assert.equal(dropped.reason, 'human_takeover');
+  assert.equal(delivered.length, 0);
+
+  // 3) Recovery Enter path must re-fetch the live session and re-verify the guard before sendKeys.
+  h.tmux.screens.set('%120', '────────\n> [Pasted text #1 +2 lines]\n────────\n');
+  let allow = true;
+  const recoverGuard = { verify: () => (allow ? { ok: true } : { ok: false, reason: 'pane_changed' }) };
+  const enq = await qm.enqueueOrSend(sess, '多行粘贴恢复 Enter 守卫测试内容\n第二行', { deliveryGuard: recoverGuard });
+  assert.equal(enq.injected, true);
+  assert.equal(delivered.length, 1);
+  const item = qm.get('%120').items.find((x) => x.state === 'injected');
+  assert.ok(item);
+  allow = false;
+  await qm.verifyOrRecover('%120', item.id);
+  assert.equal(h.tmux.keys.length, 0, 'must not send recovery Enter after guard failure');
+  assert.equal(qm.get('%120').items.some((x) => x.id === item.id), false, 'guarded item must be dropped');
+
+  // 4) Missing registry session during recovery also drops instead of pressing Enter.
+  allow = true;
+  sess.status = 'idle';
+  const enq2 = await qm.enqueueOrSend(sess, '第二条恢复测试\n第二行', { deliveryGuard: recoverGuard });
+  assert.equal(enq2.injected, true);
+  const item2 = qm.get('%120').items.find((x) => x.state === 'injected');
+  assert.ok(item2);
+  h.router.registry.sessions.delete('%120');
+  await qm.verifyOrRecover('%120', item2.id);
+  assert.equal(h.tmux.keys.length, 0);
+  assert.equal(qm.get('%120').items.some((x) => x.id === item2.id), false);
+  h.router.registry.sessions.set('%120', sess);
+
+  // 5) Explicit flush guard drop returns { ok:false, dropped:true, queued:false, reason } and sends nothing.
+  sess.status = 'working';
+  const queued = await qm.enqueueOrSend(sess, '[BROADCAST] queued flush', { deliveryGuard: recoverGuard });
+  assert.equal(queued.queued, true);
+  allow = false;
+  sess.status = 'idle';
+  const beforeDelivered = delivered.length;
+  const flushRes = await qm.applyAction(sess, { action: 'flush' });
+  assert.equal(flushRes.status, 200);
+  assert.equal(flushRes.body.ok, false);
+  assert.equal(flushRes.body.dropped, true);
+  assert.equal(flushRes.body.queued, false);
+  assert.equal(flushRes.body.reason, 'pane_changed');
+  assert.equal(delivered.length, beforeDelivered);
+});
+
+test('broadcast push counts only non-dropped successful deliveries in pushedTo', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%121', name: 'bw-ok', kind: 'claude' },
+      { key: '%122', name: 'bw-drop', kind: 'claude' },
+      { key: '%123', name: 'bw-false', kind: 'claude' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  await coordinator.postBroadcast(ctx.pid, { from: 'user', text: 'init team', kind: 'note' });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'bw-ok': { id: 'bw-ok', name: 'bw-ok', role: 'Worker' },
+    'bw-drop': { id: 'bw-drop', name: 'bw-drop', role: 'Worker' },
+    'bw-false': { id: 'bw-false', name: 'bw-false', role: 'Worker' },
+  };
+  coordinator.deliver = async (sess) => {
+    if (sess.name === 'bw-drop') return { ok: false, dropped: true, queued: false, reason: 'human_takeover' };
+    if (sess.name === 'bw-false') return { ok: false, queued: false };
+    return { ok: true, queued: true };
+  };
+  const out = await coordinator.postBroadcast(ctx.pid, { from: 'user', text: 'count checks', push: true });
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.pushedTo, ['bw-ok']);
+});
+
+test('model switch revalidates fresh registry session and enabled flag after screen await before judge or command', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%150', name: 'ms-cap-a', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%151', name: 'ms-cap-b', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%152', name: 'ms-send-abort', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-cap-a': { id: 'ms-cap-a', name: 'ms-cap-a', role: 'Worker' },
+    'ms-cap-b': { id: 'ms-cap-b', name: 'ms-cap-b', role: 'Worker' },
+    'ms-send-abort': { id: 'ms-send-abort', name: 'ms-send-abort', role: 'Worker' },
+  };
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  const fetchByName = { 'ms-cap-a': 0, 'ms-cap-b': 0, 'ms-send-abort': 0 };
+  const baseFetch = handoffFetch();
+  ctrl.fetchImpl = async (url, init) => {
+    const body = String(init?.body || '');
+    for (const name of Object.keys(fetchByName)) {
+      if (body.includes(name)) fetchByName[name] += 1;
+    }
+    return baseFetch(url, init);
+  };
+  const origCapture = ctx.h.tmux.capture;
+  let sendAbortCaptures = 0;
+  ctx.h.tmux.capture = async (id) => {
+    const screen = await origCapture(id);
+    if (id === '%150') ctx.sessions['ms-cap-a'].status = 'working';
+    if (id === '%151') coordinator.configureModelSwitch(ctx.pid, { enabled: false });
+    if (id === '%152') {
+      sendAbortCaptures += 1;
+      if (sendAbortCaptures === 3) ctx.sessions['ms-send-abort'].paneInstanceId = 'pane-moved-before-inject';
+    }
+    return screen;
+  };
+
+  // A) Busy during initial screen await -> no judge, no command.
+  const outA = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-cap-a']],
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+  });
+  assert.equal(fetchByName['ms-cap-a'], 0);
+  assert.equal(outA.actions[0].switched, false);
+  assert.equal(outA.actions[0].committed, false);
+  assert.equal(outA.actions[0].skipReason, 'not_idle');
+  assert.equal(ctx.h.tmux.sent.filter(([k]) => k === '%150').length, 0);
+
+  // B) Disabled during screen await -> no judge, no command, no commit.
+  const outB = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-cap-b']],
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+  });
+  assert.equal(fetchByName['ms-cap-b'], 0);
+  assert.equal(outB.actions[0].switched, false);
+  assert.equal(outB.actions[0].committed, false);
+  assert.equal(outB.actions[0].skipReason, 'disabled');
+  assert.equal(ctx.h.tmux.sent.filter(([k]) => k === '%151').length, 0);
+
+  // C) Pane changed during the last screen capture before command injection -> no command sent.
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const outC = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-send-abort']],
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+  });
+  assert.equal(fetchByName['ms-send-abort'], 1, 'judge ran before the injection guard fired');
+  assert.equal(outC.actions[0].switched, false);
+  assert.equal(outC.actions[0].committed, false);
+  assert.equal(outC.actions[0].skipReason, 'pane_changed');
+  assert.equal(ctx.h.tmux.sent.filter(([k]) => k === '%152').length, 0);
+  assert.equal(coordinator.getTeam(ctx.pid).modelSwitchState.sessions['%152'].switchedDown, false);
+});
+
+test('model switch never commits after post-send change and Claude failure reads back live state via pollOnce', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%160', name: 'ms-post-codex', kind: 'codex', model: 'gpt-6.3-astra', effort: 'high' },
+      { key: '%161', name: 'ms-poll', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-post-codex': { id: 'ms-post-codex', name: 'ms-post-codex', role: 'Worker' },
+    'ms-poll': { id: 'ms-poll', name: 'ms-poll', role: 'Worker' },
+  };
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  ctrl.fetchImpl = handoffFetch();
+
+  const origSendText = ctx.h.tmux.sendText;
+  ctx.h.tmux.sendText = async (id, text, opts) => {
+    await origSendText(id, text, opts);
+    if (id === '%160') ctx.sessions['ms-post-codex'].status = 'working';
+    if (id === '%161' && text.startsWith('/model')) ctx.sessions['ms-poll'].status = 'working';
+  };
+  let pollCalls = 0;
+  let pollReadbackEnabled = false;
+  ctx.h.router.registry.pollOnce = async () => {
+    pollCalls += 1;
+    if (pollReadbackEnabled) ctx.sessions['ms-poll'].model = 'sonnet';
+  };
+
+  // A) Final command sent, then session becomes busy during post-send await -> no commit.
+  const outCodex = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-post-codex']],
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+  });
+  const codexAction = outCodex.actions.find((a) => a.sessionName === 'ms-post-codex');
+  assert.ok(codexAction);
+  assert.equal(codexAction.switched, false);
+  assert.equal(codexAction.committed, false);
+  assert.equal(codexAction.skipReason, 'not_idle');
+  const codexSent = ctx.h.tmux.sent.filter(([k]) => k === '%160').map(([, text]) => text);
+  assert.deepEqual(codexSent, ['/model gpt-6.3-astra --reasoning=low']);
+  assert.equal(coordinator.getTeam(ctx.pid).modelSwitchState.sessions['%160'].switchedDown, false);
+
+  // B) Claude mid-step failure refreshes real state via registry.pollOnce() before calibration.
+  pollCalls = 0;
+  pollReadbackEnabled = true;
+  ctx.sessions['ms-poll'].model = 'opus';
+  ctx.sessions['ms-poll'].effort = 'high';
+  const outClaude = await coordinator.evaluateModelSwitch(ctx.pid, {
+    liveSessions: [ctx.sessions['ms-poll']],
+    turnsProvider: (s) => simpleTurns(2, `task ${s.name}`),
+  });
+  const claudeAction = outClaude.actions.find((a) => a.sessionName === 'ms-poll');
+  assert.ok(claudeAction);
+  assert.equal(claudeAction.switched, false);
+  assert.equal(claudeAction.committed, false);
+  assert.equal(claudeAction.skipReason, 'not_idle');
+  assert.ok(pollCalls >= 1, 'failure calibration must call registry.pollOnce()');
+  assert.equal(ctx.sessions['ms-poll'].model, 'sonnet', 'model calibrated from polled live state');
+  const claudeSent = ctx.h.tmux.sent.filter(([k]) => k === '%161').map(([, text]) => text);
+  assert.deepEqual(claudeSent, ['/model sonnet']);
+});
+
+test('prompt draft detection uses exact placeholder lines and still blocks real "Ask anything about" drafts', async (t) => {
+  assert.equal(hasAgyPromptDraft('────────\n❯ Ask anything about foo\n────────\n'), true);
+  assert.equal(hasAgyPromptDraft('────────\n❯ Ask anything\n────────\n'), false);
+  assert.equal(hasAgyPromptDraft('────────\n❯ Type a message...\n────────\n'), false);
+  assert.equal(hasAgyPromptDraft('────────\n❯ Ask Codex to do anything\n────────\n'), false);
+
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%170', name: 'ms-draft-real', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%171', name: 'ms-draft-ph', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: true, mode: 'one_way', judgeEvery: 1 });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = {
+    'ms-draft-real': { id: 'ms-draft-real', name: 'ms-draft-real', role: 'Worker' },
+    'ms-draft-ph': { id: 'ms-draft-ph', name: 'ms-draft-ph', role: 'Worker' },
+  };
+  ctx.h.tmux.screens.set('%170', '────────\n❯ Ask anything about foo\n────────\n');
+  ctx.h.tmux.screens.set('%171', '────────\n❯ Ask anything\n────────\n');
+  const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
+  let fetchCalls = 0;
+  ctrl.fetchImpl = async () => { fetchCalls += 1; return handoffFetch()(); };
+  let hookCalls = 0;
+  const out = await coordinator.evaluateModelSwitch(ctx.pid, {
+    turnsProvider: (s) => simpleTurns(2, `draft ${s.name}`),
+    switchModel: async () => { hookCalls += 1; return { switched: true }; },
+  });
+  const draftAction = out.actions.find((a) => a.sessionName === 'ms-draft-real');
+  const placeholderAction = out.actions.find((a) => a.sessionName === 'ms-draft-ph');
+  assert.ok(draftAction);
+  assert.equal(draftAction.skipReason, 'prompt_draft');
+  assert.equal(draftAction.switched, false);
+  assert.equal(draftAction.committed, false);
+  assert.ok(placeholderAction);
+  assert.equal(placeholderAction.switched, true);
+  assert.equal(placeholderAction.committed, true);
+  assert.equal(fetchCalls, 1);
+  assert.equal(hookCalls, 1);
+  assert.equal(coordinator.getTeam(ctx.pid).modelSwitchState.sessions['%170'].switchedDown, false);
+});
+
+test('no_progress stall across minutes does not duplicate swarmEvents or save state', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [{ key: '%180', name: 'ms-np', kind: 'claude', model: 'opus', effort: 'high' }],
+  });
+  const coordinator = ctx.web.team;
+  coordinator.configureModelSwitch(ctx.pid, { enabled: false });
+  const team = coordinator.getTeam(ctx.pid);
+  team.members = { 'ms-np': { id: 'ms-np', name: 'ms-np', role: 'Worker' } };
+  const t0 = 2_900_000_000_000;
+  const noProgressTurns = Array.from({ length: 20 }, (_, i) => ({
+    name: 'read_file',
+    summary: `src/np-${i}.mjs`,
+    ts: t0,
+  }));
+  const first = await coordinator.evaluateModelSwitch(ctx.pid, {
+    checkStallsOnly: true,
+    now: t0 + 11 * 60_000,
+    turnsProvider: () => noProgressTurns,
+  });
+  const firstAlert = first.actions.find((a) => a.action === 'stall_alert');
+  assert.ok(firstAlert);
+  assert.equal(firstAlert.signal, 'no_progress');
+  assert.equal(team.swarmEvents.filter((e) => e.kind === 'stall_alert').length, 1);
+  const lastStallBefore = JSON.stringify(coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%180'].lastStall);
+
+  let saves = 0;
+  const origSave = coordinator.save.bind(coordinator);
+  coordinator.save = (...args) => {
+    saves += 1;
+    return origSave(...args);
+  };
+  const second = await coordinator.evaluateModelSwitch(ctx.pid, {
+    checkStallsOnly: true,
+    now: t0 + 12 * 60_000,
+    turnsProvider: () => noProgressTurns,
+  });
+  const secondAlert = second.actions.find((a) => a.action === 'stall_alert');
+  assert.ok(secondAlert);
+  assert.equal(secondAlert.duplicate, true);
+  assert.equal(team.swarmEvents.filter((e) => e.kind === 'stall_alert').length, 1);
+  assert.equal(saves, 0, 'same no_progress dedupeKey must not write state across minutes');
+  const lastStallAfter = JSON.stringify(coordinator.getModelSwitchSnapshot(ctx.pid).sessions['%180'].lastStall);
+  assert.equal(lastStallAfter, lastStallBefore);
+});
+
+test('manual model switch returns 409 when session instance changes while waiting for lock or between commands', async (t) => {
+  const ctx = await setupSwarmTest(t, {
+    sessions: [
+      { key: '%190', name: 'ms-lock-wait', kind: 'claude', model: 'opus', effort: 'high' },
+      { key: '%191', name: 'ms-lock-step', kind: 'claude', model: 'opus', effort: 'high' },
+    ],
+  });
+  const coordinator = ctx.web.team;
+  ctx.sessions['ms-lock-wait'].paneInstanceId = 'pane-wait-A';
+  ctx.sessions['ms-lock-step'].paneInstanceId = 'pane-step-A';
+
+  // A) Instance changes while request is waiting for the per-session switch lock -> 409, no command.
+  const releaseFirst = await coordinator.acquireSessionSwitchLock('%190');
+  let releaseFirstCalled = false;
+  const releaseOnce = () => {
+    if (releaseFirstCalled) return;
+    releaseFirstCalled = true;
+    releaseFirst();
+  };
+  const pending = fetch(`${ctx.base}/api/session/%25190/model`, {
+    method: 'POST',
+    headers: ctx.headers,
+    body: JSON.stringify({ model: 'sonnet', effort: 'medium' }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  ctx.sessions['ms-lock-wait'].paneInstanceId = 'pane-wait-B';
+  releaseOnce();
+  const waitRes = await pending;
+  const waitBody = await waitRes.json().catch(() => ({}));
+  assert.equal(waitRes.status, 409);
+  assert.equal(waitBody.error, 'session instance changed during model switch');
+  assert.equal(ctx.h.tmux.sent.filter(([k]) => k === '%190').length, 0);
+
+  // B) Instance changes between /model and /effort sends -> 409 and /effort is never sent.
+  const origSendText = ctx.h.tmux.sendText;
+  ctx.h.tmux.sendText = async (id, text, opts) => {
+    await origSendText(id, text, opts);
+    if (id === '%191' && text.startsWith('/model')) {
+      ctx.sessions['ms-lock-step'].paneInstanceId = 'pane-step-B';
+    }
+  };
+  const stepRes = await fetch(`${ctx.base}/api/session/%25191/model`, {
+    method: 'POST',
+    headers: ctx.headers,
+    body: JSON.stringify({ model: 'sonnet', effort: 'medium' }),
+  });
+  const stepBody = await stepRes.json().catch(() => ({}));
+  assert.equal(stepRes.status, 409);
+  assert.equal(stepBody.error, 'session instance changed during model switch');
+  const stepSent = ctx.h.tmux.sent.filter(([k]) => k === '%191').map(([, text]) => text);
+  assert.deepEqual(stepSent, ['/model sonnet'], 'second command must not be sent after instance change');
 });

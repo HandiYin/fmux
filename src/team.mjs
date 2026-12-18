@@ -218,7 +218,23 @@ export function resolveAgyMediumTarget(session) {
   };
 }
 
-const PROMPT_PLACEHOLDER_RE = /^(?:Type a message|Ask anything|Enter a prompt|Send a message|Ask Codex to do anything|What would you like to do|Describe a task|Type your message|Start typing)\b/i;
+const PROMPT_PLACEHOLDERS = new Set([
+  'type a message',
+  'ask anything',
+  'enter a prompt',
+  'send a message',
+  'ask codex to do anything',
+  'what would you like to do',
+  'what would you like to do?',
+  'describe a task',
+  'type your message',
+  'start typing',
+]);
+const normalizePromptPlaceholder = (body) => String(body || '')
+  .trim()
+  .toLowerCase()
+  .replace(/[.…]+$/g, '')
+  .replace(/\s+/g, ' ');
 
 export function hasAgyPromptDraft(screen) {
   const lines = String(screen || '').split('\n').map((l) => l.trimEnd()).slice(-14);
@@ -233,7 +249,7 @@ export function hasAgyPromptDraft(screen) {
     if (!prevRule && !nextRule && !isCodexPrompt) continue;
     const body = m[2].trim();
     if (!body) return false;
-    if (PROMPT_PLACEHOLDER_RE.test(body)) return false;
+    if (PROMPT_PLACEHOLDERS.has(normalizePromptPlaceholder(body))) return false;
     return true;
   }
   return false;
@@ -5697,8 +5713,8 @@ export class TeamCoordinator extends EventEmitter {
             `[TEAM BROADCAST #${item.seq}] @${item.from}: ${oneLine(item.text, 180)}`,
             { deliveryGuard: guard },
           );
-          if (res && (res.dropped || res.ok === false)) {
-            log('warn', 'team.broadcast_dropped', { projectId: project.id, target: liveNow.name || liveNow.key, reason: res.reason || '' });
+          if (!res || res.dropped || !(res.ok || res.queued || res.sent)) {
+            log('warn', 'team.broadcast_dropped', { projectId: project.id, target: liveNow.name || liveNow.key, reason: res?.reason || '' });
             continue;
           }
           pushedTo.push(liveNow.name || liveNow.key);
@@ -5821,6 +5837,28 @@ export class TeamCoordinator extends EventEmitter {
     return out;
   }
 
+  _resolveModelSwitchLive(expected = {}) {
+    const reg = this.router?.registry;
+    const key = String(expected?.sessionKey || '').trim();
+    const sid = String(expected?.sid || '').trim();
+    if (key && reg?.sessions && typeof reg.sessions.get === 'function') {
+      const byKey = reg.sessions.get(key);
+      if (byKey) return byKey;
+    }
+    if (sid) {
+      if (reg?.sessions && typeof reg.sessions.values === 'function') {
+        for (const s of reg.sessions.values()) {
+          if (s && sessionProjectIdentity(s) === sid) return s;
+        }
+      }
+      if (typeof reg?.list === 'function') {
+        const found = reg.list().find((s) => s && sessionProjectIdentity(s) === sid);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
   _verifyModelSwitchEligible(projectId, team, liveNow, expected = {}) {
     if (!liveNow || liveNow.dormant || liveNow.kind === 'shell') {
       return { ok: false, reason: 'session_offline' };
@@ -5909,10 +5947,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     const controller = opts.ctrl || this.getModelSwitchController(projectId, team);
     const verifyLive = () => {
-      const liveAll = this.liveSessions();
-      const liveNow = liveAll.find((s) => s && s.key === expectedKey)
-        || liveAll.find((s) => s && expectedSid && sessionProjectIdentity(s) === expectedSid)
-        || null;
+      const liveNow = this._resolveModelSwitchLive({ sessionKey: expectedKey, sid: expectedSid });
       return this._verifyModelSwitchEligible(projectId, team, liveNow, {
         sid: expectedSid,
         sessionKey: expectedKey,
@@ -5926,15 +5961,20 @@ export class TeamCoordinator extends EventEmitter {
     if (!initialScreen.ok) {
       return { switched: false, reason: initialScreen.reason, ...(initialScreen.error ? { error: initialScreen.error } : {}) };
     }
+    const isEnabled = () => {
+      try {
+        return !controller || typeof controller.getConfig !== 'function' || controller.getConfig().enabled === true;
+      } catch {
+        return false;
+      }
+    };
+    if (!isEnabled()) return { switched: false, reason: 'disabled' };
     const postCapture = verifyLive();
     if (!postCapture.ok) return { switched: false, reason: postCapture.reason };
     const initialLive = postCapture.live;
 
     const calibrateFromLive = () => {
-      const liveAll = this.liveSessions();
-      const liveNow = liveAll.find((s) => s && s.key === expectedKey)
-        || liveAll.find((s) => s && expectedSid && sessionProjectIdentity(s) === expectedSid)
-        || null;
+      const liveNow = this._resolveModelSwitchLive({ sessionKey: expectedKey, sid: expectedSid }) || initialLive;
       if (!liveNow) return;
       const curModel = typeof liveNow.model === 'string' ? liveNow.model.trim() : '';
       const curEffort = typeof liveNow.effort === 'string' ? liveNow.effort.trim() : '';
@@ -5947,21 +5987,21 @@ export class TeamCoordinator extends EventEmitter {
         if (session && session !== liveNow) session.effort = liveNow.effort;
       }
     };
-    const fail = (reason, sentCount = 0, extra = null) => {
-      if (sentCount > 0) calibrateFromLive();
+    const fail = async (reason, sentCount = 0, extra = null) => {
+      if (sentCount > 0) {
+        try {
+          if (typeof this.router?.registry?.pollOnce === 'function') {
+            await this.router.registry.pollOnce();
+          }
+        } catch {}
+        calibrateFromLive();
+      }
       return {
         switched: false,
         reason,
         ...(sentCount > 0 ? { partial: true, sentCommands: commands.slice(0, sentCount) } : {}),
         ...(extra && typeof extra === 'object' ? extra : {}),
       };
-    };
-    const isEnabled = () => {
-      try {
-        return !controller || typeof controller.getConfig !== 'function' || controller.getConfig().enabled === true;
-      } catch {
-        return false;
-      }
     };
 
     const command = commands[0];
@@ -5970,15 +6010,20 @@ export class TeamCoordinator extends EventEmitter {
       : (typeof this.swarmModelSwitchHook === 'function' ? this.swarmModelSwitchHook : null);
     let sentCount = 0;
     try {
-      if (!isEnabled()) return fail('disabled', 0);
+      if (!isEnabled()) return await fail('disabled', 0);
       if (hook) {
-        const result = await hook({ projectId, team, session: initialLive, target, command, commands });
+        const preHook = verifyLive();
+        if (!preHook.ok) return await fail(preHook.reason, 0);
+        const result = await hook({ projectId, team, session: preHook.live, target, command, commands });
+        if (!isEnabled()) return await fail('disabled', 0);
+        const postHook = verifyLive();
+        if (!postHook.ok) return await fail(postHook.reason, 0);
         const switched = result === false || result?.switched === false ? false : true;
-        if (!switched) return fail(result?.reason || 'hook_skipped', 0);
-        initialLive.model = target.label || target.model || initialLive.model;
-        if (target.effort) initialLive.effort = target.effort;
-        if (session && session !== initialLive) {
-          session.model = initialLive.model;
+        if (!switched) return await fail(result?.reason || 'hook_skipped', 0);
+        postHook.live.model = target.label || target.model || postHook.live.model;
+        if (target.effort) postHook.live.effort = target.effort;
+        if (session && session !== postHook.live) {
+          session.model = postHook.live.model;
           if (target.effort) session.effort = target.effort;
         }
         return { switched: true, commands };
@@ -5986,22 +6031,27 @@ export class TeamCoordinator extends EventEmitter {
       const sendText = typeof this.router?.tmux?.sendText === 'function'
         ? this.router.tmux.sendText
         : null;
-      if (!sendText) return fail('no_transport', 0);
+      if (!sendText) return await fail('no_transport', 0);
       let targetLive = initialLive;
       for (let i = 0; i < commands.length; i += 1) {
         if (i > 0) await sleep(420);
         // Per-command revalidation: detect disable, takeover, role/pane change, busy or fresh draft/stop.
-        if (!isEnabled()) return fail('disabled', sentCount);
+        if (!isEnabled()) return await fail('disabled', sentCount);
         const nowCheck = verifyLive();
-        if (!nowCheck.ok) return fail(nowCheck.reason, sentCount);
+        if (!nowCheck.ok) return await fail(nowCheck.reason, sentCount);
         const screenNow = await this._captureModelSwitchScreen(nowCheck.live);
-        if (!screenNow.ok) return fail(screenNow.reason, sentCount, screenNow.error ? { error: screenNow.error } : null);
+        if (!screenNow.ok) return await fail(screenNow.reason, sentCount, screenNow.error ? { error: screenNow.error } : null);
+        if (!isEnabled()) return await fail('disabled', sentCount);
         const preSend = verifyLive();
-        if (!preSend.ok) return fail(preSend.reason, sentCount);
+        if (!preSend.ok) return await fail(preSend.reason, sentCount);
         targetLive = preSend.live;
         await sendText.call(this.router.tmux, targetLive.key, commands[i], { keys: true });
         sentCount += 1;
       }
+      if (!isEnabled()) return await fail('disabled', sentCount);
+      const afterSend = verifyLive();
+      if (!afterSend.ok) return await fail(afterSend.reason, sentCount);
+      targetLive = afterSend.live;
       targetLive.model = target.label || target.model || targetLive.model;
       if (target.effort) targetLive.effort = target.effort;
       if (session && session !== targetLive) {
@@ -6010,7 +6060,7 @@ export class TeamCoordinator extends EventEmitter {
       }
       return { switched: true, commands, sentCommands: commands.slice() };
     } catch (err) {
-      return fail('error', sentCount, { error: err?.message || String(err) });
+      return await fail('error', sentCount, { error: err?.message || String(err) });
     }
   }
 
@@ -6036,6 +6086,13 @@ export class TeamCoordinator extends EventEmitter {
     const { project, team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
     const ctrl = this.getModelSwitchController(project.id, team);
+    const ctrlEnabled = () => {
+      try {
+        return Boolean(ctrl?.getConfig?.().enabled);
+      } catch {
+        return false;
+      }
+    };
     const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
     const liveAll = Array.isArray(opts.liveSessions) ? opts.liveSessions : this.liveSessions();
     const actions = [];
@@ -6107,22 +6164,18 @@ export class TeamCoordinator extends EventEmitter {
     for (const entry of entries) {
       const { sessionKey, sid, expected } = entry;
       if (!sessionKey) continue;
-      // Always re-resolve the live session right before evaluating/judging this person.
-      const liveNowAll = this.liveSessions();
-      let liveNow = liveNowAll.find((s) => s && s.key === expected.sessionKey)
-        || liveNowAll.find((s) => s && sessionProjectIdentity(s) === expected.sid)
-        || null;
-      if (!liveNow && Array.isArray(opts.liveSessions)) {
-        liveNow = opts.liveSessions.find((s) => s && s.key === expected.sessionKey)
-          || opts.liveSessions.find((s) => s && sessionProjectIdentity(s) === expected.sid)
-          || null;
-      }
+      const resolveFreshLive = () => this._resolveModelSwitchLive({
+        sessionKey: expected.sessionKey,
+        sid: expected.sid,
+      });
+      // Always re-resolve the live session from the registry right before evaluating/judging this person.
+      let liveNow = resolveFreshLive();
       const elig = this._verifyModelSwitchEligible(project.id, team, liveNow, expected);
       if (!elig.ok) {
         log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: expected.name || sessionKey, reason: elig.reason });
         continue;
       }
-      if (!checkStallsOnly && ctrl.enabled) {
+      if (!checkStallsOnly && ctrlEnabled()) {
         // Fail-closed screen guard BEFORE any external judge request.
         const screenCheck = await this._captureModelSwitchScreen(liveNow);
         if (!screenCheck.ok) {
@@ -6141,19 +6194,36 @@ export class TeamCoordinator extends EventEmitter {
           });
           continue;
         }
+        // Every await must be followed by a fresh registry lookup + full eligibility/config revalidation.
+        liveNow = resolveFreshLive();
+        const enabledAfterScreen = ctrlEnabled();
         const postScreenElig = this._verifyModelSwitchEligible(project.id, team, liveNow, expected);
-        if (!postScreenElig.ok) {
-          log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: expected.name || sessionKey, reason: postScreenElig.reason });
+        if (!enabledAfterScreen || !postScreenElig.ok) {
+          const reason = !enabledAfterScreen ? 'disabled' : postScreenElig.reason;
+          log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: expected.name || sessionKey, reason });
+          actions.push({
+            sessionKey,
+            sessionName: (liveNow || entry.session)?.name || entry.session?.name || sessionKey,
+            action: 'skip',
+            switched: false,
+            committed: false,
+            skipReason: reason,
+          });
           continue;
         }
+        liveNow = postScreenElig.live;
       }
 
-      const session = liveNow;
+      let session = liveNow;
       const member = team?.members?.[sid] || null;
       const beforeSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
       const prevStallRaw = ctrl.sessions?.[sessionKey]?.lastStall || null;
       const prevStall = prevStallRaw && typeof prevStallRaw === 'object'
-        ? { signal: String(prevStallRaw.signal || ''), detail: String(prevStallRaw.detail || '') }
+        ? {
+          signal: String(prevStallRaw.signal || ''),
+          detail: String(prevStallRaw.detail || ''),
+          dedupeKey: String(prevStallRaw.dedupeKey || ''),
+        }
         : null;
       const kind = String(session.kind || member?.agent || '').trim();
       const model = String(session.model || '').trim();
@@ -6170,7 +6240,12 @@ export class TeamCoordinator extends EventEmitter {
           if (stall) {
             const signal = String(stall.signal || 'stall');
             const detail = String(stall.detail || stall.reason || '检测到轨迹卡死');
-            const duplicate = Boolean(prevStall && prevStall.signal === signal && prevStall.detail === detail);
+            const dedupeKey = String(stall.dedupeKey || `${signal}:${detail}`);
+            const duplicate = Boolean(prevStall && (
+              prevStall.dedupeKey
+                ? prevStall.dedupeKey === dedupeKey
+                : (prevStall.signal === signal && prevStall.detail === detail)
+            ));
             recordStallAlert(session, sessionKey, stall, { duplicate });
           }
           continue;
@@ -6190,17 +6265,26 @@ export class TeamCoordinator extends EventEmitter {
         if (afterEval !== beforeSession) stateChanged = true;
         if (!result || result.action === 'none') {
           if (result?.pendingCommit) {
-            const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
-            ctrl.commitSwitch(sessionKey, result, { now, paneInstanceId: expected.paneInstanceId });
-            const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
-            if (afterCommit !== beforeCommit) stateChanged = true;
+            const commitLive = resolveFreshLive();
+            const commitElig = this._verifyModelSwitchEligible(project.id, team, commitLive, expected);
+            if (ctrlEnabled() && commitElig.ok) {
+              const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+              ctrl.commitSwitch(sessionKey, result, { now, paneInstanceId: expected.paneInstanceId });
+              const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+              if (afterCommit !== beforeCommit) stateChanged = true;
+            }
           }
           continue;
         }
         if (result.action === 'stall_alert') {
           const signal = String(result.signal || 'stall');
           const detail = String(result.reason || '检测到轨迹卡死');
-          const duplicate = Boolean(prevStall && prevStall.signal === signal && prevStall.detail === detail);
+          const dedupeKey = String(result.dedupeKey || `${signal}:${detail}`);
+          const duplicate = Boolean(prevStall && (
+            prevStall.dedupeKey
+              ? prevStall.dedupeKey === dedupeKey
+              : (prevStall.signal === signal && prevStall.detail === detail)
+          ));
           recordStallAlert(session, sessionKey, {
             signal: result.signal,
             severity: 'high',
@@ -6209,7 +6293,38 @@ export class TeamCoordinator extends EventEmitter {
           continue;
         }
         if ((result.action === 'downshift' || result.action === 'upshift') && result.target?.command) {
-          if (!ctrl.enabled) continue;
+          if (!ctrlEnabled()) {
+            actions.push({
+              sessionKey,
+              sessionName: session.name || '',
+              action: 'skip',
+              switched: false,
+              committed: false,
+              skipReason: 'disabled',
+            });
+            continue;
+          }
+          // Revalidate the live session from the registry immediately after the judge await.
+          const postJudgeLive = resolveFreshLive();
+          const postJudgeElig = this._verifyModelSwitchEligible(project.id, team, postJudgeLive, expected);
+          if (!postJudgeElig.ok || !ctrlEnabled()) {
+            const reason = !ctrlEnabled() ? 'disabled' : postJudgeElig.reason;
+            log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: session.name || sessionKey, reason });
+            actions.push({
+              sessionKey,
+              sessionName: session.name || '',
+              action: result.action,
+              target: { ...result.target },
+              reason: result.reason || '',
+              phase: result.phase || '',
+              signal: result.signal || null,
+              switched: false,
+              committed: false,
+              skipReason: reason,
+            });
+            continue;
+          }
+          session = postJudgeElig.live;
           const payload = {
             sessionKey,
             sessionName: session.name || '',
@@ -6232,11 +6347,23 @@ export class TeamCoordinator extends EventEmitter {
             payload.sentCommands = sendRes.sentCommands;
           }
           if (sendRes?.switched) {
-            const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
-            ctrl.commitSwitch(sessionKey, result, { now, paneInstanceId: expected.paneInstanceId });
-            const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
-            if (afterCommit !== beforeCommit) stateChanged = true;
-            payload.committed = true;
+            // Revalidate once more after the send await: never commit if session/config changed.
+            const postSendLive = resolveFreshLive();
+            const postSendElig = this._verifyModelSwitchEligible(project.id, team, postSendLive, expected);
+            if (!ctrlEnabled() || !postSendElig.ok) {
+              const reason = !ctrlEnabled() ? 'disabled' : postSendElig.reason;
+              payload.switched = false;
+              payload.skipReason = reason;
+              payload.committed = false;
+              log('warn', 'team.model_switch_revalidate_skip', { projectId: project.id, session: session.name || sessionKey, reason });
+            } else {
+              session = postSendElig.live;
+              const beforeCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+              ctrl.commitSwitch(sessionKey, result, { now, paneInstanceId: expected.paneInstanceId });
+              const afterCommit = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
+              if (afterCommit !== beforeCommit) stateChanged = true;
+              payload.committed = true;
+            }
           } else {
             payload.committed = false;
           }

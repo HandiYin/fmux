@@ -605,9 +605,16 @@ export class SessionQueueManager {
   //   4) If genuinely dropped on an idle empty prompt, auto-retries ONCE; if still unconfirmed,
   //      preserves it safely back in the Candidate Queue (NEVER silently drops!).
   async verifyOrRecover(sessionKey, itemId, { phase = 'full' } = {}) {
-    const session = this.router.registry?.sessions?.get?.(sessionKey);
     const q = this.queues.get(sessionKey);
-    if (!session || !q || q.flushing) return;
+    if (!q || q.flushing) return;
+    let session = this._resolveLiveSession(sessionKey);
+    if (!session) {
+      const staleItem = q.items.find((x) => x.id === itemId && x.state === 'injected');
+      if (staleItem && this._hasDeliveryGuard(staleItem)) {
+        this.dropGuardedItem({ key: sessionKey }, staleItem, 'session_offline');
+      }
+      return;
+    }
     this.reconcile(session);
     const item = q.items.find((x) => x.id === itemId && x.state === 'injected');
     if (!item) return;
@@ -626,6 +633,11 @@ export class SessionQueueManager {
     } catch {
       return;
     }
+    session = this._resolveLiveSession(sessionKey);
+    if (!session) {
+      if (this._hasDeliveryGuard(item)) this.dropGuardedItem({ key: sessionKey }, item, 'session_offline');
+      return;
+    }
     // Re-check queue/stop/removal guards AFTER async capture so STOP/clear racing with capture never fires Enter/retry!
     if (q.flushing || q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
     if (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500) return;
@@ -635,11 +647,32 @@ export class SessionQueueManager {
 
     // Case 1: Prompt text (or `[Pasted text #N]`) is visibly sitting inside the bottom `>` input box -> press Enter only!
     if (checkTexts.some((t) => promptVisibleInInputBox(screen, t)) && (item.enterRetries || 0) < 2 && this.router.tmux?.sendKeys) {
+      // Re-fetch the live session and re-verify the delivery guard right before any recovery Enter.
+      const preRetry = await this._verifyGuardBeforeRetry(sessionKey, session, item);
+      if (!preRetry.ok) {
+        this.dropGuardedItem(session, item, preRetry.reason);
+        return;
+      }
+      if (q.flushing || q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
+      const finalLive = this._resolveLiveSession(sessionKey);
+      if (!finalLive) {
+        if (this._hasDeliveryGuard(item)) this.dropGuardedItem(session, item, 'session_offline');
+        return;
+      }
+      if (this._hasDeliveryGuard(item)) {
+        const guardNow = await this.checkDeliveryGuard(finalLive, item);
+        if (!guardNow.ok) {
+          this.dropGuardedItem(finalLive, item, guardNow.reason);
+          return;
+        }
+      }
+      if (q.flushing || q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
+      if (finalLive.stoppedAt && finalLive.stoppedAt >= (item.injectedAt || 0) - 500) return;
       item.enterRetries = (item.enterRetries || 0) + 1;
       item.injectedAt = Date.now();
-      log('warn', 'web.queue_recover_enter', { session: session.name, chars: item.text.length, attempt: item.enterRetries });
-      await this.router.tmux.sendKeys(session.key, ['enter']);
-      this.scheduleVerify(session.key, item.id, this.verifyDelayMs, { phase: 'full' });
+      log('warn', 'web.queue_recover_enter', { session: finalLive.name || session.name, chars: item.text.length, attempt: item.enterRetries });
+      await this.router.tmux.sendKeys(finalLive.key, ['enter']);
+      this.scheduleVerify(finalLive.key, item.id, this.verifyDelayMs, { phase: 'full' });
       return;
     }
 
@@ -711,19 +744,56 @@ export class SessionQueueManager {
     this.beforeDeliver = typeof fn === 'function' ? fn : null;
   }
 
+  _hasDeliveryGuard(item) {
+    const guard = item?.guard && (typeof item.guard === 'function' || typeof item.guard === 'object') ? item.guard : null;
+    const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
+    return Boolean(guard || meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid);
+  }
+
+  _resolveLiveSession(sessionKey) {
+    try {
+      const sessions = this.router?.registry?.sessions;
+      if (sessions && typeof sessions.get === 'function') {
+        const current = sessions.get(sessionKey);
+        if (current) return current;
+      }
+    } catch {}
+    return null;
+  }
+
+  async _verifyGuardBeforeRetry(sessionKey, fallbackSession, item) {
+    const guarded = this._hasDeliveryGuard(item);
+    const live = this._resolveLiveSession(sessionKey);
+    if (!live) {
+      if (guarded) return { ok: false, live: null, reason: 'session_offline' };
+      return { ok: true, live: fallbackSession };
+    }
+    if (guarded) {
+      const res = await this.checkDeliveryGuard(live, item);
+      if (!res.ok) return { ok: false, live, reason: res.reason || 'guard_rejected' };
+    }
+    return { ok: true, live };
+  }
+
   async checkDeliveryGuard(session, item) {
     const guard = item?.guard && (typeof item.guard === 'function' || typeof item.guard === 'object') ? item.guard : null;
     const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
     const hasMetaGuard = Boolean(meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid);
     if (!guard && !hasMetaGuard) return { ok: true };
-    let live = session;
+    // Guarded deliveries must always resolve a fresh online session from the registry.
+    // Never fall back to a stale cached session object when the key is missing/offline.
+    let live = null;
     try {
       const sessions = this.router?.registry?.sessions;
       if (sessions && typeof sessions.get === 'function') {
-        const current = sessions.get(session.key);
-        if (current) live = current;
+        live = sessions.get(session.key) || null;
       }
-    } catch {}
+    } catch {
+      live = null;
+    }
+    if (!live || live.dormant || live.status === 'offline') {
+      return { ok: false, reason: 'session_offline' };
+    }
     const verifier = typeof guard === 'function'
       ? guard
       : (guard && typeof guard.verify === 'function'
@@ -776,13 +846,14 @@ export class SessionQueueManager {
       if (idx >= 0) q.items.splice(idx, 1);
     }
     item.state = 'dropped';
+    item.dropReason = reason || 'rejected';
     item.failedNote = `delivery guard dropped: ${reason || 'rejected'}`;
     this.save();
     this.broadcast();
   }
 
   async inject(session, item) {
-    if (item?.guard || item?.meta?.expectedProjectId || item?.meta?.expectedPaneInstanceId || item?.meta?.expectedSid) {
+    if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
         this.dropGuardedItem(session, item, guardRes.reason);
@@ -819,7 +890,7 @@ export class SessionQueueManager {
         log('warn', 'web.queue_before_inject', { session: session.name, message: err.message });
       }
     }
-    if (item?.guard || item?.meta?.expectedProjectId || item?.meta?.expectedPaneInstanceId) {
+    if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
         this.dropGuardedItem(session, item, guardRes.reason);
@@ -835,6 +906,13 @@ export class SessionQueueManager {
         }
       } catch (err) {
         this.dropGuardedItem(session, item, `before_deliver_error:${err?.message || String(err)}`);
+        return false;
+      }
+    }
+    if (this._hasDeliveryGuard(item)) {
+      const guardRes = await this.checkDeliveryGuard(session, item);
+      if (!guardRes.ok) {
+        this.dropGuardedItem(session, item, guardRes.reason);
         return false;
       }
     }
@@ -957,7 +1035,7 @@ export class SessionQueueManager {
       ...(guard ? { guard } : {}),
       ...(meta && typeof meta === 'object' ? { meta } : {}),
     };
-    if (item.guard || item.meta?.expectedProjectId || item.meta?.expectedPaneInstanceId || item.meta?.expectedSid) {
+    if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
         this.broadcast();
@@ -1014,6 +1092,18 @@ export class SessionQueueManager {
     this.save();
     this.broadcast();
     const pendingQueue = this.serialize(session);
+    if (!sent && item.state === 'dropped') {
+      return {
+        ok: false,
+        dropped: true,
+        queued: false,
+        injected: false,
+        reason: item.dropReason || 'guard_rejected',
+        item: null,
+        pendingQueue,
+        queuePaused: false,
+      };
+    }
     const hook = item._hookResult || null;
     return {
       ok: true,
@@ -1066,6 +1156,7 @@ export class SessionQueueManager {
       }
       q.paused = false;
       let blockedErr = false;
+      let droppedResult = null;
       await this.withInjectLock(session.key, async () => {
         if (session.status === 'blocked') {
           blockedErr = true;
@@ -1081,14 +1172,32 @@ export class SessionQueueManager {
         target.failedNote = '';
         target.injectedWhileBusy = session.status === 'working';
         q.flushing = true;
-        try { await this.inject(session, target); }
-        finally { q.flushing = false; }
+        try {
+          const injected = await this.inject(session, target);
+          if (!injected && target.state === 'dropped') {
+            droppedResult = { reason: target.dropReason || 'guard_rejected' };
+          }
+        } finally { q.flushing = false; }
       });
       if (blockedErr) {
         return { status: 409, body: { error: '当前会话正在等待终端确认，请先响应确认框后再注入' } };
       }
       this.save();
       this.broadcast();
+      if (droppedResult) {
+        return {
+          status: 200,
+          body: {
+            ok: false,
+            dropped: true,
+            queued: false,
+            injected: false,
+            reason: droppedResult.reason,
+            pendingQueue: this.serialize(session),
+            queuePaused: this.isPaused(session),
+          },
+        };
+      }
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }
     if (action === 'resume') {

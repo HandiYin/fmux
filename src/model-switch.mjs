@@ -101,7 +101,6 @@ function collectCalls(input, { fallbackTs = null } = {}) {
   const calls = [];
   const turnTimestamps = [];
   const turnStats = [];
-  const promptOccurrences = new Map();
   const arr = Array.isArray(input) ? input : [];
   const fallback = fallbackTs != null && Number.isFinite(Number(fallbackTs)) ? Number(fallbackTs) : null;
   let totalCalls = 0;
@@ -143,21 +142,8 @@ function collectCalls(input, { fallbackTs = null } = {}) {
           break;
         }
       }
-      let key = explicitKey;
-      if (!key) {
-        const prompt = normalizeSummary(item.prompt).slice(0, 160);
-        if (prompt) {
-          const occ = promptOccurrences.get(prompt) || 0;
-          promptOccurrences.set(prompt, occ + 1);
-          key = `p:${prompt}#${occ}`;
-        } else if (rawTurnTs != null) {
-          key = `ts:${rawTurnTs}`;
-        } else {
-          const texts = Array.isArray(item.texts) ? item.texts : [];
-          const seed = normalizeSummary(texts[0] || '').slice(0, 80);
-          key = `idx:${turnIndex}:${seed}`;
-        }
-      }
+      // Internal stats only need a positional ordinal; never embed prompt/text content.
+      const key = explicitKey || `idx:${turnIndex}`;
       turnStats.push({ key, count, ts: turnTs });
       turnIndex += 1;
     } else if (typeof item.name === 'string' || item.type === 'tool' || item.tool) {
@@ -303,6 +289,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
       detail: `同一工具调用连续失败 ${maxFailureStreak} 次（${name}${summary ? `: ${summary}` : ''}）`,
       severity: 'high',
       stats,
+      dedupeKey: `repeated_failure:${repeatedFailureKey || ''}`,
     };
   }
 
@@ -312,6 +299,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
       detail: `最近 ${recentForErrors.length} 次工具调用中有 ${recentFailureCount} 次失败`,
       severity: 'high',
       stats,
+      dedupeKey: `invalid_actions:${lastProgressAt ?? ''}:${recentForErrors.length}`,
     };
   }
 
@@ -322,6 +310,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
       detail: `最近 ${recentForRepeat.length} 次工具调用无进展，相同调用重复 ${topRepeatCount} 次（${name}${summary ? `: ${summary}` : ''}）`,
       severity: 'medium',
       stats,
+      dedupeKey: `repeated_action:${topRepeatKey || ''}`,
     };
   }
 
@@ -331,6 +320,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
       detail: `已 ${Math.floor(elapsedMs / 60_000)} 分钟无文件改动或提交，期间累计 ${callsSinceProgress} 次工具调用`,
       severity: 'medium',
       stats,
+      dedupeKey: `no_progress:${lastProgressAt}`,
     };
   }
 
@@ -539,7 +529,10 @@ function redactSecrets(value) {
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\bsk-[A-Za-z0-9._~+/=-]{4,}/gi, '[REDACTED]')
     .replace(/\bpj_token_[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
-    .replace(/(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*['"]?[^\s'",;]{4,}['"]?/gi, '<KEY>=[REDACTED]');
+    .replace(
+      /(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s'",;]+)/gi,
+      '<KEY>=[REDACTED]',
+    );
 }
 
 export function sanitizeTaskPrompt(value, maxChars = MAX_TASK_PROMPT_CHARS) {
@@ -926,13 +919,13 @@ function deepClone(value) {
 
 function normalizeSession(raw) {
   const s = raw && typeof raw === 'object' ? raw : {};
-  const turnCounts = {};
-  if (s.turnCounts && typeof s.turnCounts === 'object' && !Array.isArray(s.turnCounts)) {
-    for (const [k, v] of Object.entries(s.turnCounts)) {
-      const n = Number(v);
-      if (k && Number.isFinite(n) && n >= 0) turnCounts[String(k)] = n;
-    }
-  }
+  const nonNegInt = (value) => {
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const lastIndex = Number.isFinite(Number(s.lastTurnIndex)) ? Math.floor(Number(s.lastTurnIndex)) : -1;
+  // Pure positional/integer cursor state only: legacy prompt-keyed count tables (turnCounts /
+  // turnToolCounts / any string key) are intentionally dropped and never persisted or snapshotted.
   return {
     paneInstanceId: typeof s.paneInstanceId === 'string' ? s.paneInstanceId : '',
     switchedDown: s.switchedDown === true,
@@ -941,7 +934,9 @@ function normalizeSession(raw) {
     currentTarget: s.currentTarget && typeof s.currentTarget === 'object' ? deepClone(s.currentTarget) : null,
     lastJudgedCalls: Number.isFinite(Number(s.lastJudgedCalls)) ? Number(s.lastJudgedCalls) : 0,
     stepTotal: Number.isFinite(Number(s.stepTotal)) ? Math.max(0, Number(s.stepTotal)) : 0,
-    turnCounts,
+    seenTurnCount: nonNegInt(s.seenTurnCount),
+    lastTurnIndex: lastIndex >= 0 ? lastIndex : -1,
+    lastTurnToolCount: nonNegInt(s.lastTurnToolCount),
     fallbackStartAt: Number.isFinite(Number(s.fallbackStartAt)) ? Number(s.fallbackStartAt) : 0,
     lastStall: s.lastStall && typeof s.lastStall === 'object' ? deepClone(s.lastStall) : null,
     switches: Array.isArray(s.switches) ? s.switches.map((x) => deepClone(x)) : [],
@@ -1011,6 +1006,9 @@ export class ModelSwitchController {
       this.sessions[key] = normalizeSession({ paneInstanceId: pane });
       return this.sessions[key];
     }
+    // Drop any legacy prompt-keyed count tables from restored/injected session objects.
+    delete existing.turnCounts;
+    delete existing.turnToolCounts;
     if (pane) {
       const prevPane = String(existing.paneInstanceId || '').trim();
       if (prevPane && prevPane !== pane) {
@@ -1038,30 +1036,37 @@ export class ModelSwitchController {
   }
 
   _trackSteps(session, turns = []) {
-    const { turnStats, totalCalls } = collectCalls(turns);
-    const counts = { ...(session.turnCounts || {}) };
-    let steps = Number(session.stepTotal) || 0;
-    if (Array.isArray(turnStats) && turnStats.length) {
-      for (const stat of turnStats) {
-        if (!stat || !stat.key) continue;
-        const key = String(stat.key);
-        const prev = Number(counts[key]) || 0;
-        const count = Math.max(0, Number(stat.count) || 0);
-        if (count > prev) {
-          steps += count - prev;
-          counts[key] = count;
+    const { turnStats } = collectCalls(turns);
+    const counts = (Array.isArray(turnStats) ? turnStats : [])
+      .map((stat) => Math.max(0, Number(stat?.count) || 0));
+    const newCount = counts.length;
+    const oldCount = Math.max(0, Math.floor(Number(session.seenTurnCount) || 0));
+    const oldLast = Math.max(0, Math.floor(Number(session.lastTurnToolCount) || 0));
+    let delta = 0;
+    if (newCount > 0) {
+      if (oldCount <= 0) {
+        delta = counts.reduce((a, b) => a + b, 0);
+      } else if (newCount === oldCount) {
+        // Only the final turn may still be growing; earlier turns are finalized.
+        delta = Math.max(0, counts[newCount - 1] - oldLast);
+      } else if (newCount > oldCount) {
+        const oldLastIdx = oldCount - 1;
+        if (oldLastIdx >= 0 && oldLastIdx < counts.length) {
+          delta += Math.max(0, counts[oldLastIdx] - oldLast);
         }
+        for (let i = oldCount; i < newCount; i += 1) delta += counts[i];
+      } else {
+        // Shrunk/rotated turn window: only credit growth of the current last turn.
+        delta = Math.max(0, counts[newCount - 1] - oldLast);
       }
-    } else if (totalCalls > steps) {
-      steps = totalCalls;
+      session.seenTurnCount = newCount;
+      session.lastTurnIndex = newCount - 1;
+      session.lastTurnToolCount = counts[newCount - 1];
+      session.stepTotal = (Number(session.stepTotal) || 0) + delta;
     }
-    const keys = Object.keys(counts);
-    if (keys.length > 200) {
-      for (const k of keys.slice(0, keys.length - 200)) delete counts[k];
-    }
-    session.turnCounts = counts;
-    session.stepTotal = steps;
-    return steps;
+    delete session.turnCounts;
+    delete session.turnToolCounts;
+    return Number(session.stepTotal) || 0;
   }
 
   _pushSwitch(session, record) {
@@ -1080,15 +1085,17 @@ export class ModelSwitchController {
       return result;
     }
     const prev = session.lastStall;
-    const same = prev
-      && prev.signal === result.signal
-      && prev.detail === result.detail
-      && prev.severity === result.severity;
+    const resultDedupeKey = String(result.dedupeKey || `${result.signal}:${result.detail}`);
+    const prevDedupeKey = prev
+      ? String(prev.dedupeKey || `${prev.signal}:${prev.detail}`)
+      : '';
+    const same = Boolean(prev && prevDedupeKey === resultDedupeKey && prev.severity === result.severity);
     if (!same) {
       session.lastStall = {
         signal: result.signal,
         detail: result.detail,
         severity: result.severity,
+        dedupeKey: resultDedupeKey,
         stats: deepClone(result.stats),
         at: now,
       };
@@ -1267,6 +1274,7 @@ export class ModelSwitchController {
             reason,
             phase: 'stall',
             signal: stall.signal,
+            dedupeKey: stall.dedupeKey || `${stall.signal}:${stall.detail}`,
             handbackNote,
           }, commit);
         }
@@ -1277,6 +1285,7 @@ export class ModelSwitchController {
         reason: stall.detail || `检测到轨迹卡死：${stall.signal}`,
         phase: 'stall',
         signal: stall.signal,
+        dedupeKey: stall.dedupeKey || `${stall.signal}:${stall.detail}`,
         handbackNote: null,
       };
     }
@@ -1457,7 +1466,14 @@ export class ModelSwitchController {
     const recentSwitches = [];
     const sessions = {};
     for (const [key, session] of Object.entries(this.sessions)) {
-      sessions[key] = deepClone(session);
+      const visible = normalizeSession(session);
+      // Internal positional counters stay private; never expose count tables in snapshots.
+      delete visible.seenTurnCount;
+      delete visible.lastTurnIndex;
+      delete visible.lastTurnToolCount;
+      delete visible.turnCounts;
+      delete visible.turnToolCounts;
+      sessions[key] = visible;
       if (session.lastStall) activeStalls += 1;
       estimatedSavedCalls += Number(session.estimatedSavedCalls) || 0;
       for (const sw of session.switches || []) {
@@ -1481,12 +1497,17 @@ export class ModelSwitchController {
   }
 
   serialize() {
+    const sessions = {};
+    for (const [key, session] of Object.entries(this.sessions)) {
+      // Whitelist-normalize every persisted session: legacy prompt-keyed tables are stripped.
+      sessions[key] = normalizeSession(session);
+    }
     return {
       enabled: this.enabled,
       mode: this.mode,
       judgeEvery: this.judgeEvery,
       cooldownMs: this.cooldownMs,
-      sessions: deepClone(this.sessions),
+      sessions,
     };
   }
 }

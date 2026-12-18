@@ -20,6 +20,7 @@ import {
   STALL_REPEAT_COUNT,
   STALL_REPEAT_WINDOW,
 } from '../src/model-switch.mjs';
+import { adapters, lastTurns } from '../src/transcript.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MODULE_PATH = path.join(HERE, '..', 'src', 'model-switch.mjs');
@@ -1081,4 +1082,219 @@ test('ModelSwitchController isolates per-pane-instance state when a pane key is 
   });
   assert.equal(again.action, 'downshift', 'new pane must be judged from scratch, not inherit old cooldown/original model');
   assert.equal(requests.length, 2);
+});
+
+test('turn step cursor is prompt-free in serialize/snapshot, counts 35 tools, and never double-counts 201 turns', async () => {
+  // Legacy prompt-keyed count tables are stripped on restore/serialize/snapshot.
+  const legacy = new ModelSwitchController({
+    state: {
+      enabled: true,
+      sessions: {
+        legacy: {
+          stepTotal: 5,
+          turnCounts: { 'p:TOPSECRET_LEGACY_PROMPT#0': 5 },
+          turnToolCounts: { TOPSECRET_LEGACY_PROMPT: 5 },
+        },
+      },
+    },
+  });
+  const legacySer = legacy.serialize();
+  const legacySnap = legacy.snapshot();
+  for (const blob of [JSON.stringify(legacySer), JSON.stringify(legacySnap)]) {
+    assert.ok(!blob.includes('TOPSECRET_LEGACY_PROMPT'));
+    assert.ok(!blob.includes('turnCounts'));
+    assert.ok(!blob.includes('turnToolCounts'));
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(legacySer.sessions.legacy, 'turnCounts'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(legacySer.sessions.legacy, 'turnToolCounts'), false);
+
+  const t0 = 2_700_000_000_000;
+  const { fetchImpl, requests } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '常规执行',
+  }));
+  const ctrl = new ModelSwitchController({ judgeEvery: 30, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+  ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 30 });
+  const secretTurns = [{
+    prompt: 'TOP_SECRET_PROMPT_ABC 请处理这个任务',
+    texts: ['TOP_SECRET_TEXT_BODY 中间输出'],
+    tools: Array.from({ length: 35 }, (_, i) => ({ name: 'read_file', summary: `src/secret-${i}.mjs` })),
+    toolCount: 35,
+  }];
+  const down = await ctrl.evaluateSession({
+    sessionKey: 'secret-1',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: secretTurns,
+    now: t0,
+  });
+  assert.equal(down.action, 'downshift');
+  assert.equal(requests.length, 1, 'single 35-tool turn must cross judgeEvery=30');
+  const snap = ctrl.snapshot();
+  const ser = ctrl.serialize();
+  assert.equal(snap.sessions['secret-1'].stepTotal, 35);
+  assert.equal(ser.sessions['secret-1'].seenTurnCount, 1);
+  assert.equal(ser.sessions['secret-1'].lastTurnIndex, 0);
+  assert.equal(ser.sessions['secret-1'].lastTurnToolCount, 35);
+  for (const blob of [JSON.stringify(ser), JSON.stringify(snap)]) {
+    assert.ok(!blob.includes('TOP_SECRET_PROMPT_ABC'));
+    assert.ok(!blob.includes('TOP_SECRET_TEXT_BODY'));
+    assert.ok(!blob.includes('turnCounts'));
+    assert.ok(!blob.includes('turnToolCounts'));
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(snap.sessions['secret-1'], 'seenTurnCount'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(snap.sessions['secret-1'], 'lastTurnToolCount'), false);
+
+  // Growing a single turn from 20 -> 35 tools adds exactly +15.
+  const { fetchImpl: fetchImplGrow, requests: requestsGrow } = mockFetchRouter(() => ({
+    handoff: true,
+    phase: 'routine_execution',
+    reason: '可降档',
+  }));
+  const growCtrl = new ModelSwitchController({ judgeEvery: 30, cooldownMs: 0, apiKey: 'test-key', fetchImpl: fetchImplGrow });
+  growCtrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 30 });
+  const growTurn = (n) => [{
+    prompt: 'grow one turn',
+    tools: Array.from({ length: n }, (_, i) => ({ name: 'read_file', summary: `g-${i}` })),
+    toolCount: n,
+  }];
+  const g20 = await growCtrl.evaluateSession({
+    sessionKey: 'grow-30',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: growTurn(20),
+    now: t0,
+  });
+  assert.equal(g20.phase, 'below_threshold');
+  assert.equal(requestsGrow.length, 0);
+  const g35 = await growCtrl.evaluateSession({
+    sessionKey: 'grow-30',
+    kind: 'claude',
+    model: 'opus',
+    effort: 'high',
+    turns: growTurn(35),
+    now: t0 + 1000,
+  });
+  assert.equal(g35.action, 'downshift');
+  assert.equal(requestsGrow.length, 1);
+  assert.equal(growCtrl.snapshot().sessions['grow-30'].stepTotal, 35);
+
+  // An unchanged 201-turn window checked repeatedly must stay at 201 (never re-accumulate).
+  const { fetchImpl: fetchImplMany, requests: requestsMany } = mockFetchRouter(() => new Error('must not judge'));
+  const manyCtrl = new ModelSwitchController({ judgeEvery: 100000, cooldownMs: 0, apiKey: 'test-key', fetchImpl: fetchImplMany });
+  manyCtrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 100000 });
+  const manyTurns = Array.from({ length: 201 }, (_, i) => ({
+    prompt: `turn ${i}`,
+    tools: [{ name: 'read_file', summary: `src/read-${i}.mjs` }],
+    toolCount: 1,
+  }));
+  for (let round = 0; round < 4; round += 1) {
+    const out = await manyCtrl.evaluateSession({
+      sessionKey: 'many-201',
+      kind: 'claude',
+      model: 'opus',
+      effort: 'high',
+      turns: manyTurns,
+      now: t0 + round * 1000,
+    });
+    assert.equal(out.action, 'none');
+    assert.equal(out.phase, 'below_threshold');
+    assert.equal(manyCtrl.snapshot().sessions['many-201'].stepTotal, 201);
+  }
+  assert.equal(requestsMany.length, 0);
+});
+
+test('credential redaction masks quoted secrets containing spaces as whole values', () => {
+  const secret = `PASSWORD="my secret pass 123" API_KEY='sk live secret' TOKEN: "abc def" SECRET: 'has space' DB_PASSWORD="db secret pass"`;
+  const turns = [{
+    prompt: `请执行任务 ${secret}`,
+    texts: [`输出 ${secret}`],
+    tools: [{ name: 'bash', summary: `env ${secret}`, output: secret }],
+  }];
+  const compact = renderCompactTrajectory(turns);
+  for (const value of ['my secret pass 123', 'sk live secret', 'abc def', 'has space', 'db secret pass']) {
+    assert.ok(!compact.includes(value), `secret value ${value} must be fully redacted`);
+  }
+  assert.ok(compact.includes('<KEY>=[REDACTED]'));
+});
+
+test('no_progress stall carries a stable dedupeKey and does not refresh lastStall across minutes', () => {
+  const t0 = 2_800_000_000_000;
+  const calls = Array.from({ length: STALL_CALLS }, (_, i) => ({
+    name: 'read_file',
+    summary: `src/no-progress-${i}.mjs`,
+    ts: t0,
+  }));
+  const first = detectTrajectoryStall(calls, { now: t0 + 11 * 60_000 });
+  assert.ok(first);
+  assert.equal(first.signal, 'no_progress');
+  assert.equal(first.dedupeKey, `no_progress:${t0}`);
+  const second = detectTrajectoryStall(calls, { now: t0 + 12 * 60_000 });
+  assert.ok(second);
+  assert.equal(second.dedupeKey, first.dedupeKey);
+  assert.notEqual(second.detail, first.detail, 'detail changes with elapsed minutes');
+
+  const ctrl = new ModelSwitchController({ judgeEvery: 10 });
+  const s1 = ctrl.checkStall('np-1', calls, { now: t0 + 11 * 60_000 });
+  assert.equal(s1.signal, 'no_progress');
+  const snapshotBefore = JSON.stringify(ctrl.snapshot());
+  const atBefore = ctrl.snapshot().sessions['np-1'].lastStall.at;
+  assert.equal(ctrl.snapshot().sessions['np-1'].lastStall.dedupeKey, `no_progress:${t0}`);
+  ctrl.checkStall('np-1', calls, { now: t0 + 12 * 60_000 });
+  assert.equal(ctrl.snapshot().sessions['np-1'].lastStall.at, atBefore);
+  assert.equal(JSON.stringify(ctrl.snapshot()), snapshotBefore, 'same dedupeKey must not rewrite lastStall state');
+});
+
+test('lastTurns preserves true toolCount and timestamps for 35-tool turns while trimming display tools', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-ttools-'));
+  try {
+    const file = path.join(dir, 't35.jsonl');
+    const t0 = 1_700_000_000_000;
+    const lines = [{
+      type: 'user',
+      timestamp: new Date(t0).toISOString(),
+      message: { role: 'user', content: 'run 35 tools' },
+    }];
+    for (let i = 0; i < 35; i += 1) {
+      lines.push({
+        type: 'assistant',
+        timestamp: new Date(t0 + 1000 + i * 100).toISOString(),
+        message: {
+          content: [{ type: 'tool_use', id: `t${i}`, name: 'Read', input: { file_path: `/tmp/file-${i}.txt` } }],
+        },
+      });
+    }
+    fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+    const turns = lastTurns(file, adapters.claude);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].toolCount, 35);
+    assert.equal(turns[0].tools.length, 20, 'display tools stay capped at 20');
+    assert.ok(turns[0].tools.every((tool) => tool.ts), 'each retained tool preserves its timestamp');
+    assert.ok(turns[0].ts);
+    assert.ok(turns[0].updatedAt);
+
+    const { fetchImpl, requests } = mockFetchRouter(() => ({
+      handoff: true,
+      phase: 'routine_execution',
+      reason: '常规执行',
+    }));
+    const ctrl = new ModelSwitchController({ judgeEvery: 30, cooldownMs: 0, apiKey: 'test-key', fetchImpl });
+    ctrl.setConfig({ enabled: true, mode: 'one_way', judgeEvery: 30 });
+    const out = await ctrl.evaluateSession({
+      sessionKey: 'tc-35',
+      kind: 'claude',
+      model: 'opus',
+      effort: 'high',
+      turns,
+      now: t0 + 10_000,
+    });
+    assert.equal(out.action, 'downshift');
+    assert.equal(requests.length, 1);
+    assert.equal(ctrl.snapshot().sessions['tc-35'].stepTotal, 35);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

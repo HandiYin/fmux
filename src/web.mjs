@@ -14,7 +14,7 @@ import { createHighlighter } from './highlight.mjs';
 import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
-import { DEFAULT_WORKER_AGY_EFFORT, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
+import { DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
@@ -2145,8 +2145,35 @@ export function startWebServer({
           if (model && !/^[A-Za-z0-9._:/-]+$/.test(model)) return sendJson(res, 400, { error: 'invalid model identifier' });
           if (effort && !/^(minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(effort)) return sendJson(res, 400, { error: 'invalid effort level' });
 
+          const snapshotInstanceIdentity = (sess) => {
+            if (!sess) return null;
+            const projRes = projectStore.resolveForSession(sess);
+            return {
+              sid: sessionProjectIdentity(sess),
+              paneInstanceId: extractSessionPaneInstanceId(sess),
+              projectId: projRes?.projectId || '',
+            };
+          };
+          const initialIdentity = snapshotInstanceIdentity(router.registry?.sessions?.get?.(session.key) || session);
+
           const runManualSwitch = async () => {
-            const targetSession = router.registry?.sessions?.get?.(session.key) || session;
+            const resolveSameInstance = () => {
+              const fresh = router.registry?.sessions?.get?.(session.key) || null;
+              if (!fresh || !initialIdentity) {
+                return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
+              }
+              const nowIdentity = snapshotInstanceIdentity(fresh);
+              if (!nowIdentity
+                || nowIdentity.sid !== initialIdentity.sid
+                || nowIdentity.paneInstanceId !== initialIdentity.paneInstanceId
+                || nowIdentity.projectId !== initialIdentity.projectId) {
+                return { ok: false, result: { status: 409, body: { error: 'session instance changed during model switch' } } };
+              }
+              return { ok: true, session: fresh };
+            };
+            const locked = resolveSameInstance();
+            if (!locked.ok) return locked.result;
+            let targetSession = locked.session;
             if (targetSession.kind === 'shell') return { status: 400, body: { error: 'shell 会话不支持切换模型' } };
             if (targetSession.status === 'working' || targetSession.status === 'blocked') {
               return { status: 409, body: { error: '当前会话正在思考/等待确认中，请先等待完成或点击 STOP 后再切换' } };
@@ -2160,7 +2187,12 @@ export function startWebServer({
               }
               const cmdSlug = targetModel.toLowerCase();
               const cmd = effort ? `/model ${cmdSlug} --reasoning=${effort}` : `/model ${cmdSlug}`;
-              await router.tmux.sendText(targetSession.key, cmd, { keys: true });
+              const preSend = resolveSameInstance();
+              if (!preSend.ok) return preSend.result;
+              await router.tmux.sendText(preSend.session.key, cmd, { keys: true });
+              const postSend = resolveSameInstance();
+              if (!postSend.ok) return postSend.result;
+              targetSession = postSend.session;
               targetSession.modelFamily = cmdSlug;
               if (effort) {
                 targetSession.effort = effort;
@@ -2171,7 +2203,12 @@ export function startWebServer({
               targetSession.model = formatCodexModelDisplay(targetSession.modelFamily, targetSession.effort);
             } else {
               if (model) {
-                await router.tmux.sendText(targetSession.key, `/model ${model}`, { keys: true });
+                const preModel = resolveSameInstance();
+                if (!preModel.ok) return preModel.result;
+                await router.tmux.sendText(preModel.session.key, `/model ${model}`, { keys: true });
+                const postModel = resolveSameInstance();
+                if (!postModel.ok) return postModel.result;
+                targetSession = postModel.session;
                 targetSession.model = model;
                 const inferred = inferEffortFromModel(model);
                 if (inferred) targetSession.effort = inferred;
@@ -2179,7 +2216,12 @@ export function startWebServer({
               const modelAlreadyHasEffort = model && effort && model.toLowerCase().endsWith(`-${effort}`);
               if (effort && !modelAlreadyHasEffort) {
                 if (model) await new Promise((r) => setTimeout(r, 420));
-                await router.tmux.sendText(targetSession.key, `/effort ${effort}`, { keys: true });
+                const preEffort = resolveSameInstance();
+                if (!preEffort.ok) return preEffort.result;
+                await router.tmux.sendText(preEffort.session.key, `/effort ${effort}`, { keys: true });
+                const postEffort = resolveSameInstance();
+                if (!postEffort.ok) return postEffort.result;
+                targetSession = postEffort.session;
                 targetSession.effort = effort;
               }
             }
