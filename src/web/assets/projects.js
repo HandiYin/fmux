@@ -79,10 +79,32 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     return winner;
   }
 
-  function resolveSwarmVerification(key, candidate) {
-    const mapV = swarmLatestVerification.get(key) || null;
-    const candV = candidate && typeof candidate === 'object' ? candidate : null;
-    return pickNewerVerification(mapV, candV) || {};
+  // Resolve the newest verification for an evidence id across all three sources: the expanded/cached
+  // detail, the bounded global map, and the current snapshot entry. The winner is written back to
+  // all three so list badges and expanded details stay consistent even if the 200-entry map evicts
+  // an entry that is still unfolded.
+  function reconcileSwarmVerification(key, snapshotEntry) {
+    if (!key) return {};
+    const cachedEv = swarmEvidenceCache.get(key) || null;
+    const unfoldedEntry = cachedEv?.detail && typeof cachedEv.detail === 'object' ? cachedEv.detail : null;
+    const unfoldedV = unfoldedEntry?.verification && typeof unfoldedEntry.verification === 'object'
+      ? unfoldedEntry.verification
+      : null;
+    const latestV = swarmLatestVerification.get(key) || null;
+    const snapshot = snapshotEntry && typeof snapshotEntry === 'object' ? snapshotEntry : null;
+    const snapshotV = snapshot?.verification && typeof snapshot.verification === 'object'
+      ? snapshot.verification
+      : null;
+    const winner = pickNewerVerification(pickNewerVerification(unfoldedV, latestV), snapshotV);
+    if (!winner) return {};
+    const stored = rememberSwarmVerification(key, winner) || winner;
+    if (unfoldedEntry) {
+      cachedEv.detail = { ...unfoldedEntry, verification: { ...stored } };
+    }
+    if (snapshot) {
+      snapshot.verification = { ...stored };
+    }
+    return stored;
   }
 
   const swarmBroadcastDraft = new Map(); // projectId -> text
@@ -3921,44 +3943,29 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const evListEl = pane.querySelector('#swarmEvidenceList');
     if (evListEl) {
       const evRows = sw.evidence.recent;
-      // Reconcile every snapshot and cached detail against the newest-known verification map.
+      // Reconcile every snapshot row and cached detail across all three verification sources and
+      // write the newest winner back before signing/rendering, so the list badge and expanded
+      // detail never disagree even after the bounded map evicts a still-unfolded entry.
+      const resolvedByEid = new Map();
       for (const ev of evRows) {
         const eid = String(ev?.id || '');
         if (!eid) continue;
-        const key = `${projId}:${eid}`;
-        const remoteV = ev.verification && typeof ev.verification === 'object' ? ev.verification : null;
-        if (remoteV) rememberSwarmVerification(key, remoteV);
-        const latestV = swarmLatestVerification.get(key) || null;
-        const cachedEv = swarmEvidenceCache.get(key);
-        if (!cachedEv?.detail) continue;
-        const localV = cachedEv.detail.verification && typeof cachedEv.detail.verification === 'object'
-          ? cachedEv.detail.verification
-          : null;
-        const winner = pickNewerVerification(localV, latestV);
-        if (!winner) continue;
-        const localAt = Number(localV?.verifiedAt || 0);
-        const winnerAt = Number(winner.verifiedAt || 0);
-        const localStatus = String(localV?.status || 'unverified');
-        const winnerStatus = String(winner.status || 'unverified');
-        if (!localV || winnerAt > localAt || winnerStatus !== localStatus) {
-          cachedEv.detail = {
-            ...cachedEv.detail,
-            verification: { ...winner },
-          };
-        }
+        resolvedByEid.set(eid, reconcileSwarmVerification(`${projId}:${eid}`, ev));
       }
       const evSig = JSON.stringify([
         projId,
         evRows.map((ev) => {
-          const key = `${projId}:${String(ev?.id || '')}`;
-          const resolvedV = resolveSwarmVerification(key, ev?.verification);
+          const eid = String(ev?.id || '');
+          const key = `${projId}:${eid}`;
+          const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
           return [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, resolvedV.status, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote, ev.ts];
         }),
         evRows.map((ev) => {
-          const key = `${projId}:${String(ev?.id || '')}`;
+          const eid = String(ev?.id || '');
+          const key = `${projId}:${eid}`;
           const c = swarmEvidenceCache.get(key);
           if (!c) return null;
-          const resolvedV = resolveSwarmVerification(key, c.detail?.verification);
+          const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
           return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, resolvedV.status, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote];
         }),
       ]);
@@ -3971,7 +3978,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             const eid = String(ev.id || '');
             const key = `${projId}:${eid}`;
             const cachedEv = swarmEvidenceCache.get(key);
-            const resolvedV = resolveSwarmVerification(key, ev.verification);
+            const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
             const vStatus = String(resolvedV.status || 'unverified');
             const vCls = vStatus === 'verified' ? 'st-verified' : (vStatus === 'rejected' ? 'st-rejected' : 'st-unverified');
             const vLbl = vStatus === 'verified' ? '已核验' : (vStatus === 'rejected' ? '已驳回' : '未核验');
@@ -3991,7 +3998,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                 const summary = String(d.summary || '');
                 const evidenceText = String(d.evidenceText || '');
                 const artifacts = Array.isArray(d.artifacts) ? d.artifacts : [];
-                const dv = resolveSwarmVerification(key, d.verification);
+                const dv = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
                 const artifactHtml = artifacts.map((a) => {
                   let text = '';
                   if (typeof a === 'string') text = a;
