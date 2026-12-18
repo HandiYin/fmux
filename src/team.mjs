@@ -61,6 +61,18 @@ import {
   VALID_LEDGER_KINDS,
   WATCHDOG_ALERT_COOLDOWN_MS,
 } from './team-ledger.mjs';
+import { detectTrajectoryStall, ModelSwitchController } from './model-switch.mjs';
+import {
+  admitEvidence,
+  buildSwarmSummary,
+  citeEvidence,
+  collectWorkerInbox,
+  ensureSwarmContainers,
+  postBroadcast,
+  queryEvidence,
+  recordSwarmEvent,
+  verifyEvidence,
+} from './team-evidence.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { expandHome, log, oneLine, sleep } from './util.mjs';
 import { buildProjectInjectPrompt, createProjectWorktree, isBroadProjectRoot, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
@@ -382,6 +394,13 @@ function extractTurnText(turn, fallback = '') {
   return String(fallback || '');
 }
 
+function swarmInputError(err) {
+  if (err instanceof TeamError) return err;
+  const message = err instanceof Error ? err.message : String(err);
+  const status = /Unknown evidence id/i.test(message) ? 404 : 400;
+  return new TeamError(status, message || 'swarm operation failed');
+}
+
 function readRecentTurnsSummary(session, count = 2) {
   if (!session) return '';
   if (session.transcript && adapters[session.kind]) {
@@ -587,6 +606,9 @@ export class TeamCoordinator extends EventEmitter {
     this.autorunHandoffTrigger = null;
     this.modelDowngradeAt = new Map(); // sessionKey -> ts
     this.modelSwitchInflight = new Map(); // sessionKey -> Promise<boolean>
+    this.modelSwitchControllers = new Map(); // projectId -> ModelSwitchController
+    this.swarmEvalInflight = new Map(); // projectId -> Promise for background watchdog evaluation
+    this.swarmModelSwitchHook = null;
     this.manualModelOverrides = new Set(); // sid explicitly switched away from role default by user
     this.pendingManualModelNames = new Set(); // in-flight explicit-model session names during createSession
     this.pendingSupervisorNames = new Set(); // in-flight supervisor session names during router.api.new()
@@ -1231,6 +1253,10 @@ export class TeamCoordinator extends EventEmitter {
             if (typeof m.retired !== 'boolean') m.retired = false;
             if (m.manualModelOverride) this.manualModelOverrides.add(sid);
           }
+          ensureSwarmContainers(t);
+          if (!t.modelSwitchState || typeof t.modelSwitchState !== 'object' || Array.isArray(t.modelSwitchState)) {
+            t.modelSwitchState = new ModelSwitchController().serialize();
+          }
         }
       }
       this.data.manualModelOverrides = [...this.manualModelOverrides];
@@ -1458,8 +1484,20 @@ export class TeamCoordinator extends EventEmitter {
         deliveredDispatchIds: [],
         deferredHandoffEvents: [],
         autorun: defaultAutorunState(),
+        evidence: [],
+        evidenceUse: [],
+        inbox: [],
+        inboxCursors: {},
+        swarmEvents: [],
+        modelSwitchState: new ModelSwitchController().serialize(),
       };
+      ensureSwarmContainers(team);
       this.data.teams[project.id] = team;
+    } else {
+      ensureSwarmContainers(team);
+      if (!team.modelSwitchState || typeof team.modelSwitchState !== 'object' || Array.isArray(team.modelSwitchState)) {
+        team.modelSwitchState = new ModelSwitchController().serialize();
+      }
     }
     return { project, team };
   }
@@ -1806,6 +1844,8 @@ export class TeamCoordinator extends EventEmitter {
     for (const k of [...this.watchdogRepeatCounts.keys()]) {
       if (k.startsWith(`${projectId}:`)) this.watchdogRepeatCounts.delete(k);
     }
+    this.modelSwitchControllers.delete(projectId);
+    this.swarmEvalInflight.delete(projectId);
     if (this.data.teams[projectId]) {
       delete this.data.teams[projectId];
       this.save();
@@ -3842,6 +3882,29 @@ export class TeamCoordinator extends EventEmitter {
       text: `[${normStatus.toUpperCase()}] ${oneLine(cleanSummary, 160)}${task?.artifacts?.length ? ` · 产出 ${task.artifacts.length} 项` : ''}`,
       sessionKey: worker?.key || '',
     });
+    try {
+      const evidenceEntry = admitEvidence(team, {
+        taskId: task?.id || String(taskId || '').trim(),
+        owner: fromName,
+        title: task?.title || '',
+        summary: cleanSummary,
+        artifacts: Array.isArray(artifacts) && artifacts.length
+          ? artifacts
+          : (Array.isArray(task?.artifacts) ? task.artifacts : []),
+        evidenceText: typeof evidence === 'string' ? evidence : String(evidence ?? ''),
+        outcome: normStatus,
+        worktree: member?.worktree || '',
+        branch: member?.branch || '',
+      });
+      postBroadcast(team, {
+        from: fromName,
+        kind: 'report',
+        refId: evidenceEntry.id,
+        text: `[${normStatus.toUpperCase()}] @${fromName}${task?.id ? ` ${task.id}` : ''}${task?.title ? ` ${task.title}` : ''}: ${oneLine(cleanSummary, 180)}${task?.artifacts?.length ? ` · 产出 ${task.artifacts.length} 项` : ''}`,
+      });
+    } catch (err) {
+      log('warn', 'team.report_swarm', { projectId: project.id, message: err.message });
+    }
 
     let unblocked = [];
     if (task && normStatus === 'done' && prevStatus !== 'done') {
@@ -5153,6 +5216,16 @@ export class TeamCoordinator extends EventEmitter {
       from: entry.actor,
       text: `[${k.toUpperCase()}] ${oneLine(entry.text, 140)}`,
     });
+    try {
+      postBroadcast(team, {
+        from: entry.actor,
+        kind: 'ledger',
+        refId: entry.id,
+        text: `[${k.toUpperCase()}] ${entry.text}`,
+      });
+    } catch (err) {
+      log('warn', 'team.ledger_swarm', { projectId: project.id, message: err.message });
+    }
     this.changed(project.id);
     return { ok: true, entry, team: this.snapshotProject(project.id) };
   }
@@ -5164,6 +5237,441 @@ export class TeamCoordinator extends EventEmitter {
     const [removed] = team.ledger.splice(idx, 1);
     this.changed(project.id);
     return { ok: true, removed, team: this.snapshotProject(project.id) };
+  }
+
+  // ---- Shared Swarm Evidence Library, Live Inbox, Broadcast & Model-Switch Controller ----
+
+  getModelSwitchController(projectId, team = null) {
+    const pid = String(projectId || '').trim();
+    if (!pid) throw new TeamError(400, 'projectId is required');
+    let ctrl = this.modelSwitchControllers.get(pid);
+    if (ctrl) return ctrl;
+    const t = team || this.data.teams?.[pid] || null;
+    const hlCfg = this.router?.cfg?.highlight || {};
+    ctrl = new ModelSwitchController({
+      state: t?.modelSwitchState && typeof t.modelSwitchState === 'object' ? t.modelSwitchState : {},
+      apiKey: hlCfg.apiKey || '',
+      baseUrl: hlCfg.baseUrl || 'https://api.deepseek.com/v1',
+    });
+    this.modelSwitchControllers.set(pid, ctrl);
+    return ctrl;
+  }
+
+  getModelSwitchSnapshot(projectId) {
+    const team = this.data.teams?.[projectId] || null;
+    const ctrl = this.getModelSwitchController(projectId, team);
+    return { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery };
+  }
+
+  getSwarmStats(projectId) {
+    const team = this.data.teams?.[projectId] || null;
+    const evidence = Array.isArray(team?.evidence) ? team.evidence : [];
+    let verified = 0;
+    let rejected = 0;
+    for (const entry of evidence) {
+      const status = entry?.verification?.status;
+      if (status === 'verified') verified += 1;
+      else if (status === 'rejected') rejected += 1;
+    }
+    const inboxTotal = Array.isArray(team?.inbox) ? team.inbox.length : 0;
+    const ctrl = this.getModelSwitchController(projectId, team);
+    let activeStallsCount = 0;
+    let estimatedSavedCalls = 0;
+    for (const session of Object.values(ctrl.sessions || {})) {
+      if (session?.lastStall) activeStallsCount += 1;
+      estimatedSavedCalls += Number(session?.estimatedSavedCalls) || 0;
+    }
+    return {
+      evidenceTotal: evidence.length,
+      evidenceUnverified: Math.max(0, evidence.length - verified - rejected),
+      inboxTotal,
+      msEnabled: ctrl.enabled === true,
+      msMode: ctrl.mode === 'bidirectional' ? 'bidirectional' : 'one_way',
+      activeStallsCount,
+      estimatedSavedCalls,
+    };
+  }
+
+  getSwarmSummary(projectId) {
+    const realTeam = this.data.teams?.[projectId] || null;
+    const team = realTeam || ensureSwarmContainers({
+      projectId,
+      supervisorId: '',
+      members: {},
+      tasks: [],
+      evidence: [],
+      evidenceUse: [],
+      inbox: [],
+      inboxCursors: {},
+      swarmEvents: [],
+    });
+    ensureSwarmContainers(team);
+    const ctrl = this.getModelSwitchController(projectId, realTeam);
+    const liveAll = this.liveSessions().filter((sess) => {
+      const proj = this.projectStore?.resolveForSession?.(sess);
+      if (proj?.projectId) return proj.projectId === projectId;
+      const sid = sessionProjectIdentity(sess);
+      return Boolean(realTeam && (realTeam.supervisorId === sid || realTeam.members?.[sid]));
+    });
+    return buildSwarmSummary(team, {
+      liveSessions: liveAll,
+      modelSwitchSnapshot: ctrl.snapshot(),
+    });
+  }
+
+  queryEvidence(projectId, opts = {}) {
+    const { team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    try {
+      const out = queryEvidence(team, opts || {});
+      this.save();
+      return out;
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+  }
+
+  admitEvidence(projectId, opts = {}) {
+    const { team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    try {
+      const out = admitEvidence(team, opts || {});
+      this.save();
+      return out;
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+  }
+
+  citeEvidence(projectId, opts = {}) {
+    const { team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    try {
+      const out = citeEvidence(team, opts || {});
+      this.save();
+      return out;
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+  }
+
+  verifyEvidence(projectId, opts = {}) {
+    const { team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    try {
+      const out = verifyEvidence(team, opts || {});
+      this.save();
+      return out;
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+  }
+
+  collectWorkerInbox(projectId, { workerName = '', limit = 8, advanceCursor = true } = {}) {
+    const { team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    try {
+      const out = collectWorkerInbox(team, { workerName, limit, advanceCursor });
+      this.save();
+      return out;
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+  }
+
+  async postBroadcast(projectId, { from = 'supervisor', text = '', target = '', kind = 'note', push = false } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    let item;
+    try {
+      item = postBroadcast(team, { from, text, target, kind });
+    } catch (err) {
+      throw swarmInputError(err);
+    }
+    this.save();
+    const pushedTo = [];
+    if (push === true) {
+      const fromLower = String(item.from || from || '').trim().toLowerCase();
+      const liveAll = this.liveSessions();
+      const collectCandidates = () => {
+        const list = [];
+        const pushOne = (sess) => {
+          if (!sess || sess.kind === 'shell' || sess.dormant) return;
+          if (fromLower && String(sess.name || '').trim().toLowerCase() === fromLower) return;
+          const sid = sessionProjectIdentity(sess);
+          if (!sid) return;
+          const member = team.members?.[sid] || null;
+          if (member?.humanTakeover) return;
+          list.push(sess);
+        };
+        if (item.target) {
+          const resolved = this.findLiveSessionByIdOrRef(item.target, { allowFuzzy: false, projectId: project.id })
+            || this.findLiveSessionByIdOrRef(item.target, { projectId: project.id });
+          if (resolved) {
+            const proj = this.projectStore?.resolveForSession?.(resolved);
+            const sid = sessionProjectIdentity(resolved);
+            const inProj = proj?.projectId === project.id
+              || (team.supervisorId && team.supervisorId === sid)
+              || Boolean(team.members?.[sid]);
+            if (inProj) pushOne(resolved);
+          }
+          return list;
+        }
+        for (const sess of liveAll) {
+          const proj = this.projectStore?.resolveForSession?.(sess);
+          const sid = sessionProjectIdentity(sess);
+          const inProj = proj?.projectId === project.id
+            || (team.supervisorId && team.supervisorId === sid)
+            || Boolean(team.members?.[sid]);
+          if (!inProj) continue;
+          const member = team.members?.[sid] || null;
+          if (!member || member.retired || member.isSupervisor || member.isReviewer) continue;
+          pushOne(sess);
+        }
+        return list;
+      };
+      const seen = new Set();
+      for (const sess of collectCandidates()) {
+        if (seen.has(sess.key)) continue;
+        seen.add(sess.key);
+        try {
+          await this.deliver(sess, `[TEAM BROADCAST #${item.seq}] @${item.from}: ${oneLine(item.text, 180)}`);
+          pushedTo.push(sess.name || sess.key);
+        } catch (err) {
+          log('warn', 'team.broadcast_push', { projectId: project.id, target: sess.name, message: err.message });
+        }
+      }
+    }
+    return { ok: true, item, pushedTo };
+  }
+
+  configureModelSwitch(projectId, { enabled, mode, judgeEvery } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    const ctrl = this.getModelSwitchController(project.id, team);
+    const patch = {};
+    if (enabled !== undefined) {
+      const bool = typeof enabled === 'boolean'
+        ? enabled
+        : ['true', '1', 'yes', 'on'].includes(String(enabled).trim().toLowerCase());
+      patch.enabled = bool;
+    }
+    if (mode !== undefined) {
+      patch.mode = String(mode).trim().toLowerCase() === 'bidirectional' ? 'bidirectional' : 'one_way';
+    }
+    if (judgeEvery !== undefined) {
+      const n = Math.floor(Number(judgeEvery));
+      if (Number.isFinite(n) && n >= 1) patch.judgeEvery = n;
+    }
+    const cfg = ctrl.setConfig(patch);
+    team.modelSwitchState = ctrl.serialize();
+    recordSwarmEvent(team, {
+      kind: 'model_switch_config',
+      actor: 'user',
+      summary: `ModelSwitch ${cfg.enabled ? 'enabled' : 'disabled'} (${cfg.mode}, judgeEvery=${cfg.judgeEvery})`,
+      meta: { enabled: cfg.enabled, mode: cfg.mode, judgeEvery: cfg.judgeEvery },
+    });
+    this.save();
+    return { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery };
+  }
+
+  _swarmTurnsForSession(session, opts = {}) {
+    if (opts?.turnsBySession && typeof opts.turnsBySession === 'object') {
+      const provided = opts.turnsBySession[session.key] ?? opts.turnsBySession[session.name];
+      if (Array.isArray(provided)) return provided;
+    }
+    if (typeof opts?.turnsProvider === 'function') {
+      const provided = opts.turnsProvider(session);
+      if (Array.isArray(provided)) return provided;
+    }
+    const adapter = session?.transcript && adapters[session.kind];
+    if (!adapter) return [];
+    try {
+      return lastTurns(session.transcript, adapter, 2 * 1024 * 1024);
+    } catch {
+      return [];
+    }
+  }
+
+  _projectSwarmSessions(projectId, team, liveOverride = null) {
+    const all = Array.isArray(liveOverride) ? liveOverride : this.liveSessions();
+    const out = [];
+    for (const sess of all) {
+      if (!sess || sess.kind === 'shell' || sess.dormant) continue;
+      const sid = sessionProjectIdentity(sess);
+      const proj = this.projectStore?.resolveForSession?.(sess);
+      const inTeam = Boolean(team && (team.supervisorId === sid || team.members?.[sid]));
+      const inProj = proj?.projectId ? proj.projectId === projectId : inTeam;
+      if (!inProj) continue;
+      const member = team?.members?.[sid] || null;
+      if (member?.humanTakeover || member?.retired) continue;
+      out.push({ session: sess, sid, member });
+    }
+    return out;
+  }
+
+  async _sendModelSwitchCommand(projectId, team, session, target, opts = {}) {
+    const command = String(target?.command || '').trim();
+    if (!command) return { switched: false, reason: 'missing_command' };
+    const hook = typeof opts.switchModel === 'function'
+      ? opts.switchModel
+      : (typeof this.swarmModelSwitchHook === 'function' ? this.swarmModelSwitchHook : null);
+    try {
+      if (hook) {
+        const result = await hook({ projectId, team, session, target, command });
+        const switched = result === false || result?.switched === false ? false : true;
+        if (!switched) return { switched: false, reason: result?.reason || 'hook_skipped' };
+        session.model = target.label || target.model || session.model;
+        if (target.effort) session.effort = target.effort;
+        return { switched: true };
+      }
+      if (session.dormant) return { switched: false, reason: 'dormant' };
+      if (session.status === 'blocked') return { switched: false, reason: 'blocked' };
+      if (typeof this.hasPendingQueue === 'function' && this.hasPendingQueue(session)) {
+        return { switched: false, reason: 'queue_pending' };
+      }
+      if (typeof this.router?.tmux?.capture === 'function') {
+        const screen = await this.router.tmux.capture(session.key).catch(() => '');
+        if (screen) {
+          if (findDialog(screen)) return { switched: false, reason: 'dialog_open' };
+          if (hasAgyPromptDraft(screen)) return { switched: false, reason: 'prompt_draft' };
+        }
+      }
+      if (typeof this.router?.tmux?.sendText === 'function') {
+        await this.router.tmux.sendText(session.key, command, { keys: true });
+      } else if (typeof this.router?.tmux?.sendKeys === 'function') {
+        await this.router.tmux.sendKeys(session.key, [command]);
+      } else {
+        return { switched: false, reason: 'no_transport' };
+      }
+      session.model = target.label || target.model || session.model;
+      if (target.effort) session.effort = target.effort;
+      return { switched: true };
+    } catch (err) {
+      return { switched: false, reason: 'error', error: err?.message || String(err) };
+    }
+  }
+
+  async evaluateModelSwitch(projectId, { checkStallsOnly = false, ...opts } = {}) {
+    const { project, team } = this.ensureTeam(projectId);
+    ensureSwarmContainers(team);
+    const ctrl = this.getModelSwitchController(project.id, team);
+    const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+    const entries = this._projectSwarmSessions(project.id, team, opts.liveSessions || null);
+    const actions = [];
+    let stateChanged = false;
+    const recordStallAlert = (sess, sessionKey, stall) => {
+      const signal = String(stall?.signal || 'stall');
+      const detail = String(stall?.detail || stall?.reason || '检测到轨迹卡死');
+      const severity = String(stall?.severity || 'medium');
+      recordSwarmEvent(team, {
+        kind: 'stall_alert',
+        actor: sess.name || sessionKey,
+        summary: `轨迹卡死告警 [${sess.name || sessionKey}] ${signal}: ${detail}`,
+        meta: {
+          sessionKey,
+          sessionName: sess.name || '',
+          signal,
+          severity,
+          detail,
+        },
+        now,
+      });
+      actions.push({
+        sessionKey,
+        sessionName: sess.name || '',
+        action: 'stall_alert',
+        signal,
+        severity,
+        detail,
+      });
+    };
+    for (const { session, sid, member } of entries) {
+      const sessionKey = String(session.key || sid || session.name || '').trim();
+      if (!sessionKey) continue;
+      const kind = String(session.kind || member?.agent || '').trim();
+      const model = String(session.model || '').trim();
+      const effort = String(session.effort || '').trim();
+      const role = team.supervisorId === sid ? 'supervisor' : (member?.isReviewer ? 'reviewer' : 'worker');
+      const turns = this._swarmTurnsForSession(session, opts);
+      try {
+        if (checkStallsOnly) {
+          const stall = ctrl.checkStall(sessionKey, turns, { now });
+          stateChanged = true;
+          if (stall) recordStallAlert(session, sessionKey, stall);
+          continue;
+        }
+        const result = await ctrl.evaluateSession({
+          sessionKey,
+          kind,
+          model,
+          effort,
+          role,
+          turns,
+          now,
+        });
+        stateChanged = true;
+        if (!result || result.action === 'none') continue;
+        if (result.action === 'stall_alert') {
+          recordStallAlert(session, sessionKey, {
+            signal: result.signal,
+            severity: 'high',
+            detail: result.reason,
+          });
+          continue;
+        }
+        if ((result.action === 'downshift' || result.action === 'upshift') && result.target?.command) {
+          if (!ctrl.enabled) continue;
+          const payload = {
+            sessionKey,
+            sessionName: session.name || '',
+            action: result.action,
+            target: { ...result.target },
+            reason: result.reason || '',
+            phase: result.phase || '',
+            signal: result.signal || null,
+          };
+          const sendRes = await this._sendModelSwitchCommand(project.id, team, session, result.target, opts);
+          payload.switched = Boolean(sendRes?.switched);
+          if (sendRes?.reason) payload.skipReason = sendRes.reason;
+          if (sendRes?.error) payload.error = sendRes.error;
+          recordSwarmEvent(team, {
+            kind: 'model_switch',
+            actor: session.name || sessionKey,
+            summary: `${result.action === 'downshift' ? '降档' : '回升'} ${session.name || sessionKey} → ${result.target.label || result.target.model || ''}${payload.switched ? '' : '（未注入）'}: ${result.reason || result.phase || ''}`,
+            meta: {
+              sessionKey,
+              sessionName: session.name || '',
+              action: result.action,
+              from: model,
+              fromEffort: effort,
+              to: result.target.model || '',
+              toEffort: result.target.effort || '',
+              label: result.target.label || '',
+              command: result.target.command,
+              reason: result.reason || '',
+              phase: result.phase || '',
+              signal: result.signal || null,
+              switched: payload.switched,
+              skipReason: payload.skipReason || '',
+              error: payload.error || '',
+            },
+            now,
+          });
+          actions.push(payload);
+        }
+      } catch (err) {
+        log('warn', 'team.model_switch_eval', { projectId: project.id, session: session.name, message: err?.message || String(err) });
+      }
+    }
+    if (stateChanged) {
+      team.modelSwitchState = ctrl.serialize();
+      this.save();
+    }
+    return {
+      modelSwitch: { ...ctrl.snapshot(), judgeEvery: ctrl.judgeEvery },
+      actions,
+    };
   }
 
   // ---- Zero-Token Deterministic Stall Watchdog ----
@@ -5179,6 +5687,26 @@ export class TeamCoordinator extends EventEmitter {
       ? (this.data.teams[filterProjectId] ? [[filterProjectId, this.data.teams[filterProjectId]]] : [])
       : Object.entries(this.data.teams);
     for (const [projectId, team] of entries) {
+      if (team) {
+        try {
+          const ctrl = this.getModelSwitchController(projectId, team);
+          if (ctrl.enabled) {
+            if (!this.swarmEvalInflight.has(projectId)) {
+              const run = this.evaluateModelSwitch(projectId, { now })
+                .catch((err) => log('warn', 'team.swarm_watchdog', { projectId, message: err?.message || String(err) }))
+                .finally(() => {
+                  if (this.swarmEvalInflight.get(projectId) === run) this.swarmEvalInflight.delete(projectId);
+                });
+              this.swarmEvalInflight.set(projectId, run);
+            }
+          } else {
+            void this.evaluateModelSwitch(projectId, { checkStallsOnly: true, now })
+              .catch((err) => log('warn', 'team.swarm_watchdog', { projectId, message: err?.message || String(err) }));
+          }
+        } catch (err) {
+          log('warn', 'team.swarm_watchdog', { projectId, message: err?.message || String(err) });
+        }
+      }
       const hasActiveCouncil = Array.isArray(team?.councils)
         && team.councils.some((c) => c && (c.status === 'open' || c.status === 'escalated'));
       if (!team || (!team.supervisorId && !hasActiveCouncil)) continue;
@@ -6676,6 +7204,7 @@ export class TeamCoordinator extends EventEmitter {
         graph: { nodes: graph.nodes, edges: graph.edges },
         feed: [],
         escalations: [],
+        swarm: this.getSwarmSummary(projectId),
       };
     }
     const graph = this.buildDeliveryGraph(projectId, { team, members, retiredMembers });
@@ -6756,6 +7285,7 @@ export class TeamCoordinator extends EventEmitter {
       graph: { nodes: graph.nodes, edges: graph.edges },
       feed: team.feed.slice(-40),
       escalations: pendingEscalations,
+      swarm: this.getSwarmSummary(projectId),
     };
   }
 
@@ -6786,6 +7316,7 @@ export class TeamCoordinator extends EventEmitter {
         taskCounts: { total: 0, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 },
         supervisorDrift: null,
         autorun: normalizeAutorunState(null),
+        swarmStats: this.getSwarmStats(projectId),
       };
     }
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false }) : null;
@@ -6833,6 +7364,7 @@ export class TeamCoordinator extends EventEmitter {
       taskCounts,
       supervisorDrift: this.refreshSupervisorDriftState(projectId, team),
       autorun: normalizeAutorunState(team.autorun),
+      swarmStats: this.getSwarmStats(projectId),
     };
   }
 

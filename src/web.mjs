@@ -1751,6 +1751,130 @@ export function startWebServer({
           sendJson(res, 200, out);
           return;
         }
+        if (sub === 'swarm' && req.method === 'GET') {
+          if (!projectStore.get(projId)) return sendJson(res, 404, { error: '找不到该项目。' });
+          const swarm = teamCoordinator.getSwarmSummary(projId);
+          sendJson(res, 200, { ok: true, swarm }, req);
+          return;
+        }
+        if (sub === 'evidence' && !itemId && req.method === 'GET') {
+          const query = url.searchParams.get('query') || '';
+          const id = url.searchParams.get('id') || '';
+          const actor = url.searchParams.get('actor') || 'supervisor';
+          const taskId = url.searchParams.get('taskId') || '';
+          const limitRaw = url.searchParams.get('limit');
+          const limit = limitRaw != null && String(limitRaw).trim() !== '' ? Number(limitRaw) : undefined;
+          const out = teamCoordinator.queryEvidence(projId, {
+            query,
+            id,
+            actor,
+            taskId,
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          sendJson(res, 200, { ok: true, ...out }, req);
+          return;
+        }
+        if (sub === 'evidence' && !itemId && req.method === 'POST') {
+          const body = await readJsonBody(req, 512 * 1024);
+          if (body.action === 'cite') {
+            const ids = Array.isArray(body.ids)
+              ? body.ids
+              : String(body.ids || '').split(',').map((s) => s.trim()).filter(Boolean);
+            const out = teamCoordinator.citeEvidence(projId, {
+              actor: body.actor || body.from || 'user',
+              taskId: body.taskId || body.task || '',
+              ids,
+            });
+            broadcast({ immediate: true });
+            sendJson(res, 201, { ok: true, ...out });
+            return;
+          }
+          const out = teamCoordinator.admitEvidence(projId, {
+            taskId: body.taskId || '',
+            owner: body.owner || body.actor || 'user',
+            title: body.title || '',
+            summary: body.summary || '',
+            artifacts: body.artifacts || [],
+            evidenceText: body.evidenceText ?? body.evidence ?? '',
+            outcome: body.outcome || body.status || 'done',
+            worktree: body.worktree || '',
+            branch: body.branch || '',
+            commitRef: body.commitRef || '',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 201, { ok: true, ...out, entry: out });
+          return;
+        }
+        if (sub === 'evidence' && itemId && subAction === 'verify' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = teamCoordinator.verifyEvidence(projId, {
+            id: itemId,
+            verdict: body.verdict || 'verified',
+            note: body.note || '',
+            verifiedBy: body.verifiedBy || body.actor || 'supervisor',
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, entry: out });
+          return;
+        }
+        if (sub === 'broadcast' && req.method === 'POST') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const out = await teamCoordinator.postBroadcast(projId, {
+            from: body.from || body.actor || 'user',
+            text: body.text || '',
+            target: body.target || body.to || '',
+            kind: body.kind || 'note',
+            push: Boolean(body.push),
+          });
+          broadcast({ immediate: true });
+          sendJson(res, 201, { ok: true, ...out });
+          return;
+        }
+        if (sub === 'inbox' && req.method === 'GET') {
+          const worker = url.searchParams.get('worker') || url.searchParams.get('workerName') || '';
+          const limitRaw = url.searchParams.get('limit');
+          const limit = limitRaw != null && String(limitRaw).trim() !== '' ? Number(limitRaw) : undefined;
+          const advanceRaw = url.searchParams.get('advance');
+          const advanceCursor = advanceRaw == null
+            ? undefined
+            : !['0', 'false', 'no', 'off'].includes(String(advanceRaw).trim().toLowerCase());
+          const out = teamCoordinator.collectWorkerInbox(projId, {
+            workerName: worker,
+            ...(limit !== undefined ? { limit } : {}),
+            ...(advanceCursor !== undefined ? { advanceCursor } : {}),
+          });
+          sendJson(res, 200, { ok: true, ...out }, req);
+          return;
+        }
+        if (sub === 'modelswitch' && req.method === 'POST') {
+          const body = await readJsonBody(req, 128 * 1024);
+          const action = String(body.action || '').trim().toLowerCase();
+          const hasConfig = body.enabled !== undefined || body.mode !== undefined || body.judgeEvery !== undefined;
+          let modelSwitch = null;
+          let actions;
+          if (hasConfig) {
+            modelSwitch = teamCoordinator.configureModelSwitch(projId, {
+              enabled: body.enabled,
+              mode: body.mode,
+              judgeEvery: body.judgeEvery,
+            });
+          }
+          if (action === 'check' || action === 'stalls' || action === 'check-stalls') {
+            const out = await teamCoordinator.evaluateModelSwitch(projId, { checkStallsOnly: true });
+            modelSwitch = out.modelSwitch;
+            actions = out.actions;
+          } else if (action === 'eval' || action === 'evaluate' || action === 'full') {
+            const out = await teamCoordinator.evaluateModelSwitch(projId, {});
+            modelSwitch = out.modelSwitch;
+            actions = out.actions;
+          }
+          if (!modelSwitch) modelSwitch = teamCoordinator.getModelSwitchSnapshot(projId);
+          if (hasConfig || actions !== undefined) broadcast({ immediate: true });
+          const payload = { ok: true, modelSwitch };
+          if (actions !== undefined) payload.actions = actions;
+          sendJson(res, 200, payload);
+          return;
+        }
         if (sub === 'takeover' && req.method === 'POST') {
           const body = await readJsonBody(req);
           const team = await teamCoordinator.setHumanTakeover(projId, body.sessionRef || '', Boolean(body.active), {

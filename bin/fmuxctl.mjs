@@ -45,6 +45,12 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team council [ls|open|verdict|respond|escalate|approve|reject] …
                                           manage Dual-Leader Council (low-context Reviewer, max 5 rounds, hard gate)
   fmuxctl team ledger [ls|add|rm] …       manage project Task Ledger (facts, decisions, dead ends -> .fmux/LEDGER.md)
+  fmuxctl team broadcast "<text>" [--to <worker>] [--push] [--project <id>]
+                                          broadcast a live note to the project swarm inbox (optionally push to workers)
+  fmuxctl team evidence [--query <q>] [--id <eid>] [--verify <eid> --verdict verified|rejected --note <txt>] [--cite <id1,id2> --task <T-xx>] [--project <id>]
+                                          query/preview/unfold, cite or verify shared swarm evidence entries
+  fmuxctl team modelswitch [on|off|status|check|eval] [--mode one_way|bidirectional] [--judge-every <N>] [--project <id>]
+                                          configure or evaluate zero-cost trajectory stall detection & model switching
   fmuxctl team config [--project P] [--auto-council commit_pr|all|off] [--reviewer-model M] [--council-max-rounds N] [--max-auto-rounds N]
                                           configure project auto-council mode, reviewer model and round caps
   fmuxctl team inspect <worker> [--turns N] [--screen] [-n|--lines LINES] [--json]
@@ -89,13 +95,34 @@ async function main() {
   const args = process.argv.slice(2);
   const crossProject = has(args, '--cross-project') || process.env.FMUX_ADMIN === '1';
   const cmd = args.shift();
-  const { socket } = loadConfig();
+  const cfg = loadConfig();
+  const { socket } = cfg;
   const callerMeta = {
     _callerPane: process.env.FMUX_SESSION || process.env.TMUX_PANE || '',
     _callerCwd: process.cwd(),
     ...(crossProject ? { _crossProject: true } : {}),
   };
   const call = (method, params) => callControl(socket, method, { ...callerMeta, ...(params || {}) });
+  const callWeb = async (method, apiPath, body) => {
+    const webCfg = cfg.web || {};
+    if (webCfg.enabled === false) throw new Error('web UI is disabled; team swarm commands require the web API');
+    const rawHost = String(webCfg.host || '127.0.0.1').trim() || '127.0.0.1';
+    const host = rawHost === '0.0.0.0' || rawHost === '::' ? '127.0.0.1' : rawHost;
+    const port = Number(webCfg.port) || 18790;
+    const base = `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (webCfg.token) headers.Authorization = `Bearer ${webCfg.token}`;
+    const res = await fetch(`${base}${apiPath}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(data?.error || `web API HTTP ${res.status}`);
+    return data;
+  };
   switch (cmd) {
     case 'ls': {
       const json = has(args, '--json');
@@ -353,6 +380,12 @@ async function main() {
         const n = Number(raw);
         if (!Number.isInteger(n) || n < 1) throw new Error(`invalid positive integer for ${flag}: ${raw}`);
         return n;
+      };
+      const resolveTeamProjectId = async () => {
+        const snap = await call('team.status', { project, cwd });
+        const pid = snap?.projectId || project;
+        if (!pid) throw new Error('unable to resolve project id (pass --project <id>)');
+        return pid;
       };
       if (sub === 'status') {
         const all = has(args, '--all');
@@ -811,7 +844,80 @@ async function main() {
         if (!workerRef) throw new Error('usage: fmuxctl team role <worker> <role…>');
         return printAck(await call('team.role', { project, cwd, workerRef, role }));
       }
-      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|config|inspect|wait|board|ask-user|autorun|pause|resume|takeover|role');
+      if (sub === 'broadcast') {
+        const target = take(args, '--to') || take(args, '--target') || '';
+        const kind = take(args, '--kind') || 'note';
+        const from = take(args, '--from') || envSession || 'supervisor';
+        const push = has(args, '--push');
+        const text = args.join(' ').trim();
+        if (!text) throw new Error('usage: fmuxctl team broadcast "<text>" [--to <worker>] [--push] [--project <id>]');
+        const pid = await resolveTeamProjectId();
+        return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/broadcast`, {
+          from,
+          text,
+          target,
+          kind,
+          push,
+        }));
+      }
+      if (sub === 'evidence') {
+        const query = take(args, '--query') || '';
+        const id = take(args, '--id') || '';
+        const verifyId = take(args, '--verify') || '';
+        const verdict = take(args, '--verdict') || '';
+        const note = take(args, '--note') || '';
+        const citeRaw = take(args, '--cite') || '';
+        const taskId = take(args, '--task') || '';
+        const actor = take(args, '--actor') || '';
+        const limit = take(args, '--limit') || '';
+        const pid = await resolveTeamProjectId();
+        if (verifyId) {
+          return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/evidence/${encodeURIComponent(verifyId)}/verify`, {
+            verdict: verdict || 'verified',
+            note,
+            verifiedBy: actor || envSession || 'supervisor',
+          }));
+        }
+        if (citeRaw) {
+          const ids = citeRaw.split(',').map((s) => s.trim()).filter(Boolean);
+          return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/evidence`, {
+            action: 'cite',
+            actor: actor || envSession || 'supervisor',
+            taskId,
+            ids,
+          }));
+        }
+        const sp = new URLSearchParams();
+        if (query) sp.set('query', query);
+        if (id) sp.set('id', id);
+        if (taskId) sp.set('taskId', taskId);
+        if (limit) sp.set('limit', limit);
+        if (actor || envSession) sp.set('actor', actor || envSession);
+        const qs = sp.toString();
+        return printAck(await callWeb('GET', `/api/projects/${encodeURIComponent(pid)}/team/evidence${qs ? `?${qs}` : ''}`));
+      }
+      if (sub === 'modelswitch') {
+        const op = String(args.shift() || 'status').toLowerCase();
+        if (!['on', 'off', 'status', 'check', 'eval'].includes(op)) {
+          throw new Error('usage: fmuxctl team modelswitch [on|off|status|check|eval] [--mode one_way|bidirectional] [--judge-every <N>] [--project <id>]');
+        }
+        const modeRaw = take(args, '--mode');
+        const judgeEveryRaw = take(args, '--judge-every');
+        const body = {};
+        if (op === 'on') body.enabled = true;
+        else if (op === 'off') body.enabled = false;
+        else if (op === 'check') body.action = 'check';
+        else if (op === 'eval') body.action = 'eval';
+        if (modeRaw !== undefined) body.mode = modeRaw;
+        if (judgeEveryRaw !== undefined) {
+          const n = Number(judgeEveryRaw);
+          if (!Number.isInteger(n) || n < 1) throw new Error(`invalid --judge-every: ${judgeEveryRaw}`);
+          body.judgeEvery = n;
+        }
+        const pid = await resolveTeamProjectId();
+        return printAck(await callWeb('POST', `/api/projects/${encodeURIComponent(pid)}/team/modelswitch`, body));
+      }
+      throw new Error('usage: fmuxctl team status|init|spawn|retire|revive|assign|report|ask|council|ledger|broadcast|evidence|modelswitch|config|inspect|wait|board|ask-user|autorun|pause|resume|takeover|role');
     }
     case 'autorun': {
       const envSession = process.env.FMUX_SESSION || process.env.TMUX_PANE || '';
