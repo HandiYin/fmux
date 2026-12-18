@@ -5,6 +5,12 @@ import { defaultCodexHome, readCodexIndex, readCodexSessionMeta } from './agent-
 import { openFiles, procCwd } from './procs.mjs';
 
 const isRollout = (file) => /[/\\]sessions[/\\].*[/\\]rollout-.*\.jsonl$/.test(file);
+// Codex 0.179.0 writes rollouts through the shared app-server, so an interactive TUI
+// holds a per-thread writer lock instead of the rollout file itself.
+const threadLock = (file) => {
+  const m = /[/\\]thread-writer-locks[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i.exec(file);
+  return m ? { id: m[1].toLowerCase(), file } : null;
+};
 const sameCwd = (a, b) => typeof a === 'string' && typeof b === 'string'
   && (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 
@@ -56,6 +62,21 @@ export function createCodexLocator({ home = defaultCodexHome(), hostname = os.ho
     const opened = await files(pid);
     const direct = [...new Set(opened.filter(isRollout))];
     if (direct.length) return direct.length === 1 ? direct[0] : null;
+    // A thread-writer lock names the exact thread regardless of /rename, index updates or
+    // title decorations. Multiple distinct locks mean ambiguous ownership: fail closed.
+    const locks = new Map();
+    for (const lock of opened.map(threadLock).filter(Boolean)) {
+      if (!locks.has(lock.id)) locks.set(lock.id, lock.file);
+    }
+    if (locks.size > 1) return null;
+    if (locks.size === 1) {
+      const [id, lockFile] = locks.entries().next().value;
+      const root = path.dirname(path.dirname(lockFile));
+      const file = rollout(root, id);
+      if (!file) return null;
+      const meta = readCodexSessionMeta(file);
+      return typeof meta?.id === 'string' && meta.id.toLowerCase() === id ? file : null;
+    }
     const title = String(hint.title || '').trim();
     const cwd = (await cwdOf(pid)) || hint.cwd;
     if (!title || !cwd) return null;

@@ -18,9 +18,16 @@ function fixture(t) {
     fs.writeFileSync(file, `${JSON.stringify({ type: 'session_meta', payload: { id, cwd } })}\n`);
     return file;
   };
+  const lock = (id, root = home) => {
+    const dir = path.join(root, 'thread-writer-locks');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${id}.lock`);
+    fs.writeFileSync(file, '');
+    return file;
+  };
   let opened = [];
   const locate = createCodexLocator({ home, hostname: 'host', files: async () => opened, cwdOf: async () => '/home/user' });
-  return { home, index, rollout, locate, open: (files) => { opened = files; } };
+  return { home, index, rollout, lock, locate, open: (files) => { opened = files; } };
 }
 
 test('shared Codex follows an old named thread, never another recently updated thread in the same cwd', async (t) => {
@@ -95,6 +102,39 @@ test('a waiting dialog keeps the named thread instead of dropping the binding', 
   }
   assert.equal(await f.locate(1, { title: '[ ! ] Action Required | ubuntu' }), null);
 });
+test('Codex 0.179.0 thread-writer lock binds without /rename, session index or title', async (t) => {
+  const f = fixture(t);
+  const lock = f.lock(A);
+  f.open([lock, lock]);
+  // Lock exists at TUI launch, but the rollout has not been flushed yet: wait for the next poll.
+  assert.equal(await f.locate(1, { title: '⠧ ubuntu' }), null);
+  const a = f.rollout(A, '2026-12-18');
+  assert.equal(await f.locate(1, { title: '⠧ ubuntu' }), a);
+  assert.equal(await f.locate(1, {}), a);
+});
+
+test('multiple distinct Codex thread-writer locks fail closed even with a matching title', async (t) => {
+  const f = fixture(t);
+  const lockA = f.lock(A);
+  const lockB = f.lock(B);
+  f.rollout(A, '2020-01-01');
+  f.rollout(B, '2026-10-18');
+  f.index(A, '训练');
+  f.open([lockA, lockB]);
+  assert.equal(await f.locate(1, { title: '训练' }), null);
+  f.open([lockA, lockA]);
+  assert.ok(await f.locate(1, { title: '训练' }));
+});
+
+test('a thread-writer lock with mismatched rollout metadata never binds', async (t) => {
+  const f = fixture(t);
+  const lock = f.lock(A);
+  const file = f.rollout(A, '2026-10-18');
+  fs.writeFileSync(file, `${JSON.stringify({ type: 'session_meta', payload: { id: B, cwd: '/home/user' } })}\n`);
+  f.open([lock]);
+  assert.equal(await f.locate(1, {}), null);
+});
+
 test('activity normalization does not choose between a decorated name and a literal name', async (t) => {
   const f = fixture(t);
   f.rollout(A, '2020-01-01'); f.index(A, '训练');

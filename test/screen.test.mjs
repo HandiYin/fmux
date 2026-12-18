@@ -80,6 +80,23 @@ test('an input box and a plain numbered list are not dialogs', () => {
   assert.equal(findDialog('Steps:\n 1. build\n 2. test\n 3. ship\n'), null);
 });
 
+test('Codex 0.179.0 Recap promo banner is not a blocking dialog', () => {
+  const recap = `
+  Your 2026 Codex Recap
+  Based on sessions saved on this device.
+
+  ❯ 1. Watch now
+    2. Don’t ask again for 2026
+
+  esc dismiss · type to continue
+`;
+  assert.equal(findDialog(recap), null);
+  // A genuine permission dialog remains detectable even with the banner in scrollback.
+  const real = findDialog(`${recap}\n${PERMISSION}`);
+  assert.equal(real?.numbered, true);
+  assert.deepEqual(real?.options.map((o) => o.key), ['1', '2', '3']);
+});
+
 test('working marker', () => {
   assert.equal(looksWorking(INPUT_BOX), true);
   assert.equal(looksWorking('$ ls\nfile.txt\n$ '), false);

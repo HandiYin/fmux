@@ -263,9 +263,23 @@ function findMenu(lines) {
   return null;
 }
 
+// Codex 0.179.0's seasonal recap promo is a non-blocking banner, not a confirmation dialog.
+// Its "❯ 1. Watch now" option list and "esc dismiss · type to continue" footer otherwise
+// look like a numbered menu and would mark the pane BLOCKED, stalling queue delivery.
+const RECAP_BANNER_RE = /\b(?:Your \d{4} Codex Recap|Codex Recap|Based on sessions saved on this device)\b/i;
+const RECAP_OPTION_RE = /^(?:Watch now|Watch \d{4} recap|Don[’']t ask again for \d{4})$/i;
+function isRecapPromo(dialog, screen) {
+  const labels = (dialog?.options || []).map((o) => String(o.label || '').trim()).filter(Boolean);
+  if (!labels.some((label) => RECAP_OPTION_RE.test(label))) return false;
+  const recapContext = RECAP_BANNER_RE.test(screen) || /\besc dismiss\s*[·•]\s*type to continue\b/i.test(screen);
+  return recapContext;
+}
+
 export function findDialog(screen, window = 36) {
   const lines = screen.split('\n').slice(-window).map(stripBorder);
-  return findNumbered(lines) || findMenu(lines);
+  const dialog = findNumbered(lines) || findMenu(lines);
+  if (!dialog) return null;
+  return isRecapPromo(dialog, screen) ? null : dialog;
 }
 
 // Keys that choose option `index`: its digit (for hotkey-numbered dialogs),

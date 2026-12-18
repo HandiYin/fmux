@@ -68,6 +68,23 @@ test('pi adapter', () => {
   ]);
 });
 
+test('Codex 0.179.0 interactive rollout extracts prompt, reply, error and task_complete', () => {
+  const events = [
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /home/user' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'reply only ok' }] } },
+    { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: 'reply only ok' }] } } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] } },
+    { type: 'event_msg', payload: { type: 'error', message: 'rate limited' } },
+    { type: 'event_msg', payload: { type: 'task_complete', duration_ms: 2378 } },
+  ].flatMap(adapters.codex);
+  assert.deepEqual(events, [
+    { type: 'user', text: 'reply only ok' },
+    { type: 'text', text: 'ok' },
+    { type: 'text', text: '⚠️ Codex Error: rate limited' },
+    { type: 'turn_end', durationMs: 2378 },
+  ]);
+});
+
 test('Codex paginated history reads real user prompts once and ignores injected context', () => {
   const events = [
     { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>context</environment_context>' }] } },
