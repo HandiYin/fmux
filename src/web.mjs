@@ -5,7 +5,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { inferEffortFromModel, listAgyModels } from './agy.mjs';
+import { inferEffortFromModel, listAgyModels, planAgyRelaunch, selectRelaunchableAgySessions } from './agy.mjs';
 import { listTasks, readTaskLog, runningTasks } from './agy-tasks.mjs';
 import { formatCodexModelDisplay, listCodexModelsLive } from './codex.mjs';
 import { createFeishuOidc, parseCookies } from './feishu-oidc.mjs';
@@ -16,7 +16,7 @@ import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
 import { DEFAULT_WORKER_AGENT, DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
-import { log } from './util.mjs';
+import { log, sh, sleep } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
 import { handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
@@ -141,6 +141,30 @@ function readTranscriptRev(file) {
     return `${st.size}:${Math.trunc(st.mtimeMs)}`;
   } catch {
     return '';
+  }
+}
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function psParentIsShell(pid) {
+  const target = Number(pid);
+  if (!Number.isInteger(target) || target <= 0) return false;
+  try {
+    const ppidOut = await sh('ps', ['-o', 'ppid=', '-p', String(target)], { timeout: 2000 });
+    const ppid = Number(String(ppidOut || '').trim().split(/\s+/)[0]);
+    if (!Number.isFinite(ppid) || ppid <= 0) return false;
+    const commOut = await sh('ps', ['-o', 'comm=', '-p', String(ppid)], { timeout: 2000 });
+    const comm = path.basename(String(commOut || '').trim().replace(/^-/, '')).toLowerCase();
+    return /^(bash|zsh|sh|dash|fish)$/.test(comm);
+  } catch {
+    return false;
   }
 }
 
@@ -498,6 +522,37 @@ export function startWebServer({
 
   function executeHandoffLaunch(session, body = {}) {
     return handoffMgr.executeHandoffLaunch(session, body);
+  }
+
+  // In-place hot restart for an AGY session after account switch: terminate the old agy
+  // process (verified to sit directly under the pane's shell) and relaunch in the same pane
+  // with the same conversation/model, keeping tmux pane and project ownership intact.
+  async function relaunchAgyInPlace(session, plan) {
+    const pid = Number(session?.agentPid);
+    if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'no-agent-pid' };
+    if (!(await psParentIsShell(pid))) return { ok: false, reason: 'parent-not-shell' };
+    let exited = false;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (err) {
+      if (err?.code !== 'ESRCH') return { ok: false, reason: `kill-failed:${err?.code || err?.message || 'unknown'}` };
+      exited = true;
+    }
+    if (!exited) {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        if (!pidIsAlive(pid)) {
+          exited = true;
+          break;
+        }
+        await sleep(100);
+      }
+      if (!exited && !pidIsAlive(pid)) exited = true;
+    }
+    if (!exited) return { ok: false, reason: 'old-process-did-not-exit' };
+    await router.tmux.sendText(session.key, plan.command, { keys: true });
+    router.touchAttached?.(session);
+    return { ok: true };
   }
 
   function scheduleAutoHandoff(session) {
@@ -1095,6 +1150,34 @@ export function startWebServer({
         saveHiddenSet(new Set());
         broadcast({ immediate: true });
         sendJson(res, 200, { ok: true, hiddenCount: 0 });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/sessions/relaunch-agy') {
+        const body = await readJsonBody(req);
+        const minAgeSec = Math.max(0, Number(body.minAgeSec ?? body.min_age_sec ?? 0) || 0);
+        const sessions = router.registry.list ? router.registry.list() : [...router.registry.sessions.values()];
+        const { restartable, skipped } = selectRelaunchableAgySessions(sessions, { minAgeSec, now: Date.now() });
+        const restarted = [];
+        const allSkipped = [...skipped];
+        for (const item of restartable) {
+          const live = router.registry.sessions.get(item.key) || item.session;
+          const plan = planAgyRelaunch(live, { force: false });
+          if (!plan.ok) {
+            allSkipped.push({ key: item.key, name: item.name, reason: plan.reason });
+            continue;
+          }
+          const out = await relaunchAgyInPlace(live, plan);
+          if (!out.ok) {
+            allSkipped.push({ key: item.key, name: item.name, reason: out.reason });
+            continue;
+          }
+          restarted.push({ key: item.key, name: item.name, conversationId: plan.conversationId, model: plan.model });
+        }
+        if (restarted.length) {
+          setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 600);
+          broadcast({ immediate: true });
+        }
+        sendJson(res, 200, { ok: true, restarted, skipped: allSkipped });
         return;
       }
 
@@ -2138,6 +2221,25 @@ export function startWebServer({
             selectedTaskId: selected?.id || null,
             log: selected ? readTaskLog(selected, { maxLines: lines }) : '',
           }, req);
+          return;
+        }
+        if (req.method === 'POST' && action === 'relaunch') {
+          const body = await readJsonBody(req);
+          const plan = planAgyRelaunch(session, { force: body.force === true });
+          if (!plan.ok) {
+            const status = plan.reason === 'working' ? 409 : 400;
+            const msg = plan.reason === 'working'
+              ? '当前会话正在工作中，请等待完成或传 force=true 强制热重启'
+              : (plan.reason === 'not-agy'
+                ? '仅支持 agy 会话原地热重启'
+                : '会话缺少有效的 AGY conversationId，无法原地热重启');
+            return sendJson(res, status, { error: msg, reason: plan.reason });
+          }
+          const out = await relaunchAgyInPlace(session, plan);
+          if (!out.ok) return sendJson(res, 409, { error: `无法热重启会话：${out.reason}`, reason: out.reason });
+          setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 400);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, key: session.key, conversationId: plan.conversationId, model: plan.model });
           return;
         }
         if (req.method === 'POST' && action === 'model') {

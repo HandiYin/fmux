@@ -12,6 +12,15 @@ import {
   probeCodexRateLimits,
   QuotaMonitor,
 } from '../src/web/quota.mjs';
+import {
+  buildAgyRelaunchCommand,
+  isValidAgyConversationId,
+  isValidAgyModelSlug,
+  planAgyRelaunch,
+  resolveAgyConversationId,
+  resolveAgyModelSlug,
+  selectRelaunchableAgySessions,
+} from '../src/agy.mjs';
 
 test('parseCodexRateLimitsPayload parses app-server camelCase and buckets weekly vs 5h', () => {
   const now = Date.UTC(2026, 11, 12, 12, 0, 0);
@@ -173,6 +182,10 @@ test('UI and app.js render AGY + Codex weekly quota and remove Claude/3P labels'
   assert.match(appJs, /AGY 5H 滚动窗口/);
   assert.match(appJs, /CODEX WEEKLY/);
   assert.match(appJs, /CODEX 5H 滚动窗口/);
+  assert.match(uiHtml, /quotaRelaunchAgyBtn/);
+  assert.match(uiHtml, /热重启空闲 AGY（切号）/);
+  assert.match(appJs, /\/api\/sessions\/relaunch-agy/);
+  assert.match(appJs, /window\.confirm\(/);
 });
 
 function writeAtomicJson(filePath, obj) {
@@ -399,8 +412,9 @@ test('QuotaMonitor filters stale bounce-back, persists agy-quota-best.json acros
     assert.equal(snapOldBlocked.geminiWeekly.remainingPct, 100);
     assert.equal(snapOldBlocked.geminiWeekly.resetTime, wkCycle2);
 
-    // 6. Account switch resets quota
-    writeAtomicJson(agyFile, {
+    // 6. Authoritative account switch via dedicated probe file resets quota and updates
+    //    agy-quota-best.json (old-account agy-quota.json is ignored once authoritative is known).
+    writeAtomicJson(path.join(stateDir, 'agy-quota-probe.json'), {
       email: 'other@example.com',
       plan_tier: 'pro',
       quota: {
@@ -412,6 +426,7 @@ test('QuotaMonitor filters stale bounce-back, persists agy-quota-best.json acros
     assert.equal(snapSwitched.email, 'other@example.com');
     assert.equal(snapSwitched.geminiWeekly.remainingPct, 72);
     assert.equal(snapSwitched.gemini5h.remainingPct, 99);
+    assert.equal(JSON.parse(fs.readFileSync(bestFile, 'utf8')).authoritativeEmail, 'other@example.com');
 
     // 7. Failed active probe during refresh({ force: true }) must NOT allow stale disk bounce-back
     writeAtomicJson(agyFile, {
@@ -452,4 +467,225 @@ test('QuotaMonitor filters stale bounce-back, persists agy-quota-best.json acros
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+
+test('QuotaMonitor uses dedicated agy-quota-probe.json and prefers it over statusLine agy-quota.json', () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-probe-file-'));
+  try {
+    const agyFile = path.join(stateDir, 'agy-quota.json');
+    const probeFile = path.join(stateDir, 'agy-quota-probe.json');
+    const bestFile = path.join(stateDir, 'agy-quota-best.json');
+    const now = Date.UTC(2026, 11, 18, 0, 0, 0);
+    const wk = '2026-12-25T00:00:00.000Z';
+    writeAtomicJson(agyFile, {
+      email: 'old@example.com',
+      plan_tier: 'free',
+      quota: { 'gemini-weekly': { remaining_fraction: 0, reset_time: wk } },
+    });
+    writeAtomicJson(probeFile, {
+      email: 'new@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.65, reset_time: wk } },
+    });
+    const mon = new QuotaMonitor({ stateDir, autoProbe: false });
+    assert.equal(mon.probeFile, probeFile);
+    assert.notEqual(mon.probeFile, mon.file);
+    const snap = mon.snapshot(now);
+    assert.equal(snap.email, 'new@example.com');
+    assert.equal(snap.planTier, 'pro');
+    assert.equal(snap.geminiWeekly.remainingPct, 65);
+    const best = JSON.parse(fs.readFileSync(bestFile, 'utf8'));
+    assert.equal(best.email, 'new@example.com');
+    assert.equal(best.authoritativeEmail, 'new@example.com');
+    assert.equal(best.geminiWeekly.remainingPct, 65);
+    mon.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaMonitor blocks old-account agy-quota.json via authoritativeEmail, trims/case-folds, and falls back to email for legacy best file', () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-auth-email-'));
+  try {
+    const agyFile = path.join(stateDir, 'agy-quota.json');
+    const bestFile = path.join(stateDir, 'agy-quota-best.json');
+    const now = Date.UTC(2026, 11, 18, 0, 0, 0);
+    const wk = '2026-12-25T00:00:00.000Z';
+    const resetInSec = Math.round((Date.parse(wk) - now) / 1000);
+    writeAtomicJson(bestFile, {
+      source: 'agy',
+      updatedAt: now,
+      email: 'new@example.com',
+      authoritativeEmail: 'new@example.com',
+      planTier: 'pro',
+      geminiWeekly: { remainingFraction: 0.65, remainingPct: 65, resetTime: wk, resetInSec, disabled: false },
+      gemini5h: null,
+      thirdPartyWeekly: null,
+      thirdParty5h: null,
+    });
+    // Old account's still-running agy process keeps writing 0% into agy-quota.json.
+    writeAtomicJson(agyFile, {
+      email: 'old@example.com',
+      plan_tier: 'free',
+      quota: { 'gemini-weekly': { remaining_fraction: 0, reset_time: wk } },
+    });
+    const mon = new QuotaMonitor({ stateDir, autoProbe: false });
+    assert.equal(mon.authoritativeEmail, 'new@example.com');
+    const snap = mon.snapshot(now);
+    assert.equal(snap.email, 'new@example.com');
+    assert.equal(snap.geminiWeekly.remainingPct, 65);
+    assert.equal(JSON.parse(fs.readFileSync(bestFile, 'utf8')).email, 'new@example.com');
+
+    // Same account differing only by whitespace/case is accepted (case-insensitive trim compare).
+    writeAtomicJson(agyFile, {
+      email: ' New@Example.com ',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.6, reset_time: wk } },
+    });
+    const snapSame = mon.snapshot(now + 60_000);
+    assert.equal(snapSame.geminiWeekly.remainingPct, 60);
+    mon.close();
+
+    // Legacy best file without authoritativeEmail falls back to its email field.
+    const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-legacy-best-'));
+    try {
+      writeAtomicJson(path.join(legacyDir, 'agy-quota-best.json'), {
+        source: 'agy',
+        updatedAt: now,
+        email: 'legacy@example.com',
+        planTier: 'pro',
+        geminiWeekly: { remainingFraction: 0.42, remainingPct: 42, resetTime: wk, resetInSec, disabled: false },
+        gemini5h: null,
+        thirdPartyWeekly: null,
+        thirdParty5h: null,
+      });
+      writeAtomicJson(path.join(legacyDir, 'agy-quota.json'), {
+        email: 'intruder@example.com',
+        quota: { 'gemini-weekly': { remaining_fraction: 0, reset_time: wk } },
+      });
+      const legacyMon = new QuotaMonitor({ stateDir: legacyDir, autoProbe: false });
+      assert.equal(legacyMon.authoritativeEmail, 'legacy@example.com');
+      const legacySnap = legacyMon.snapshot(now);
+      assert.equal(legacySnap.email, 'legacy@example.com');
+      assert.equal(legacySnap.geminiWeekly.remainingPct, 42);
+      legacyMon.close();
+    } finally {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaMonitor probe detecting a new email force-resets authoritative baseline and persists it even with force=false', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-probe-switch-'));
+  try {
+    const agyFile = path.join(stateDir, 'agy-quota.json');
+    const bestFile = path.join(stateDir, 'agy-quota-best.json');
+    const now = Date.UTC(2026, 11, 18, 0, 0, 0);
+    const wk = '2026-12-25T00:00:00.000Z';
+    const resetInSec = Math.round((Date.parse(wk) - now) / 1000);
+    writeAtomicJson(bestFile, {
+      source: 'agy',
+      updatedAt: now,
+      email: 'old@example.com',
+      authoritativeEmail: 'old@example.com',
+      planTier: 'pro',
+      geminiWeekly: { remainingFraction: 0.2, remainingPct: 20, resetTime: wk, resetInSec, disabled: false },
+      gemini5h: null,
+      thirdPartyWeekly: null,
+      thirdParty5h: null,
+    });
+    const mon = new QuotaMonitor({ stateDir, autoProbe: false });
+    assert.equal(mon.snapshot(now).geminiWeekly.remainingPct, 20);
+
+    const newRaw = {
+      email: 'new@example.com',
+      plan_tier: 'ultra',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.65, reset_time: wk } },
+    };
+    mon.probeAgy = async () => ({ ok: true, raw: newRaw, mtimeMs: now + 1000 });
+    mon.probeCodex = async () => null;
+    const snap = await mon.refresh({ force: false });
+    assert.equal(snap.email, 'new@example.com');
+    assert.equal(snap.planTier, 'ultra');
+    assert.equal(snap.geminiWeekly.remainingPct, 65);
+    const best = JSON.parse(fs.readFileSync(bestFile, 'utf8'));
+    assert.equal(best.email, 'new@example.com');
+    assert.equal(best.authoritativeEmail, 'new@example.com');
+    assert.equal(best.geminiWeekly.remainingPct, 65);
+
+    // The old account's stale agy-quota.json (0%) is now blocked by the new authoritativeEmail.
+    writeAtomicJson(agyFile, {
+      email: 'old@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0, reset_time: wk } },
+    });
+    const afterOldOverwrite = mon.snapshot(now + 2000);
+    assert.equal(afterOldOverwrite.email, 'new@example.com');
+    assert.equal(afterOldOverwrite.geminiWeekly.remainingPct, 65);
+    mon.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('AGY relaunch helpers validate conversation/model, build commands, plan single relaunch, and filter batch candidates', () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  assert.equal(isValidAgyConversationId(convId), true);
+  assert.equal(isValidAgyConversationId('not-a-uuid'), false);
+  assert.equal(isValidAgyConversationId(''), false);
+  assert.equal(isValidAgyModelSlug('gemini-4-neon-high'), true);
+  assert.equal(isValidAgyModelSlug('gemini-4-neon-high; rm -rf /'), false);
+  assert.equal(isValidAgyModelSlug('bad model'), false);
+
+  assert.equal(
+    buildAgyRelaunchCommand({ conversationId: convId }),
+    `agy --dangerously-skip-permissions -r ${convId}`,
+  );
+  assert.equal(
+    buildAgyRelaunchCommand({ conversationId: convId, model: 'gemini-4-neon-high' }),
+    `agy --dangerously-skip-permissions -r ${convId} --model gemini-4-neon-high`,
+  );
+  assert.throws(() => buildAgyRelaunchCommand({ conversationId: 'bad' }));
+  assert.throws(() => buildAgyRelaunchCommand({ conversationId: convId, model: 'bad model' }));
+
+  // Conversation ID can be resolved from explicit field or transcript path.
+  assert.equal(resolveAgyConversationId({ kind: 'agy', transcript: `/home/u/.antigravity/brain/${convId}/.system_generated/logs/transcript_full.jsonl` }), convId);
+  // Model slug can be resolved from a slug or mapped from the display footer.
+  assert.equal(resolveAgyModelSlug({ model: 'gemini-4-neon-high' }), 'gemini-4-neon-high');
+  assert.equal(resolveAgyModelSlug({ model: 'Gemini 4 Neon · high' }), 'gemini-4-neon-high');
+  assert.equal(resolveAgyModelSlug({ modelFamily: 'Gemini 4 Carbon', effort: 'high' }), 'gemini-4-carbon-high');
+  assert.equal(resolveAgyModelSlug({ model: 'Gemini 4 Neon' }), '');
+
+  const busy = { key: '%1', name: 'a', kind: 'agy', status: 'working', conversationId: convId, model: 'gemini-4-neon-high' };
+  assert.deepEqual(planAgyRelaunch(busy), { ok: false, reason: 'working' });
+  assert.equal(planAgyRelaunch(busy, { force: true }).ok, true);
+  assert.equal(planAgyRelaunch({ kind: 'claude', status: 'idle', conversationId: convId }).reason, 'not-agy');
+  assert.equal(planAgyRelaunch({ kind: 'agy', status: 'idle' }).reason, 'invalid-conversation-id');
+  assert.equal(planAgyRelaunch({ kind: 'agy', status: 'blocked', conversationId: convId }).ok, true);
+
+  const now = 1_000_000;
+  const sessions = [
+    { key: '%1', name: 'idle-old', kind: 'agy', status: 'idle', statusSince: now - 120_000, transcript: `/x/brain/${convId}/.system_generated/logs/transcript_full.jsonl`, model: 'Gemini 4 Neon · high' },
+    { key: '%2', name: 'idle-young', kind: 'agy', status: 'idle', statusSince: now - 5_000, conversationId: convId },
+    { key: '%3', name: 'working', kind: 'agy', status: 'working', statusSince: now - 120_000, conversationId: convId },
+    { key: '%4', name: 'no-conv', kind: 'agy', status: 'idle', statusSince: now - 120_000 },
+    { key: '%5', name: 'claude', kind: 'claude', status: 'idle', statusSince: now - 120_000, conversationId: convId },
+    { key: '%6', name: 'background', kind: 'agy', status: 'background', statusSince: now - 120_000, conversationId: convId },
+  ];
+  const picked = selectRelaunchableAgySessions(sessions, { minAgeSec: 30, now });
+  assert.deepEqual(picked.restartable.map((x) => x.key), ['%1']);
+  assert.equal(picked.restartable[0].conversationId, convId);
+  assert.equal(picked.restartable[0].model, 'gemini-4-neon-high');
+  assert.equal(picked.restartable[0].command, `agy --dangerously-skip-permissions -r ${convId} --model gemini-4-neon-high`);
+  assert.ok(picked.skipped.some((x) => x.key === '%2' && x.reason === 'too-young'));
+  assert.ok(picked.skipped.some((x) => x.key === '%3' && x.reason === 'working'));
+  assert.ok(picked.skipped.some((x) => x.key === '%4' && x.reason === 'no-conversation-id'));
+  assert.ok(picked.skipped.some((x) => x.key === '%5' && x.reason === 'not-agy'));
+  assert.ok(picked.skipped.some((x) => x.key === '%6'));
+
+  const allIdle = selectRelaunchableAgySessions(sessions, { minAgeSec: 0, now });
+  assert.deepEqual(allIdle.restartable.map((x) => x.key), ['%1', '%2']);
 });

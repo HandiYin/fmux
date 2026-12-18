@@ -1092,6 +1092,30 @@ if ($('quotaSyncBtn')) {
     }
   };
 }
+if ($('quotaRelaunchAgyBtn')) {
+  $('quotaRelaunchAgyBtn').onclick = async (e) => {
+    e.stopPropagation();
+    if (!window.confirm('确认热重启所有空闲 AGY 会话？将保留 tmux 窗格、历史对话与模型，仅结束旧 agy 进程并原地重启以加载新账号。')) return;
+    const btn = $('quotaRelaunchAgyBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const out = await api('/api/sessions/relaunch-agy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const n = Array.isArray(out?.restarted) ? out.restarted.length : 0;
+      const sk = Array.isArray(out?.skipped) ? out.skipped.length : 0;
+      alert(`已热重启 ${n} 个空闲 AGY 会话${sk ? `，跳过 ${sk} 个` : ''}。`);
+      if (state.quota) state.quotaOpen = false;
+      renderQuota();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+}
 document.addEventListener('click', (e) => {
   if (!state.quotaOpen) return;
   const inWrap = $('quotaWrap')?.contains(e.target);

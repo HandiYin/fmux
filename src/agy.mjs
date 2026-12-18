@@ -588,6 +588,132 @@ export function inferEffortFromModel(model) {
 
 let agyMetaCache = { mtimeMs: 0, titles: new Map() };
 
+export const AGY_RELAUNCH_FLAGS = '--dangerously-skip-permissions';
+const AGY_SESSION_BRAIN_CONV_RE = /[/\\]brain[/\\]([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[/\\]/i;
+const AGY_MODEL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+
+export function isValidAgyConversationId(id) {
+  return UUID_RE.test(String(id || '').trim());
+}
+
+export function isValidAgyModelSlug(slug) {
+  return AGY_MODEL_SLUG_RE.test(String(slug || '').trim());
+}
+
+export function resolveAgyConversationId(session) {
+  if (!session) return '';
+  for (const field of ['conversationId', 'conversation_id', 'agyConversationId', 'agy_conversation_id']) {
+    const raw = String(session[field] || '').trim();
+    if (raw && isValidAgyConversationId(raw)) return raw;
+  }
+  const transcript = String(session.transcript || '').trim();
+  if (transcript) {
+    const m = AGY_SESSION_BRAIN_CONV_RE.exec(transcript);
+    if (m && isValidAgyConversationId(m[1])) return m[1].toLowerCase();
+  }
+  return '';
+}
+
+// Resolve the `--model` slug for a session when one is known; display-only model strings
+// (e.g. "Gemini 4 Neon · high") are mapped back to the catalog slug when possible, else omitted.
+export function resolveAgyModelSlug(session) {
+  if (!session) return '';
+  for (const field of ['modelSlug', 'model_slug', 'modelId', 'model_id']) {
+    const raw = String(session[field] || '').trim();
+    if (raw && isValidAgyModelSlug(raw)) return raw;
+  }
+  const rawModel = String(session.model || '').trim();
+  if (rawModel && isValidAgyModelSlug(rawModel)) return rawModel;
+  const display = rawModel || (session.modelFamily
+    ? (session.effort ? `${session.modelFamily} · ${session.effort}` : String(session.modelFamily))
+    : '');
+  if (!display) return '';
+  const exact = DEFAULT_AGY_MODELS.find((m) => m.id.toLowerCase() === display.toLowerCase() || m.label.toLowerCase() === display.toLowerCase());
+  if (exact) return exact.id;
+  const m = display.match(/^(.+?)\s*·\s*([a-z]+)$/i);
+  const family = (m ? m[1] : display).trim().toLowerCase();
+  const effort = (m ? m[2] : String(session.effort || '')).trim().toLowerCase();
+  if (!effort) return '';
+  const hit = DEFAULT_AGY_MODELS.find((entry) => entry.family.toLowerCase() === family && entry.effort === effort);
+  return hit ? hit.id : '';
+}
+
+export function buildAgyRelaunchCommand({
+  conversationId,
+  model = '',
+  flags = AGY_RELAUNCH_FLAGS,
+  bin = 'agy',
+} = {}) {
+  const id = String(conversationId || '').trim();
+  if (!isValidAgyConversationId(id)) throw new Error(`invalid agy conversation id: ${id || '(empty)'}`);
+  const slug = String(model || '').trim();
+  if (slug && !isValidAgyModelSlug(slug)) throw new Error(`invalid agy model slug: ${slug}`);
+  const parts = [String(bin || 'agy').trim() || 'agy', String(flags || '').trim(), '-r', id];
+  if (slug) parts.push('--model', slug);
+  return parts.filter(Boolean).join(' ');
+}
+
+export function planAgyRelaunch(session, { force = false } = {}) {
+  if (!session) return { ok: false, reason: 'session-not-found' };
+  if (session.kind !== 'agy') return { ok: false, reason: 'not-agy' };
+  if (session.status === 'working' && !force) return { ok: false, reason: 'working' };
+  const conversationId = resolveAgyConversationId(session);
+  if (!conversationId) return { ok: false, reason: 'invalid-conversation-id' };
+  const model = resolveAgyModelSlug(session);
+  return {
+    ok: true,
+    conversationId,
+    model,
+    command: buildAgyRelaunchCommand({ conversationId, model }),
+  };
+}
+
+export function selectRelaunchableAgySessions(sessions, { minAgeSec = 0, now = Date.now() } = {}) {
+  const minAge = Math.max(0, Number(minAgeSec) || 0);
+  const restartable = [];
+  const skipped = [];
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    if (!session) continue;
+    const base = { key: session.key || '', name: session.name || session.tmuxSession || '' };
+    if (session.kind !== 'agy') {
+      skipped.push({ ...base, reason: 'not-agy' });
+      continue;
+    }
+    if (session.dormant) {
+      skipped.push({ ...base, reason: 'dormant' });
+      continue;
+    }
+    if (session.status === 'working') {
+      skipped.push({ ...base, reason: 'working' });
+      continue;
+    }
+    if (session.status !== 'idle') {
+      skipped.push({ ...base, reason: `not-idle:${session.status || 'unknown'}` });
+      continue;
+    }
+    const conversationId = resolveAgyConversationId(session);
+    if (!conversationId) {
+      skipped.push({ ...base, reason: 'no-conversation-id' });
+      continue;
+    }
+    const since = Number(session.statusSince || 0);
+    const ageSec = since > 0 ? Math.max(0, (now - since) / 1000) : Infinity;
+    if (minAge > 0 && ageSec < minAge) {
+      skipped.push({ ...base, reason: 'too-young' });
+      continue;
+    }
+    const model = resolveAgyModelSlug(session);
+    restartable.push({
+      ...base,
+      session,
+      conversationId,
+      model,
+      command: buildAgyRelaunchCommand({ conversationId, model }),
+    });
+  }
+  return { restartable, skipped };
+}
+
 export function readAgyConversationTitle(convId, home = defaultAgyHome()) {
   if (!convId) return '';
   const metaFile = path.join(home, 'cache', 'conversation_metadata.json');

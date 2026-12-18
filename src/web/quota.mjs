@@ -511,16 +511,22 @@ export class QuotaMonitor {
     this.refreshIntervalMs = refreshIntervalMs;
     this.autoProbe = Boolean(autoProbe && stateDir && !stateDir.startsWith('/nonexistent'));
     this.file = stateDir ? path.join(stateDir, 'agy-quota.json') : '';
+    this.probeFile = stateDir ? path.join(stateDir, 'agy-quota-probe.json') : '';
     this.bestAgyFile = stateDir ? path.join(stateDir, 'agy-quota-best.json') : '';
     this.codexFile = stateDir ? path.join(stateDir, 'codex-quota.json') : '';
     this.hookFile = stateDir ? path.join(stateDir, 'agy-quota-hook.sh') : '';
     this.cachedRev = '';
     this.cachedRaw = null;
     this.cachedMtime = 0;
+    this.probeCachedRev = '';
+    this.probeCachedRaw = null;
+    this.probeCachedMtime = 0;
     this.codexCachedRev = '';
     this.codexCachedRaw = null;
     this.codexCachedMtime = 0;
-    this.bestAgy = this.readBestAgyFromDisk();
+    const persistedBest = this.readBestAgyFromDisk();
+    this.bestAgy = persistedBest.agy;
+    this.authoritativeEmail = persistedBest.authoritativeEmail;
     this.bestCodex = null;
     this.refreshing = false;
     this.refreshPromise = null;
@@ -543,12 +549,15 @@ export class QuotaMonitor {
   }
 
   readBestAgyFromDisk() {
-    if (!this.bestAgyFile) return null;
+    if (!this.bestAgyFile) return { agy: null, authoritativeEmail: '' };
     try {
       const parsed = JSON.parse(fs.readFileSync(this.bestAgyFile, 'utf8'));
-      return normalizePersistedAgy(parsed);
+      const agy = normalizePersistedAgy(parsed);
+      // Backwards compatible: older best files only carry `email`.
+      const authoritativeEmail = String(parsed.authoritativeEmail || parsed.email || '').trim();
+      return { agy, authoritativeEmail };
     } catch {
-      return null;
+      return { agy: null, authoritativeEmail: '' };
     }
   }
 
@@ -556,8 +565,10 @@ export class QuotaMonitor {
     if (!this.bestAgyFile || !payload) return;
     try {
       fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+      const out = { ...payload };
+      if (this.authoritativeEmail) out.authoritativeEmail = this.authoritativeEmail;
       const tmp = `${this.bestAgyFile}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 });
       fs.renameSync(tmp, this.bestAgyFile);
     } catch (err) {
       log('warn', 'quota.agy.best.write', { message: err.message });
@@ -591,6 +602,27 @@ export class QuotaMonitor {
       // file missing or mid-write
     }
     return this.cachedRaw ? { raw: this.cachedRaw, mtimeMs: this.cachedMtime } : null;
+  }
+
+  readProbeFromDisk() {
+    if (!this.probeFile) return null;
+    try {
+      const st = fs.statSync(this.probeFile);
+      const rev = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      if (rev === this.probeCachedRev && this.probeCachedRaw) {
+        return { raw: this.probeCachedRaw, mtimeMs: this.probeCachedMtime };
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.probeFile, 'utf8'));
+      if (parsed?.quota) {
+        this.probeCachedRev = rev;
+        this.probeCachedRaw = parsed;
+        this.probeCachedMtime = Math.trunc(st.mtimeMs);
+        return { raw: parsed, mtimeMs: this.probeCachedMtime };
+      }
+    } catch {
+      // file missing or mid-write
+    }
+    return null;
   }
 
   readCodexFromDisk() {
@@ -664,16 +696,48 @@ export class QuotaMonitor {
     };
   }
 
+  applyAgyCandidate(parsedAgy, { fromProbe = false, force = false, now = Date.now(), persist = false } = {}) {
+    if (!parsedAgy) return false;
+    const email = String(parsedAgy.email || '').trim();
+    const prevBest = this.bestAgy;
+    const prevAuth = String(this.authoritativeEmail || '').trim();
+    const norm = (value) => String(value || '').trim().toLowerCase();
+    if (fromProbe) {
+      // A successful active probe is authoritative: a different email means the user switched
+      // accounts, so discard the old account baseline regardless of what agy-quota.json says.
+      if (email && (!prevAuth || norm(prevAuth) !== norm(email))) {
+        this.authoritativeEmail = email;
+        force = true;
+      }
+    } else if (prevAuth && email && norm(prevAuth) !== norm(email)) {
+      // An old already-running agy process still holds the old account token and keeps writing
+      // 0% into agy-quota.json; never let it overwrite the authoritative account's quota.
+      if (this.bestAgy) this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
+      return false;
+    }
+    const merged = mergeAgyQuotaMonotonic(prevBest, parsedAgy, { force });
+    this.bestAgy = refreshAgyResetInSec(merged, now);
+    const changed = hasAgyQuotaMeaningfulChange(prevBest, this.bestAgy)
+      || norm(prevAuth) !== norm(this.authoritativeEmail);
+    if (changed || persist) {
+      this.writeBestAgyToDisk(this.bestAgy);
+    }
+    return changed;
+  }
+
   syncAgyFromDisk(now = Date.now()) {
+    const probeRec = this.readProbeFromDisk();
+    if (probeRec) {
+      const parsedProbe = parseAgyQuotaPayload(probeRec.raw, { updatedAt: probeRec.mtimeMs, now });
+      if (parsedProbe) {
+        this.applyAgyCandidate(parsedProbe, { fromProbe: true, now });
+        return;
+      }
+    }
     const agyRec = this.readRawFromDisk();
     const parsedAgy = agyRec ? parseAgyQuotaPayload(agyRec.raw, { updatedAt: agyRec.mtimeMs, now }) : null;
     if (parsedAgy) {
-      const prevBest = this.bestAgy;
-      const merged = mergeAgyQuotaMonotonic(prevBest, parsedAgy);
-      this.bestAgy = refreshAgyResetInSec(merged, now);
-      if (hasAgyQuotaMeaningfulChange(prevBest, this.bestAgy)) {
-        this.writeBestAgyToDisk(this.bestAgy);
-      }
+      this.applyAgyCandidate(parsedAgy, { fromProbe: false, now });
     } else if (this.bestAgy) {
       this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
     }
@@ -700,7 +764,7 @@ export class QuotaMonitor {
 
   isStale(maxAgeMs = this.refreshIntervalMs) {
     const now = Date.now();
-    const agyRec = this.readRawFromDisk();
+    const agyRec = this.readProbeFromDisk() || this.readRawFromDisk();
     const codexRec = this.readCodexFromDisk();
     const agyStale = !agyRec || !agyRec.mtimeMs || now - agyRec.mtimeMs >= maxAgeMs;
     const codexStale = !codexRec || !codexRec.mtimeMs || now - codexRec.mtimeMs >= maxAgeMs;
@@ -728,10 +792,12 @@ export class QuotaMonitor {
   }
 
   probeAgy() {
-    if (!this.file || !this.hookFile) return Promise.resolve({ ok: false });
+    if (!this.probeFile || !this.hookFile) return Promise.resolve({ ok: false });
     this.ensureHookScript();
 
-    const probeFile = `${this.file}.probe.${process.pid}.${Date.now()}`;
+    // Dedicated probe output file: live agy statusLine hooks keep writing agy-quota.json
+    // (possibly from an old account still holding an in-memory token). Never share them.
+    const probeFile = `${this.probeFile}.tmp.${process.pid}.${Date.now()}`;
     const settingsArg = JSON.stringify({
       statusLine: {
         type: 'command',
@@ -779,9 +845,13 @@ export class QuotaMonitor {
           if (parsed?.quota) {
             const mtimeMs = Math.trunc(st.mtimeMs);
             try {
-              fs.renameSync(probeFile, this.file);
+              fs.renameSync(probeFile, this.probeFile);
             } catch {
               try { fs.unlinkSync(probeFile); } catch {}
+            }
+            const parsedAgy = parseAgyQuotaPayload(parsed, { updatedAt: mtimeMs, now: Date.now() });
+            if (parsedAgy) {
+              this.applyAgyCandidate(parsedAgy, { fromProbe: true, now: Date.now(), persist: true });
             }
             result = { ok: true, raw: parsed, mtimeMs };
           } else {
@@ -846,35 +916,29 @@ export class QuotaMonitor {
       this.refreshing = false;
       this.refreshPromise = null;
       this.cachedRev = '';
+      this.probeCachedRev = '';
       this.codexCachedRev = '';
 
       const now = Date.now();
-      let agyForced = false;
+      let agyHandled = false;
       let codexForced = false;
 
-      if (force) {
-        const agyRes = results[0].status === 'fulfilled' ? results[0].value : null;
-        let freshAgyRec = null;
-        if (agyRes && typeof agyRes === 'object' && agyRes.ok && agyRes.raw) {
-          freshAgyRec = { raw: agyRes.raw, mtimeMs: agyRes.mtimeMs || now };
-        } else if (agyRes === true || (agyRes === undefined && this.readFileRev(this.file) !== beforeAgyRev)) {
-          freshAgyRec = this.readRawFromDisk();
+      const agyRes = results[0].status === 'fulfilled' ? results[0].value : null;
+      let freshAgyRec = null;
+      if (agyRes && typeof agyRes === 'object' && agyRes.ok && agyRes.raw) {
+        freshAgyRec = { raw: agyRes.raw, mtimeMs: agyRes.mtimeMs || now };
+      } else if (force && (agyRes === true || (agyRes === undefined && this.readFileRev(this.file) !== beforeAgyRev))) {
+        freshAgyRec = this.readRawFromDisk();
+      }
+      if (freshAgyRec) {
+        const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
+        if (parsedAgy) {
+          this.applyAgyCandidate(parsedAgy, { fromProbe: true, force, now, persist: true });
+          agyHandled = true;
         }
-        if (freshAgyRec) {
-          const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
-          if (parsedAgy) {
-            const prevBest = this.bestAgy;
-            this.bestAgy = refreshAgyResetInSec(
-              mergeAgyQuotaMonotonic(prevBest, parsedAgy, { force: true }),
-              now,
-            );
-            if (hasAgyQuotaMeaningfulChange(prevBest, this.bestAgy)) {
-              this.writeBestAgyToDisk(this.bestAgy);
-            }
-            agyForced = true;
-          }
-        }
+      }
 
+      if (force) {
         const codexRes = results[1].status === 'fulfilled' ? results[1].value : null;
         let freshCodexRaw = null;
         let freshCodexMtime = now;
@@ -900,7 +964,7 @@ export class QuotaMonitor {
         }
       }
 
-      if (!agyForced) this.syncAgyFromDisk(now);
+      if (!agyHandled) this.syncAgyFromDisk(now);
       if (!codexForced) this.syncCodexFromDisk(now);
       const snap = this.buildSnapshot();
       this.onChange?.();
