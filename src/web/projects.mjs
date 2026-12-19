@@ -620,33 +620,24 @@ export function createProjectStore(stateDir) {
     return assignments[id] === DETACHED_MARK ? null : (assignments[id] || null);
   }
 
-  function superadminAliases(sessionOrId) {
-    if (sessionOrId && typeof sessionOrId === 'object') {
-      const ids = [
-        sessionProjectIdentity(sessionOrId),
-        sessionOrId.key,
-        sessionOrId.logicalId,
-        sessionOrId.hubLogicalId,
-        sessionOrId.name,
-        sessionOrId.tmuxSession,
-      ];
-      const out = [];
-      for (const item of ids) {
-        const id = String(item ?? '').trim();
-        if (id && !out.includes(id)) out.push(id);
-      }
-      return out;
+  // Super-admin identity MUST be the unique stable session identifier
+  // (hubLogicalId || logicalId || key), never a mutable/volatile display name or
+  // tmuxSession name that any ordinary session could adopt by renaming itself.
+  function superadminIdentity(sessionOrId) {
+    if (typeof sessionOrId === 'string') return sessionOrId.trim();
+    if (!sessionOrId || typeof sessionOrId !== 'object') return '';
+    const displayNames = new Set(
+      [sessionOrId.name, sessionOrId.tmuxSession]
+        .map((item) => String(item ?? '').trim())
+        .filter(Boolean),
+    );
+    for (const raw of [sessionOrId.hubLogicalId, sessionOrId.logicalId, sessionOrId.key]) {
+      const id = String(raw ?? '').trim();
+      if (!id) continue;
+      if (displayNames.has(id)) continue;
+      return id;
     }
-    const id = String(sessionOrId ?? '').trim();
-    return id ? [id] : [];
-  }
-
-  function superadminPrimaryId(sessionOrId) {
-    if (sessionOrId && typeof sessionOrId === 'object') {
-      const canonical = String(sessionProjectIdentity(sessionOrId) || '').trim();
-      if (canonical) return canonical;
-    }
-    return superadminAliases(sessionOrId)[0] || '';
+    return '';
   }
 
   function listSuperadmins() {
@@ -654,23 +645,21 @@ export function createProjectStore(stateDir) {
   }
 
   function isSuperadmin(sessionOrId) {
+    const id = superadminIdentity(sessionOrId);
+    if (!id) return false;
     const list = listSuperadmins();
-    if (!list.length) return false;
-    const aliases = superadminAliases(sessionOrId);
-    return aliases.some((id) => list.includes(id));
+    return list.includes(id);
   }
 
   function setSuperadmin(sessionOrId, enabled) {
     const on = Boolean(enabled);
-    const primaryId = superadminPrimaryId(sessionOrId);
+    const primaryId = superadminIdentity(sessionOrId);
     if (!primaryId) throw new ProjectError(400, '无效的会话标识。');
-    const aliases = superadminAliases(sessionOrId);
     let next = listSuperadmins();
     if (on) {
       if (!next.includes(primaryId)) next.push(primaryId);
     } else {
-      const drop = new Set(aliases);
-      next = next.filter((id) => !drop.has(id));
+      next = next.filter((id) => id !== primaryId);
     }
     next = normalizeSuperadminList(next);
     save({ ...state, superadminSessions: next });

@@ -200,12 +200,10 @@ export function createControlApi(router) {
     const caller = claimed || ancestor;
     if (caller) {
       if (router.projectStore?.isSuperadmin?.(caller)) {
-        // Explicitly authorized super-admin sessions may cross project boundaries, but only when
-        // the real /proc ancestor PID verifies the caller (unless no PID was supplied at all).
-        const hasCallerPid = params._callerPid !== undefined
-          && params._callerPid !== null
-          && String(params._callerPid).trim() !== '';
-        if (!hasCallerPid || (ancestor && ancestor.key === caller.key)) return null;
+        // Explicitly authorized super-admin sessions may cross project boundaries, but ONLY when
+        // a real /proc ancestor PID resolves to this exact same session. Omitting _callerPid or
+        // coming from a non-superadmin process tree must never grant host scope.
+        if (ancestor && ancestor.key === caller.key) return null;
         throw forbidden(`严格项目隔离拦截：超管会话「${caller.name || caller.key}」未通过进程祖先校验，拒绝放行宿主权限。`);
       }
       return scopeFromSession(caller);

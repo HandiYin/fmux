@@ -311,3 +311,89 @@ test('T-66: revoking super-admin restores strict project isolation immediately',
   const scoped = await s.h.router.api.ls(meta);
   assert.deepEqual(scoped.map((x) => x.name), ['lead-a']);
 });
+
+test('T-70 P0-1: superadmin identity uses stable session ID only; display/tmux renames cannot hijack', async (t) => {
+  const s = setupIsolation(t);
+  const res = s.projectStore.setSuperadmin(s.leadA, true);
+  assert.equal(res.id, s.leadA.key, 'must persist the stable key, not the mutable display name');
+  assert.equal(s.projectStore.isSuperadmin(s.leadA), true);
+
+  // Another session (or any session with only a display name) adopting the same name/tmuxSession must never match.
+  assert.equal(
+    s.projectStore.isSuperadmin({ key: '%999', name: s.leadA.name, tmuxSession: s.leadA.tmuxSession }),
+    false,
+    'renamed impostor session must not inherit superadmin',
+  );
+  assert.equal(s.projectStore.isSuperadmin({ key: '%999', tmuxSession: s.leadA.name }), false);
+  assert.equal(s.projectStore.isSuperadmin({ name: s.leadA.name, tmuxSession: s.leadA.tmuxSession }), false);
+  assert.equal(s.projectStore.isSuperadmin(s.leadA.name), false);
+
+  // Renaming the real superadmin session keeps the same stable identity and privileges.
+  const renamed = { ...s.leadA, name: 'renamed-ops', tmuxSession: 'renamed-ops' };
+  assert.equal(s.projectStore.isSuperadmin(renamed), true);
+
+  // Stable logical/hub identity takes precedence over display names.
+  const logical = {
+    key: '%123',
+    hubLogicalId: 'session:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    logicalId: 'agy:ignored',
+    name: 'ops-logical',
+    tmuxSession: 'ops-logical',
+  };
+  const logicalRes = s.projectStore.setSuperadmin(logical, true);
+  assert.equal(logicalRes.id, logical.hubLogicalId);
+  assert.equal(s.projectStore.isSuperadmin({ key: '%124', hubLogicalId: logical.hubLogicalId, name: 'impostor' }), true);
+
+  assert.throws(
+    () => s.projectStore.setSuperadmin({ name: 'display-only', tmuxSession: 'display-only' }, true),
+    (err) => err?.status === 400,
+  );
+});
+
+test('T-70 P0-2: superadmin claim without matching ancestor PID is never granted host scope', async (t) => {
+  const s = setupIsolation(t);
+  s.leadA.panePid = process.ppid;
+  s.projectStore.setSuperadmin(s.leadA, true);
+
+  // 1) Omitting _callerPid must NOT bypass the /proc ancestor gate, even with a valid superadmin pane.
+  await assert.rejects(
+    () => s.h.router.api.ls({ _callerPane: s.leadA.key, all: true }),
+    is403(/未通过进程祖先校验/),
+  );
+  await assert.rejects(
+    () => s.h.router.api['team.status']({ _callerPane: s.leadA.key, project: s.projB.id }),
+    is403(/未通过进程祖先校验/),
+  );
+  // Ordinary scoped read without all should also fail closed rather than silently escalate.
+  await assert.rejects(
+    () => s.h.router.api.ls({ _callerPane: s.leadA.key }),
+    is403(/未通过进程祖先校验/),
+  );
+
+  // 2) A real ancestor PID belonging to a non-superadmin session must not confer superadmin powers.
+  s.leadA.panePid = 99999999;
+  s.workerB.panePid = process.ppid;
+  const workerMeta = { _callerPane: '', _callerPid: process.pid, _callerCwd: s.dirB };
+  const scoped = await s.h.router.api.ls(workerMeta);
+  assert.deepEqual(scoped.map((x) => x.name), ['worker-b'], 'ancestor non-superadmin stays scoped to its own project');
+  await assert.rejects(
+    () => s.h.router.api.ls({ ...workerMeta, all: true }),
+    is403(/严格项目隔离拦截/),
+  );
+  await assert.rejects(
+    () => s.h.router.api.peek({ ref: s.leadA.key, ...workerMeta }),
+    is403(/严格项目隔离拦截/),
+  );
+  // Claiming the superadmin pane while ancestry resolves to project B is reported as forgery.
+  await assert.rejects(
+    () => s.h.router.api.ls({ _callerPane: s.leadA.key, _callerPid: process.pid, all: true }),
+    is403(/不一致|伪造/),
+  );
+  assert.equal(s.h.tmux.sent.length, 0, 'rejected superadmin elevation must not deliver any message');
+
+  // 3) Sanity: restoring the true ancestor for the superadmin pane grants host scope again.
+  s.leadA.panePid = process.ppid;
+  s.workerB.panePid = 99999998;
+  const all = await s.h.router.api.ls({ _callerPane: s.leadA.key, _callerPid: process.pid, all: true });
+  assert.deepEqual(all.map((x) => x.name).sort(), ['lead-a', 'worker-b']);
+});

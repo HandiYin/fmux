@@ -253,18 +253,25 @@ test('T-66: super-admin allowlist persists across reloads, deduplicates, and tol
   const sup = { key: '%7', name: 'ops', tmuxSession: 'ops' };
   const on = legacy.setSuperadmin(sup, true);
   assert.equal(on.ok, true);
-  assert.equal(on.id, 'ops');
+  assert.equal(on.id, '%7', 'must store stable session key, never the display/tmux name');
   assert.equal(on.enabled, true);
   assert.equal(legacy.setSuperadmin(sup, true).superadminSessions.length, 1, 'deduplicated');
+  assert.throws(
+    () => legacy.setSuperadmin({ name: 'ops', tmuxSession: 'ops' }, true),
+    (err) => err?.status === 400,
+    'display name alone is not a valid stable super-admin identity',
+  );
 
   const durable = { key: 'session:11111111-2222-4333-8444-555555555555', name: 'durable-ops', tmuxSession: 'durable-ops' };
   legacy.setSuperadmin(durable, true);
 
   const reloaded = createProjectStore(stateDir);
-  assert.deepEqual(reloaded.listSuperadmins(), ['ops', durable.key]);
+  assert.deepEqual(reloaded.listSuperadmins(), ['%7', durable.key]);
   assert.equal(reloaded.isSuperadmin(sup), true);
-  assert.equal(reloaded.isSuperadmin({ tmuxSession: 'ops' }), true);
-  assert.equal(reloaded.isSuperadmin('ops'), true);
+  assert.equal(reloaded.isSuperadmin({ key: '%7', name: 'renamed-later', tmuxSession: 'renamed-later' }), true);
+  assert.equal(reloaded.isSuperadmin({ tmuxSession: 'ops' }), false);
+  assert.equal(reloaded.isSuperadmin({ key: '%99', name: 'ops', tmuxSession: 'ops' }), false, 'renamed ordinary session must not collude');
+  assert.equal(reloaded.isSuperadmin('ops'), false);
   assert.equal(reloaded.isSuperadmin(durable), true);
   assert.equal(reloaded.isSuperadmin({ key: durable.key }), true);
   assert.equal(reloaded.isSuperadmin({ key: '%99', tmuxSession: 'other' }), false);

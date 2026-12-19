@@ -858,13 +858,9 @@ export class TeamCoordinator extends EventEmitter {
     ) {
       return true;
     }
-    // Never match a retired member by name or conversationId alone: a human-resumed
-    // conversation on a brand-new pane must not be treated as the retired instance.
-    const wantedSid = String(sid || '').trim();
-    if (wantedSid) {
-      const liveSid = sessionProjectIdentity(live);
-      if (liveSid && liveSid === wantedSid) return true;
-    }
+    // Fail-closed: a retired orphan must match BOTH spawnSessionKey and spawnPaneInstanceId.
+    // Never match by name, conversationId or sid identity alone: a human-resumed session
+    // can reuse any of those on a brand-new pane instance.
     return false;
   }
 
@@ -3434,12 +3430,14 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
     let unblocked = [];
-    if (task.status === 'done' && prevStatus !== 'done') {
+    if (task.status === 'done') {
       this._autoVerifyEvidenceForProject(team, [task.id], {
         verifiedBy: 'supervisor',
         note: `主管已将任务 ${task.id} 标记为 done`,
       });
-      unblocked = this.checkUnblockedDownstreamTasks(project.id, team, task.id);
+      if (prevStatus !== 'done') {
+        unblocked = this.checkUnblockedDownstreamTasks(project.id, team, task.id);
+      }
     }
     this.changed(project.id);
     if (task.status === 'done' && prevStatus !== 'done') {
@@ -3898,6 +3896,10 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
 
+    const memberExistedBefore = Boolean(team.members?.[targetSid]);
+    const prevMemberSnapshot = memberExistedBefore
+      ? JSON.parse(JSON.stringify(team.members[targetSid]))
+      : null;
     this.cancelAutoRetire(project.id, targetSid);
     let member = null;
     if (worker) {
@@ -3939,6 +3941,9 @@ export class TeamCoordinator extends EventEmitter {
 
     task.rounds = (task.rounds || 0) + 1;
     task.updatedAt = Date.now();
+    const propRef = team.activeProposition || null;
+    const hadPropTaskIdsArray = Boolean(propRef && Array.isArray(propRef.taskIds));
+    const prevPropTaskIds = hadPropTaskIdsArray ? [...propRef.taskIds] : null;
     this.trackPropositionTask(team, task.id);
 
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
@@ -3956,6 +3961,29 @@ export class TeamCoordinator extends EventEmitter {
       reworkHint,
     });
 
+    const rollbackAssignment = () => {
+      if (task) {
+        if (createdNewTask) {
+          const idx = team.tasks.indexOf(task);
+          if (idx >= 0) team.tasks.splice(idx, 1);
+        } else if (prevTaskSnapshot) {
+          Object.assign(task, prevTaskSnapshot);
+        }
+      }
+      if (propRef && team.activeProposition === propRef) {
+        if (prevPropTaskIds) propRef.taskIds = prevPropTaskIds;
+        else if (!hadPropTaskIdsArray) delete propRef.taskIds;
+      }
+      if (member) {
+        if (memberExistedBefore && prevMemberSnapshot) {
+          for (const key of Object.keys(member)) delete member[key];
+          Object.assign(member, prevMemberSnapshot);
+        } else if (!memberExistedBefore) {
+          delete team.members[targetSid];
+        }
+      }
+    };
+
     let delivery;
     let revived = false;
     let resumedHistory = false;
@@ -3963,6 +3991,9 @@ export class TeamCoordinator extends EventEmitter {
       if (worker) {
         await this.ensureWorkerAgyModel(project.id, worker, { waitAfterMs: 420 }).catch(() => {});
         delivery = await this.deliver(worker, envelope);
+        if (delivery?.ok === false && delivery?.reason === 'shell_session') {
+          throw new TeamError(409, `目标 Worker「${worker.name}」当前是空白 shell 会话（Agent 已退出），拒绝派发任务；请先重启为 Agent 会话后重试。`);
+        }
         member.lastAssignedTaskId = task.id;
         member.lastDispatchedAt = Date.now();
       } else {
@@ -3973,12 +4004,7 @@ export class TeamCoordinator extends EventEmitter {
         delivery = { ok: true, queued: false, injected: true, revived: true, resumedHistory };
       }
     } catch (err) {
-      if (createdNewTask && task) {
-        const idx = team.tasks.indexOf(task);
-        if (idx >= 0) team.tasks.splice(idx, 1);
-      } else if (prevTaskSnapshot && task) {
-        Object.assign(task, prevTaskSnapshot);
-      }
+      rollbackAssignment();
       throw err;
     }
 
@@ -4089,6 +4115,13 @@ export class TeamCoordinator extends EventEmitter {
       });
     } catch (err) {
       log('warn', 'team.report_swarm', { projectId: project.id, message: err.message });
+    }
+
+    if (task && task.status === 'done') {
+      this._autoVerifyEvidenceForProject(team, [task.id], {
+        verifiedBy: 'supervisor',
+        note: `任务 ${task.id} 已上报完成，自动核验未核验证据`,
+      });
     }
 
     let unblocked = [];
@@ -5088,13 +5121,10 @@ export class TeamCoordinator extends EventEmitter {
       const isAccept = council.phase === 'accept'
         || Boolean(team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
       if (isAccept) {
-        const acceptTaskIds = (Array.isArray(council.taskIds) ? council.taskIds : []).filter((tid) => {
-          const t = (team.tasks || []).find((x) => x && String(x.id || '').toUpperCase() === String(tid || '').toUpperCase());
-          return !t || t.status !== 'cancelled';
-        });
+        const acceptTaskIds = this._acceptanceDoneTaskIds(team, council);
         this._autoVerifyEvidenceForProject(
           team,
-          acceptTaskIds.length ? acceptTaskIds : (team.activeProposition?.taskIds || []),
+          acceptTaskIds,
           { verifiedBy: 'reviewer', note: `独立验收商议 ${council.id} 通过` },
         );
       }
@@ -5376,13 +5406,10 @@ export class TeamCoordinator extends EventEmitter {
     const decideIsAccept = council.phase === 'accept'
       || Boolean(team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
     if (dec === 'approve' && decideIsAccept) {
-      const acceptTaskIds = (Array.isArray(council.taskIds) ? council.taskIds : []).filter((tid) => {
-        const t = (team.tasks || []).find((x) => x && String(x.id || '').toUpperCase() === String(tid || '').toUpperCase());
-        return !t || t.status !== 'cancelled';
-      });
+      const acceptTaskIds = this._acceptanceDoneTaskIds(team, council);
       this._autoVerifyEvidenceForProject(
         team,
-        acceptTaskIds.length ? acceptTaskIds : (team.activeProposition?.taskIds || []),
+        acceptTaskIds,
         { verifiedBy: 'reviewer', note: `验收商议 ${council.id} 经人类批准通过` },
       );
     }
@@ -5738,6 +5765,20 @@ export class TeamCoordinator extends EventEmitter {
     } catch (err) {
       throw swarmInputError(err);
     }
+  }
+
+  _acceptanceDoneTaskIds(team, council) {
+    const councilIds = Array.isArray(council?.taskIds) ? council.taskIds : [];
+    const scopeIds = councilIds.length
+      ? councilIds
+      : (Array.isArray(team?.activeProposition?.taskIds) ? team.activeProposition.taskIds : []);
+    const wanted = new Set(
+      scopeIds.map((id) => String(id || '').trim().toUpperCase()).filter(Boolean),
+    );
+    if (!wanted.size) return [];
+    return (team.tasks || [])
+      .filter((t) => t && t.status === 'done' && wanted.has(String(t.id || '').trim().toUpperCase()))
+      .map((t) => t.id);
   }
 
   _autoVerifyEvidenceForProject(team, taskIds, opts = {}) {

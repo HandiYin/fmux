@@ -244,7 +244,8 @@ test('T-67.4: sweepPendingRetires never kills human-resumed sessions matched onl
     'strict matching original orphan shell must still be cleaned up',
   );
 
-  // Identity match (orphanSid === retired sid) also remains allowed.
+  // T-70 P1-1: identity-only match (orphanSid === retired sid) WITHOUT a matching
+  // spawnPaneInstanceId must NOT be treated as the retired orphan (fail-closed).
   const durableKey = 'session:11111111-1111-1111-1111-111111111111';
   teamRec.members[durableKey] = {
     id: durableKey,
@@ -265,7 +266,39 @@ test('T-67.4: sweepPendingRetires never kills human-resumed sessions matched onl
   h.registry.sessions.set(durableOrphan.key, durableOrphan);
   h.projectStore.assign(durableOrphan, h.project.id);
   h.team.sweepPendingRetires({ now: Date.now() });
-  assert.equal(h.killed.some((k) => k.key === durableKey), true, 'orphan matching retired sid identity must be cleaned up');
+  assert.equal(
+    h.killed.some((k) => k.key === durableKey),
+    false,
+    'retired member without recorded spawnPaneInstanceId must not kill an identity-only orphan',
+  );
+  assert.equal(h.registry.sessions.has(durableKey), true);
+
+  // Same key but wrong pane instance lifecycle must also never match.
+  teamRec.members['agy:instance-check'] = {
+    id: 'agy:instance-check',
+    name: 'retired-inst',
+    spawnedBy: 'supervisor',
+    retired: true,
+    conversationId: 'conv-instance',
+    spawnSessionKey: '%91',
+    spawnPaneInstanceId: '%91:1700000000:9101',
+    spawnTmuxSession: 'retired-inst',
+  };
+  const reusedPane = makeSession({
+    key: '%91',
+    name: 'retired-inst',
+    tmuxSession: 'retired-inst',
+    kind: 'shell',
+    status: 'shell',
+    cwd: h.tmp,
+    paneInstanceId: '%91:1700009999:9102',
+    logicalId: 'agy:instance-check',
+    conversationId: 'conv-instance',
+  });
+  h.registry.sessions.set(reusedPane.key, reusedPane);
+  h.projectStore.assign(reusedPane, h.project.id);
+  h.team.sweepPendingRetires({ now: Date.now() });
+  assert.equal(h.killed.some((k) => k.key === '%91'), false, 'different pane instance lifecycle must not be retired');
 });
 
 test('T-67.5: task done and acceptance council approval auto-verify unverified task evidence while preserving human overrides', async (t) => {
@@ -367,4 +400,195 @@ test('T-67.5: task done and acceptance council approval auto-verify unverified t
   assert.match(byId(e6.id).verification.verifyNote, /C-01/);
   assert.equal(byId(e5.id).verification.status, 'unverified', 'unrelated task evidence must remain unverified');
   assert.equal(byId(e4.id).verification.status, 'verified');
+});
+
+test('T-70 P1-2: assignTask rolls back task/rounds/member state and throws 409 when delivery refuses shell_session', async (t) => {
+  const h = makeHarness(t);
+  const shell = makeSession({
+    key: '%92',
+    name: 'shell-worker',
+    tmuxSession: 'shell-worker',
+    kind: 'shell',
+    status: 'shell',
+    cwd: h.tmp,
+  });
+  h.registry.sessions.set(shell.key, shell);
+  h.projectStore.assign(shell, h.project.id);
+  const { team } = h.team.ensureTeam(h.project.id);
+  const sid = sessionProjectIdentity(shell);
+
+  const { task: existing } = h.team.addTask(h.project.id, {
+    title: 'Existing task',
+    description: 'original description',
+    status: 'todo',
+  });
+  existing.rounds = 2;
+  existing.assigneeId = 'old-assignee';
+  existing.assigneeName = 'old-name';
+  const prevTask = {
+    description: existing.description,
+    assigneeId: existing.assigneeId,
+    assigneeName: existing.assigneeName,
+    status: existing.status,
+    rounds: existing.rounds,
+    updatedAt: existing.updatedAt,
+  };
+
+  h.team.ensureMemberRecord(team, shell);
+  team.members[sid].lastAssignedTaskId = 'T-PREV';
+  team.members[sid].lastDispatchedAt = 4242;
+  const prevMember = { ...team.members[sid] };
+  const tasksBefore = team.tasks.length;
+
+  await assert.rejects(
+    () => h.team.assignTask({
+      projectId: h.project.id,
+      workerRef: shell.key,
+      taskId: existing.id,
+      instruction: 'new instruction that must not be delivered',
+    }),
+    (err) => err instanceof TeamError && err.status === 409 && /shell/i.test(err.message),
+    'shell_session delivery refusal must surface as TeamError 409, never success',
+  );
+  assert.equal(team.tasks.length, tasksBefore, 'existing task count must stay unchanged');
+  assert.deepEqual({
+    description: existing.description,
+    assigneeId: existing.assigneeId,
+    assigneeName: existing.assigneeName,
+    status: existing.status,
+    rounds: existing.rounds,
+    updatedAt: existing.updatedAt,
+  }, prevTask, 'existing task fields (including rounds) must be restored exactly');
+  assert.deepEqual({ ...team.members[sid] }, prevMember, 'member assignment state must be restored');
+  assert.equal(h.delivered.length, 0, 'shell session must never receive injected prompt text');
+
+  // Newly created task path must be removed completely on shell refusal.
+  const tasksBeforeNew = team.tasks.length;
+  await assert.rejects(
+    () => h.team.assignTask({
+      projectId: h.project.id,
+      workerRef: shell.key,
+      instruction: 'brand new task that must roll back',
+    }),
+    (err) => err instanceof TeamError && err.status === 409,
+  );
+  assert.equal(team.tasks.length, tasksBeforeNew, 'newly created task must be removed on shell refusal');
+  assert.equal(team.tasks.some((x) => x.title.includes('brand new task')), false);
+  assert.equal(team.members[sid].lastAssignedTaskId, 'T-PREV');
+  assert.equal(team.members[sid].lastDispatchedAt, 4242);
+  assert.equal(h.delivered.length, 0);
+});
+
+test('T-70 P1-3: updateTask/reportProgress verify late evidence on already-done tasks; acceptance scope never falls back to cancelled/unrelated tasks', async (t) => {
+  const h = makeHarness(t);
+  const worker = makeSession({
+    key: '%93',
+    name: 'evidence-worker',
+    tmuxSession: 'evidence-worker',
+    kind: 'dsh',
+    cwd: h.tmp,
+  });
+  h.registry.sessions.set(worker.key, worker);
+  h.projectStore.assign(worker, h.project.id);
+
+  const { task } = h.team.addTask(h.project.id, { title: 'Late evidence task' });
+  h.team.updateTask(h.project.id, task.id, { status: 'done' }, { actor: 'supervisor' });
+  const e1 = h.team.admitEvidence(h.project.id, { taskId: task.id, owner: 'evidence-worker', title: 'late', evidenceText: 'late proof' });
+  assert.equal(e1.verification.status, 'unverified');
+
+  // Task was already done before this evidence arrived: updating to done again must verify it.
+  h.team.updateTask(h.project.id, task.id, { status: 'done' }, { actor: 'supervisor' });
+  let rec = h.team.getTeam(h.project.id);
+  assert.equal(rec.evidence.find((e) => e.id === e1.id).verification.status, 'verified');
+  assert.equal(rec.evidence.find((e) => e.id === e1.id).verification.verifiedBy, 'supervisor');
+
+  // reportProgress(done) auto-verifies the task's unverified evidence (including just-admitted report evidence).
+  const e2 = h.team.admitEvidence(h.project.id, { taskId: task.id, owner: 'evidence-worker', title: 'late2', evidenceText: 'late proof2' });
+  assert.equal(e2.verification.status, 'unverified');
+  await h.team.reportProgress({
+    projectId: h.project.id,
+    workerRef: worker.key,
+    taskId: task.id,
+    status: 'done',
+    summary: 'reported done again with fresh evidence',
+    evidence: 'late proof3',
+  });
+  rec = h.team.getTeam(h.project.id);
+  assert.equal(rec.evidence.find((e) => e.id === e2.id).verification.status, 'verified');
+  const taskEvidence = rec.evidence.filter((e) => e.taskId === task.id);
+  assert.ok(taskEvidence.length >= 3);
+  assert.equal(taskEvidence.every((e) => e.verification.status === 'verified'), true);
+
+  // Acceptance Council whose task scope has NO done task must verify nothing at all
+  // (previously the empty filter fell back to all activeProposition tasks, verifying cancelled/unrelated ones).
+  const { task: cancelledTask } = h.team.addTask(h.project.id, { title: 'Cancelled task' });
+  h.team.updateTask(h.project.id, cancelledTask.id, { status: 'cancelled' }, { actor: 'user' });
+  const { task: unrelatedTask } = h.team.addTask(h.project.id, { title: 'Unrelated done task' });
+  h.team.updateTask(h.project.id, unrelatedTask.id, { status: 'done' }, { actor: 'user' });
+  const eCancelled = h.team.admitEvidence(h.project.id, { taskId: cancelledTask.id, owner: 'w', title: 'cancelled evidence', evidenceText: 'must stay unverified' });
+  const eUnrelated = h.team.admitEvidence(h.project.id, { taskId: unrelatedTask.id, owner: 'w', title: 'unrelated evidence', evidenceText: 'must stay unverified' });
+  assert.equal(eCancelled.verification.status, 'unverified');
+  assert.equal(eUnrelated.verification.status, 'unverified');
+
+  const now = Date.now();
+  rec.activeProposition = {
+    id: 'P-70-SCOPE',
+    prompt: 'acceptance scope regression',
+    triggerReason: 'button',
+    stage: 'executing',
+    planCouncilId: '',
+    acceptCouncilId: 'C-70-SCOPE',
+    taskIds: [cancelledTask.id, unrelatedTask.id],
+    startedAt: now - 1000,
+    planApprovedAt: now - 900,
+    acceptedAt: 0,
+  };
+  rec.councils.push({
+    id: 'C-70-SCOPE',
+    phase: 'accept',
+    propositionId: 'P-70-SCOPE',
+    leadId: '',
+    leadName: 'lead',
+    topic: '[验收评审] acceptance scope regression',
+    brief: 'verify artifacts',
+    taskIds: [cancelledTask.id],
+    reviewerModel: 'gpt-6.3-astra',
+    maxRounds: 3,
+    round: 1,
+    status: 'open',
+    waitingOn: 'reviewer',
+    reviewerId: 'rev-sid-scope',
+    reviewerKey: '%94',
+    reviewerName: 'rev-c-70-scope',
+    turns: [],
+    decisionNote: '',
+    decidedBy: '',
+    escalationId: '',
+    lastVerdictRound: 0,
+    lastVerdictAt: 0,
+    roundDispatchedAt: now,
+    createdAt: now,
+    updatedAt: now,
+    reviewers: [{
+      id: 'rev-sid-scope',
+      key: '%94',
+      name: 'rev-c-70-scope',
+      agent: 'codex',
+      model: 'gpt-6.3-astra',
+      roundVerdict: '',
+      roundSummary: '',
+      lastVerdictRound: 0,
+    }],
+  });
+
+  const verdictRes = await h.team.submitCouncilVerdict(h.project.id, 'C-70-SCOPE', {
+    verdict: 'approve',
+    summary: 'Approved with no done tasks in scope',
+    actor: 'rev-c-70-scope',
+    fromRef: 'rev-c-70-scope',
+  });
+  assert.equal(verdictRes.status, 'approved');
+  rec = h.team.getTeam(h.project.id);
+  assert.equal(rec.evidence.find((e) => e.id === eCancelled.id).verification.status, 'unverified', 'cancelled task evidence must never be auto-verified');
+  assert.equal(rec.evidence.find((e) => e.id === eUnrelated.id).verification.status, 'unverified', 'out-of-scope task evidence must never be auto-verified');
 });

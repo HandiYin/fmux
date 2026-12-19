@@ -149,7 +149,9 @@ test('swarm: reportProgress auto-admits evidence and broadcasts to teammate inbo
   assert.deepEqual(ev.artifacts, ['/tmp/swarm-artifact.txt']);
   assert.equal(ev.evidenceText, 'node --test test/team-swarm.test.mjs PASS');
   assert.equal(ev.outcome, 'done');
-  assert.equal(ev.verification.status, 'unverified');
+  // T-70 P1-3: reporting a task done through reportProgress auto-verifies its unverified evidence.
+  assert.equal(ev.verification.status, 'verified');
+  assert.equal(ev.verification.verifiedBy, 'supervisor');
   assert.equal(ev.verification.provenance, 'controller_authenticated_task_report');
 
   assert.equal(team.inbox.length, 1);
@@ -192,7 +194,7 @@ test('swarm: reportProgress auto-admits evidence and broadcasts to teammate inbo
   assert.equal(summary.swarm, undefined, 'summaryOnly must not embed full swarm payload');
   assert.ok(summary.swarmStats);
   assert.equal(summary.swarmStats.evidenceTotal, 1);
-  assert.equal(summary.swarmStats.evidenceUnverified, 1);
+  assert.equal(summary.swarmStats.evidenceUnverified, 0, 'done report evidence was auto-verified');
   assert.equal(summary.swarmStats.inboxTotal, 2);
   assert.equal(summary.swarmStats.msMode, 'one_way');
 });

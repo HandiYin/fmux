@@ -78,6 +78,46 @@ test('codex rollout lookup checks today/yesterday shallowly and uses a negative 
   }
 });
 
+test('T-70 P1-4: codex recent rollout lookup scans both today and yesterday and fails closed on duplicate matches', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-codex-recent-dup-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = '01a1452e-752b-7a33-b2ad-bcaf44c44de0';
+  const writeRollout = (day) => {
+    const dir = path.join(home, 'sessions', ...day.split('-'));
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `rollout-${day}T00-00-00-${id}.jsonl`);
+    fs.writeFileSync(file, `${JSON.stringify({ type: 'session_meta', payload: { id, cwd: '/home/user' } })}\n`);
+    return file;
+  };
+  const lockDir = path.join(home, 'thread-writer-locks');
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockFile = path.join(lockDir, `${id}.lock`);
+  fs.writeFileSync(lockFile, '');
+
+  const today = localDay();
+  const yesterday = localDay(Date.now() - 24 * 60 * 60 * 1000);
+  assert.notEqual(today, yesterday);
+  const todayFile = writeRollout(today);
+  const yesterdayFile = writeRollout(yesterday);
+
+  let opened = [lockFile];
+  const locate = createCodexLocator({
+    home,
+    hostname: 'host',
+    files: async () => opened,
+    cwdOf: async () => '/home/user',
+  });
+
+  // One match in today AND one in yesterday: must NOT early-return the today hit; must fail closed.
+  assert.equal(await locate(1, {}), null, 'duplicate rollout across today/yesterday must fail closed');
+  assert.equal(await locate(1, {}), null, 'ambiguous recent lookup must stay fail-closed across polls');
+
+  // Removing one duplicate leaves exactly one unique recent rollout, which may bind.
+  fs.unlinkSync(todayFile);
+  assert.equal(await locate(1, {}), yesterdayFile);
+  opened = [];
+});
+
 test('findDialog skips a Recap banner candidate without swallowing a real confirmation dialog on the same screen', () => {
   const recap = `
  Your 2026 Codex Recap
