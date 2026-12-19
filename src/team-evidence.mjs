@@ -397,6 +397,45 @@ export function verifyEvidence(
   return cloneEvidenceEntry(entry);
 }
 
+export function autoVerifyEvidenceForTasks(
+  team,
+  taskIds,
+  { verifiedBy = 'supervisor', note = '', now = Date.now() } = {},
+) {
+  requireTeam(team);
+  ensureSwarmContainers(team);
+  const rawIds = Array.isArray(taskIds) ? taskIds : [taskIds];
+  const wanted = new Set(
+    rawIds
+      .map((value) => cleanId(value).toUpperCase())
+      .filter(Boolean),
+  );
+  if (!wanted.size) return { ok: true, verifiedIds: [], count: 0 };
+  const ts = normalizeNow(now);
+  const actor = cleanId(verifiedBy) || 'supervisor';
+  const cleanNote = String(note ?? '').trim().slice(0, 300);
+  const verifiedIds = [];
+  for (const entry of team.evidence) {
+    if (!entry || !isObject(entry.verification)) continue;
+    if (entry.verification.status !== 'unverified') continue;
+    const entryTaskId = cleanId(entry.taskId).toUpperCase();
+    if (!entryTaskId || !wanted.has(entryTaskId)) continue;
+    entry.verification.status = 'verified';
+    entry.verification.verifiedBy = actor;
+    entry.verification.verifiedAt = ts;
+    entry.verification.verifyNote = cleanNote;
+    recordSwarmEvent(team, {
+      kind: 'evidence_verified',
+      actor,
+      summary: `Evidence ${entry.id} verified (auto by ${actor})${cleanNote ? `: ${cleanNote}` : ''}`,
+      meta: { evidenceId: entry.id, verdict: 'verified', verifiedBy: actor, auto: true, taskId: entryTaskId },
+      now: ts,
+    });
+    verifiedIds.push(entry.id);
+  }
+  return { ok: true, verifiedIds, count: verifiedIds.length };
+}
+
 export function postBroadcast(
   team,
   { from = 'supervisor', text = '', target = '', kind = 'note', refId = '', now = Date.now() } = {},

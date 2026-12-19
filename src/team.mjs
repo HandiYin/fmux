@@ -64,6 +64,7 @@ import {
 import { detectTrajectoryStall, ModelSwitchController, sanitizeLastStall, sanitizeStallAlertEvent } from './model-switch.mjs';
 import {
   admitEvidence,
+  autoVerifyEvidenceForTasks,
   buildSwarmSummary,
   citeEvidence,
   collectWorkerInbox,
@@ -845,7 +846,7 @@ export class TeamCoordinator extends EventEmitter {
     return false;
   }
 
-  matchesRetiredMemberInstance(member, live) {
+  matchesRetiredMemberInstance(member, live, sid = '') {
     if (!member || !live) return false;
     const recKey = String(member.spawnSessionKey || '').trim();
     const liveKey = String(live.key || '').trim();
@@ -857,12 +858,36 @@ export class TeamCoordinator extends EventEmitter {
     ) {
       return true;
     }
-    const recConvId = String(member.conversationId || '').trim();
-    const liveConvId = extractSessionConversationId(live);
-    if (recConvId && liveConvId && recConvId === liveConvId) {
-      return true;
+    // Never match a retired member by name or conversationId alone: a human-resumed
+    // conversation on a brand-new pane must not be treated as the retired instance.
+    const wantedSid = String(sid || '').trim();
+    if (wantedSid) {
+      const liveSid = sessionProjectIdentity(live);
+      if (liveSid && liveSid === wantedSid) return true;
     }
     return false;
+  }
+
+  findRetiredMemberOrphan(team, sid, member, { projectId = '' } = {}) {
+    if (!member || !member.retired) return null;
+    const candidates = [];
+    const recKey = String(member.spawnSessionKey || '').trim();
+    if (recKey) {
+      const byKey = this.router?.registry?.sessions?.get?.(recKey) || null;
+      if (byKey) candidates.push(byKey);
+    }
+    for (const sess of this.liveSessions()) {
+      if (sess && !candidates.includes(sess)) candidates.push(sess);
+    }
+    for (const live of candidates) {
+      if (!this.matchesRetiredMemberInstance(member, live, sid)) continue;
+      if (projectId) {
+        const assigned = this.projectStore?.resolveForSession?.(live)?.projectId || '';
+        if (assigned && assigned !== projectId) continue;
+      }
+      return live;
+    }
+    return null;
   }
 
   syncMemberIdentityIfDrifted(team, liveSession, { projectId = '' } = {}) {
@@ -1936,6 +1961,14 @@ export class TeamCoordinator extends EventEmitter {
 
   async deliver(session, text, opts = {}) {
     if (!session) throw new TeamError(404, '目标会话不存在或已离线。');
+    if (session.kind === 'shell') {
+      log('warn', 'team.deliver_shell_rejected', {
+        session: session.name || session.tmuxSession || '',
+        key: session.key || '',
+        reason: 'shell_session',
+      });
+      return { ok: false, reason: 'shell_session' };
+    }
     const guard = opts && typeof opts === 'object' ? opts.deliveryGuard || null : null;
     if (this.deliverToSession) {
       if (guard) {
@@ -2684,8 +2717,8 @@ export class TeamCoordinator extends EventEmitter {
         }
         // 1) Already marked retired in teams.json, yet an orphan idle/shell tmux session still exists (e.g. sid shifted)
         if (member.retired && (member.spawnedBy === 'supervisor' || member.isReviewer)) {
-          const orphan = this.findVerifiedLiveForMember(team, sid, member, { projectId });
-          if (orphan && this.matchesRetiredMemberInstance(member, orphan)) {
+          const orphan = this.findRetiredMemberOrphan(team, sid, member, { projectId });
+          if (orphan) {
             const orphanSid = sessionProjectIdentity(orphan);
             const activeRecord = orphanSid ? team.members?.[orphanSid] : null;
             const belongsToOtherLive = orphanSid && orphanSid !== sid && (
@@ -3402,6 +3435,10 @@ export class TeamCoordinator extends EventEmitter {
     }
     let unblocked = [];
     if (task.status === 'done' && prevStatus !== 'done') {
+      this._autoVerifyEvidenceForProject(team, [task.id], {
+        verifiedBy: 'supervisor',
+        note: `主管已将任务 ${task.id} 标记为 done`,
+      });
       unblocked = this.checkUnblockedDownstreamTasks(project.id, team, task.id);
     }
     this.changed(project.id);
@@ -3841,7 +3878,7 @@ export class TeamCoordinator extends EventEmitter {
           task.status = 'blocked';
           task.summary = `自动返工达上限 (${team.maxAutoRounds} 轮)，AUTORUN 自动标记阻塞并记入 LEDGER，请换思路或拆解替代方案`;
           task.updatedAt = Date.now();
-          this.addLedger(project.id, { kind: 'dead_end', text: `任务 ${task.id} (${task.title}) 连续返工 ${team.maxAutoRounds} 轮未收敛，已停止同路线重试`, actor: 'autorun' });
+          this.addLedgerEntry(project.id, { kind: 'dead_end', text: `任务 ${task.id} (${task.title}) 连续返工 ${team.maxAutoRounds} 轮未收敛，已停止同路线重试`, actor: 'autorun' });
           this.changed(project.id);
           throw new TeamError(429, `任务 ${task.id} 已达自动返工上限 (${team.maxAutoRounds} 轮)，在 AUTORUN 下已标记 blocked 并写入 LEDGER(dead_end)，请切换新思路创建替代任务。`);
         }
@@ -5048,7 +5085,19 @@ export class TeamCoordinator extends EventEmitter {
       council.decidedBy = revName;
       council.decisionNote = finalSummary;
       this.syncPropositionFromCouncil(team, council);
-      const isAccept = council.phase === 'accept';
+      const isAccept = council.phase === 'accept'
+        || Boolean(team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
+      if (isAccept) {
+        const acceptTaskIds = (Array.isArray(council.taskIds) ? council.taskIds : []).filter((tid) => {
+          const t = (team.tasks || []).find((x) => x && String(x.id || '').toUpperCase() === String(tid || '').toUpperCase());
+          return !t || t.status !== 'cancelled';
+        });
+        this._autoVerifyEvidenceForProject(
+          team,
+          acceptTaskIds.length ? acceptTaskIds : (team.activeProposition?.taskIds || []),
+          { verifiedBy: 'reviewer', note: `独立验收商议 ${council.id} 通过` },
+        );
+      }
       this.pushFeed(team, {
         type: 'council',
         from: revName,
@@ -5324,6 +5373,19 @@ export class TeamCoordinator extends EventEmitter {
     council.decisionNote = cleanNote || (dec === 'approve' ? '人类直接批准放行' : dec === 'reject' ? '人类驳回方案' : '升级待拍板');
     council.updatedAt = now;
     this.syncPropositionFromCouncil(team, council);
+    const decideIsAccept = council.phase === 'accept'
+      || Boolean(team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
+    if (dec === 'approve' && decideIsAccept) {
+      const acceptTaskIds = (Array.isArray(council.taskIds) ? council.taskIds : []).filter((tid) => {
+        const t = (team.tasks || []).find((x) => x && String(x.id || '').toUpperCase() === String(tid || '').toUpperCase());
+        return !t || t.status !== 'cancelled';
+      });
+      this._autoVerifyEvidenceForProject(
+        team,
+        acceptTaskIds.length ? acceptTaskIds : (team.activeProposition?.taskIds || []),
+        { verifiedBy: 'reviewer', note: `验收商议 ${council.id} 经人类批准通过` },
+      );
+    }
     council.turns.push({
       round: council.round,
       role: 'user',
@@ -5675,6 +5737,16 @@ export class TeamCoordinator extends EventEmitter {
       return out;
     } catch (err) {
       throw swarmInputError(err);
+    }
+  }
+
+  _autoVerifyEvidenceForProject(team, taskIds, opts = {}) {
+    try {
+      ensureSwarmContainers(team);
+      return autoVerifyEvidenceForTasks(team, taskIds, opts);
+    } catch (err) {
+      log('warn', 'team.auto_verify_evidence', { message: err?.message || String(err) });
+      return { ok: false, verifiedIds: [], count: 0 };
     }
   }
 
@@ -6798,6 +6870,11 @@ export class TeamCoordinator extends EventEmitter {
     if (prop.triggerReason === 'commit_pr') {
       prop.stage = 'accepted';
       prop.completedAt = Date.now();
+      this._autoVerifyEvidenceForProject(
+        team,
+        propTasks.filter((t) => t.status === 'done').map((t) => t.id),
+        { verifiedBy: 'reviewer', note: `命题 ${prop.id} Commit/PR 单阶段评审验收收尾` },
+      );
       this.pushFeed(team, {
         type: 'council',
         from: 'system',
@@ -7404,7 +7481,9 @@ export class TeamCoordinator extends EventEmitter {
       const active = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
       if (active.length > 0 && project) {
         const snapshot = this.buildWaitSnapshot(project.id);
+        let supervisorNotified = false;
         for (const w of active) {
+          if (!w.observerOnly) supervisorNotified = true;
           w.cleanup();
           w.resolve({
             ok: true,
@@ -7417,7 +7496,7 @@ export class TeamCoordinator extends EventEmitter {
             snapshot,
           });
         }
-        return { ok: true, outOfBand: true };
+        if (supervisorNotified) return { ok: true, outOfBand: true };
       }
     }
     if (supLive && fallbackText) {
