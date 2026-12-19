@@ -139,16 +139,83 @@ export async function readProjectGitInfo(rootCwd) {
   }
 }
 
+const SUB_GIT_REPO_SKIP = new Set(['node_modules', 'venv', '.venv', 'runs', 'outputs', 'data', 'logs', 'cache', 'packs']);
+
+function listDirectSubGitRepos(dir) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const repos = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith('.')) continue;
+    if (SUB_GIT_REPO_SKIP.has(entry.name)) continue;
+    const child = path.join(dir, entry.name);
+    try {
+      fs.lstatSync(path.join(child, '.git'));
+      repos.push({ name: entry.name, path: child });
+    } catch {
+      // Not a git repository.
+    }
+  }
+  return repos.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function resolveWorktreeTop(dir, git, revParseTimeout = 2500) {
+  try {
+    const top = String(await git(['rev-parse', '--show-toplevel'], dir, revParseTimeout) || '').trim();
+    if (top) return top;
+  } catch {
+    // Parent directory may be a workspace shell; inspect direct child repositories below.
+  }
+  const subRepos = listDirectSubGitRepos(dir);
+  if (subRepos.length === 1) {
+    try {
+      const top = String(await git(['rev-parse', '--show-toplevel'], subRepos[0].path, revParseTimeout) || '').trim();
+      if (top) return top;
+    } catch {
+      // Fall through to the standard not-a-git-repo error.
+    }
+  } else if (subRepos.length > 1) {
+    throw new ProjectError(
+      400,
+      `当前 Project 目录不是 Git 仓库，但发现 ${subRepos.length} 个子 Git 仓库：${subRepos.map((r) => r.name).join('、')}。请通过 --cwd 指定具体子仓库路径后重试。`,
+    );
+  }
+  throw new ProjectError(400, '当前 Project 目录不是 Git 仓库，无法创建独立 Worktree。');
+}
+
+function worktreeUniqueSuffix() {
+  const rand = randomUUID().replace(/-/g, '').slice(0, 4);
+  return `${Date.now().toString(36)}-${rand}`;
+}
+
+function parseWorktreePaths(raw) {
+  const paths = new Set();
+  for (const line of String(raw || '').split('\n')) {
+    if (!line.startsWith('worktree ')) continue;
+    const p = line.slice('worktree '.length).trim();
+    if (!p) continue;
+    paths.add(p);
+    try {
+      paths.add(fs.realpathSync(p));
+    } catch {
+      // Path may already be gone (stale metadata).
+    }
+  }
+  return paths;
+}
+
 // Create an isolated git worktree sibling to the repository for parallel multi-session editing.
-export async function createProjectWorktree(rootCwd, rawSlug = '') {
+export async function createProjectWorktree(rootCwd, rawSlug = '', opts = {}) {
+  const git = typeof opts?.runGit === 'function' ? opts.runGit : runGit;
+  const timeoutMs = Number.isFinite(opts?.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 45000;
   const dir = normAbsPath(rootCwd);
   if (!dir || !fs.existsSync(dir)) throw new ProjectError(400, 'Project 目录不存在，无法创建 Git Worktree。');
-  let top;
-  try {
-    top = (await runGit(['rev-parse', '--show-toplevel'], dir, 2500)).trim();
-  } catch {
-    throw new ProjectError(400, '当前 Project 目录不是 Git 仓库，无法创建独立 Worktree。');
-  }
+  const top = await resolveWorktreeTop(dir, git, 2500);
   const repoName = path.basename(top).replace(/[^A-Za-z0-9._-]+/g, '-') || 'repo';
   const cleanSlug = String(rawSlug || '')
     .toLowerCase()
@@ -164,25 +231,85 @@ export async function createProjectWorktree(rootCwd, rawSlug = '') {
     wtPath = path.join(wtRoot, `${repoName}-${cleanSlug}-${i}`);
     branch = `fmux/${cleanSlug}-${i}`;
   }
-  try {
-    await runGit(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, 8000);
-  } catch (err) {
-    // Fallback to detached HEAD if branch name already exists.
+  const existedBefore = fs.existsSync(wtPath);
+
+  const pruneWorktrees = async () => {
     try {
-      await runGit(['worktree', 'add', '--detach', wtPath, 'HEAD'], top, 8000);
-      branch = 'detached';
-    } catch (err2) {
-      throw new ProjectError(500, `创建 Git Worktree 失败：${err2.stderr || err2.message || err.message}`);
+      await git(['worktree', 'prune'], top, timeoutMs);
+    } catch {
+      // Best-effort cleanup of stale worktree metadata.
+    }
+  };
+  const isRegisteredWorktree = async (candidate) => {
+    try {
+      const raw = await git(['worktree', 'list', '--porcelain'], top, timeoutMs);
+      const listed = parseWorktreePaths(raw);
+      let resolved = path.resolve(candidate);
+      try {
+        resolved = fs.realpathSync(candidate);
+      } catch {
+        // Fall back to resolved path.
+      }
+      return listed.has(candidate) || listed.has(resolved);
+    } catch {
+      // If we cannot inspect the registry, do not risk deleting a live worktree.
+      return true;
+    }
+  };
+  const cleanupPartial = async (candidate) => {
+    if (!fs.existsSync(candidate)) return;
+    if (await isRegisteredWorktree(candidate)) return;
+    try {
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      // Retry below will still pick a fresh path.
+    }
+  };
+  const nextUniqueTarget = () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const suffix = worktreeUniqueSuffix();
+      const nextPath = path.join(wtRoot, `${repoName}-${cleanSlug}-${suffix}`);
+      if (!fs.existsSync(nextPath)) return { path: nextPath, branch: `fmux/${cleanSlug}-${suffix}` };
+    }
+    const suffix = `${Date.now().toString(36)}-${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    return { path: path.join(wtRoot, `${repoName}-${cleanSlug}-${suffix}`), branch: `fmux/${cleanSlug}-${suffix}` };
+  };
+
+  try {
+    await git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, timeoutMs);
+    return { path: wtPath, branch };
+  } catch {
+    await pruneWorktrees();
+    if (!existedBefore) await cleanupPartial(wtPath);
+
+    // Retry once with a unique timestamp+random branch/path instead of falling back to detached HEAD.
+    const retry = nextUniqueTarget();
+    wtPath = retry.path;
+    branch = retry.branch;
+    try {
+      await git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, timeoutMs);
+      return { path: wtPath, branch };
+    } catch {
+      await pruneWorktrees();
+      await cleanupPartial(wtPath);
+      // Only if creating a new branch still fails, fall back to detached HEAD on a fresh clean path.
+      const detached = nextUniqueTarget();
+      wtPath = detached.path;
+      try {
+        await git(['worktree', 'add', '--detach', wtPath, 'HEAD'], top, timeoutMs);
+        return { path: wtPath, branch: 'detached' };
+      } catch (err2) {
+        throw new ProjectError(500, `创建 Git Worktree 失败：${err2.stderr || err2.message || err2}`);
+      }
     }
   }
-  return { path: wtPath, branch };
 }
 
 export async function removeProjectWorktree(rootCwd, wtPath, branch = '') {
   const dir = normAbsPath(rootCwd);
   if (!dir || !wtPath) return false;
   try {
-    const top = (await runGit(['rev-parse', '--show-toplevel'], dir, 2000)).trim();
+    const top = await resolveWorktreeTop(dir, runGit, 2000);
     if (!top) return false;
     await runGit(['worktree', 'remove', '--force', wtPath], top, 5000).catch(() => {});
     if (branch && branch !== 'detached' && branch.startsWith('fmux/')) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import path from 'node:path';
 import { loadConfig } from '../src/config.mjs';
 import { callControl } from '../src/control.mjs';
 
@@ -30,7 +31,7 @@ const USAGE = `fmuxctl — control the running fmux
                                           show project supervisor, workers, task board, and recent events
   fmuxctl team init <session> [--project P] [--no-inject]
                                           designate an existing session as project Supervisor
-  fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--task T-01] [--force] [--prompt TEXT]
+  fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--cwd DIR] [--task T-01] [--force] [--prompt TEXT]
                                           launch a temporary worker session (default --agent dsh, auto-retired when done, resumable on demand)
   fmuxctl team retire <worker> [--project P] [--reason TEXT] [--force]
                                           kill a Lead-spawned temporary worker & save its conversation ID (user sessions protected)
@@ -477,6 +478,7 @@ async function main() {
         return printAck(await call('team.supervisor', { project, cwd, sessionRef, spawn, name: sessionRef, agent, prompt, injectProtocol }));
       }
       if (sub === 'spawn') {
+        const spawnCwd = take(args, '--cwd');
         const agent = take(args, '--agent') || 'dsh';
         const role = take(args, '--role') || '';
         const taskId = take(args, '--task') || '';
@@ -489,7 +491,8 @@ async function main() {
         const injectContext = !has(args, '--no-context');
         const name = args.shift() || '';
         const finalPrompt = prompt || args.join(' ');
-        return printAck(await call('team.spawn', { project, cwd, name, agent, role, taskId, taskTitle, prompt: finalPrompt, model, effort, useWorktree, injectContext, force }));
+        const spawnCwdAbs = spawnCwd ? path.resolve(cwd, spawnCwd) : cwd;
+        return printAck(await call('team.spawn', { project, cwd: spawnCwdAbs, name, agent, role, taskId, taskTitle, prompt: finalPrompt, model, effort, useWorktree, injectContext, force }));
       }
       if (sub === 'assign') {
         const taskId = take(args, '--task') || '';

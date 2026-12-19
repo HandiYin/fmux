@@ -2196,7 +2196,17 @@ export class TeamCoordinator extends EventEmitter {
     let targetCwd = String(cwd || project.rootCwd || '~').trim() || '~';
     let worktree = null;
     if (useWorktree && project.rootCwd) {
-      worktree = await createProjectWorktree(project.rootCwd, name || role || 'worker');
+      let wtBase = project.rootCwd;
+      const projectRootNorm = normDir(project.rootCwd);
+      const requestedCwdNorm = normDir(cwd);
+      if (projectRootNorm && requestedCwdNorm && isSameOrInside(requestedCwdNorm, projectRootNorm)) {
+        try {
+          if (fs.statSync(requestedCwdNorm).isDirectory()) wtBase = requestedCwdNorm;
+        } catch {
+          // Fall back to project root when the requested cwd does not exist.
+        }
+      }
+      worktree = await createProjectWorktree(wtBase, name || role || 'worker');
       targetCwd = worktree.path;
     }
 

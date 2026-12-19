@@ -613,7 +613,7 @@ export function createControlApi(router) {
       const { project = '', cwd = '', name = '', agent = 'codex', role = '', prompt = '', taskId = '', taskTitle = '', model = '', effort = '', useWorktree = false, injectContext = true, spawnedBy = 'supervisor', force = false } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = resolveScopedTeamProject(params, { project, cwd });
-      return router.team.spawnWorker(p.id, { name, agent, role, prompt, taskId, taskTitle, model, effort, useWorktree, injectContext, spawnedBy, force });
+      return router.team.spawnWorker(p.id, { name, agent, role, prompt, taskId, taskTitle, model, effort, useWorktree, cwd, injectContext, spawnedBy, force });
     },
     'team.retire': async (params = {}) => {
       const { project = '', cwd = '', workerRef = '', reason = '', force = false, actor = 'Supervisor' } = params;
