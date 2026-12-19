@@ -620,9 +620,9 @@ export function createProjectStore(stateDir) {
     return assignments[id] === DETACHED_MARK ? null : (assignments[id] || null);
   }
 
-  // Super-admin identity MUST be the unique stable session identifier
-  // (hubLogicalId || logicalId || key), never a mutable/volatile display name or
-  // tmuxSession name that any ordinary session could adopt by renaming itself.
+  // Super-admin identity MUST be the registry-resolved canonical key (`session.key`),
+  // never a mutable display/tmuxSession name. If `hubLogicalId` is present and conflicts
+  // with `session.key` (e.g. a hijacked tmux option), refuse to grant super-admin.
   function superadminIdentity(sessionOrId) {
     if (typeof sessionOrId === 'string') return sessionOrId.trim();
     if (!sessionOrId || typeof sessionOrId !== 'object') return '';
@@ -631,10 +631,13 @@ export function createProjectStore(stateDir) {
         .map((item) => String(item ?? '').trim())
         .filter(Boolean),
     );
-    for (const raw of [sessionOrId.hubLogicalId, sessionOrId.logicalId, sessionOrId.key]) {
-      const id = String(raw ?? '').trim();
-      if (!id) continue;
-      if (displayNames.has(id)) continue;
+    const key = String(sessionOrId.key ?? '').trim();
+    const hubId = String(sessionOrId.hubLogicalId ?? '').trim();
+    const logicalId = String(sessionOrId.logicalId ?? '').trim();
+    const isLogical = (v) => /^session:[0-9a-f-]+$/i.test(v);
+    if (isLogical(key) && isLogical(hubId) && hubId !== key) return '';
+    for (const id of [isLogical(key) ? key : '', hubId, logicalId, key]) {
+      if (!id || displayNames.has(id)) continue;
       return id;
     }
     return '';

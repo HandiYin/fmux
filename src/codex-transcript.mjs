@@ -60,57 +60,62 @@ export function createCodexLocator({ home = defaultCodexHome(), hostname = os.ho
     }
   }
 
+  const scanCache = new Map(); // root -> { at, byId: Map<id, string[]> }
+
   function rollout(root, id) {
-    const key = `${root}:${id}`;
-    const cached = paths.get(key);
-    if (cached) {
-      if (fs.existsSync(cached)) return cached;
-      paths.delete(key);
-    }
     const now = Date.now();
-    const suffix = `-${id}.jsonl`;
-    // Newly opened threads live in today's (or yesterday's, across midnight) directory.
-    // Check those shallow directories first so the 2s poll stays O(1) on large histories.
-    const recentMatches = [];
-    for (const recentDir of [dayDir(root, now), dayDir(root, now - DAY_MS)]) {
+    const tid = String(id || '').toLowerCase();
+    if (!tid) return null;
+    const suffix = `-${tid}.jsonl`;
+    const recentDirs = new Set([dayDir(root, now), dayDir(root, now - DAY_MS)]);
+    // 1) Always check today's & yesterday's shallow directories so brand-new rollouts bind
+    //    immediately on the next poll (and duplicates in recent dirs fail closed at once).
+    const found = new Set();
+    for (const recentDir of recentDirs) {
       try {
         for (const name of fs.readdirSync(recentDir)) {
-          if (name.startsWith('rollout-') && name.endsWith(suffix)) {
-            recentMatches.push(path.join(recentDir, name));
+          if (name.startsWith('rollout-') && name.toLowerCase().endsWith(suffix)) {
+            found.add(path.join(recentDir, name));
           }
         }
       } catch {
         // day directory does not exist yet
       }
     }
-    if (recentMatches.length === 1) {
-      setBounded(paths, key, recentMatches[0], MAX_ROLLOUT_CACHE);
-      misses.delete(key);
-      return recentMatches[0];
-    }
-    if (recentMatches.length > 1) return null;
-    const missedAt = misses.get(key);
-    if (missedAt !== undefined) {
-      if (now - missedAt < ROLLOUT_MISS_TTL_MS) return null;
-      misses.delete(key);
-    }
-    // A resumed session may be months old. Its creation date is not the process start date.
-    const dir = path.join(root, 'sessions');
-    try {
-      const matches = fs.readdirSync(dir, { recursive: true })
-        .filter((f) => path.basename(f).startsWith('rollout-') && f.endsWith(suffix));
-      if (matches.length !== 1) {
-        setBounded(misses, key, now, MAX_ROLLOUT_MISSES);
-        return null;
+    if (found.size > 1) return null;
+    // 2) Maintain a 5s-TTL global index of all rollout files under sessions/ so 2s polls
+    //    never trigger repeated recursive scans while still enforcing global uniqueness
+    //    across recent + historical directories.
+    let scan = scanCache.get(root);
+    if (!scan || now - scan.at >= ROLLOUT_MISS_TTL_MS) {
+      const byId = new Map();
+      const dir = path.join(root, 'sessions');
+      try {
+        for (const rel of fs.readdirSync(dir, { recursive: true })) {
+          const base = path.basename(rel);
+          if (!base.startsWith('rollout-') || !base.endsWith('.jsonl')) continue;
+          const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(base);
+          if (!m) continue;
+          const fileId = m[1].toLowerCase();
+          const full = path.join(dir, rel);
+          const arr = byId.get(fileId);
+          if (arr) arr.push(full);
+          else byId.set(fileId, [full]);
+        }
+      } catch {
+        // sessions dir missing
       }
-      const file = path.join(dir, matches[0]);
-      setBounded(paths, key, file, MAX_ROLLOUT_CACHE);
-      misses.delete(key);
-      return file;
-    } catch {
-      setBounded(misses, key, now, MAX_ROLLOUT_MISSES);
-      return null;
+      scan = { at: now, byId };
+      scanCache.set(root, scan);
     }
+    for (const p of scan.byId.get(tid) || []) {
+      if (fs.existsSync(p)) found.add(p);
+    }
+    if (found.size !== 1) return null;
+    const [only] = found;
+    setBounded(paths, `${root}:${tid}`, { file: only, at: now }, MAX_ROLLOUT_CACHE);
+    misses.delete(`${root}:${tid}`);
+    return only;
   }
 
   return async (pid, hint = {}) => {

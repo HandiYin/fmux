@@ -66,13 +66,13 @@ test('codex rollout lookup checks today/yesterday shallowly and uses a negative 
     const newLock = writeLock(newId);
     opened = [newLock];
     assert.equal(await locate(1, {}), null);
-    assert.equal(recursiveCalls, 2, 'first miss performs one full recursive scan');
+    assert.equal(recursiveCalls, 1, 'shared 5s global index avoids extra recursive scan on miss');
     assert.equal(await locate(1, {}), null);
-    assert.equal(recursiveCalls, 2, 'negative cache suppresses repeated recursive scans within TTL');
+    assert.equal(recursiveCalls, 1, 'shared 5s global index suppresses repeated recursive scans within TTL');
 
     const newFile = writeRollout(newId, localDay());
     assert.equal(await locate(1, {}), newFile);
-    assert.equal(recursiveCalls, 2, 'today directory shallow check finds the new rollout despite negative cache');
+    assert.equal(recursiveCalls, 1, 'today directory shallow check finds the new rollout without extra recursive scan');
   } finally {
     fs.readdirSync = originalReaddirSync;
   }

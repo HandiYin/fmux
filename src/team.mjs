@@ -3430,7 +3430,7 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
     let unblocked = [];
-    if (task.status === 'done') {
+    if (patch?.status !== undefined && task.status === 'done') {
       this._autoVerifyEvidenceForProject(team, [task.id], {
         verifiedBy: 'supervisor',
         note: `主管已将任务 ${task.id} 标记为 done`,
@@ -3835,6 +3835,9 @@ export class TeamCoordinator extends EventEmitter {
     }
     if (!worker && !retiredTarget) throw new TeamError(404, `找不到目标 Worker 会话: ${workerRef}`);
     if (worker) this.assertSessionInProject(project.id, worker, '派发任务');
+    if (worker && worker.kind === 'shell') {
+      throw new TeamError(409, `目标会话「${worker.name}」当前处于 shell 状态，已拒绝注入任务指令以避免被当作 bash 命令执行。`);
+    }
 
     const targetSid = worker ? sessionProjectIdentity(worker) : retiredTarget.id;
     const targetName = worker ? worker.name : retiredTarget.name;
@@ -5769,9 +5772,11 @@ export class TeamCoordinator extends EventEmitter {
 
   _acceptanceDoneTaskIds(team, council) {
     const councilIds = Array.isArray(council?.taskIds) ? council.taskIds : [];
+    const sameProp = !council?.propositionId
+      || (team?.activeProposition?.id && council.propositionId === team.activeProposition.id);
     const scopeIds = councilIds.length
       ? councilIds
-      : (Array.isArray(team?.activeProposition?.taskIds) ? team.activeProposition.taskIds : []);
+      : (sameProp && Array.isArray(team?.activeProposition?.taskIds) ? team.activeProposition.taskIds : []);
     const wanted = new Set(
       scopeIds.map((id) => String(id || '').trim().toUpperCase()).filter(Boolean),
     );
