@@ -14,6 +14,25 @@ const threadLock = (file) => {
 const sameCwd = (a, b) => typeof a === 'string' && typeof b === 'string'
   && (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 
+const MAX_ROLLOUT_CACHE = 500;
+const MAX_ROLLOUT_MISSES = 500;
+const ROLLOUT_MISS_TTL_MS = 5000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function dayDir(root, timestamp) {
+  const d = new Date(timestamp);
+  const yyyy = String(d.getFullYear());
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return path.join(root, 'sessions', yyyy, mm, dd);
+}
+
+function setBounded(map, key, value, limit) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value);
+}
+
 // New Codex TUIs use a shared app-server, so the TUI no longer holds its rollout open.
 // Match its displayed name to a unique indexed thread ID, never to the newest file in a cwd.
 // Missing/ambiguous identity is deliberately unbound: forwarding another thread is worse
@@ -21,6 +40,7 @@ const sameCwd = (a, b) => typeof a === 'string' && typeof b === 'string'
 export function createCodexLocator({ home = defaultCodexHome(), hostname = os.hostname(), files = openFiles, cwdOf = procCwd } = {}) {
   const indexes = new Map();
   const paths = new Map();
+  const misses = new Map();
 
   function names(root) {
     const file = path.join(root, 'session_index.jsonl');
@@ -43,17 +63,52 @@ export function createCodexLocator({ home = defaultCodexHome(), hostname = os.ho
   function rollout(root, id) {
     const key = `${root}:${id}`;
     const cached = paths.get(key);
-    if (cached && fs.existsSync(cached)) return cached;
+    if (cached) {
+      if (fs.existsSync(cached)) return cached;
+      paths.delete(key);
+    }
+    const now = Date.now();
+    const suffix = `-${id}.jsonl`;
+    // Newly opened threads live in today's (or yesterday's, across midnight) directory.
+    // Check those shallow directories first so the 2s poll stays O(1) on large histories.
+    const recentMatches = [];
+    for (const recentDir of [dayDir(root, now), dayDir(root, now - DAY_MS)]) {
+      try {
+        for (const name of fs.readdirSync(recentDir)) {
+          if (name.startsWith('rollout-') && name.endsWith(suffix)) {
+            recentMatches.push(path.join(recentDir, name));
+          }
+        }
+      } catch {
+        // day directory does not exist yet
+      }
+    }
+    if (recentMatches.length === 1) {
+      setBounded(paths, key, recentMatches[0], MAX_ROLLOUT_CACHE);
+      misses.delete(key);
+      return recentMatches[0];
+    }
+    if (recentMatches.length > 1) return null;
+    const missedAt = misses.get(key);
+    if (missedAt !== undefined) {
+      if (now - missedAt < ROLLOUT_MISS_TTL_MS) return null;
+      misses.delete(key);
+    }
     // A resumed session may be months old. Its creation date is not the process start date.
     const dir = path.join(root, 'sessions');
     try {
       const matches = fs.readdirSync(dir, { recursive: true })
-        .filter((f) => path.basename(f).startsWith('rollout-') && f.endsWith(`-${id}.jsonl`));
-      if (matches.length !== 1) return null;
+        .filter((f) => path.basename(f).startsWith('rollout-') && f.endsWith(suffix));
+      if (matches.length !== 1) {
+        setBounded(misses, key, now, MAX_ROLLOUT_MISSES);
+        return null;
+      }
       const file = path.join(dir, matches[0]);
-      paths.set(key, file);
+      setBounded(paths, key, file, MAX_ROLLOUT_CACHE);
+      misses.delete(key);
       return file;
     } catch {
+      setBounded(misses, key, now, MAX_ROLLOUT_MISSES);
       return null;
     }
   }

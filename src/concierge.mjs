@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { log, oneLine } from './util.mjs';
 
+const MAX_BUFFER_CHARS = 1024 * 1024;
+
 // The pi agent that answers when the chat is not attached to a session.
 // It runs as `pi --mode rpc` and manages sessions through the fmuxctl CLI.
 // Emits: start, text(delta), tool({name, summary}), end({error}).
@@ -32,6 +34,16 @@ export class Concierge extends EventEmitter {
     child.stdout.on('data', (chunk) => this.onData(chunk));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => log('warn', 'concierge.stderr', { text: oneLine(chunk, 300) }));
+    child.stdin.on('error', (err) => {
+      log('warn', 'concierge.stdin', {
+        code: err?.code || '',
+        message: oneLine(err?.message || String(err), 200),
+      });
+      if (this.child !== child) return;
+      try { child.stdin?.destroy?.(); } catch { /* already closed */ }
+      this.buffer = '';
+      this.onExit(child, this.busy ? `pi stdin 已断开（${err?.code || err?.message || 'unknown'}）` : null);
+    });
     child.on('error', (err) => this.onExit(child, `无法启动 pi：${err.message}`));
     child.on('exit', (code, signal) => this.onExit(child, this.busy ? `pi 进程退出（${signal || code}）` : null));
   }
@@ -61,6 +73,10 @@ export class Concierge extends EventEmitter {
         continue;
       }
       this.onEvent(event);
+    }
+    if (this.buffer.length > MAX_BUFFER_CHARS) {
+      log('warn', 'concierge.buffer_overflow', { length: this.buffer.length, limit: MAX_BUFFER_CHARS });
+      this.buffer = this.buffer.slice(-Math.floor(MAX_BUFFER_CHARS / 2));
     }
   }
 
@@ -102,7 +118,27 @@ export class Concierge extends EventEmitter {
 
   send(command) {
     this.ensure();
-    this.child.stdin.write(JSON.stringify(command) + '\n');
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (!stdin?.writable) {
+      log('warn', 'concierge.stdin_unwritable', { pid: child?.pid || null });
+      if (child) this.onExit(child, this.busy ? 'pi stdin 不可写' : null);
+      return false;
+    }
+    try {
+      stdin.write(JSON.stringify(command) + '\n');
+      return true;
+    } catch (err) {
+      log('warn', 'concierge.write', {
+        code: err?.code || '',
+        message: oneLine(err?.message || String(err), 200),
+      });
+      if (child && this.child === child) {
+        try { stdin.destroy?.(); } catch { /* already closed */ }
+        this.onExit(child, this.busy ? `pi 写入失败（${err?.code || err?.message || 'unknown'}）` : null);
+      }
+      return false;
+    }
   }
 
   // A message that arrives during a run is steered into it instead of being rejected.

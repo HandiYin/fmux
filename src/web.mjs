@@ -559,32 +559,40 @@ export function startWebServer({
   // In-place hot restart for an AGY session after account switch: terminate the old agy
   // process (verified to sit directly under the pane's shell) and relaunch in the same pane
   // with the same conversation/model, keeping tmux pane and project ownership intact.
+  const relaunchInFlight = new Set();
   async function relaunchAgyInPlace(session, plan) {
-    const pid = Number(session?.agentPid);
-    if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'no-agent-pid' };
-    if (!(await psParentIsShell(pid))) return { ok: false, reason: 'parent-not-shell' };
-    let exited = false;
+    const key = session?.key;
+    if (key && relaunchInFlight.has(key)) return { ok: false, reason: 'relaunch-in-progress' };
+    if (key) relaunchInFlight.add(key);
     try {
-      process.kill(pid, 'SIGTERM');
-    } catch (err) {
-      if (err?.code !== 'ESRCH') return { ok: false, reason: `kill-failed:${err?.code || err?.message || 'unknown'}` };
-      exited = true;
-    }
-    if (!exited) {
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline) {
-        if (!pidIsAlive(pid)) {
-          exited = true;
-          break;
-        }
-        await sleep(100);
+      const pid = Number(session?.agentPid);
+      if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'no-agent-pid' };
+      if (!(await psParentIsShell(pid))) return { ok: false, reason: 'parent-not-shell' };
+      let exited = false;
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch (err) {
+        if (err?.code !== 'ESRCH') return { ok: false, reason: `kill-failed:${err?.code || err?.message || 'unknown'}` };
+        exited = true;
       }
-      if (!exited && !pidIsAlive(pid)) exited = true;
+      if (!exited) {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          if (!pidIsAlive(pid)) {
+            exited = true;
+            break;
+          }
+          await sleep(100);
+        }
+        if (!exited && !pidIsAlive(pid)) exited = true;
+      }
+      if (!exited) return { ok: false, reason: 'old-process-did-not-exit' };
+      await router.tmux.sendText(session.key, plan.command, { keys: true });
+      router.touchAttached?.(session);
+      return { ok: true };
+    } finally {
+      if (key) relaunchInFlight.delete(key);
     }
-    if (!exited) return { ok: false, reason: 'old-process-did-not-exit' };
-    await router.tmux.sendText(session.key, plan.command, { keys: true });
-    router.touchAttached?.(session);
-    return { ok: true };
   }
 
   function scheduleAutoHandoff(session) {
@@ -2312,7 +2320,7 @@ export function startWebServer({
             return sendJson(res, status, { error: msg, reason: plan.reason });
           }
           const out = await relaunchAgyInPlace(session, plan);
-          if (!out.ok) return sendJson(res, 409, { error: `无法热重启会话：${out.reason}`, reason: out.reason });
+          if (!out.ok) return sendJson(res, 409, { ok: false, error: `无法热重启会话：${out.reason}`, reason: out.reason });
           setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 400);
           broadcast({ immediate: true });
           sendJson(res, 200, { ok: true, key: session.key, conversationId: plan.conversationId, model: plan.model });

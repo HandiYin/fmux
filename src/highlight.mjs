@@ -6,6 +6,49 @@ import { log } from './util.mjs';
 // Agentboard-style semantic highlighter backed by DeepSeek API (fast model) with instant
 // local fallback and zero content hashing.
 
+const DEEPSEEK_TIMEOUT_MS = 25000;
+
+function deepSeekModelBody(model) {
+  return model === 'deepseek-flash'
+    ? { model, thinking: { type: 'disabled' } }
+    : { model };
+}
+
+function parseJsonObjectText(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) s = fence[1].trim();
+  s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  for (let start = s.indexOf('{'); start >= 0; start = s.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < s.length; i++) {
+      const ch = s[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(s.slice(start, i + 1));
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 const HL_MARKS = `"marks": a strictly selective list of {"q": "...", "k": "..."} highlighting ONLY the key conclusions so a busy reader grasps the bottom line in 2 seconds.
 q: exact verbatim phrase copied character for character from the message, in its own language, without ** or \` marks. Keep each phrase tight (at most 14 words, or 28 Chinese characters). Never copy a whole paragraph.
 k is one of:
@@ -352,36 +395,47 @@ export function createHighlighter({
     const tryModels = model === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-chat'] : [model];
     let lastErr;
     for (const m of tryModels) {
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
-        body: JSON.stringify({
-          model: m,
-          temperature: 0.1,
-          max_tokens: 900,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: 'You extract verbatim highlight quotes and concise TL;DR summaries in strict JSON.' },
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-      if (res.ok) {
+      let res;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
+          signal: AbortSignal.timeout(DEEPSEEK_TIMEOUT_MS),
+          body: JSON.stringify({
+            ...deepSeekModelBody(m),
+            temperature: 0.1,
+            max_tokens: 900,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: 'You extract verbatim highlight quotes and concise TL;DR summaries in strict JSON.' },
+              { role: 'user', content: prompt },
+            ],
+          }),
+        });
+      } catch (err) {
+        lastErr = err;
+        continue;
+      }
+      if (!res.ok) {
+        lastErr = new Error(`DeepSeek HTTP ${res.status}`);
+        if (res.status !== 400 && res.status !== 404) break;
+        continue;
+      }
+      try {
         const data = await res.json();
         const raw = data.choices?.[0]?.message?.content || '';
-        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error('DeepSeek returned non-JSON highlight payload');
-        const parsed = JSON.parse(jsonMatch[0]);
+        const parsed = parseJsonObjectText(raw);
+        if (!parsed) throw new Error('DeepSeek returned non-JSON highlight payload');
         return {
           marks: cleanMarks(parsed.marks, text),
           tldr: isLong ? cleanTldr(parsed.tldr, text) : '',
           source: `deepseek:${m}`,
         };
+      } catch (err) {
+        lastErr = err;
       }
-      lastErr = new Error(`DeepSeek HTTP ${res.status}`);
-      if (res.status !== 400 && res.status !== 404) break;
     }
-    throw lastErr;
+    throw lastErr || new Error('DeepSeek highlight request failed');
   }
 
   async function callDeepSeekThought(text, tools, keyVal, { live = false } = {}) {
@@ -393,31 +447,42 @@ export function createHighlighter({
     const maxTokens = live ? 320 : 450;
     let lastErr;
     for (const m of tryModels) {
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
-        body: JSON.stringify({
-          model: m,
-          temperature: 0.1,
-          max_tokens: maxTokens,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content: live
-                ? '你是 AI 思维链实时总结助手。当前思考仍在进行中，请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-3 条进展要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。'
-                : '你是 AI 思维链总结助手。请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-4 条关键要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。',
-            },
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-      if (res.ok) {
+      let res;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
+          signal: AbortSignal.timeout(DEEPSEEK_TIMEOUT_MS),
+          body: JSON.stringify({
+            ...deepSeekModelBody(m),
+            temperature: 0.1,
+            max_tokens: maxTokens,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content: live
+                  ? '你是 AI 思维链实时总结助手。当前思考仍在进行中，请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-3 条进展要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。'
+                  : '你是 AI 思维链总结助手。请将思维链提炼为简洁、自然、通俗的简体中文主线与 2-4 条关键要点。无论原文是英文、中英混合还是中文，必须全部使用简体中文输出（仅可保留必要的文件路径、代码标识符、命令名或专有名词，严禁输出英文整句），严禁编造原文或已调用工具中不存在的数字、指标、文件名或命令，严格只输出合法 JSON。',
+              },
+              { role: 'user', content: prompt },
+            ],
+          }),
+        });
+      } catch (err) {
+        lastErr = err;
+        continue;
+      }
+      if (!res.ok) {
+        lastErr = new Error(`DeepSeek HTTP ${res.status}`);
+        if (res.status !== 400 && res.status !== 404) break;
+        continue;
+      }
+      try {
         const data = await res.json();
         const raw = data.choices?.[0]?.message?.content || '';
-        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error('DeepSeek returned non-JSON thought summary payload');
-        const parsed = JSON.parse(jsonMatch[0]);
+        const parsed = parseJsonObjectText(raw);
+        if (!parsed) throw new Error('DeepSeek returned non-JSON thought summary payload');
         const cleaned = cleanThoughtSummary(parsed, text, tools);
         if (!cleaned.headline && !cleaned.steps.length) {
           return heuristicThoughtSummary(text, tools);
@@ -428,8 +493,9 @@ export function createHighlighter({
             const rewriteRes = await fetchImpl(url, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyVal}` },
+              signal: AbortSignal.timeout(DEEPSEEK_TIMEOUT_MS),
               body: JSON.stringify({
-                model: m,
+                ...deepSeekModelBody(m),
                 temperature: 0.1,
                 max_tokens: maxTokens,
                 response_format: { type: 'json_object' },
@@ -448,9 +514,8 @@ export function createHighlighter({
             if (rewriteRes.ok) {
               const rewriteData = await rewriteRes.json();
               const rewriteRaw = rewriteData.choices?.[0]?.message?.content || '';
-              const rewriteMatch = rewriteRaw.match(/\{[\s\S]*\}/);
-              if (rewriteMatch) {
-                const rewriteParsed = JSON.parse(rewriteMatch[0]);
+              const rewriteParsed = parseJsonObjectText(rewriteRaw);
+              if (rewriteParsed) {
                 const rewritten = cleanThoughtSummary(rewriteParsed, text, tools);
                 if (rewritten.headline || rewritten.steps.length) {
                   finalCleaned = rewritten;
@@ -466,11 +531,11 @@ export function createHighlighter({
           steps: finalCleaned.steps,
           source: `deepseek:${m}`,
         };
+      } catch (err) {
+        lastErr = err;
       }
-      lastErr = new Error(`DeepSeek HTTP ${res.status}`);
-      if (res.status !== 400 && res.status !== 404) break;
     }
-    throw lastErr;
+    throw lastErr || new Error('DeepSeek thought summary request failed');
   }
 
   const INTERNAL_ORCH_RE = /^(?:\[(?:TEAM EVENT|TEAM TASK|TEAM PEER|COUNCIL|WATCHDOG|RESUMED TEMPORARY WORKER)\b|<TEAM_SUPERVISOR_PROTOCOL\b|<AUTO_COUNCIL_GATE\b)/i;

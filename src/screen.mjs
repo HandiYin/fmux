@@ -105,7 +105,7 @@ function hasDialogContinuationAhead(lines, fromIdx, expected) {
 //     2. Yes, and don't ask again
 //     3. No
 // Also supports AGY ask_question (ASCII `>` cursor + optional checkboxes + `↑/↓ Navigate · enter Select` hint).
-function findNumbered(lines) {
+function findNumbered(lines, screen = lines.join('\n')) {
   let best = null;
   for (let i = 0; i < lines.length; i++) {
     const first = lines[i].match(NUMBERED_RE);
@@ -171,7 +171,7 @@ function findNumbered(lines) {
     if (options.length >= 2 && hasCursor) {
       const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
       const navEnter = multiSelect || NAV_ENTER_RE.test(hint);
-      best = {
+      const candidate = {
         numbered: true,
         navEnter,
         multiSelect,
@@ -180,6 +180,8 @@ function findNumbered(lines) {
         question,
         options: options.map(enrichOption),
       };
+      if (isRecapPromo(candidate, screen)) continue;
+      best = candidate;
     }
   }
   return best;
@@ -190,7 +192,7 @@ function findNumbered(lines) {
 //     Yes, I trust this folder
 //   Enter to confirm · Esc to cancel
 // The hint line is required: an agent's own input box also starts with a cursor.
-function findMenu(lines) {
+function findMenu(lines, screen = lines.join('\n')) {
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = lines[i].match(CURSOR_RE);
     if (!m) continue;
@@ -258,7 +260,9 @@ function findMenu(lines) {
     if (options.length < 2) continue;
     const { progress, question } = extractHeader(lines, start);
     const multiSelect = hasCheckboxes || MULTI_HINT_RE.test(hint);
-    return { numbered: false, navEnter: true, multiSelect, progress, hint, question, options: options.map(enrichOption) };
+    const candidate = { numbered: false, navEnter: true, multiSelect, progress, hint, question, options: options.map(enrichOption) };
+    if (isRecapPromo(candidate, screen)) continue;
+    return candidate;
   }
   return null;
 }
@@ -277,9 +281,7 @@ function isRecapPromo(dialog, screen) {
 
 export function findDialog(screen, window = 36) {
   const lines = screen.split('\n').slice(-window).map(stripBorder);
-  const dialog = findNumbered(lines) || findMenu(lines);
-  if (!dialog) return null;
-  return isRecapPromo(dialog, screen) ? null : dialog;
+  return findNumbered(lines, screen) || findMenu(lines, screen);
 }
 
 // Keys that choose option `index`: its digit (for hotkey-numbered dialogs),
