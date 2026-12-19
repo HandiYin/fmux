@@ -168,20 +168,30 @@ export function createControlApi(router) {
     const pane = String(params._callerPane || '').trim();
     const all = router.registry?.list ? router.registry.list() : [];
 
-    // Unknown/forged _callerPane must fail closed instead of being treated as a privileged host caller.
-    let claimed = null;
-    if (pane) {
-      claimed = all.find((s) => s.key === pane || s.paneId === pane || s.tmuxSession === pane || s.name === pane) || null;
-      if (!claimed) {
-        throw forbidden(`严格项目隔离拦截：调用者窗格「${pane}」不是当前运行的已知会话，拒绝按宿主权限放行。`);
-      }
-    }
-
     // The client PID lets us verify real ancestry via /proc (blocks `env -u TMUX_PANE -u FMUX_SESSION`).
     const callerPid = Number(params._callerPid);
     const ancestor = Number.isInteger(callerPid) && callerPid > 0
       ? findSessionByAncestorPid(callerPid, all)
       : null;
+
+    // Unknown/forged _callerPane must never escalate to privileged host (`null`).
+    // However, shared agent daemons (such as Codex 0.179.0 `codex app-server`) inherit a stale
+    // TMUX_PANE from when the daemon first started and run tool calls outside any tmux pane's
+    // process tree. When no tmux pane ancestor exists AND `_callerCwd` resolves to a registered
+    // project, bind strictly to that project's scope instead of blocking legitimate project work;
+    // otherwise fail closed with 403.
+    let claimed = null;
+    if (pane) {
+      claimed = all.find((s) => s.key === pane || s.paneId === pane || s.tmuxSession === pane || s.name === pane) || null;
+      if (!claimed) {
+        if (!ancestor && params._callerCwd) {
+          const cwdScope = scopeFromCwd(params._callerCwd);
+          if (cwdScope) return cwdScope;
+        }
+        throw forbidden(`严格项目隔离拦截：调用者窗格「${pane}」不是当前运行的已知会话，拒绝按宿主权限放行。`);
+      }
+    }
+
     if (ancestor && claimed && ancestor.key !== claimed.key) {
       throw forbidden(`严格项目隔离拦截：声称的窗格「${claimed.name || claimed.key}」与进程祖先所属会话「${ancestor.name || ancestor.key}」不一致，拒绝伪造调用者身份。`);
     }

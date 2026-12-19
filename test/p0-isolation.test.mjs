@@ -231,3 +231,22 @@ test('P0-C1: new --resume cannot cross project boundaries by ID, title, or exact
   assert.equal(s.h.tmux.created.at(-1).name, 'own-title');
   assert.equal(s.h.tmux.created.at(-1).cwd, s.dirA);
 });
+
+test('P0-B1: stale _callerPane from shared daemon (e.g. codex app-server) binds to _callerCwd project scope, never host', async (t) => {
+  const s = setupIsolation(t);
+  // Stale pane (%27) with no tmux ancestor, running inside project A cwd:
+  // allowed for project A operations, strictly blocked from project B and host ls --all.
+  const staleInProjA = { _callerPane: '%27', _callerCwd: s.dirA };
+  const lsA = await s.h.router.api.ls(staleInProjA);
+  assert.deepEqual(lsA.map((x) => x.name), ['lead-a']);
+  const stA = await s.h.router.api['team.status']({ ...staleInProjA, project: s.projA.id });
+  assert.equal(stA.projectId, s.projA.id);
+  await assert.rejects(() => s.h.router.api['team.status']({ ...staleInProjA, project: s.projB.id }), is403(/严格项目隔离拦截/));
+  await assert.rejects(() => s.h.router.api.ls({ ...staleInProjA, all: true }), is403(/严格项目隔离拦截/));
+
+  // Stale pane outside any registered project must still fail closed with 403.
+  await assert.rejects(
+    () => s.h.router.api.ls({ _callerPane: '%27', _callerCwd: s.outsideDir }),
+    is403(/严格项目隔离拦截/),
+  );
+});
