@@ -373,7 +373,7 @@ export function createControlApi(router) {
     },
     form: async () => ({ messageId: await router.post(router.newSessionForm()) }),
     new: async (params = {}) => {
-      const { name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true } = params;
+      const { name, agent, cwd, prompt, resume, exactResume = false, model = '', effort = '', keepDefaultModel = false, yolo = true, attach = true, createDir = false } = params;
       const scope = resolveCallerScope(params);
       let effectiveCwd = cwd;
       if (scope) {
@@ -424,7 +424,7 @@ export function createControlApi(router) {
           }
         }
       };
-      const session = await router.createSession({ name, agent, cwd: effectiveCwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo, assertAllowedCwd });
+      const session = await router.createSession({ name, agent, cwd: effectiveCwd, prompt, resume, exactResume, model: finalModel, effort: finalEffort, keepDefaultModel, yolo, assertAllowedCwd, createDir });
       if (scope && router.projectStore?.assign) {
         router.projectStore.assign(session, scope.projectId);
       }

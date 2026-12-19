@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandHome, log } from '../util.mjs';
+import { ensureSafeUserDir } from './files.mjs';
 
 const VALID_COLORS = new Set(['cyan', 'amber', 'green', 'violet', 'rose', 'slate']);
 const MAX_CONTEXT_BYTES = 256 * 1024;
@@ -324,7 +325,7 @@ export function createProjectStore(stateDir) {
     return name;
   }
 
-  function validateRootCwd(raw) {
+  function validateRootCwd(raw, { createIfMissing = false } = {}) {
     const trimmed = typeof raw === 'string' ? raw.trim() : '';
     if (!trimmed) return '';
     const expanded = expandHome(trimmed);
@@ -341,6 +342,17 @@ export function createProjectStore(stateDir) {
       return resolved;
     } catch (err) {
       if (err instanceof ProjectError) throw err;
+      if (createIfMissing) {
+        try {
+          const created = ensureSafeUserDir(expanded);
+          if (isBroadProjectRoot(created)) {
+            throw new ProjectError(400, `项目根目录不能设为 HOME 主目录或系统根目录（${created}），请指定具体项目目录以避免跨项目上下文污染。`);
+          }
+          return created;
+        } catch (createErr) {
+          if (createErr instanceof ProjectError) throw createErr;
+        }
+      }
       throw new ProjectError(400, `项目目录不存在：${trimmed}`);
     }
   }
@@ -499,12 +511,12 @@ export function createProjectStore(stateDir) {
     get(id) {
       return state.projects.find((p) => p.id === id) || null;
     },
-    add({ name, rootCwd = '', description = '', color = 'cyan', instructions = '' } = {}) {
+    add({ name, rootCwd = '', description = '', color = 'cyan', instructions = '', createDir } = {}) {
       const now = Date.now();
       const project = {
         id: randomUUID(),
         name: validateName(name),
-        rootCwd: validateRootCwd(rootCwd),
+        rootCwd: validateRootCwd(rootCwd, { createIfMissing: createDir !== false }),
         description: String(description || '').trim().slice(0, 200),
         color: validateColor(color),
         instructions: String(instructions || '').trim().slice(0, 8000),

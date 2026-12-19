@@ -18,7 +18,7 @@ import { DEFAULT_WORKER_AGENT, DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInst
 import { adapters, lastTurns } from './transcript.mjs';
 import { log, sh, sleep } from './util.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
-import { handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
+import { createLocalDir, handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
 import { HandoffCoordinator } from './web/handoff-coordinator.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
@@ -929,6 +929,17 @@ export function startWebServer({
         }
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/api/dirs') {
+        if (!verifySameOriginWrite(req, res)) return;
+        try {
+          const body = await readJsonBody(req, 16 * 1024);
+          const out = createLocalDir({ parentPath: body?.parent, name: body?.name });
+          sendJson(res, 200, { ok: true, created: out.created, path: out.path });
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message });
+        }
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/api/file-meta') {
         const rawPath = url.searchParams.get('path') || '';
         const cwd = url.searchParams.get('cwd') || '';
@@ -1169,6 +1180,7 @@ export function startWebServer({
           effort: body.effort || defaultEffort,
           yolo: body.yolo !== false,
           attach: body.attach !== false,
+          createDir: true,
         });
         const hid = getHiddenSet();
         const cid = sessionHideId(created);
@@ -1643,6 +1655,7 @@ export function startWebServer({
             model: body.model || defaultModel,
             effort: body.effort || defaultEffort,
             yolo: true,
+            createDir: true,
           });
           const live = router.registry.sessions.get(created.key) || created;
           projectStore.assign(live, projId);

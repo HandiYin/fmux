@@ -5,6 +5,7 @@ import { formatCodexModelDisplay, readCodexDefaults } from '../codex.mjs';
 import { compactScreen, findDialog, keysFor } from '../screen.mjs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { expandHome, log, oneLine, quoteArg, sleep } from '../util.mjs';
+import { ensureSafeUserDir } from '../web/files.mjs';
 
 export function newSessionForm(router, error) {
   return cards.newSessionCard({
@@ -68,6 +69,7 @@ async function createSessionOnce(router, {
   effort = '',
   keepDefaultModel = false,
   assertAllowedCwd = null,
+  createDir = false,
 }) {
   const cleanModel = String(model || '').trim();
   const cleanEffort = String(effort || '').trim().toLowerCase();
@@ -120,8 +122,21 @@ async function createSessionOnce(router, {
   if (prefix && !name.startsWith(prefix)) name = prefix + name;
   if (router.tmux.SESSION_NAME_RE && !router.tmux.SESSION_NAME_RE.test(name)) throw new Error('无效的会话名称');
   if (router.registry.allows && !router.registry.allows(name)) throw new Error(`会话 ${name} 被用户的 tmux 过滤设置排除`);
-  const dir = expandHome(cwd || '~');
-  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`目录不存在：${cwd}`);
+  let dir = expandHome(cwd || '~');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    let autoCreated = false;
+    if (createDir === true && !fs.existsSync(dir)) {
+      try {
+        dir = ensureSafeUserDir(dir);
+        autoCreated = true;
+      } catch {
+        autoCreated = false;
+      }
+    }
+    if (!autoCreated && (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory())) {
+      throw new Error(`目录不存在：${cwd}`);
+    }
+  }
   const exists = router.registry.list().some((s) => s.tmuxSession === name);
   if (exists && router.cfg.sessions?.onConflict !== 'replace-idle') throw new Error(`已有叫 ${name} 的会话`);
   const baseRaw = template.replace('{flags}', yolo ? spec.flags || '' : '').replace('{name}', name).replace(/\s+/g, ' ').trim();

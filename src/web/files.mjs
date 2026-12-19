@@ -238,6 +238,161 @@ export function listLocalDirs(rawPath = '~', { showHidden = false } = {}) {
   };
 }
 
+function dirError(message, statusCode = 400) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function isStrictlyInside(child, root) {
+  if (!child || !root) return false;
+  const rel = path.relative(root, child);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function resolveHomeRoot(home) {
+  const rawHome = String(home || '').trim();
+  if (!rawHome) throw dirError('无效的主目录配置');
+  const absHome = path.resolve(rawHome);
+  let realHome;
+  try {
+    realHome = fs.realpathSync(absHome);
+  } catch {
+    throw dirError('主目录不存在');
+  }
+  return { absHome, realHome };
+}
+
+function nearestExistingAncestor(target) {
+  let cur = target;
+  while (cur) {
+    try {
+      fs.lstatSync(cur);
+      return cur;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const up = path.dirname(cur);
+    if (!up || up === cur) return cur;
+    cur = up;
+  }
+  return target;
+}
+
+// Create a new directory directly under an existing parent, restricted to $HOME.
+export function createLocalDir({ parentPath, name, home = os.homedir() } = {}) {
+  const cleanName = typeof name === 'string' ? name : '';
+  if (
+    cleanName.length < 1 || cleanName.length > 120
+    || cleanName === '.' || cleanName === '..'
+    || /[/\\\x00-\x1f\x7f]/.test(cleanName)
+  ) {
+    throw dirError('目录名须为 1–120 个字符，且不能包含 /、\\、控制字符或 . / ..');
+  }
+  const { absHome, realHome } = resolveHomeRoot(home);
+  const rawParent = typeof parentPath === 'string' ? parentPath.trim() : '';
+  if (!rawParent) throw dirError('父目录不能为空');
+  let expandedParent = rawParent;
+  if (expandedParent === '~') expandedParent = absHome;
+  else if (expandedParent.startsWith('~/') || expandedParent.startsWith('~\\')) expandedParent = path.join(absHome, expandedParent.slice(2));
+  if (!path.isAbsolute(expandedParent)) throw dirError('父目录必须是绝对路径');
+  let parentReal;
+  try {
+    const st = fs.statSync(expandedParent);
+    if (!st.isDirectory()) throw dirError('父路径不是文件夹');
+    parentReal = fs.realpathSync(expandedParent);
+  } catch (err) {
+    if (err.statusCode) throw err;
+    throw dirError('父目录不存在');
+  }
+  if (parentReal !== realHome && !isStrictlyInside(parentReal, realHome)) {
+    throw dirError('只能在自己的主目录内新建文件夹');
+  }
+  const target = path.join(parentReal, cleanName);
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(target);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw dirError(`无法检查目标目录：${err.message}`);
+  }
+  if (targetStat) {
+    if (!targetStat.isDirectory()) throw dirError(`目标已存在且不是文件夹：${cleanName}`);
+    return { ok: true, created: false, path: target };
+  }
+  try {
+    fs.mkdirSync(target, { mode: 0o755 });
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      try {
+        if (fs.lstatSync(target).isDirectory()) return { ok: true, created: false, path: target };
+      } catch {}
+      throw dirError(`目标已存在且不是文件夹：${cleanName}`);
+    }
+    throw dirError(`新建目录失败：${err.message}`);
+  }
+  return { ok: true, created: true, path: target };
+}
+
+// Resolve and (recursively) create a user directory that is strictly inside $HOME,
+// verifying the nearest existing ancestor's realpath to block symlink escapes.
+export function ensureSafeUserDir(rawPath, { home = os.homedir() } = {}) {
+  if (typeof rawPath !== 'string') throw dirError('目录路径无效');
+  let input = rawPath.trim();
+  if (!input || input.includes('\0')) throw dirError('目录路径无效');
+  const { absHome, realHome } = resolveHomeRoot(home);
+  if (input === '~') input = absHome;
+  else if (input.startsWith('~/') || input.startsWith('~\\')) input = path.join(absHome, input.slice(2));
+  if (!path.isAbsolute(input)) throw dirError('目录路径必须是绝对路径或 ~ 开头');
+  const target = path.resolve(input);
+  const fsRoot = path.parse(target).root;
+  if (target === fsRoot) throw dirError('不能使用系统根目录');
+  if (target === absHome || target === realHome) throw dirError('不能使用主目录本身');
+  const lexicallyInside = isStrictlyInside(target, absHome) || isStrictlyInside(target, realHome);
+  if (!lexicallyInside) throw dirError('只能在自己的主目录内创建目录');
+
+  const ancestor = nearestExistingAncestor(target);
+  let ancestorReal;
+  try {
+    ancestorReal = fs.realpathSync(ancestor);
+  } catch (err) {
+    throw dirError(`目录路径无效：${err.message}`);
+  }
+  if (ancestorReal !== realHome && !isStrictlyInside(ancestorReal, realHome)) {
+    throw dirError('目录路径越出主目录范围');
+  }
+
+  let existing = null;
+  try {
+    existing = fs.lstatSync(target);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw dirError(`无法检查目录：${err.message}`);
+  }
+  if (existing) {
+    let st;
+    try {
+      st = fs.statSync(target);
+    } catch (err) {
+      throw dirError(`目录路径无效：${err.message}`);
+    }
+    if (!st.isDirectory()) throw dirError(`路径已存在且不是文件夹：${target}`);
+    const realTarget = fs.realpathSync(target);
+    if (realTarget === realHome || !isStrictlyInside(realTarget, realHome)) {
+      throw dirError('目录路径越出主目录范围');
+    }
+    return realTarget;
+  }
+
+  try {
+    fs.mkdirSync(target, { recursive: true, mode: 0o755 });
+    const realTarget = fs.realpathSync(target);
+    if (realTarget === realHome || !isStrictlyInside(realTarget, realHome)) {
+      throw dirError('目录路径越出主目录范围');
+    }
+    return realTarget;
+  } catch (err) {
+    if (err.statusCode) throw err;
+    throw dirError(`新建目录失败：${err.message}`);
+  }
+}
+
 export function readFileMetaPayload(rawPath, cwd = '') {
   const { filePath, lineStart, lineEnd } = resolveLocalPath(rawPath, cwd);
   if (!fs.existsSync(filePath)) {

@@ -1518,6 +1518,24 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   if ($('dirPickCloseBtn')) $('dirPickCloseBtn').onclick = () => $('dirPickerDialog')?.close();
   if ($('dirUpBtn')) $('dirUpBtn').onclick = () => { if (dirPickerState.parent) loadDirPicker(dirPickerState.parent); };
   if ($('dirHomeBtn')) $('dirHomeBtn').onclick = () => loadDirPicker(dirPickerState.home || '~');
+  if ($('dirNewBtn')) $('dirNewBtn').onclick = async () => {
+    const parent = dirPickerState.current;
+    if (!parent) return;
+    const raw = window.prompt('在当前目录新建文件夹名：');
+    if (raw == null) return;
+    const name = String(raw).trim();
+    if (!name) return;
+    try {
+      const res = await api('/api/dirs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parent, name }),
+      });
+      await loadDirPicker(res.path);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
   if ($('dirShowHidden')) $('dirShowHidden').onchange = () => loadDirPicker(dirPickerState.current || '~');
   if ($('dirFilterInput')) $('dirFilterInput').addEventListener('input', renderDirPicker);
   if ($('dirPickConfirmBtn')) $('dirPickConfirmBtn').onclick = () => confirmDirPick(dirPickerState.current);
