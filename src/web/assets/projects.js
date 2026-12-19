@@ -343,7 +343,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<span class="u-rail-0" aria-hidden="true"></span><div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-branch" aria-hidden="true"></span><span class="u-name"></span></div><div class="u-top-right"><span class="u-ar" style="display:none"></span><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div>`;
+      card.innerHTML = `<span class="u-rail-0" aria-hidden="true"></span><div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-branch" aria-hidden="true"></span><span class="u-name"></span><span class="u-super-badge" style="display:none">${esc('🛡️ SUPER')}</span></div><div class="u-top-right"><span class="u-ar" style="display:none"></span><span class="u-chip u-st"></span><button type="button" class="u-move-btn" title="归属 / 移动至项目" aria-label="移动至项目"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1.5 3.5h5l1.5 2h6.5v7.5h-13z"/></svg></button></div></div>`;
       card.onclick = () => selectSessionKey(s.key);
       card.querySelector('.u-move-btn').onclick = (ev) => {
         ev.stopPropagation();
@@ -421,6 +421,13 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const nameEl = card.querySelector('.u-name');
     if (nameEl && nameEl.textContent !== s.name) nameEl.textContent = s.name;
 
+    const superEl = card.querySelector('.u-super-badge');
+    if (superEl) {
+      const showSuper = Boolean(s.isSuperadmin);
+      superEl.style.display = showSuper ? '' : 'none';
+      superEl.title = showSuper ? '已授权超级管理员（可跨项目运维，需 /proc 祖先校验）' : '';
+    }
+
     const moveBtn = card.querySelector('.u-move-btn');
     if (moveBtn) moveBtn.dataset.enabled = hasProjects ? '1' : '0';
 
@@ -437,6 +444,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     if (isAutorunOn) tipParts.push(`⚡ AUTORUN ${ar.waveCount || 0}/${ar.maxWaves || 6}W`);
     else if (isAutorunPaused) tipParts.push('⚡ AUTORUN PAUSED');
     if (isReviewer) tipParts.push('REVIEWER');
+    if (s.isSuperadmin) tipParts.push('SUPER');
     if (s.team?.humanTakeover) tipParts.push('MANUAL');
     if (s.kind) tipParts.push(KIND_LABEL[s.kind] || s.kind);
     const mShort = shortModelName(s.model);

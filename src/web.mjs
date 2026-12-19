@@ -451,6 +451,7 @@ export function startWebServer({
         isBtwBranch,
         projectId: proj.projectId,
         projectAuto: proj.auto,
+        isSuperadmin: Boolean(projectStore.isSuperadmin?.(live)),
         health,
         team: teamBadge,
         autorun: teamCoordinator.getSessionAutorunState(live),
@@ -2177,6 +2178,15 @@ export function startWebServer({
           if (session.kind === 'shell') return sendJson(res, 200, { matches: [] }, req);
           const matches = await findWorkspaceMentions(session.cwd, url.searchParams.get('q') || '');
           sendJson(res, 200, { matches }, req);
+          return;
+        }
+        if (req.method === 'POST' && action === 'superadmin') {
+          if (!verifySameOriginWrite(req, res)) return;
+          const body = await readJsonBody(req, 16 * 1024);
+          const enabled = Boolean(body?.enabled);
+          const result = projectStore.setSuperadmin(session, enabled);
+          broadcast({ immediate: true });
+          sendJson(res, 200, { ok: true, key: session.key, isSuperadmin: enabled, id: result?.id || '' });
           return;
         }
         if (req.method === 'PUT' && action === 'project') {

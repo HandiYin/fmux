@@ -1234,6 +1234,12 @@ function patchRosterBadges(list, sessions) {
   list.querySelectorAll('.unit-card[data-key]').forEach((card) => {
     const s = byKey.get(card.dataset.key);
     const { count, list: subList } = getSessionSubagentInfo(s);
+    const superEl = card.querySelector('.u-super-badge');
+    if (superEl) {
+      const showSuper = Boolean(s?.isSuperadmin);
+      superEl.style.display = showSuper ? '' : 'none';
+      superEl.title = showSuper ? '已授权超级管理员（可跨项目运维，需 /proc 祖先校验）' : '';
+    }
     const stEl = card.querySelector('.u-st');
     const host = stEl?.parentElement || card.querySelector('.u-top');
     let subEl = card.querySelector('.u-sub');
@@ -1362,7 +1368,7 @@ function renderSessions() {
     if (!card) {
       card = document.createElement('div');
       card.dataset.key = s.key;
-      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-name"></span></div><span class="u-chip u-st"></span></div>`;
+      card.innerHTML = `<div class="u-top"><div class="u-name-wrap"><span class="u-idx"></span><span class="u-dot" aria-hidden="true"></span><span class="u-name"></span><span class="u-super-badge" style="display:none">${esc('🛡️ SUPER')}</span></div><span class="u-chip u-st"></span></div>`;
       card.onclick = () => selectSessionKey(s.key);
       if (isBrandNew && shouldAnimateDeploy) {
         card.classList.add('deploy-enter');
@@ -1383,6 +1389,12 @@ function renderSessions() {
     if (idxEl && idxEl.textContent !== fixedId) idxEl.textContent = fixedId;
     const nameEl = card.querySelector('.u-name');
     if (nameEl && nameEl.textContent !== s.name) nameEl.textContent = s.name;
+    const superEl = card.querySelector('.u-super-badge');
+    if (superEl) {
+      const showSuper = Boolean(s.isSuperadmin);
+      superEl.style.display = showSuper ? '' : 'none';
+      superEl.title = showSuper ? '已授权超级管理员（可跨项目运维，需 /proc 祖先校验）' : '';
+    }
     const stEl = card.querySelector('.u-st');
     const stText = getDisplayStatusLabel(s);
     const stCls = `u-chip u-st st-${dispSt}`;
@@ -1390,7 +1402,7 @@ function renderSessions() {
     if (stEl.textContent !== stText) stEl.textContent = stText;
     const discNote = s.team?.discussing ? `${s.team.discussing.id} R${s.team.discussing.round}/${s.team.discussing.maxRounds}` : '';
     const attnNote = s.attention?.summary ? `${s.attention.detailLabel || s.attention.label}: ${s.attention.summary}` : '';
-    const tipText = [s.name, stText, attnNote, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
+    const tipText = [s.name, s.isSuperadmin ? '🛡️ SUPER' : '', stText, attnNote, discNote, KIND_LABEL[s.kind] || s.kind, s.model || ''].filter(Boolean).join(' · ');
     if (card.title !== tipText) card.title = tipText;
   });
   patchRosterBadges(list, sessions);
@@ -3878,6 +3890,8 @@ function syncWsMenuMeta() {
   if (olCnt) olCnt.textContent = String(turnsLen);
   const olRow = $('wsmOutline');
   if (olRow) olRow.style.display = state.tab === 'chat' ? '' : 'none';
+  const superLabel = $('wsmSuperadminLabel');
+  if (superLabel) superLabel.textContent = s.isSuperadmin ? 'SUPER // 取消超管' : 'SUPER // 设为超管';
 }
 
 if ($('wsMenuBtn')) {
@@ -3895,6 +3909,29 @@ if ($('wsMenuBtn')) {
   };
   if ($('wsmHandoff')) $('wsmHandoff').onclick = () => { closeWsMenu(); const s = selectedSession(); if (s) projectWs?.openHandoffDialog(s); };
   if ($('wsmMoveProject')) $('wsmMoveProject').onclick = () => { closeWsMenu(); const s = selectedSession(); if (s) projectWs?.openMoveProjectDialog(s); };
+  if ($('wsmSuperadmin')) $('wsmSuperadmin').onclick = async () => {
+    closeWsMenu();
+    const s = selectedSession();
+    if (!s) return;
+    const next = !s.isSuperadmin;
+    const tip = next
+      ? `确认将会话「${s.name}」设为超级管理员？\n\n超管可跨项目执行 ls --all / team.* / peek / send / keys / gpu.* 等运维操作，但必须通过 /proc 祖先进程校验，普通会话无法伪造。`
+      : `确认取消会话「${s.name}」的超级管理员授权？取消后立即恢复严格项目隔离。`;
+    if (!window.confirm(tip)) return;
+    try {
+      const out = await api(`/api/session/${encodeURIComponent(s.key)}/superadmin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      s.isSuperadmin = Boolean(out?.isSuperadmin ?? next);
+      renderSessions();
+      renderWorkspace();
+      syncWsMenuMeta();
+    } catch (err) {
+      alert(err.message || String(err));
+    }
+  };
   if ($('wsmOutline')) $('wsmOutline').onclick = (e) => { e.stopPropagation(); closeWsMenu(); openOutlinePopover($('wsMenuBtn')); };
   $('wsmHlToggle').onclick = () => {
     document.documentElement.classList.toggle('mobile-hl-open');

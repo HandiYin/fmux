@@ -86,6 +86,7 @@ export function createControlApi(router) {
       stoppedAt: s.stoppedAt || 0,
       note: s.note,
       cwd: s.cwd,
+      isSuperadmin: Boolean(router.projectStore?.isSuperadmin?.(s)),
       title: s.title,
       model: s.model || '',
       modelFamily: s.modelFamily || '',
@@ -197,7 +198,18 @@ export function createControlApi(router) {
     }
 
     const caller = claimed || ancestor;
-    if (caller) return scopeFromSession(caller);
+    if (caller) {
+      if (router.projectStore?.isSuperadmin?.(caller)) {
+        // Explicitly authorized super-admin sessions may cross project boundaries, but only when
+        // the real /proc ancestor PID verifies the caller (unless no PID was supplied at all).
+        const hasCallerPid = params._callerPid !== undefined
+          && params._callerPid !== null
+          && String(params._callerPid).trim() !== '';
+        if (!hasCallerPid || (ancestor && ancestor.key === caller.key)) return null;
+        throw forbidden(`严格项目隔离拦截：超管会话「${caller.name || caller.key}」未通过进程祖先校验，拒绝放行宿主权限。`);
+      }
+      return scopeFromSession(caller);
+    }
 
     // Fallback: with no pane and no matching ancestor session, a cwd inside a registered project root
     // (or one of its git worktrees) still binds the caller to that project.

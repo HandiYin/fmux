@@ -239,3 +239,37 @@ test('WebMUX Project APIs, Project Quick Launch, Long-Session Handoff, and @ wor
   assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${child}.db`] }), false);
   assert.equal(await hasAgyActiveDb(123, { files: async () => [`/agy/presence/${primary}.lock`, `/agy/conversations/${primary}.db`] }), true);
 });
+
+test('T-66: super-admin allowlist persists across reloads, deduplicates, and tolerates legacy files', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-superadmin-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'projects.json'), JSON.stringify({ projects: [], assignments: {} }));
+
+  const legacy = createProjectStore(stateDir);
+  assert.deepEqual(legacy.listSuperadmins(), []);
+
+  const sup = { key: '%7', name: 'ops', tmuxSession: 'ops' };
+  const on = legacy.setSuperadmin(sup, true);
+  assert.equal(on.ok, true);
+  assert.equal(on.id, 'ops');
+  assert.equal(on.enabled, true);
+  assert.equal(legacy.setSuperadmin(sup, true).superadminSessions.length, 1, 'deduplicated');
+
+  const durable = { key: 'session:11111111-2222-4333-8444-555555555555', name: 'durable-ops', tmuxSession: 'durable-ops' };
+  legacy.setSuperadmin(durable, true);
+
+  const reloaded = createProjectStore(stateDir);
+  assert.deepEqual(reloaded.listSuperadmins(), ['ops', durable.key]);
+  assert.equal(reloaded.isSuperadmin(sup), true);
+  assert.equal(reloaded.isSuperadmin({ tmuxSession: 'ops' }), true);
+  assert.equal(reloaded.isSuperadmin('ops'), true);
+  assert.equal(reloaded.isSuperadmin(durable), true);
+  assert.equal(reloaded.isSuperadmin({ key: durable.key }), true);
+  assert.equal(reloaded.isSuperadmin({ key: '%99', tmuxSession: 'other' }), false);
+
+  reloaded.setSuperadmin(sup, false);
+  reloaded.setSuperadmin(durable, false);
+  assert.deepEqual(createProjectStore(stateDir).listSuperadmins(), []);
+});

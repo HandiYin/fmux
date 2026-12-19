@@ -396,6 +396,7 @@ aside {
   html.sidebar-collapsed .u-dot,
   html.sidebar-collapsed .u-branch,
   html.sidebar-collapsed .u-name,
+  html.sidebar-collapsed .u-super-badge,
   html.sidebar-collapsed .u-top-right,
   html.sidebar-collapsed .u-st,
   html.sidebar-collapsed .u-meta,
@@ -472,6 +473,12 @@ aside {
   font-family: var(--mono); font-weight: 700; font-size: 12px; letter-spacing: 0.01em;
   color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
+.u-super-badge {
+  flex-shrink: 0; font-family: var(--mono); font-size: 8.5px; font-weight: 800;
+  letter-spacing: 0.06em; line-height: 1.25; padding: 1px 4px; white-space: nowrap;
+  color: #f59e0b; border: 1px solid #f59e0b; background: rgba(245, 158, 11, 0.14);
+}
+.unit-card.active .u-super-badge { color: #fde68a; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); }
 .unit-card[data-depth="1"] .u-name,
 .unit-card[data-depth="2"] .u-name { font-weight: 600; font-size: 11.5px; color: var(--ink-2); }
 .unit-card[data-depth="1"]:hover .u-name,

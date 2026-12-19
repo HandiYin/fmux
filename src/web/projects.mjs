@@ -406,8 +406,18 @@ export function buildProjectInjectPrompt({ project, contextText = '', userPrompt
 export function createProjectStore(stateDir) {
   const file = stateDir && stateDir !== '/nonexistent' ? path.join(stateDir, 'projects.json') : '';
   const fallbackCtxDir = stateDir && stateDir !== '/nonexistent' ? path.join(stateDir, 'projects') : '';
-  let state = { projects: [], assignments: {} };
+  let state = { projects: [], assignments: {}, superadminSessions: [] };
   let readFailed = false;
+
+  const normalizeSuperadminList = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      const id = String(item ?? '').trim();
+      if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+  };
 
   if (file) {
     try {
@@ -415,7 +425,7 @@ export function createProjectStore(stateDir) {
       if (!Array.isArray(saved?.projects) || !saved.assignments || typeof saved.assignments !== 'object' || Array.isArray(saved.assignments)) {
         throw new Error('invalid projects store');
       }
-      state = saved;
+      state = { ...saved, superadminSessions: normalizeSuperadminList(saved.superadminSessions) };
     } catch (err) {
       if (err.code !== 'ENOENT') {
         readFailed = true;
@@ -610,6 +620,63 @@ export function createProjectStore(stateDir) {
     return assignments[id] === DETACHED_MARK ? null : (assignments[id] || null);
   }
 
+  function superadminAliases(sessionOrId) {
+    if (sessionOrId && typeof sessionOrId === 'object') {
+      const ids = [
+        sessionProjectIdentity(sessionOrId),
+        sessionOrId.key,
+        sessionOrId.logicalId,
+        sessionOrId.hubLogicalId,
+        sessionOrId.name,
+        sessionOrId.tmuxSession,
+      ];
+      const out = [];
+      for (const item of ids) {
+        const id = String(item ?? '').trim();
+        if (id && !out.includes(id)) out.push(id);
+      }
+      return out;
+    }
+    const id = String(sessionOrId ?? '').trim();
+    return id ? [id] : [];
+  }
+
+  function superadminPrimaryId(sessionOrId) {
+    if (sessionOrId && typeof sessionOrId === 'object') {
+      const canonical = String(sessionProjectIdentity(sessionOrId) || '').trim();
+      if (canonical) return canonical;
+    }
+    return superadminAliases(sessionOrId)[0] || '';
+  }
+
+  function listSuperadmins() {
+    return normalizeSuperadminList(state.superadminSessions);
+  }
+
+  function isSuperadmin(sessionOrId) {
+    const list = listSuperadmins();
+    if (!list.length) return false;
+    const aliases = superadminAliases(sessionOrId);
+    return aliases.some((id) => list.includes(id));
+  }
+
+  function setSuperadmin(sessionOrId, enabled) {
+    const on = Boolean(enabled);
+    const primaryId = superadminPrimaryId(sessionOrId);
+    if (!primaryId) throw new ProjectError(400, '无效的会话标识。');
+    const aliases = superadminAliases(sessionOrId);
+    let next = listSuperadmins();
+    if (on) {
+      if (!next.includes(primaryId)) next.push(primaryId);
+    } else {
+      const drop = new Set(aliases);
+      next = next.filter((id) => !drop.has(id));
+    }
+    next = normalizeSuperadminList(next);
+    save({ ...state, superadminSessions: next });
+    return { ok: true, id: primaryId, enabled: on, superadminSessions: [...next] };
+  }
+
   function renameSession(oldIdentity, newIdentity) {
     const oldId = String(oldIdentity || '').trim();
     const newId = String(newIdentity || '').trim();
@@ -676,12 +743,16 @@ export function createProjectStore(stateDir) {
         Object.entries(state.assignments).filter(([, pid]) => pid !== id),
       );
       save({
+        ...state,
         projects: state.projects.filter((p) => p.id !== id),
         assignments,
       });
     },
     assign,
     renameSession,
+    isSuperadmin,
+    setSuperadmin,
+    listSuperadmins,
     resolveForSession,
     readContext,
     writeContext,

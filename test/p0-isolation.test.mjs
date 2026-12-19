@@ -250,3 +250,64 @@ test('P0-B1: stale _callerPane from shared daemon (e.g. codex app-server) binds 
     is403(/严格项目隔离拦截/),
   );
 });
+
+test('T-66: authorized super-admin verified by real ancestor PID can cross project boundaries', async (t) => {
+  const s = setupIsolation(t);
+  s.leadA.panePid = process.ppid;
+  const res = s.projectStore.setSuperadmin(s.leadA, true);
+  assert.equal(res.ok, true);
+  assert.equal(res.enabled, true);
+  assert.equal(s.projectStore.isSuperadmin(s.leadA), true);
+  assert.deepEqual(s.projectStore.listSuperadmins(), [res.id]);
+
+  const meta = { _callerPane: s.leadA.key, _callerPid: process.pid, _callerCwd: s.dirA };
+  const all = await s.h.router.api.ls({ ...meta, all: true });
+  assert.deepEqual(all.map((x) => x.name).sort(), ['lead-a', 'worker-b']);
+
+  const teamB = await s.h.router.api['team.status']({ ...meta, project: s.projB.id });
+  assert.equal(teamB.projectId, s.projB.id);
+
+  const peekB = await s.h.router.api.peek({ ref: 'worker-b', ...meta });
+  assert.equal(peekB.name, 'worker-b');
+
+  await s.h.router.api.send({ ref: 'worker-b', text: 'superadmin ping', ...meta });
+  assert.equal(s.h.tmux.sent.at(-1)?.[0], s.workerB.key);
+});
+
+test('T-66: project B process forging a super-admin _callerPane is still rejected with 403', async (t) => {
+  const s = setupIsolation(t);
+  s.leadA.panePid = 99999999;
+  s.workerB.panePid = process.ppid;
+  s.projectStore.setSuperadmin(s.leadA, true);
+  const meta = { _callerPane: s.leadA.key, _callerPid: process.pid, _callerCwd: s.dirB };
+  await assert.rejects(() => s.h.router.api.ls({ ...meta, all: true }), is403(/不一致|伪造/));
+  await assert.rejects(() => s.h.router.api.peek({ ref: s.leadA.key, ...meta }), is403(/不一致|伪造/));
+  await assert.rejects(() => s.h.router.api['team.status']({ ...meta, project: s.projA.id }), is403(/不一致|伪造/));
+  assert.equal(s.h.tmux.sent.length, 0, 'forged super-admin caller must not deliver any message');
+
+  // Even without an ancestor match, a PID-bearing super-admin claim fails closed.
+  s.workerB.panePid = 99999998;
+  await assert.rejects(
+    () => s.h.router.api.ls({ _callerPane: s.leadA.key, _callerPid: process.pid, all: true }),
+    is403(/未通过进程祖先校验/),
+  );
+});
+
+test('T-66: revoking super-admin restores strict project isolation immediately', async (t) => {
+  const s = setupIsolation(t);
+  s.leadA.panePid = process.ppid;
+  s.projectStore.setSuperadmin(s.leadA, true);
+  const meta = { _callerPane: s.leadA.key, _callerPid: process.pid, _callerCwd: s.dirA };
+  assert.equal((await s.h.router.api.ls({ ...meta, all: true })).length, 2);
+
+  const off = s.projectStore.setSuperadmin(s.leadA, false);
+  assert.equal(off.enabled, false);
+  assert.equal(s.projectStore.isSuperadmin(s.leadA), false);
+  assert.deepEqual(s.projectStore.listSuperadmins(), []);
+
+  await assert.rejects(() => s.h.router.api.ls({ ...meta, all: true }), is403(/严格项目隔离拦截/));
+  await assert.rejects(() => s.h.router.api['team.status']({ ...meta, project: s.projB.id }), is403(/严格项目隔离拦截/));
+  await assert.rejects(() => s.h.router.api.peek({ ref: 'worker-b', ...meta }), is403(/严格项目隔离拦截/));
+  const scoped = await s.h.router.api.ls(meta);
+  assert.deepEqual(scoped.map((x) => x.name), ['lead-a']);
+});
