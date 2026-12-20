@@ -856,7 +856,8 @@ test('All non-lead conversations default to medium effort (agy gemini-helium-med
   assert.equal(modelSends('%903').length, 2, 'global sync must align stale-medium Helium-high Lead again');
   assert.equal(modelSends('%903').at(-1)[1], `/model ${DEFAULT_LEADER_AGY_MODEL}`);
 
-  // (c) manualModelOverride on Helium · high Lead must prevent any /model switch.
+  // (c) Lead explicitly selects gemini-helium-high via POST /model -> real markManualModelOverride
+  //     must persist protection so project/global sync do not switch it back to Neon high.
   const manualSess = addAgySession('%904', 'helium-manual-lead', 'Gemini Helium · high', 'high');
   readyScreens.set('%904', '');
   const promoManualRes = await promoteToLead('%904');
@@ -864,15 +865,28 @@ test('All non-lead conversations default to medium effort (agy gemini-helium-med
   await sleep(40);
   const manualMember = Object.values(web.team.getTeam(pid).members).find((m) => m.name === 'helium-manual-lead');
   assert.ok(manualMember, 'manual test lead member must exist');
-  manualMember.manualModelOverride = true;
-  web.team.manualModelOverrides.add(manualMember.id);
+  assert.equal(Boolean(manualMember.manualModelOverride), false, 'fresh Lead starts without manual override');
+  const manualSelectRes = await (await fetch(`${base}/api/session/${encodeURIComponent(manualSess.key)}/model`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-helium-high' }),
+  })).json();
+  assert.equal(manualSelectRes.ok, true);
+  assert.equal(manualMember.manualModelOverride, true, 'explicit Helium-high selection on Lead must set persisted member flag');
+  assert.equal(web.team.manualModelOverrides.has(manualMember.id), true, 'manualModelOverrides set must contain Helium-high Lead');
+  assert.ok(web.team.data.manualModelOverrides.includes(manualMember.id), 'manualModelOverrides must persist to coordinator data');
   readyScreens.set('%904', heliumHighScreen);
   web.team.modelDowngradeAt.delete('%904');
   const beforeManualSends = modelSends('%904').length;
   assert.equal(await web.team.ensureSupervisorAgyModel(pid, manualSess), false);
   await web.team.syncProjectWorkerModels(pid);
   await web.team.syncAllSupervisedWorkerModels();
-  assert.equal(modelSends('%904').length, beforeManualSends, 'manualModelOverride Helium · high Lead must not receive /model switch');
+  assert.equal(modelSends('%904').length, beforeManualSends, 'manually selected Helium-high Lead must not be switched by sync');
+  // Selecting a non-Helium high model is the only case that clears the Lead protection.
+  const neonSelectRes = await (await fetch(`${base}/api/session/${encodeURIComponent(manualSess.key)}/model`, {
+    method: 'POST', headers, body: JSON.stringify({ model: 'gemini-4-neon-high' }),
+  })).json();
+  assert.equal(neonSelectRes.ok, true);
+  assert.equal(manualMember.manualModelOverride, false, 'explicit Neon-high selection must clear Lead protection');
+  assert.equal(web.team.manualModelOverrides.has(manualMember.id), false);
 });
 
 test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {

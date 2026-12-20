@@ -1068,7 +1068,11 @@ export class TeamCoordinator extends EventEmitter {
       || (!eff && /(?:^|[\s·(-])high(?:$|[\s·)-])/i.test(rawModel));
     const isAboveMediumChoice = isEffortAboveMedium(eff)
       || (!eff && /(?:^|[\s·(-])(xhigh|high|max)(?:$|[\s·)-])/i.test(rawModel));
-    const shouldOverride = isLead ? !isHighChoice : isAboveMediumChoice;
+    const nextModel = rawModel || String(session.model || '').trim();
+    const nextEffort = eff || String(session.effort || '').trim().toLowerCase();
+    const shouldOverride = (isLead && session.kind === 'agy')
+      ? needsSupervisorAgyAlign({ kind: 'agy', model: nextModel, effort: nextEffort })
+      : (isLead ? !isHighChoice : isAboveMediumChoice);
     const had = this.manualModelOverrides.has(sid);
     if (shouldOverride) this.manualModelOverrides.add(sid);
     else this.manualModelOverrides.delete(sid);
