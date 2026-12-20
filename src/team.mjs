@@ -2302,7 +2302,17 @@ export class TeamCoordinator extends EventEmitter {
     const existingCount = Object.keys(team.members).length;
     const safeBase = String(project.name || 'proj').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 14) || 'proj';
     const finalName = String(name || '').trim() || `${safeBase}-w${existingCount + 1}`;
-    const normAgent = String(agent || DEFAULT_WORKER_AGENT).trim() || DEFAULT_WORKER_AGENT;
+    const requestedAgent = String(agent || DEFAULT_WORKER_AGENT).trim() || DEFAULT_WORKER_AGENT;
+    const redirectedFrom = (requestedAgent.toLowerCase() === 'dsh' && !force) ? 'dsh' : '';
+    const normAgent = redirectedFrom ? DEFAULT_WORKER_AGENT : requestedAgent;
+    if (redirectedFrom) {
+      log('info', 'team.spawn_redirect_dsh_to_default', {
+        projectId,
+        name: finalName,
+        from: 'dsh',
+        to: DEFAULT_WORKER_AGENT,
+      });
+    }
     const rawModel = String(model || '').trim();
     const rawEffort = String(effort || '').trim().toLowerCase();
     const workerModel = normAgent === 'agy'
@@ -2342,7 +2352,7 @@ export class TeamCoordinator extends EventEmitter {
     const member = this.ensureMemberRecord(team, live, {
       role: String(role || '').trim() || 'Worker',
       spawnedBy: origin,
-      agent: live.kind || String(agent || DEFAULT_WORKER_AGENT).trim() || DEFAULT_WORKER_AGENT,
+      agent: live.kind || normAgent,
       cwd: live.cwd || targetCwd,
       worktree: worktree?.branch || '',
       worktreePath: worktree?.path || '',
@@ -2379,7 +2389,9 @@ export class TeamCoordinator extends EventEmitter {
       this.clearSupervisorDrift(project.id, { reason: 'spawn_worker' });
     }
     this.changed(project.id);
-    return { session: live, task, worktree, team: this.snapshotProject(project.id) };
+    const result = { session: live, task, worktree, team: this.snapshotProject(project.id) };
+    if (redirectedFrom) result.redirectedFrom = redirectedFrom;
+    return result;
   }
 
   // ---- Ephemeral Lead-Spawned Worker Lifecycle (Retire on Complete / Auto-Resume on Demand) ----

@@ -2440,3 +2440,88 @@ test('SSE summaryOnly merge preserves supervisorDrift & autorun and snapshotProj
   assert.equal(clearedSummary.supervisorDrift?.clearReason, 'delegated');
   assert.equal(clearedSummary.supervisorDrift?.clearedAt, now);
 });
+
+test('spawnWorker redirects dsh to default agy (gemini-helium-medium) when force is not true', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-dsh-redirect-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  h.cfg.stateDir = path.join(tmp, 'state');
+  const projectStore = createProjectStore(h.cfg.stateDir);
+  const proj = projectStore.add({ name: 'DshRedirectProj', rootCwd: tmp });
+  const coordinator = new TeamCoordinator({ router: h.router, projectStore, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
+  t.after(() => coordinator.close?.());
+
+  const captured = [];
+  h.router.api = {
+    new: async (opts) => {
+      captured.push(opts);
+      const created = session({
+        key: '%101',
+        name: opts.name,
+        tmuxSession: opts.name,
+        kind: opts.agent,
+        cwd: opts.cwd,
+        status: 'idle',
+      });
+      h.router.registry.sessions.set(created.key, created);
+      return created;
+    },
+  };
+
+  const res = await coordinator.spawnWorker(proj.id, {
+    name: 'legacy-dsh-worker',
+    agent: 'dsh',
+    role: 'Worker',
+    prompt: 'implement feature',
+    injectContext: false,
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].agent, 'agy');
+  assert.equal(captured[0].model, 'gemini-helium-medium');
+  assert.equal(captured[0].effort, 'medium');
+  assert.equal(res.redirectedFrom, 'dsh');
+  assert.equal(res.session.kind, 'agy');
+});
+
+test('spawnWorker allows dsh without redirection when force is true', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-dsh-force-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  h.cfg.stateDir = path.join(tmp, 'state');
+  const projectStore = createProjectStore(h.cfg.stateDir);
+  const proj = projectStore.add({ name: 'DshForceProj', rootCwd: tmp });
+  const coordinator = new TeamCoordinator({ router: h.router, projectStore, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
+  t.after(() => coordinator.close?.());
+
+  const captured = [];
+  h.router.api = {
+    new: async (opts) => {
+      captured.push(opts);
+      const created = session({
+        key: '%102',
+        name: opts.name,
+        tmuxSession: opts.name,
+        kind: opts.agent,
+        cwd: opts.cwd,
+        status: 'idle',
+      });
+      h.router.registry.sessions.set(created.key, created);
+      return created;
+    },
+  };
+
+  const res = await coordinator.spawnWorker(proj.id, {
+    name: 'explicit-dsh-worker',
+    agent: 'dsh',
+    role: 'Worker',
+    prompt: 'implement feature',
+    force: true,
+    injectContext: false,
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].agent, 'dsh');
+  assert.equal(res.redirectedFrom, undefined);
+  assert.equal(res.session.kind, 'dsh');
+});
