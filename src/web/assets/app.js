@@ -612,8 +612,7 @@ function requestLiveThoughtSummary(turnId, { force = false, tries = 0, snapshot 
       if (latestBox.dataset.cotActive === '1') {
         paintThoughtSummaryOnto(latestBox, res, { live: true, updating: false, final: false });
         const latestRaw = thoughtRawOf(latestBox);
-        const latestBlocks = Number(latestBox.dataset.cotBlocks || 0) || 1;
-        if (state.hl.cot && (latestRaw.length - rec.lastReqLen >= COT_LIVE_MIN_DELTA || latestBlocks > rec.blocks)) {
+        if (state.hl.cot && latestRaw.length - rec.lastReqLen >= COT_LIVE_MIN_DELTA) {
           maybeTriggerLiveThoughtSummary(latestBox, { force: false });
         }
       } else if (!latestBox.dataset.cotDone) {
@@ -637,7 +636,6 @@ function maybeTriggerLiveThoughtSummary(box, { force = false } = {}) {
   if (!turnId) return;
   const raw = thoughtRawOf(box);
   if (!raw || (!force && raw.length < COT_LIVE_MIN_LEN)) return;
-  const blocks = Number(box.dataset.cotBlocks || 0) || 1;
   const rec = cotLiveTouch(turnId);
   if (rec.inFlight) {
     if (rec.data) paintThoughtSummaryOnto(box, rec.data, { live: true, updating: true, final: false });
@@ -647,10 +645,8 @@ function maybeTriggerLiveThoughtSummary(box, { force = false } = {}) {
     }
     return;
   }
-  const hasPrev = Boolean(rec.data);
   const deltaLen = raw.length - (rec.lastReqLen || 0);
-  const blocksGrew = blocks > (rec.blocks || 0);
-  if (!force && hasPrev && deltaLen < COT_LIVE_MIN_DELTA && !blocksGrew) return;
+  if (!force && rec.lastReqAt > 0 && deltaLen < COT_LIVE_MIN_DELTA) return;
 
   const now = Date.now();
   const elapsed = now - (rec.lastReqAt || 0);
@@ -778,6 +774,12 @@ function applyAllThoughtSummaries() {
     if (isActive) {
       if (state.hl.cot && !box.closest('details.sys-turn-fold:not([open])')) {
         maybeTriggerLiveThoughtSummary(box, { force: false });
+      }
+      continue;
+    }
+    if (!box.dataset.cotDone && isCotManualTurn(turnId)) {
+      if (!box.closest('details.sys-turn-fold:not([open])')) {
+        triggerThoughtSummary(box, { manual: true });
       }
       continue;
     }

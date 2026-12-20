@@ -673,6 +673,8 @@ test('src/web/assets/app.js includes live CoT turn tracking, throttling constant
   assert.match(appJs, /function markCotManualTurn\(turnId\)/);
   assert.match(appJs, /function isCotManualTurn\(turnId\)/);
   assert.match(appJs, /function triggerThoughtSummary\(box, \{ manual = true \} = \{\}\)/);
+  assert.match(appJs, /if \(!force && rec\.lastReqAt > 0 && deltaLen < COT_LIVE_MIN_DELTA\) return;/);
+  assert.match(appJs, /if \(!box\.dataset\.cotDone && isCotManualTurn\(turnId\)\)/);
   assert.match(appJs, /markCotManualTurn\(box\.dataset\.cotTurn \|\| ''\)/);
   assert.match(appJs, /const cotLiveState = new Map\(\);/);
   assert.match(appJs, /function findThoughtBoxByTurn\(turnId\)/);
@@ -974,7 +976,7 @@ function loadFakeApp() {
     confirm() { return false; },
     prompt() { return null; },
     fetch: () => new Promise(() => {}),
-    setTimeout: () => 0,
+    setTimeout: () => 1,
     clearTimeout() {},
     setInterval: () => 0,
     clearInterval() {},
@@ -1060,4 +1062,114 @@ test('manual CoT summary marks cotManualTurns and survives same-turn DOM redraw 
   // CSS suppression under body.cot-off explicitly exempts .cot-manual boxes.
   const css = fs.readFileSync(new URL('../src/web/assets/app.css', import.meta.url), 'utf8');
   assert.match(css, /\.cot-off \.thought-box:not\(\.cot-manual\) \.thought-summary-card \{ display: none !important; \}/);
+});
+
+test('applyAllThoughtSummaries completes manually triggered live CoT after turn ends with cot disabled', async () => {
+  const { ctx, doc } = loadFakeApp();
+  assert.equal(vm.runInContext('state.hl.cot', ctx), false);
+  const turnId = 'sess-c:1';
+  const raw = '排查默认关闭思维链时手动总结在轮次结束后丢失的问题，需要验证补发完成态总结与可见性保持。'.repeat(2);
+  const requests = [];
+  let releaseLivePending;
+  const livePending = new Promise((resolve) => { releaseLivePending = resolve; });
+  ctx.fetch = async (url, opts) => {
+    if (!String(url).includes('/api/highlight/thought')) return new Promise(() => {});
+    const payload = JSON.parse(opts.body);
+    requests.push(payload);
+    if (requests.length === 1) {
+      await livePending;
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ pending: true }),
+      };
+    }
+    return {
+      status: 200,
+      ok: true,
+      json: async () => ({
+        headline: '补发完成态思维链总结',
+        steps: ['轮次结束后手动补齐最终总结', '保持 cot-manual 可见'],
+        source: 'deepseek:deepseek-flash',
+      }),
+    };
+  };
+
+  // Active box: user clicks to summarize while cot defaults off -> live request returns pending.
+  const activeBox = makeFakeThoughtBox(turnId, { active: true, raw });
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [activeBox] : []);
+  vm.runInContext('markCotManualTurn', ctx)(turnId);
+  vm.runInContext('maybeTriggerLiveThoughtSummary', ctx)(activeBox, { force: true });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].live, true);
+  releaseLivePending();
+  await sleep(10);
+
+  // Turn ends: DOM redraws a completed (inactive, not yet summarized) box for the same turn.
+  const doneBox = makeFakeThoughtBox(turnId, { active: false, raw });
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [doneBox] : []);
+  vm.runInContext('applyAllThoughtSummaries()', ctx);
+  assert.equal(requests.length, 2, 'should issue final summary request despite cot=false');
+  assert.equal(requests[1].live, undefined);
+  await sleep(20);
+
+  assert.equal(doneBox.dataset.cotDone, '1');
+  assert.equal(doneBox.classList.contains('cot-manual'), true);
+  const card = doneBox.querySelector('[data-cot-card]');
+  assert.match(card.innerHTML, /补发完成态思维链总结/);
+  assert.equal(card.style.display, '');
+
+  // Re-running applyAllThoughtSummaries is idempotent once done and keeps the final card.
+  vm.runInContext('applyAllThoughtSummaries()', ctx);
+  await sleep(10);
+  assert.equal(requests.length, 2);
+  assert.match(doneBox.querySelector('[data-cot-headline]').textContent, /补发完成态思维链总结/);
+});
+
+test('live CoT refresh ignores new blocks with <800 new chars and triggers once >=800 chars are added', async () => {
+  const { ctx, doc } = loadFakeApp();
+  vm.runInContext('state.hl.cot = true; globalThis.__fakeNow = 1000000; Date.now = () => globalThis.__fakeNow;', ctx);
+  const turnId = 'sess-d:2';
+  const baseRaw = '排查实时思维链节流逻辑，验证新增思考块不能绕过八百字符增量门槛。'.repeat(4);
+  const requests = [];
+  ctx.fetch = async (url, opts) => {
+    if (!String(url).includes('/api/highlight/thought')) return new Promise(() => {});
+    const payload = JSON.parse(opts.body);
+    requests.push(payload);
+    return {
+      status: 200,
+      ok: true,
+      json: async () => ({
+        headline: `实时总结 ${requests.length}`,
+        steps: ['确认节流门槛'],
+        source: 'deepseek:deepseek-flash',
+      }),
+    };
+  };
+
+  const box = makeFakeThoughtBox(turnId, { active: true, raw: baseRaw });
+  box.dataset.cotBlocks = '1';
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [box] : []);
+
+  // First live request allowed because raw >= COT_LIVE_MIN_LEN.
+  vm.runInContext('maybeTriggerLiveThoughtSummary', ctx)(box, { force: false });
+  await sleep(10);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].live, true);
+
+  // After cooldown, only +1 char with blocks +1 must NOT send another realtime request.
+  vm.runInContext('globalThis.__fakeNow = 1020000;', ctx);
+  box.querySelector('.thought-body').textContent = `${baseRaw}补`;
+  box.dataset.cotBlocks = '2';
+  vm.runInContext('maybeTriggerLiveThoughtSummary', ctx)(box, { force: false });
+  await sleep(10);
+  assert.equal(requests.length, 1, 'blocks increase alone must not bypass COT_LIVE_MIN_DELTA');
+
+  // Adding >=800 new chars does trigger the next realtime request.
+  box.querySelector('.thought-body').textContent = `${baseRaw}补${'增'.repeat(800)}`;
+  box.dataset.cotBlocks = '3';
+  vm.runInContext('maybeTriggerLiveThoughtSummary', ctx)(box, { force: false });
+  await sleep(10);
+  assert.equal(requests.length, 2, 'delta >= COT_LIVE_MIN_DELTA should trigger refresh');
+  assert.equal(requests[1].live, true);
 });
