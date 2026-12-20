@@ -658,6 +658,9 @@ test('AGY relaunch helpers validate conversation/model, build commands, plan sin
   assert.equal(resolveAgyModelSlug({ model: 'Gemini 4 Neon · high' }), 'gemini-4-neon-high');
   assert.equal(resolveAgyModelSlug({ modelFamily: 'Gemini 4 Carbon', effort: 'high' }), 'gemini-4-carbon-high');
   assert.equal(resolveAgyModelSlug({ model: 'Gemini 4 Neon' }), '');
+  assert.equal(resolveAgyModelSlug({ model: 'Gemini Helium · medium' }), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug({ model: 'Gemini Helium (Medium)' }), 'gemini-helium-medium');
+  assert.equal(resolveAgyModelSlug({ modelFamily: 'Gemini Helium', effort: 'high' }), 'gemini-helium-high');
 
   const busy = { key: '%1', name: 'a', kind: 'agy', status: 'working', conversationId: convId, model: 'gemini-4-neon-high' };
   assert.deepEqual(planAgyRelaunch(busy), { ok: false, reason: 'working' });
@@ -665,6 +668,10 @@ test('AGY relaunch helpers validate conversation/model, build commands, plan sin
   assert.equal(planAgyRelaunch({ kind: 'claude', status: 'idle', conversationId: convId }).reason, 'not-agy');
   assert.equal(planAgyRelaunch({ kind: 'agy', status: 'idle' }).reason, 'invalid-conversation-id');
   assert.equal(planAgyRelaunch({ kind: 'agy', status: 'blocked', conversationId: convId }).ok, true);
+  const heliumPlan = planAgyRelaunch({ kind: 'agy', status: 'idle', conversationId: convId, model: 'Gemini Helium · medium' });
+  assert.equal(heliumPlan.ok, true);
+  assert.equal(heliumPlan.model, 'gemini-helium-medium');
+  assert.equal(heliumPlan.command, `agy --dangerously-skip-permissions -r ${convId} --model gemini-helium-medium`);
 
   const now = 1_000_000;
   const sessions = [
@@ -688,4 +695,11 @@ test('AGY relaunch helpers validate conversation/model, build commands, plan sin
 
   const allIdle = selectRelaunchableAgySessions(sessions, { minAgeSec: 0, now });
   assert.deepEqual(allIdle.restartable.map((x) => x.key), ['%1', '%2']);
+
+  const pickedHelium = selectRelaunchableAgySessions([
+    { key: '%7', name: 'helium-idle', kind: 'agy', status: 'idle', statusSince: now - 120_000, conversationId: convId, model: 'Gemini Helium · medium' },
+  ], { minAgeSec: 30, now });
+  assert.equal(pickedHelium.restartable.length, 1);
+  assert.equal(pickedHelium.restartable[0].model, 'gemini-helium-medium');
+  assert.equal(pickedHelium.restartable[0].command, `agy --dangerously-skip-permissions -r ${convId} --model gemini-helium-medium`);
 });

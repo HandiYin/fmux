@@ -466,6 +466,8 @@ test('All non-lead conversations default to medium effort (agy gemini-helium-med
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-high');
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Hydrogen · xhigh' }).command, '/model gemini-4-hydrogen-high');
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Carbon · medium' }).command, '/model gemini-4-carbon-high');
+  assert.equal(resolveAgyXhighTarget({ model: 'gemini-helium-high' }).command, '/model gemini-4-neon-high');
+  assert.equal(resolveAgyXhighTarget({ model: 'Gemini Helium · medium' }).command, '/model gemini-4-neon-high');
 
   // Verify draft detection helper
   const emptyPromptScreen = [
@@ -779,6 +781,28 @@ test('All non-lead conversations default to medium effort (agy gemini-helium-med
   const reloaded = new TeamCoordinator({ router: h.router, projectStore: web.projects, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
   assert.equal(await reloaded.ensureWorkerAgyModelForSession(outsideSess), false, 'persisted manual override must survive restart');
   assert.equal(await reloaded.ensureSupervisorAgyModel(pid, idleWorker), false, 'persisted manual lower override on Lead must survive restart');
+
+  // 11) Promoting the default Helium worker to Lead must align to Neon high, never Helium high.
+  const heliumMedScreen = [
+    '────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini Helium · medium',
+  ].join('\n');
+  h.router.tmux.capture = async () => heliumMedScreen;
+  const heliumNewRes = await (await fetch(`${base}/api/sessions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'helium-promote', agent: 'agy', cwd: repoDir, prompt: '待命' }),
+  })).json();
+  assert.equal(heliumNewRes.name, 'helium-promote');
+  const heliumSess = h.router.registry.list().find((s) => s.name === 'helium-promote');
+  assert.equal(heliumSess.model, 'Gemini Helium · medium');
+  web.team.modelDowngradeAt.delete(heliumSess.key);
+  const promoHeliumRes = await (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionRef: heliumSess.key, injectProtocol: false }),
+  })).json();
+  assert.equal(promoHeliumRes.ok, true);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === heliumSess.key && txt === `/model ${DEFAULT_LEADER_AGY_MODEL}`), true, 'Promoting a Helium worker to Lead must align to gemini-4-neon-high');
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === heliumSess.key && txt === '/model gemini-helium-high'), false, 'Lead must never switch to gemini-helium-high');
 });
 
 test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {

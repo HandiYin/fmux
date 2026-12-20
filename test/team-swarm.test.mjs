@@ -2155,6 +2155,17 @@ test('default triad: agy Gemini Helium default worker, Codex GPT-6.3-Astra high 
   const agyMember = Object.values(ctx.web.team.getTeam(ctx.pid).members).find((m) => m.name === 'triad-agy-default');
   assert.equal(agyMember?.agent, 'agy');
 
+  // Direct control API (fmuxctl path) also defaults to DEFAULT_WORKER_AGENT when agent is omitted.
+  const apiDefaultSpawn = await ctx.h.router.api['team.spawn']({
+    cwd: ctx.projDir,
+    name: 'triad-api-default',
+    role: '常规实现',
+    injectContext: false,
+  });
+  assert.equal(apiDefaultSpawn.session.kind, 'agy');
+  assert.match(created.at(-1).command, /^\s*agy\b/);
+  assert.match(created.at(-1).command, /--model\s+'?gemini-helium-medium'?/);
+
   const explicitCodex = await ctx.web.team.spawnWorker(ctx.pid, {
     name: 'triad-explicit-codex',
     agent: 'codex',

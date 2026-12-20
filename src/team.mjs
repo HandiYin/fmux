@@ -89,7 +89,6 @@ export const DEFAULT_NON_LEAD_EFFORT = 'medium';
 const DEFAULT_WORKER_AGY_DISPLAY = 'Gemini Helium · medium';
 const ABOVE_MEDIUM_EFFORTS = new Set(['high', 'xhigh', 'max']);
 const AGY_FAMILY_HIGH_MODELS = [
-  { re: /\bgemini[- ]helium\b/i, model: 'gemini-helium-high', display: 'Gemini Helium · high' },
   { re: /\bgemini[- ]4[- ]neon\b/i, model: 'gemini-4-neon-high', display: 'Gemini 4 Neon · high' },
   { re: /\bgemini[- ]4[- ]carbon\b/i, model: 'gemini-4-carbon-high', display: 'Gemini 4 Carbon · high' },
   { re: /\bgemini[- ]4[- ]argon\b/i, model: 'gemini-4-argon-high', display: 'Gemini 4 Argon · high' },
@@ -178,6 +177,14 @@ export function isAgyAboveMedium(session) {
 
 export function resolveAgyHighTarget(session) {
   const raw = String(session?.model || '').trim();
+  // Supervisor/Lead is fixed to Gemini 4 Neon · high; Helium workers must not stay in the Helium family when promoted.
+  if (/\bgemini[- ]helium\b/i.test(raw)) {
+    return {
+      model: DEFAULT_LEADER_AGY_MODEL,
+      display: DEFAULT_LEADER_AGY_DISPLAY,
+      command: `/model ${DEFAULT_LEADER_AGY_MODEL}`,
+    };
+  }
   for (const fam of AGY_FAMILY_HIGH_MODELS) {
     if (fam.re.test(raw)) {
       return { model: fam.model, display: fam.display, command: `/model ${fam.model}` };

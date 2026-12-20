@@ -358,7 +358,7 @@ test('agy task tracking rejects foreign session task IDs and clears tasks on ser
 });
 
 test('agy model catalog, live footer parser, and WebMUX /model & /effort switching API work end-to-end', async () => {
-  const { parseAgyFooter, parseAgyModelsOutput } = await import('../src/agy.mjs');
+  const { parseAgyFooter, parseAgyModelsOutput, DEFAULT_AGY_MODELS } = await import('../src/agy.mjs');
 
   assert.deepEqual(
     parseAgyFooter('>\n────\n? for shortcuts                                                    Gemini 4 Carbon · high'),
@@ -378,6 +378,13 @@ test('agy model catalog, live footer parser, and WebMUX /model & /effort switchi
     { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', family: 'Gemini 4 Neon', effort: 'xhigh' },
     { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', family: 'Orchestrator (Carbon)', effort: '' },
   ]);
+  const heliumParsed = parseAgyModelsOutput('gemini-helium-medium\tGemini Helium (Medium)\ngemini-helium-high\tGemini Helium (High)\n');
+  assert.deepEqual(heliumParsed, [
+    { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', family: 'Gemini Helium', effort: 'medium' },
+    { id: 'gemini-helium-high', label: 'Gemini Helium (High)', family: 'Gemini Helium', effort: 'high' },
+  ], 'single-tab agy models output must parse');
+  const heliumFallbackIds = DEFAULT_AGY_MODELS.filter((m) => m.id.startsWith('gemini-helium-')).map((m) => m.id);
+  assert.deepEqual(heliumFallbackIds, ['gemini-helium-xhigh', 'gemini-helium-high', 'gemini-helium-medium', 'gemini-helium-low']);
 
   const s = session({ kind: 'agy', status: 'idle', model: 'Gemini 4 Carbon · high' });
   const h = harness({ sessions: [s] });

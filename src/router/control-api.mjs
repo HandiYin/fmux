@@ -5,6 +5,7 @@ import { detectSessionAttention } from '../attention.mjs';
 import { pick } from '../match.mjs';
 import { extractActiveSubagents } from '../registry.mjs';
 import { expandHome } from '../util.mjs';
+import { DEFAULT_WORKER_AGENT } from '../team.mjs';
 import { resolveGitCommonRoot, sessionProjectIdentity } from '../web/projects.mjs';
 
 const MAX_ANCESTOR_DEPTH = 16;
@@ -620,7 +621,7 @@ export function createControlApi(router) {
       return router.team.setSupervisor(p.id, sessionRef, { injectProtocol });
     },
     'team.spawn': async (params = {}) => {
-      const { project = '', cwd = '', name = '', agent = 'codex', role = '', prompt = '', taskId = '', taskTitle = '', model = '', effort = '', useWorktree = false, injectContext = true, spawnedBy = 'supervisor', force = false } = params;
+      const { project = '', cwd = '', name = '', agent = DEFAULT_WORKER_AGENT, role = '', prompt = '', taskId = '', taskTitle = '', model = '', effort = '', useWorktree = false, injectContext = true, spawnedBy = 'supervisor', force = false } = params;
       if (!router.team) throw new Error('Team coordinator is not initialized');
       const p = resolveScopedTeamProject(params, { project, cwd });
       return router.team.spawnWorker(p.id, { name, agent, role, prompt, taskId, taskTitle, model, effort, useWorktree, cwd, injectContext, spawnedBy, force });

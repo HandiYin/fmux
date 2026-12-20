@@ -452,6 +452,10 @@ export async function hasAgyActiveDb(pid, { files = openFiles } = {}) {
 }
 
 const DEFAULT_AGY_MODEL_LINES = [
+  ['gemini-helium-xhigh', 'Gemini Helium (XHigh)'],
+  ['gemini-helium-high', 'Gemini Helium (High)'],
+  ['gemini-helium-medium', 'Gemini Helium (Medium)'],
+  ['gemini-helium-low', 'Gemini Helium (Low)'],
   ['gemini-4-neon-xhigh', 'Gemini 4 Neon (XHigh)'],
   ['gemini-4-neon-high', 'Gemini 4 Neon (High)'],
   ['gemini-4-neon-medium', 'Gemini 4 Neon (Medium)'],
@@ -496,7 +500,7 @@ export function parseAgyModelsOutput(raw) {
   for (const line of clean.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || /fetching available models/i.test(trimmed)) continue;
-    const m = trimmed.match(/^([a-z0-9][a-z0-9._-]{2,})\s{2,}(.+?)\s*$/i);
+    const m = trimmed.match(/^([a-z0-9][a-z0-9._-]{2,})(?:[ \t]*\t[ \t]*| {2,})(.+?)\s*$/i);
     if (!m) continue;
     seen.set(m[1], buildAgyModelEntry(m[1], m[2]));
   }
