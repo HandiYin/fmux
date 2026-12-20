@@ -2303,7 +2303,7 @@ export class TeamCoordinator extends EventEmitter {
     const safeBase = String(project.name || 'proj').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 14) || 'proj';
     const finalName = String(name || '').trim() || `${safeBase}-w${existingCount + 1}`;
     const requestedAgent = String(agent || DEFAULT_WORKER_AGENT).trim() || DEFAULT_WORKER_AGENT;
-    const redirectedFrom = (requestedAgent.toLowerCase() === 'dsh' && !force) ? 'dsh' : '';
+    const redirectedFrom = (requestedAgent.toLowerCase() === 'dsh' && force !== true) ? 'dsh' : '';
     const normAgent = redirectedFrom ? DEFAULT_WORKER_AGENT : requestedAgent;
     if (redirectedFrom) {
       log('info', 'team.spawn_redirect_dsh_to_default', {
@@ -2315,14 +2315,18 @@ export class TeamCoordinator extends EventEmitter {
     }
     const rawModel = String(model || '').trim();
     const rawEffort = String(effort || '').trim().toLowerCase();
-    const workerModel = normAgent === 'agy'
-      ? (rawModel || (rawEffort ? '' : DEFAULT_WORKER_AGY_MODEL))
-      : rawModel;
-    const workerEffort = rawEffort || (
-      normAgent === 'agy'
-        ? (workerModel === DEFAULT_WORKER_AGY_MODEL ? DEFAULT_WORKER_AGY_EFFORT : '')
-        : this.defaultNonLeadEffort({ agent: normAgent })
-    );
+    const workerModel = redirectedFrom
+      ? DEFAULT_WORKER_AGY_MODEL
+      : (normAgent === 'agy'
+        ? (rawModel || (rawEffort ? '' : DEFAULT_WORKER_AGY_MODEL))
+        : rawModel);
+    const workerEffort = redirectedFrom
+      ? DEFAULT_WORKER_AGY_EFFORT
+      : (rawEffort || (
+        normAgent === 'agy'
+          ? (workerModel === DEFAULT_WORKER_AGY_MODEL ? DEFAULT_WORKER_AGY_EFFORT : '')
+          : this.defaultNonLeadEffort({ agent: normAgent })
+      ));
     let created;
     try {
       created = await this.router.api.new({

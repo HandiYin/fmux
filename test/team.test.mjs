@@ -2525,3 +2525,63 @@ test('spawnWorker allows dsh without redirection when force is true', async (t) 
   assert.equal(res.redirectedFrom, undefined);
   assert.equal(res.session.kind, 'dsh');
 });
+
+test('spawnWorker dsh redirect ignores dsh model/effort and rejects non-boolean truthy force', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-dsh-edge-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  h.cfg.stateDir = path.join(tmp, 'state');
+  const projectStore = createProjectStore(h.cfg.stateDir);
+  const proj = projectStore.add({ name: 'DshEdgeProj', rootCwd: tmp });
+  const coordinator = new TeamCoordinator({ router: h.router, projectStore, stateDir: h.cfg.stateDir, modelSyncDelayMs: -1 });
+  t.after(() => coordinator.close?.());
+
+  const captured = [];
+  let seq = 200;
+  h.router.api = {
+    new: async (opts) => {
+      captured.push(opts);
+      const created = session({
+        key: `%${++seq}`,
+        name: opts.name,
+        tmuxSession: opts.name,
+        kind: opts.agent,
+        cwd: opts.cwd,
+        status: 'idle',
+      });
+      h.router.registry.sessions.set(created.key, created);
+      return created;
+    },
+  };
+
+  // (a) Caller-supplied dsh model/effort must be ignored when redirected
+  const res1 = await coordinator.spawnWorker(proj.id, {
+    name: 'dsh-with-model-effort',
+    agent: 'dsh',
+    model: 'deepseek-chat',
+    effort: 'high',
+    role: 'Worker',
+    prompt: 'implement feature',
+    injectContext: false,
+  });
+  assert.equal(captured[0].agent, 'agy');
+  assert.equal(captured[0].model, 'gemini-helium-medium');
+  assert.equal(captured[0].effort, 'medium');
+  assert.equal(res1.redirectedFrom, 'dsh');
+  assert.equal(res1.session.kind, 'agy');
+
+  // (b) Non-boolean truthy force ('false') must NOT bypass redirect guard
+  const res2 = await coordinator.spawnWorker(proj.id, {
+    name: 'dsh-with-string-force-false',
+    agent: 'dsh',
+    force: 'false',
+    role: 'Worker',
+    prompt: 'implement feature',
+    injectContext: false,
+  });
+  assert.equal(captured[1].agent, 'agy');
+  assert.equal(captured[1].model, 'gemini-helium-medium');
+  assert.equal(captured[1].effort, 'medium');
+  assert.equal(res2.redirectedFrom, 'dsh');
+  assert.equal(res2.session.kind, 'agy');
+});
