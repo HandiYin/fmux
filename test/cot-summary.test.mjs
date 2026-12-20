@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
   cleanThoughtSummary,
   createHighlighter,
@@ -664,8 +665,15 @@ test('src/web/assets/app.js includes live CoT turn tracking, throttling constant
   assert.match(appJs, /data-cot-turn="\$\{esc\(s\.key\)\}:\$\{absIdx\}"/);
   assert.match(appJs, /data-cot-blocks="\$\{t\.thoughts\.length\}"/);
   assert.match(appJs, /const COT_LIVE_MIN_LEN = 80;/);
-  assert.match(appJs, /const COT_LIVE_COOLDOWN_MS = 5000;/);
-  assert.match(appJs, /const COT_LIVE_MIN_DELTA = 350;/);
+  assert.match(appJs, /const COT_LIVE_COOLDOWN_MS = 15000;/);
+  assert.match(appJs, /const COT_LIVE_MIN_DELTA = 800;/);
+  assert.match(appJs, /cot: LS\.get\('fmux_hl_cot_v2', false\)/);
+  assert.match(appJs, /LS\.set\('fmux_hl_cot_v2', state\.hl\.cot\)/);
+  assert.match(appJs, /const cotManualTurns = new Set\(\);/);
+  assert.match(appJs, /function markCotManualTurn\(turnId\)/);
+  assert.match(appJs, /function isCotManualTurn\(turnId\)/);
+  assert.match(appJs, /function triggerThoughtSummary\(box, \{ manual = true \} = \{\}\)/);
+  assert.match(appJs, /markCotManualTurn\(box\.dataset\.cotTurn \|\| ''\)/);
   assert.match(appJs, /const cotLiveState = new Map\(\);/);
   assert.match(appJs, /function findThoughtBoxByTurn\(turnId\)/);
   assert.match(appJs, /live:\s*true/);
@@ -855,4 +863,201 @@ test('requestThought automatically rewrites pure-English DeepSeek output to Simp
   assert.equal(fallbackReady.source, 'deepseek:deepseek-flash');
   assert.equal(fallbackReady.headline, 'Investigating streaming cache behavior');
   assert.deepEqual(fallbackReady.steps, ['Checking concurrency limit 4 in src/highlight.mjs']);
+});
+
+function makeFakeClassList() {
+  const set = new Set();
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    toggle: (c, force) => {
+      const on = force === undefined ? !set.has(c) : Boolean(force);
+      if (on) set.add(c); else set.delete(c);
+      return on;
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeFakeEl(tag = 'div') {
+  const children = [];
+  return {
+    tagName: String(tag).toUpperCase(),
+    classList: makeFakeClassList(),
+    style: { setProperty() {}, removeProperty() {}, getPropertyValue() { return ''; } },
+    dataset: {},
+    children,
+    checked: false,
+    disabled: false,
+    value: '',
+    open: false,
+    isConnected: true,
+    innerHTML: '',
+    textContent: '',
+    title: '',
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    offsetWidth: 100,
+    offsetHeight: 20,
+    offsetLeft: 0,
+    offsetTop: 0,
+    addEventListener() {},
+    removeEventListener() {},
+    appendChild(c) { children.push(c); return c; },
+    prepend(c) { children.unshift(c); return c; },
+    remove() {},
+    focus() {},
+    click() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    closest() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 20, bottom: 20, right: 100 }; },
+    showModal() {},
+    close() {},
+  };
+}
+
+function makeFakeThoughtBox(turnId, { active = false, raw = '排查问题并验证缓存逻辑，'.repeat(20) } = {}) {
+  const el = makeFakeEl('details');
+  el.classList.add('thought-box');
+  el.dataset.cotTurn = turnId;
+  el.dataset.cotActive = active ? '1' : '0';
+  el.dataset.cotBlocks = '1';
+  el.dataset.cotTools = 'read_file';
+  const children = new Map();
+  const child = (sel) => {
+    if (!children.has(sel)) {
+      const c = makeFakeEl('div');
+      c.textContent = sel === '.thought-body' ? raw : '';
+      children.set(sel, c);
+    }
+    return children.get(sel);
+  };
+  el.querySelector = (sel) => {
+    if (sel === '.thought-body' || sel === '[data-cot-headline]' || sel === '[data-cot-card]' || sel === '[data-cot-trigger]') return child(sel);
+    return null;
+  };
+  return el;
+}
+
+function loadFakeApp() {
+  const readAsset = (name) => fs.readFileSync(new URL(`../src/web/assets/${name}`, import.meta.url), 'utf8');
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) els.set(id, makeFakeEl());
+    return els.get(id);
+  };
+  const doc = {
+    body: makeFakeEl('body'),
+    documentElement: makeFakeEl('html'),
+    getElementById: byId,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeFakeEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const storage = new Map();
+  const ctx = {
+    console,
+    document: doc,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    location: { reload() {} },
+    alert() {},
+    confirm() { return false; },
+    prompt() { return null; },
+    fetch: () => new Promise(() => {}),
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+    EventSource: class {
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() {}
+    },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    matchMedia: () => ({ matches: true }),
+    navigator: { clipboard: { writeText: async () => {} } },
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    window: null,
+  };
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  ctx.initWallpaperControls = () => ({ applyWallpaper() {} });
+  ctx.innerWidth = 1440;
+  vm.createContext(ctx);
+  vm.runInContext(readAsset('markdown.js'), ctx, { filename: 'markdown.js' });
+  vm.runInContext(readAsset('app.js'), ctx, { filename: 'app.js' });
+  return { ctx, doc };
+}
+
+test('app.js defaults CoT summaries off and makes zero /api/highlight/thought requests when disabled', () => {
+  const { ctx, doc } = loadFakeApp();
+  assert.equal(vm.runInContext('state.hl.cot', ctx), false);
+
+  let thoughtRequests = 0;
+  ctx.fetch = async (url) => {
+    if (String(url).includes('/api/highlight/thought')) thoughtRequests++;
+    return new Promise(() => {});
+  };
+  const boxes = [
+    makeFakeThoughtBox('sess-a:0', { active: true }),
+    makeFakeThoughtBox('sess-a:1', { active: false }),
+  ];
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? boxes : []);
+  vm.runInContext('applyAllThoughtSummaries()', ctx);
+  assert.equal(thoughtRequests, 0);
+});
+
+test('manual CoT summary marks cotManualTurns and survives same-turn DOM redraw with cot-manual class', () => {
+  const { ctx, doc } = loadFakeApp();
+  const turnId = 'sess-b:3';
+  let thoughtRequests = 0;
+  ctx.fetch = async (url) => {
+    if (String(url).includes('/api/highlight/thought')) thoughtRequests++;
+    return new Promise(() => {});
+  };
+
+  // Manual trigger records turnId and marks the current box.
+  const box = makeFakeThoughtBox(turnId);
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [box] : []);
+  vm.runInContext('triggerThoughtSummary', ctx)(box, { manual: true });
+  assert.equal(vm.runInContext(`isCotManualTurn(${JSON.stringify(turnId)})`, ctx), true);
+  assert.equal(box.classList.contains('cot-manual'), true);
+  assert.equal(thoughtRequests, 1);
+
+  // Same-turn DOM node re-render keeps the cot-manual class on the .thought-box rendered HTML.
+  const html = vm.runInContext('buildTurnHtml', ctx)(
+    { key: 'sess-b', kind: 'dsh', model: 'deepseek-flash' },
+    { thoughts: ['排查 SSE 重绘后手动总结可见性丢失的问题'], tools: [], texts: ['完成修复'], done: true },
+    3, false, false, false, null, 0,
+  );
+  assert.match(html, /class="thought-box cot-manual"/);
+
+  // Newly recreated DOM node for a previously manually summarized turn regains cot-manual via paintThoughtSummaryOnto.
+  const redrawn = makeFakeThoughtBox(turnId);
+  assert.equal(redrawn.classList.contains('cot-manual'), false);
+  vm.runInContext('paintThoughtSummaryOnto', ctx)(redrawn, { headline: '保留手动总结', steps: ['重绘后仍可见'], source: 'local' });
+  assert.equal(redrawn.classList.contains('cot-manual'), true);
+
+  // CSS suppression under body.cot-off explicitly exempts .cot-manual boxes.
+  const css = fs.readFileSync(new URL('../src/web/assets/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.cot-off \.thought-box:not\(\.cot-manual\) \.thought-summary-card \{ display: none !important; \}/);
 });

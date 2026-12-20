@@ -62,7 +62,7 @@ const state = {
     opacity: LS.get('fmux_wp_opacity', 45),
     blur: LS.get('fmux_wp_blur', 6),
   },
-  hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cot: LS.get('fmux_hl_cot', true), cache: new Map() },
+  hl: { on: LS.get('fmux_hl_on', true), fade: LS.get('fmux_hl_fade', false), tldr: LS.get('fmux_hl_tldr', false), cot: LS.get('fmux_hl_cot_v2', false), cache: new Map() },
   btw: {
     open: false,
     view: 'chat',
@@ -234,7 +234,7 @@ syncHlClasses();
 $('chkHl').onchange = () => { state.hl.on = $('chkHl').checked; LS.set('fmux_hl_on', state.hl.on); syncHlClasses(); applyAllHighlights(); };
 $('chkFade').onchange = () => { state.hl.fade = $('chkFade').checked; LS.set('fmux_hl_fade', state.hl.fade); syncHlClasses(); };
 $('chkTldr').onchange = () => { state.hl.tldr = $('chkTldr').checked; LS.set('fmux_hl_tldr', state.hl.tldr); syncHlClasses(); applyAllHighlights(); };
-if ($('chkCot')) $('chkCot').onchange = () => { state.hl.cot = $('chkCot').checked; LS.set('fmux_hl_cot', state.hl.cot); syncHlClasses(); applyAllThoughtSummaries(); };
+if ($('chkCot')) $('chkCot').onchange = () => { state.hl.cot = $('chkCot').checked; LS.set('fmux_hl_cot_v2', state.hl.cot); syncHlClasses(); applyAllThoughtSummaries(); };
 
 
 // Throttled Highlight Scheduler (max concurrency = 2, latest 6 replies newest-first)
@@ -357,9 +357,23 @@ function applyAllHighlights() {
 
 // ---- DeepSeek CoT (Thought) Summary Client Cache & Throttled Scheduler ----
 const COT_LIVE_MIN_LEN = 80;
-const COT_LIVE_COOLDOWN_MS = 5000;
-const COT_LIVE_MIN_DELTA = 350;
+const COT_LIVE_COOLDOWN_MS = 15000;
+const COT_LIVE_MIN_DELTA = 800;
 const COT_LIVE_MAX_ENTRIES = 60;
+
+const COT_MANUAL_TURNS_MAX = 120;
+const cotManualTurns = new Set();
+function markCotManualTurn(turnId) {
+  if (!turnId) return;
+  cotManualTurns.delete(turnId);
+  cotManualTurns.add(turnId);
+  while (cotManualTurns.size > COT_MANUAL_TURNS_MAX) {
+    cotManualTurns.delete(cotManualTurns.values().next().value);
+  }
+}
+function isCotManualTurn(turnId) {
+  return Boolean(turnId) && cotManualTurns.has(turnId);
+}
 
 const cotClientCache = new Map();
 const cotLiveState = new Map(); // turnId -> { data, rawLen, blocks, lastReqAt, lastReqLen, inFlight, retryTimer, deferTimer }
@@ -478,6 +492,7 @@ function setThoughtBtnState(box, mode) {
 }
 function paintThoughtSummaryOnto(box, data, { live = false, updating = false, final = !live } = {}) {
   if (!box || !data) return;
+  if (isCotManualTurn(box.dataset.cotTurn || '')) box.classList.add('cot-manual');
   if (live) {
     delete box.dataset.cotDone;
     box.dataset.cotLive = '1';
@@ -725,7 +740,10 @@ function pumpThoughtQueue(epoch) {
 }
 function triggerThoughtSummary(box, { manual = true } = {}) {
   if (!box || !box.isConnected) return;
-  if (manual) box.classList.add('cot-manual');
+  if (manual) {
+    markCotManualTurn(box.dataset.cotTurn || '');
+    box.classList.add('cot-manual');
+  }
   const raw = thoughtRawOf(box);
   if (!raw) return;
   const cached = cotCacheGet(raw);
@@ -789,6 +807,7 @@ function applyAllThoughtSummaries() {
     e.stopPropagation();
     const box = btn.closest('.thought-box');
     if (!box) return;
+    markCotManualTurn(box.dataset.cotTurn || '');
     box.classList.add('cot-manual');
     if (box.dataset.cotActive === '1') {
       box.open = true;
@@ -1830,8 +1849,9 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTur
     const openAttr = (!info.foldWholeTurn && isLast && isTurnActive && !t.texts?.length) ? ' open' : '';
     const toolNames = (t.tools || []).map((tl) => tl?.name).filter(Boolean).slice(0, 20).join(',');
     const cotActive = (isLast && isTurnActive) ? '1' : '0';
+    const cotManualCls = isCotManualTurn(`${s.key}:${absIdx}`) ? ' cot-manual' : '';
     traceParts.push(
-      `<details class="thought-box"${openAttr} data-cot-active="${cotActive}" data-cot-turn="${esc(s.key)}:${absIdx}" data-cot-blocks="${t.thoughts.length}" data-cot-tools="${esc(toolNames)}">`
+      `<details class="thought-box${cotManualCls}"${openAttr} data-cot-active="${cotActive}" data-cot-turn="${esc(s.key)}:${absIdx}" data-cot-blocks="${t.thoughts.length}" data-cot-tools="${esc(toolNames)}">`
       + `<summary><span class="thought-label">▸ THOUGHT · ${t.thoughts.length} BLOCK${t.thoughts.length > 1 ? 'S' : ''}</span><span class="thought-headline" data-cot-headline></span><button type="button" class="thought-sum-btn" data-cot-trigger title="使用 DeepSeek 总结本轮思维链">✦ 总结思维链</button></summary>`
       + `<div class="thought-summary-card" data-cot-card style="display:none"></div>`
       + `<div class="thought-body">${esc(combined)}</div>`
