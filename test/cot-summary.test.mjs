@@ -674,7 +674,10 @@ test('src/web/assets/app.js includes live CoT turn tracking, throttling constant
   assert.match(appJs, /function isCotManualTurn\(turnId\)/);
   assert.match(appJs, /function triggerThoughtSummary\(box, \{ manual = true \} = \{\}\)/);
   assert.match(appJs, /if \(!force && rec\.lastReqAt > 0 && deltaLen < COT_LIVE_MIN_DELTA\) return;/);
-  assert.match(appJs, /if \(!box\.dataset\.cotDone && isCotManualTurn\(turnId\)\)/);
+  assert.match(appJs, /const cotManualPendingFinish = new Set\(\);/);
+  assert.match(appJs, /function markCotManualPendingFinish\(turnId\)/);
+  assert.match(appJs, /if \(!box\.dataset\.cotDone && turnId && cotManualPendingFinish\.delete\(turnId\)\)/);
+  assert.match(appJs, /markCotManualPendingFinish\(box\.dataset\.cotTurn \|\| ''\)/);
   assert.match(appJs, /markCotManualTurn\(box\.dataset\.cotTurn \|\| ''\)/);
   assert.match(appJs, /const cotLiveState = new Map\(\);/);
   assert.match(appJs, /function findThoughtBoxByTurn\(turnId\)/);
@@ -904,7 +907,11 @@ function makeFakeEl(tag = 'div') {
     offsetHeight: 20,
     offsetLeft: 0,
     offsetTop: 0,
-    addEventListener() {},
+    _listeners: {},
+    addEventListener(type, fn) {
+      if (!this._listeners) this._listeners = {};
+      (this._listeners[type] ||= []).push(fn);
+    },
     removeEventListener() {},
     appendChild(c) { children.push(c); return c; },
     prepend(c) { children.unshift(c); return c; },
@@ -963,6 +970,8 @@ function loadFakeApp() {
     removeEventListener() {},
   };
   const storage = new Map();
+  const timers = [];
+  let timerSeq = 0;
   const ctx = {
     console,
     document: doc,
@@ -976,8 +985,16 @@ function loadFakeApp() {
     confirm() { return false; },
     prompt() { return null; },
     fetch: () => new Promise(() => {}),
-    setTimeout: () => 1,
-    clearTimeout() {},
+    __timers: timers,
+    setTimeout: (fn) => {
+      const id = ++timerSeq;
+      timers.push({ id, fn, cancelled: false });
+      return id;
+    },
+    clearTimeout: (id) => {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cancelled = true;
+    },
     setInterval: () => 0,
     clearInterval() {},
     requestAnimationFrame: () => 0,
@@ -1007,7 +1024,30 @@ function loadFakeApp() {
   vm.createContext(ctx);
   vm.runInContext(readAsset('markdown.js'), ctx, { filename: 'markdown.js' });
   vm.runInContext(readAsset('app.js'), ctx, { filename: 'app.js' });
+  ctx.__timers.length = 0;
   return { ctx, doc };
+}
+
+function clickThoughtTrigger(ctx, box) {
+  const panel = ctx.document.getElementById('panel');
+  const listeners = panel._listeners?.click || [];
+  const btn = makeFakeEl('button');
+  btn.closest = (sel) => (sel === '.thought-box' ? box : null);
+  const target = {
+    closest: (sel) => (sel === '.thought-sum-btn[data-cot-trigger]' ? btn : null),
+  };
+  for (const fn of listeners) fn({ target, preventDefault() {}, stopPropagation() {} });
+}
+
+async function drainFakeTimers(ctx, maxRounds = 30) {
+  for (let i = 0; i < maxRounds; i++) {
+    await sleep(0);
+    const batch = ctx.__timers.splice(0);
+    const active = batch.filter((t) => !t.cancelled);
+    if (!active.length) continue;
+    for (const t of active) t.fn();
+  }
+  await sleep(0);
 }
 
 test('app.js defaults CoT summaries off and makes zero /api/highlight/thought requests when disabled', () => {
@@ -1098,8 +1138,8 @@ test('applyAllThoughtSummaries completes manually triggered live CoT after turn 
   // Active box: user clicks to summarize while cot defaults off -> live request returns pending.
   const activeBox = makeFakeThoughtBox(turnId, { active: true, raw });
   doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [activeBox] : []);
-  vm.runInContext('markCotManualTurn', ctx)(turnId);
-  vm.runInContext('maybeTriggerLiveThoughtSummary', ctx)(activeBox, { force: true });
+  clickThoughtTrigger(ctx, activeBox);
+  assert.equal(vm.runInContext(`cotManualPendingFinish.has(${JSON.stringify(turnId)})`, ctx), true);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].live, true);
   releaseLivePending();
@@ -1172,4 +1212,43 @@ test('live CoT refresh ignores new blocks with <800 new chars and triggers once 
   await sleep(10);
   assert.equal(requests.length, 2, 'delta >= COT_LIVE_MIN_DELTA should trigger refresh');
   assert.equal(requests[1].live, true);
+});
+
+test('completed-card manual CoT click retries once, then repeated applyAll redraws make zero new requests', async () => {
+  const { ctx, doc } = loadFakeApp();
+  assert.equal(vm.runInContext('state.hl.cot', ctx), false);
+  const turnId = 'sess-e:4';
+  const raw = '验证完成态卡片手动点击仅发起一轮有限补取，耗尽后多次重绘不再增长请求数。'.repeat(2);
+  let requests = 0;
+  ctx.fetch = async (url) => {
+    if (String(url).includes('/api/highlight/thought')) requests++;
+    return {
+      status: 200,
+      ok: true,
+      json: async () => ({ pending: true }),
+    };
+  };
+
+  // Completed (inactive) card: manual click must NOT mark cotManualPendingFinish.
+  const doneBox = makeFakeThoughtBox(turnId, { active: false, raw });
+  doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [doneBox] : []);
+  clickThoughtTrigger(ctx, doneBox);
+  assert.equal(vm.runInContext(`cotManualPendingFinish.has(${JSON.stringify(turnId)})`, ctx), false);
+  assert.equal(doneBox.classList.contains('cot-manual'), true);
+
+  // Initial request + 8 retries = 9 total, then retries are exhausted.
+  await drainFakeTimers(ctx);
+  assert.equal(requests, 9);
+  assert.equal(doneBox.dataset.cotDone, undefined);
+
+  // Three simulated SSE redraws with fresh completed DOM nodes must add zero requests.
+  const totals = [];
+  for (let i = 0; i < 3; i++) {
+    const redrawn = makeFakeThoughtBox(turnId, { active: false, raw });
+    doc.querySelectorAll = (sel) => (sel === '.thought-box' || sel === '.thought-box[data-cot-turn]' ? [redrawn] : []);
+    vm.runInContext('applyAllThoughtSummaries()', ctx);
+    await drainFakeTimers(ctx);
+    totals.push(requests);
+  }
+  assert.deepEqual(totals, [9, 9, 9]);
 });

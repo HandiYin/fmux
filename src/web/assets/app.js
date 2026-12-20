@@ -375,6 +375,17 @@ function isCotManualTurn(turnId) {
   return Boolean(turnId) && cotManualTurns.has(turnId);
 }
 
+const COT_MANUAL_PENDING_FINISH_MAX = 120;
+const cotManualPendingFinish = new Set();
+function markCotManualPendingFinish(turnId) {
+  if (!turnId) return;
+  cotManualPendingFinish.delete(turnId);
+  cotManualPendingFinish.add(turnId);
+  while (cotManualPendingFinish.size > COT_MANUAL_PENDING_FINISH_MAX) {
+    cotManualPendingFinish.delete(cotManualPendingFinish.values().next().value);
+  }
+}
+
 const cotClientCache = new Map();
 const cotLiveState = new Map(); // turnId -> { data, rawLen, blocks, lastReqAt, lastReqLen, inFlight, retryTimer, deferTimer }
 let cotEpoch = 0;
@@ -777,7 +788,7 @@ function applyAllThoughtSummaries() {
       }
       continue;
     }
-    if (!box.dataset.cotDone && isCotManualTurn(turnId)) {
+    if (!box.dataset.cotDone && turnId && cotManualPendingFinish.delete(turnId)) {
       if (!box.closest('details.sys-turn-fold:not([open])')) {
         triggerThoughtSummary(box, { manual: true });
       }
@@ -812,6 +823,7 @@ function applyAllThoughtSummaries() {
     markCotManualTurn(box.dataset.cotTurn || '');
     box.classList.add('cot-manual');
     if (box.dataset.cotActive === '1') {
+      markCotManualPendingFinish(box.dataset.cotTurn || '');
       box.open = true;
       maybeTriggerLiveThoughtSummary(box, { force: true });
       return;
