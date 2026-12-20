@@ -32,7 +32,7 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team init <session> [--project P] [--no-inject]
                                           designate an existing session as project Supervisor
   fmuxctl team spawn <name> [--project P] [--agent agy|claude|codex|dsh] [--role R] [--worktree] [--cwd DIR] [--task T-01] [--force] [--prompt TEXT]
-                                          launch a temporary worker session (default --agent dsh, auto-retired when done, resumable on demand)
+                                          launch a temporary worker session (default --agent agy / Gemini Helium · medium, auto-retired when done, resumable on demand)
   fmuxctl team retire <worker> [--project P] [--reason TEXT] [--force]
                                           kill a Lead-spawned temporary worker & save its conversation ID (user sessions protected)
   fmuxctl team revive <worker> [--project P] [--force] [--prompt TEXT]
@@ -479,7 +479,7 @@ async function main() {
       }
       if (sub === 'spawn') {
         const spawnCwd = take(args, '--cwd');
-        const agent = take(args, '--agent') || 'dsh';
+        const agent = take(args, '--agent') || 'agy';
         const role = take(args, '--role') || '';
         const taskId = take(args, '--task') || '';
         const taskTitle = take(args, '--title') || '';

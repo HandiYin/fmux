@@ -79,16 +79,17 @@ import { expandHome, log, oneLine, sleep } from './util.mjs';
 import { buildProjectInjectPrompt, createProjectWorktree, isBroadProjectRoot, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
 
 export { DEFAULT_CODEX_REVIEWER_EFFORT, DEFAULT_CODEX_REVIEWER_MODEL, DEFAULT_COUNCIL_MAX_ROUNDS, DEFAULT_REVIEWER_MODEL, REVIEWER_MODEL_CHOICES };
-export const DEFAULT_WORKER_AGENT = 'dsh';
+export const DEFAULT_WORKER_AGENT = 'agy';
 export const DEFAULT_LEADER_AGY_MODEL = 'gemini-4-neon-high';
 export const DEFAULT_LEADER_EFFORT = 'high';
 const DEFAULT_LEADER_AGY_DISPLAY = 'Gemini 4 Neon · high';
-export const DEFAULT_WORKER_AGY_MODEL = 'gemini-4-neon-medium';
+export const DEFAULT_WORKER_AGY_MODEL = 'gemini-helium-medium';
 export const DEFAULT_WORKER_AGY_EFFORT = 'medium';
 export const DEFAULT_NON_LEAD_EFFORT = 'medium';
-const DEFAULT_WORKER_AGY_DISPLAY = 'Gemini 4 Neon · medium';
+const DEFAULT_WORKER_AGY_DISPLAY = 'Gemini Helium · medium';
 const ABOVE_MEDIUM_EFFORTS = new Set(['high', 'xhigh', 'max']);
 const AGY_FAMILY_HIGH_MODELS = [
+  { re: /\bgemini[- ]helium\b/i, model: 'gemini-helium-high', display: 'Gemini Helium · high' },
   { re: /\bgemini[- ]4[- ]neon\b/i, model: 'gemini-4-neon-high', display: 'Gemini 4 Neon · high' },
   { re: /\bgemini[- ]4[- ]carbon\b/i, model: 'gemini-4-carbon-high', display: 'Gemini 4 Carbon · high' },
   { re: /\bgemini[- ]4[- ]argon\b/i, model: 'gemini-4-argon-high', display: 'Gemini 4 Argon · high' },
@@ -98,6 +99,7 @@ const AGY_FAMILY_HIGH_MODELS = [
   { re: /\bclaude[- ]sonnet[- ]5[.-]5\b/i, model: 'claude-sonnet-5-5-high', display: 'Claude Sonnet 5.5 · high' },
 ];
 const AGY_FAMILY_MEDIUM_MODELS = [
+  { re: /\bgemini[- ]helium\b/i, model: 'gemini-helium-medium', display: 'Gemini Helium · medium' },
   { re: /\bgemini[- ]4[- ]neon\b/i, model: 'gemini-4-neon-medium', display: 'Gemini 4 Neon · medium' },
   { re: /\bgemini[- ]4[- ]carbon\b/i, model: 'gemini-4-carbon-medium', display: 'Gemini 4 Carbon · medium' },
   { re: /\bgemini[- ]4[- ]argon\b/i, model: 'gemini-4-argon-medium', display: 'Gemini 4 Argon · medium' },
@@ -457,14 +459,14 @@ export function buildSupervisorProtocolPrompt({ project, team, members = [], boa
     `0. **严格项目隔离（严禁跨项目串台）**：你仅负责项目「${pName}」（根目录 \`${project?.rootCwd || '~'}\`）；**严禁读取、引用、修改或通过 \`fmuxctl\` 检视/调度任何其他项目的代码、报告、会话、任务板或实验**（\`fmuxctl\` 底层已强制按项目隔离拦截）。`,
     '1. **人类消息绝对优先 & 主动清零下属 PENDING**：凡用户直接发来的消息，**必须第一时间优先响应用户**，不得被后台 Worker 事件/巡检压过；同时对项目下属非人工接管 Worker 出现的 `PENDING`/`ASKING`/`BLOCKED`（待确认/提问/阻塞），主管须主动 `fmuxctl team inspect <worker>` 并直接拍板回复或派单推进（仅重大方向分歧或需人类权限时才 `team ask-user`）。',
     '2. **三层混合分工协议（DELEGATE-FIRST & PARALLEL-FIRST，禁止亲自下场干重活）**：① **Tier 0（Lead 亲自执行）**：人类决策与沟通、任务拆解/验收、只读摸底、GPU 租约管理、极小修（单文件 ≤20 行非核心配置/文档微调）；② **Tier 1（Lead 原生轻辅助，放行并鼓励）**：允许并鼓励用原生 `research` / `image-generator` / `run_workflow` / `schedule`（定时巡检提醒）或显式指定 `flash` 模型的轻辅助子代理；**禁止 Lead 用 `invoke_subagent(self)` 继承 `high` 模型跑多步写代码、重构或长实验**；Handoff 简报须记录在挂的 `schedule` 巡检意图，新主管接棒后须先核实原巡检任务已停止或缺失再重挂防重复；③ **Tier 2（重活一律外包 `fmuxctl team spawn`）**：凡改共享代码、需 `--worktree` 隔离、跑长实验/训练/全量测试、占 GPU、跨引擎或需跨 Handoff 存活的任务，一律交空闲 Worker 或 `fmuxctl team spawn` 临时 Worker（并发改代码必加 `--worktree`）。',
-    '3. **默认三角色模型分工（用户拍板）**：**Neon（`gemini-4-neon-high`）负责指挥拆解与合入**；**普通实现/修复/测试/脚本默认直接派 `dsh`（DeepSeek 1214 Flash · low 推理档位，因官方 DeepSeek 仅支持 off/low/high/max，由 Neon 指挥时默认走 low 档；`fmuxctl team spawn` 默认即 `dsh`）**，仅高难算法/视觉看图或 `dsh` 卡死升级才显式指定 `--agent agy|codex`；**所有方案评审与完工/Commit 验收统一由独立 `Codex GPT-6.3-Astra · high` 裁判把关**（默认 `codex:gpt-6.3-astra`）。',
+    '3. **默认三角色模型分工（2026-12-20：Neon 指挥 + Gemini Helium 默认执行 + Codex Astra 验收）**：**Neon（`gemini-4-neon-high`）负责指挥拆解与合入**；**常规编码/前端/补测试/修明确 Bug/脚本 Worker 默认直接派 `agy`（Gemini Helium · medium / `gemini-helium-medium`，`fmuxctl team spawn` 不传 `--agent` 时默认即 `agy`）**，按需再显式指定 `--agent dsh|codex|claude`；**所有方案评审与完工/Commit 验收统一由独立 `Codex GPT-6.3-Astra · high` 裁判把关**（默认 `codex:gpt-6.3-astra`）。',
     '4. **无感等待与临时回收**：拆完直接派发并结束本轮休眠（`agy` 推荐后台挂 `fmuxctl team wait --project <id>` 静默等事件，严禁 `sleep` 轮询）；`[TMP]` 临时 Worker 完工后自动回收并保留历史可 `assign`/`revive`，`[USER]` 会话永久保留。',
     '5. **优先共绩（`gongji`）多卡并行训练、单卡拉满硬门控、科学训控与本机内存 60% 熔断**：凡训练、微调、消融/对照、多 seed 或批量评测，**一律默认优先拆成多卡/多作业直接提交到共绩（`gongji`）集群并行跑**（`handi-` 前缀、永久预批免询问无预算上限、**严禁本机单卡串行排队或替用户省卡**），并登记 `fmuxctl gpu register/release --cluster gongji`；落实四项反空转加速纪律：① **单卡 GPU 拉满硬门控**（开训 2–3 分钟内必实测 `nvidia-smi`，目标 **GPU Util ≥ 85% / 力争 90%+ 且显存 70%–85%**；`< 70%` 必先修吞吐：放大 batch、`bf16`、`torch.compile`、`AdamW(fused=True)`、本地 NVMe/内存预缓存+高 `num_workers`/`pin_memory`/`prefetch_factor`、去 `.item()` 同步与异步 eval；小模型吃不满单卡则**同卡并发打包 2–4 个 seed/消融**）；② **默认 `4×5090` DDP 起步**（单卡预计 >20min 且大 batch 友好时禁用 `1×5090` 慢磨，大模型可用火山空闲 `8×A100`）；③ **同波次多假设横向并发 + ASHA 10–15 分钟级早停淘汰**；④ **训练-工程零空档流水线**（提交训练后立即并行写好下游评测/可视化/下阶段代码，禁干等进度条）；同时严守三项训控纪律：① **收敛早停与过程监督**（持续监控 loss/val 曲线并设 Early Stopping，收敛平台化即停训，不傻等超长固定步数）；② **下游中间 ckpt 先行并行**（下游依赖实验及时截取上游中间优质 checkpoint 先行并行推进，不必干等上游训完）；③ **适时动态调整权重配比**（按训练阶段/分项指标动态调整 loss 权重或采样配比）；**本机内存 > 60% 严禁在本机跑重任务**，直接卸载上云。',
     '6. **双 Leader 商议**：普通任务不拦截；按 `◎ COUNCIL` 按钮走方案+验收两阶段评审，**所有 Commit/PR 自动强制触发**独立 Reviewer（默认 `Codex GPT-6.3-Astra · high` / `' + (team?.reviewerModel || DEFAULT_REVIEWER_MODEL) + '`）审查 Diff 与证据，`APPROVE` 后方可执行。仅重大方向拍板或连续阻塞时才调 `team ask-user`。',
     '',
     '### `fmuxctl team` 速查',
     '- `fmuxctl team status` / `fmuxctl team inspect <worker> [--turns 2|--screen]`',
-    '- `fmuxctl team spawn <名> [--agent agy|claude|codex|dsh（默认 dsh）] --role "<职责>" [--worktree] [--task T-01] [--prompt "<目标+文件边界+验收标准>"]`',
+    '- `fmuxctl team spawn <名> [--agent agy|claude|codex|dsh（默认 agy / Gemini Helium · medium）] --role "<职责>" [--worktree] [--task T-01] [--prompt "<目标+文件边界+验收标准>"]`',
     '- `fmuxctl team assign <worker> [--task T-01] [--title "<标题>"] "<指令>"`（自动 resume 已回收 `[TMP]`）',
     '- `fmuxctl team board add "<标题>" [--assignee W] [--depends T-01] [--deliver-to S] [--deliverable D]` / `board done <T-01> "<验收摘要>"`',
     `- \`fmuxctl team wait --project ${project?.id || '<id>'} [--since <lastSeq>]\`（后台静默监听）`,

@@ -183,11 +183,16 @@ async function createSessionOnce(router, {
     if (!session) throw new Error('会话创建后没有出现在 tmux 里');
     if (agent === 'agy') {
       if (finalModel && !session.model) {
-        session.model = finalModel === 'gemini-4-neon-xhigh'
-          ? 'Gemini 4 Neon · xhigh'
-          : (finalModel === 'gemini-4-neon-medium'
-            ? 'Gemini 4 Neon · medium'
-            : (finalModel === 'gemini-4-neon-high' ? 'Gemini 4 Neon · high' : finalModel));
+        const agyDisplayMap = {
+          'gemini-4-neon-xhigh': 'Gemini 4 Neon · xhigh',
+          'gemini-4-neon-medium': 'Gemini 4 Neon · medium',
+          'gemini-4-neon-high': 'Gemini 4 Neon · high',
+          'gemini-helium-medium': 'Gemini Helium · medium',
+          'gemini-helium-high': 'Gemini Helium · high',
+          'gemini-helium-xhigh': 'Gemini Helium · xhigh',
+          'gemini-helium-low': 'Gemini Helium · low',
+        };
+        session.model = agyDisplayMap[finalModel] || finalModel;
       }
       if (finalEffort && !session.effort) session.effort = finalEffort;
     } else if (agent === 'claude') {

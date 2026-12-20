@@ -2101,8 +2101,8 @@ test('team.load sanitizes legacy lastStall and stall_alert swarmEvents before sn
   }
 });
 
-test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default reviewer, protocol prompt, fallback & dual-reviewer compatibility', async (t) => {
-  assert.equal(DEFAULT_WORKER_AGENT, 'dsh');
+test('default triad: agy Gemini Helium default worker, Codex GPT-6.3-Astra high single default reviewer, protocol prompt, fallback & dual-reviewer compatibility', async (t) => {
+  assert.equal(DEFAULT_WORKER_AGENT, 'agy');
   assert.equal(DEFAULT_REVIEWER_MODEL, 'codex:gpt-6.3-astra');
   assert.equal(DEFAULT_CODEX_REVIEWER_MODEL, 'gpt-6.3-astra');
   assert.equal(DEFAULT_CODEX_REVIEWER_EFFORT, 'high');
@@ -2142,17 +2142,18 @@ test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default
     ctx.h.router.registry.sessions.set(key, next);
   };
 
-  // (a) spawnWorker without explicit agent launches dsh; explicit --agent codex override still works.
-  const dshSpawn = await ctx.web.team.spawnWorker(ctx.pid, {
-    name: 'triad-dsh-default',
+  // (a) spawnWorker without explicit agent launches agy Gemini Helium medium; explicit --agent codex override still works.
+  const agyDefaultSpawn = await ctx.web.team.spawnWorker(ctx.pid, {
+    name: 'triad-agy-default',
     role: '常规实现',
     cwd: ctx.projDir,
     injectContext: false,
   });
-  assert.equal(dshSpawn.session.kind, 'dsh');
-  assert.match(created.at(-1).command, /^\s*dsh-tui\b/);
-  const dshMember = Object.values(ctx.web.team.getTeam(ctx.pid).members).find((m) => m.name === 'triad-dsh-default');
-  assert.equal(dshMember?.agent, 'dsh');
+  assert.equal(agyDefaultSpawn.session.kind, 'agy');
+  assert.match(created.at(-1).command, /^\s*agy\b/);
+  assert.match(created.at(-1).command, /--model\s+'?gemini-helium-medium'?/);
+  const agyMember = Object.values(ctx.web.team.getTeam(ctx.pid).members).find((m) => m.name === 'triad-agy-default');
+  assert.equal(agyMember?.agent, 'agy');
 
   const explicitCodex = await ctx.web.team.spawnWorker(ctx.pid, {
     name: 'triad-explicit-codex',
@@ -2164,15 +2165,16 @@ test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default
   assert.equal(explicitCodex.session.kind, 'codex');
   assert.match(created.at(-1).command, /^\s*codex\b/);
 
-  // Web endpoint also defaults to dsh when agent is omitted.
+  // Web endpoint also defaults to agy when agent is omitted.
   const webSpawnRes = await (await fetch(`${ctx.base}/api/projects/${ctx.pid}/team/spawn`, {
     method: 'POST',
     headers: ctx.headers,
-    body: JSON.stringify({ name: 'triad-web-dsh', cwd: ctx.projDir, injectContext: false }),
+    body: JSON.stringify({ name: 'triad-web-agy', cwd: ctx.projDir, injectContext: false }),
   })).json();
   assert.equal(webSpawnRes.ok, true);
-  assert.equal(webSpawnRes.session.kind, 'dsh');
-  assert.match(created.at(-1).command, /^\s*dsh-tui\b/);
+  assert.equal(webSpawnRes.session.kind, 'agy');
+  assert.match(created.at(-1).command, /^\s*agy\b/);
+  assert.match(created.at(-1).command, /--model\s+'?gemini-helium-medium'?/);
 
   // (b) openCouncil with default model runs a SINGLE Codex GPT-6.3-Astra · high primary reviewer.
   const teamRec = ctx.web.team.getTeam(ctx.pid);
@@ -2232,7 +2234,7 @@ test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default
   assert.match(codexCmd.command, /model_reasoning_effort="high"/);
   assert.match(agyCmd.command, /--model\s+'?gemini-4-carbon-high'?/);
 
-  // (c) Supervisor protocol prompt spells out the default triad: Neon lead, dsh default worker, Codex Astra reviewer.
+  // (c) Supervisor protocol prompt spells out the default triad: Neon lead, Gemini Helium default worker, Codex Astra reviewer.
   const proto = buildSupervisorProtocolPrompt({
     project: { id: ctx.pid, name: 'SwarmProj', rootCwd: ctx.projDir },
     team: { tasks: [], reviewerModel: DEFAULT_REVIEWER_MODEL },
@@ -2240,17 +2242,18 @@ test('default triad: dsh default worker, Codex GPT-6.3-Astra high single default
   });
   assert.match(proto, /gemini-4-neon-high/);
   assert.match(proto, /Neon.*指挥拆解与合入/);
-  assert.match(proto, /DeepSeek 1214 Flash/);
-  assert.match(proto, /fmuxctl team spawn` 默认即 `dsh`/);
+  assert.match(proto, /Gemini Helium · medium/);
+  assert.match(proto, /gemini-helium-medium/);
+  assert.match(proto, /`fmuxctl team spawn` 不传 `--agent` 时默认即 `agy`/);
   assert.match(proto, /Codex GPT-6\.3-Astra · high/);
   assert.match(proto, /codex:gpt-6\.3-astra/);
 
-  // Frontend default worker button uses dsh and retired worktrees fold into <details>; fmuxctl spawn help matches.
+  // Frontend default worker button uses agy and retired worktrees fold into <details>; fmuxctl spawn help matches.
   const projectsAsset = fs.readFileSync(path.resolve('src/web/assets/projects.js'), 'utf8');
-  assert.match(projectsAsset, /agent: 'dsh'/);
+  assert.match(projectsAsset, /agent: 'agy'/);
   assert.match(projectsAsset, /<details class="swarm-retired-fold"><summary>历史已回收 Worktree \(/);
   const ctlAsset = fs.readFileSync(path.resolve('bin/fmuxctl.mjs'), 'utf8');
-  assert.match(ctlAsset, /take\(args, '--agent'\) \|\| 'dsh'/);
+  assert.match(ctlAsset, /take\(args, '--agent'\) \|\| 'agy'/);
 });
 
 test('stall alerts only fire for working sessions and auto-clear on idle/background transitions', async (t) => {

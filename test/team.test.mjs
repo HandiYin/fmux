@@ -440,7 +440,7 @@ test('Ephemeral Lead-spawned workers auto-retire on done, auto-resume history on
   assert.equal(h.router.registry.list().some((s) => s.name === 'tmp-qa'), true);
 });
 
-test('All non-lead conversations default to medium effort (agy gemini-4-neon-medium / claude --effort medium) while Leads, Reviewers, and manual high/xhigh overrides remain protected', async (t) => {
+test('All non-lead conversations default to medium effort (agy gemini-helium-medium / claude --effort medium) while Leads, Reviewers, and manual high/xhigh overrides remain protected', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-team-med-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -449,7 +449,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
 
   assert.equal(DEFAULT_LEADER_AGY_MODEL, 'gemini-4-neon-high');
   assert.equal(DEFAULT_LEADER_EFFORT, 'high');
-  assert.equal(DEFAULT_WORKER_AGY_MODEL, 'gemini-4-neon-medium');
+  assert.equal(DEFAULT_WORKER_AGY_MODEL, 'gemini-helium-medium');
   assert.equal(DEFAULT_NON_LEAD_EFFORT, 'medium');
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · high', effort: 'high' }), true);
   assert.equal(isAgyAboveMedium({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
@@ -460,6 +460,9 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   assert.equal(isAgyBelowXhigh({ kind: 'agy', model: 'Gemini 4 Neon · xhigh', effort: 'xhigh' }), true);
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Carbon · high' }).command, '/model gemini-4-carbon-medium');
   assert.equal(resolveAgyMediumTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-medium');
+  assert.equal(resolveAgyMediumTarget({ model: 'gemini-helium-high' }).command, '/model gemini-helium-medium');
+  assert.equal(resolveAgyMediumTarget({ model: 'gemini-helium-high' }).display, 'Gemini Helium · medium');
+  assert.equal(resolveAgyMediumTarget({ model: 'Gemini Helium · high' }).command, '/model gemini-helium-medium');
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Neon · xhigh' }).command, '/model gemini-4-neon-high');
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Hydrogen · xhigh' }).command, '/model gemini-4-hydrogen-high');
   assert.equal(resolveAgyXhighTarget({ model: 'Gemini 4 Carbon · medium' }).command, '/model gemini-4-carbon-high');
@@ -476,6 +479,12 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
     '>',
     '────────────────────────────────────────',
     '? for shortcuts         Gemini 4 Carbon · high',
+  ].join('\n');
+  const heliumHighScreen = [
+    '────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────',
+    '? for shortcuts         Gemini Helium · high',
   ].join('\n');
   const draftPromptScreen = [
     '────────────────────────────────────────',
@@ -546,7 +555,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
     const trFile = path.join(tmp, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
     fs.mkdirSync(path.dirname(trFile), { recursive: true });
     fs.writeFileSync(trFile, '');
-    const isMed = opts.command.includes(DEFAULT_WORKER_AGY_MODEL) || /--effort\s+'?medium'?/.test(opts.command);
+    const isMed = /--model\s+'?gemini-helium-medium'?/.test(opts.command) || /--effort\s+'?medium'?/.test(opts.command);
     const isXhigh = /gemini-4-neon-xhigh|--effort\s+'?xhigh'?/.test(opts.command);
     const next = session({
       key,
@@ -557,7 +566,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
       status: 'idle',
       conversationId: convId,
       transcript: trFile,
-      model: isClaude ? '' : (isMed ? 'Gemini 4 Neon · medium' : (isXhigh ? 'Gemini 4 Neon · xhigh' : 'Gemini 4 Neon · high')),
+      model: isClaude ? '' : (isMed ? 'Gemini Helium · medium' : (isXhigh ? 'Gemini 4 Neon · xhigh' : 'Gemini 4 Neon · high')),
       effort: isMed ? 'medium' : (isClaude ? '' : (isXhigh ? 'xhigh' : 'high')),
       unitId: createdCommands.length + 10,
     });
@@ -597,7 +606,7 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   })).json();
   const pid = pRes.project.id;
 
-  const hasNeonMedFlag = /--model\s+'?gemini-4-neon-medium'?/;
+  const hasHeliumMedFlag = /--model\s+'?gemini-helium-medium'?/;
   const hasNeonHighFlag = /--model\s+'?gemini-4-neon-high'?/;
   const hasEffortMedFlag = /--effort\s+'?medium'?/;
 
@@ -607,12 +616,12 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   })).json();
   assert.equal(leadRes.ok, true);
   assert.match(createdCommands[0].command, hasNeonHighFlag, 'Supervisor MUST explicitly launch with gemini-4-neon-high');
-  assert.doesNotMatch(createdCommands[0].command, hasNeonMedFlag, 'Supervisor itself should NOT be forced to medium');
+  assert.doesNotMatch(createdCommands[0].command, hasHeliumMedFlag, 'Supervisor itself should NOT be forced to medium');
 
   // Allow non-blocking syncProjectWorkerModels to complete
   await sleep(40);
-  // Pre-existing idle worker (`%1`, high) MUST automatically switch to gemini-4-neon-medium!
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+  // Pre-existing idle worker (`%1`, Neon high) MUST automatically switch to gemini-4-neon-medium (family preserved)!
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%1' && txt === '/model gemini-4-neon-medium'), true);
   assert.equal(idleWorker.effort, 'medium');
   // Working worker (`%2`), draft-typing worker (`%3`), and Supervisor MUST NOT be touched!
   assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt.startsWith('/model ')), false);
@@ -628,19 +637,20 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   // Supervisor STILL untouched!
   assert.equal(h.tmux.sent.some(([k, txt]) => k === leadRes.session.key && txt.startsWith('/model ')), false);
 
-  // 3) Once busyWorker (`%2`) finishes its turn and becomes idle, it auto-switches to gemini-4-neon-medium!
+  // 3) Once busyWorker (`%2`) finishes its turn and becomes idle, it auto-switches to gemini-helium-medium!
   busyWorker.status = 'idle';
-  h.router.tmux.capture = async (key) => (key === '%3' ? draftPromptScreen : emptyPromptScreen);
+  h.router.tmux.capture = async (key) => (key === '%2' ? heliumHighScreen : (key === '%3' ? draftPromptScreen : emptyPromptScreen));
   h.router.registry.emit('turn_end', busyWorker, { text: 'done' });
   await sleep(40);
-  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt === `/model ${DEFAULT_WORKER_AGY_MODEL}`), true);
+  assert.equal(h.tmux.sent.some(([k, txt]) => k === '%2' && txt === '/model gemini-helium-medium'), true);
+  assert.equal(busyWorker.model, 'Gemini Helium · medium');
   assert.equal(busyWorker.effort, 'medium');
 
   // 4) `team.spawn` agy & claude workers -> launched directly with medium effort
   const spawnedAgy = await h.router.api['team.spawn']({
     cwd: repoDir, name: 'med-w1', agent: 'agy', role: '实验', prompt: '跑实验',
   });
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
   assert.equal(spawnedAgy.session.effort, 'medium');
 
   const spawnedClaude = await h.router.api['team.spawn']({
@@ -649,24 +659,24 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   assert.match(createdCommands.at(-1).command, hasEffortMedFlag);
   assert.equal(spawnedClaude.session.effort, 'medium');
 
-  // 5) Retire + auto-revive via `team.assign` -> resumed with `--model gemini-4-neon-medium`
+  // 5) Retire + auto-revive via `team.assign` -> resumed with `--model gemini-helium-medium`
   await h.router.api['team.retire']({ cwd: repoDir, workerRef: 'med-w1', reason: 'done' });
   await h.router.api['team.assign']({ cwd: repoDir, workerRef: 'med-w1', instruction: '继续第二批' });
   assert.match(createdCommands.at(-1).command, /-r\s+[0-9a-f-]{36}/i);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   // 6) Project Hub & Global `POST /api/sessions` (INCLUDING standalone unassigned cwd & claude!) -> default medium
   const hubNew = await (await fetch(`${base}/api/projects/${pid}/session`, {
     method: 'POST', headers, body: JSON.stringify({ name: 'hub-w', agent: 'agy', prompt: '测试' }),
   })).json();
   assert.equal(hubNew.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   const standaloneAgy = await (await fetch(`${base}/api/sessions`, {
     method: 'POST', headers, body: JSON.stringify({ name: 'solo-agy', agent: 'agy', cwd: tmp, prompt: '独立任务' }),
   })).json();
   assert.equal(standaloneAgy.name, 'solo-agy');
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   const standaloneClaude = await (await fetch(`${base}/api/sessions`, {
     method: 'POST', headers, body: JSON.stringify({ name: 'solo-claude', agent: 'claude', cwd: tmp, prompt: '独立分析' }),
@@ -674,38 +684,38 @@ test('All non-lead conversations default to medium effort (agy gemini-4-neon-med
   assert.equal(standaloneClaude.name, 'solo-claude');
   assert.match(createdCommands.at(-1).command, hasEffortMedFlag);
 
-  // 7) BTW fork (both from Lead AND from standalone session) -> launches with `--model gemini-4-neon-medium`
+  // 7) BTW fork (both from Lead AND from standalone session) -> launches with `--model gemini-helium-medium`
   const btwLeadRes = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/btw`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'fork', prompt: '顺便查个问题' }),
   })).json();
   assert.equal(btwLeadRes.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   const btwSoloRes = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/btw`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'fork', prompt: '独立会话分叉' }),
   })).json();
   assert.equal(btwSoloRes.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
-  // 8) Handoff of worker OR standalone session -> `--model gemini-4-neon-medium`; handoff of Supervisor -> keeps default (NOT downgraded)
+  // 8) Handoff of worker OR standalone session -> `--model gemini-helium-medium`; handoff of Supervisor -> keeps default (NOT downgraded)
   const wHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(idleWorker.key)}/handoff`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'worker handoff', name: 'worker-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(wHandoff.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   const soloHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(outsideSess.key)}/handoff`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'solo handoff', name: 'outside-v2', agent: 'agy' }),
   })).json();
   assert.equal(soloHandoff.ok, true);
-  assert.match(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.match(createdCommands.at(-1).command, hasHeliumMedFlag);
 
   const sHandoff = await (await fetch(`${base}/api/session/${encodeURIComponent(leadRes.session.key)}/handoff`, {
     method: 'POST', headers, body: JSON.stringify({ action: 'launch', brief: 'lead handoff', name: 'neon-lead-v2', agent: 'agy', projectId: pid }),
   })).json();
   assert.equal(sHandoff.ok, true);
   assert.match(createdCommands.at(-1).command, hasNeonHighFlag, 'Handed-off Supervisor MUST explicitly launch with gemini-4-neon-high');
-  assert.doesNotMatch(createdCommands.at(-1).command, hasNeonMedFlag);
+  assert.doesNotMatch(createdCommands.at(-1).command, hasHeliumMedFlag);
   await sleep(40);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === sHandoff.session.key && txt.startsWith('/model ')), false, 'Handed-off Supervisor must not be downgraded during added race');
 
