@@ -803,6 +803,76 @@ test('All non-lead conversations default to medium effort (agy gemini-helium-med
   assert.equal(promoHeliumRes.ok, true);
   assert.equal(h.tmux.sent.some(([k, txt]) => k === heliumSess.key && txt === `/model ${DEFAULT_LEADER_AGY_MODEL}`), true, 'Promoting a Helium worker to Lead must align to gemini-4-neon-high');
   assert.equal(h.tmux.sent.some(([k, txt]) => k === heliumSess.key && txt === '/model gemini-helium-high'), false, 'Lead must never switch to gemini-helium-high');
+
+  // 12) Helium-high alignment: promotion, stale-medium screen verification, and manualModelOverride protection.
+  const readyScreens = new Map();
+  h.router.tmux.capture = async (key) => readyScreens.get(key) || '';
+  const addAgySession = (key, name, model, effort) => {
+    const s = session({
+      key, name, tmuxSession: name, kind: 'agy', cwd: repoDir, status: 'idle', model, effort,
+    });
+    h.router.registry.sessions.set(key, s);
+    return s;
+  };
+  const promoteToLead = async (sessionRef) => {
+    web.team.modelDowngradeAt.delete(sessionRef);
+    return (await fetch(`${base}/api/projects/${pid}/team/supervisor`, {
+      method: 'POST', headers, body: JSON.stringify({ sessionRef, injectProtocol: false }),
+    })).json();
+  };
+  const modelSends = (key) => h.tmux.sent.filter(([k, txt]) => k === key && txt.startsWith('/model '));
+
+  // (a) No manual override, cached Gemini Helium · high promoted to Lead -> /model gemini-4-neon-high.
+  const highPromoSess = addAgySession('%901', 'helium-high-promote', 'Gemini Helium · high', 'high');
+  readyScreens.set('%901', heliumHighScreen);
+  const promoHighRes = await promoteToLead('%901');
+  assert.equal(promoHighRes.ok, true);
+  assert.deepEqual(modelSends('%901'), [['%901', `/model ${DEFAULT_LEADER_AGY_MODEL}`]], 'Helium · high Lead must align to Neon high');
+  assert.equal(highPromoSess.model, 'Gemini 4 Neon · high');
+
+  // (b1) Cached medium but screen actually shows Gemini Helium · high -> promotion must still align.
+  const stalePromoSess = addAgySession('%902', 'helium-stale-promote', 'Gemini Helium · medium', 'medium');
+  readyScreens.set('%902', heliumHighScreen);
+  const promoStaleRes = await promoteToLead('%902');
+  assert.equal(promoStaleRes.ok, true);
+  assert.deepEqual(modelSends('%902'), [['%902', `/model ${DEFAULT_LEADER_AGY_MODEL}`]], 'stale-medium Helium-high Lead must align after screen verification');
+  assert.equal(stalePromoSess.model, 'Gemini 4 Neon · high');
+
+  // (b2) Lead cached as medium with actual screen Helium · high must align on project sync AND global sync.
+  const staleSyncSess = addAgySession('%903', 'helium-stale-sync', 'Gemini Helium · medium', 'medium');
+  readyScreens.set('%903', '');
+  const promoStaleSyncRes = await promoteToLead('%903');
+  assert.equal(promoStaleSyncRes.ok, true);
+  await sleep(40);
+  assert.equal(modelSends('%903').length, 0, 'unready screen must not trigger a model switch');
+  readyScreens.set('%903', heliumHighScreen);
+  web.team.modelDowngradeAt.delete('%903');
+  await web.team.syncProjectWorkerModels(pid);
+  assert.deepEqual(modelSends('%903'), [['%903', `/model ${DEFAULT_LEADER_AGY_MODEL}`]], 'project sync must align stale-medium Helium-high Lead');
+  staleSyncSess.model = 'Gemini Helium · medium';
+  staleSyncSess.effort = 'medium';
+  web.team.modelDowngradeAt.delete('%903');
+  await web.team.syncAllSupervisedWorkerModels();
+  assert.equal(modelSends('%903').length, 2, 'global sync must align stale-medium Helium-high Lead again');
+  assert.equal(modelSends('%903').at(-1)[1], `/model ${DEFAULT_LEADER_AGY_MODEL}`);
+
+  // (c) manualModelOverride on Helium · high Lead must prevent any /model switch.
+  const manualSess = addAgySession('%904', 'helium-manual-lead', 'Gemini Helium · high', 'high');
+  readyScreens.set('%904', '');
+  const promoManualRes = await promoteToLead('%904');
+  assert.equal(promoManualRes.ok, true);
+  await sleep(40);
+  const manualMember = Object.values(web.team.getTeam(pid).members).find((m) => m.name === 'helium-manual-lead');
+  assert.ok(manualMember, 'manual test lead member must exist');
+  manualMember.manualModelOverride = true;
+  web.team.manualModelOverrides.add(manualMember.id);
+  readyScreens.set('%904', heliumHighScreen);
+  web.team.modelDowngradeAt.delete('%904');
+  const beforeManualSends = modelSends('%904').length;
+  assert.equal(await web.team.ensureSupervisorAgyModel(pid, manualSess), false);
+  await web.team.syncProjectWorkerModels(pid);
+  await web.team.syncAllSupervisedWorkerModels();
+  assert.equal(modelSends('%904').length, beforeManualSends, 'manualModelOverride Helium · high Lead must not receive /model switch');
 });
 
 test('Project Board delivery graph derives cross-session handoffs, explicit deliverTo edges, and supervisor returns', async (t) => {

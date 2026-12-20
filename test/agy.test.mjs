@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { agyAdapter, createAgyLocator } from '../src/agy.mjs';
+import { agyAdapter, createAgyLocator, DEFAULT_AGY_MODELS, parseAgyModelsOutput } from '../src/agy.mjs';
 import { listTasks, readTaskLog, seedTasksFromTranscript } from '../src/agy-tasks.mjs';
 import * as cards from '../src/cards.mjs';
 import { classify, drivenByScript } from '../src/procs.mjs';
@@ -21,6 +21,16 @@ test('process classification distinguishes interactive agy from script subcomman
   assert.equal(drivenByScript('agy', 'agy -p "hello"'), true);
   assert.equal(drivenByScript('agy', 'agy --print "hello"'), true);
   assert.equal(drivenByScript('agy', 'agy acp'), true);
+});
+
+test('agy model catalog includes Helium fallback entries and parses single-tab models output', () => {
+  const heliumParsed = parseAgyModelsOutput('gemini-helium-medium\tGemini Helium (Medium)\ngemini-helium-high\tGemini Helium (High)\n');
+  assert.deepEqual(heliumParsed, [
+    { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', family: 'Gemini Helium', effort: 'medium' },
+    { id: 'gemini-helium-high', label: 'Gemini Helium (High)', family: 'Gemini Helium', effort: 'high' },
+  ], 'single-tab agy models output must parse');
+  const heliumFallbackIds = DEFAULT_AGY_MODELS.filter((m) => m.id.startsWith('gemini-helium-')).map((m) => m.id);
+  assert.deepEqual(heliumFallbackIds, ['gemini-helium-xhigh', 'gemini-helium-high', 'gemini-helium-medium', 'gemini-helium-low']);
 });
 
 test('agy locator binds the exact active conversation via presence lock or db fd', async () => {

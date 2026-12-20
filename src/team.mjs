@@ -168,6 +168,17 @@ export function isAgyNotHigh(session) {
 
 export const isAgyBelowXhigh = isAgyNotHigh;
 
+export function isAgyHeliumModel(session) {
+  if (!session || session.kind !== 'agy') return false;
+  const raw = `${session.model || ''} ${session.modelFamily || ''}`;
+  return /\bgemini[- ]helium\b/i.test(raw);
+}
+
+export function needsSupervisorAgyAlign(session) {
+  if (!session || session.kind !== 'agy') return false;
+  return isAgyNotHigh(session) || isAgyHeliumModel(session);
+}
+
 export function isAgyAboveMedium(session) {
   if (!session || session.kind !== 'agy') return false;
   const eff = String(session.effort || '').trim().toLowerCase();
@@ -1109,7 +1120,7 @@ export class TeamCoordinator extends EventEmitter {
     if (this.hasManualModelOverride(session, member)) return false;
     if (session.status === 'working' || session.status === 'blocked') return false;
     if (!ignoreQueue && this.hasPendingQueue?.(session)) return false;
-    if (!isAgyNotHigh(session)) return false;
+    if (!needsSupervisorAgyAlign(session)) return false;
     if (this.modelSwitchInflight.has(session.key)) return this.modelSwitchInflight.get(session.key);
     const lastAt = this.modelDowngradeAt.get(session.key) || 0;
     if (Date.now() - lastAt < MODEL_DOWNGRADE_COOLDOWN_MS) return false;
@@ -1121,11 +1132,10 @@ export class TeamCoordinator extends EventEmitter {
         // Require the agy TUI status bar to be rendered and idle (`? for shortcuts`), never blindly
         // inject `/model` into a booting pane (which would preempt a queued `-i` launch prompt).
         if (!bar || bar.state !== 'ready') return false;
-        if (bar.effort) {
-          session.effort = bar.effort;
-          if (bar.display) session.model = bar.display;
-          if (bar.effort === 'high') return false;
-        }
+        if (bar.effort) session.effort = bar.effort;
+        if (bar.display) session.model = bar.display;
+        // Only skip when the pane is truly on a non-Helium high model; Helium high must still promote to Neon high.
+        if (!needsSupervisorAgyAlign(session)) return false;
         if (findDialog(screen) || hasAgyPromptDraft(screen)) return false;
       }
       if (session.dormant) return false;
@@ -1208,7 +1218,7 @@ export class TeamCoordinator extends EventEmitter {
     if (!session || session.kind !== 'agy') return false;
     const found = this.resolveTeamForSession(session);
     if (this.isLeadSession(session, found?.team || null)) {
-      return isAgyNotHigh(session) ? this.ensureSupervisorAgyModel(found?.projectId || '', session, opts) : false;
+      return needsSupervisorAgyAlign(session) ? this.ensureSupervisorAgyModel(found?.projectId || '', session, opts) : false;
     }
     if (!isAgyAboveMedium(session)) return false;
     if (this.isLeadOrReviewerSession(session, found?.team || null)) return false;
@@ -1228,7 +1238,7 @@ export class TeamCoordinator extends EventEmitter {
         if (proj?.projectId !== projectId && !team?.members?.[sid]) continue;
       }
       if (this.isLeadSession(s, team)) {
-        if (!isAgyNotHigh(s)) continue;
+        if (!needsSupervisorAgyAlign(s)) continue;
         try {
           if (await this.ensureSupervisorAgyModel(projectId || '', s)) switched += 1;
         } catch (err) {
@@ -1251,7 +1261,7 @@ export class TeamCoordinator extends EventEmitter {
     for (const s of this.liveSessions()) {
       if (s.kind !== 'agy') continue;
       if (this.isLeadSession(s)) {
-        if (!isAgyNotHigh(s)) continue;
+        if (!needsSupervisorAgyAlign(s)) continue;
         try {
           if (await this.ensureWorkerAgyModelForSession(s)) total += 1;
         } catch (err) {
@@ -2089,7 +2099,7 @@ export class TeamCoordinator extends EventEmitter {
     const boardPath = this.syncBoardFile(project.id);
     this.save();
     this.emit('changed', { projectId: project.id });
-    if (session.kind === 'agy' && isAgyNotHigh(session)) {
+    if (session.kind === 'agy' && needsSupervisorAgyAlign(session)) {
       await this.ensureSupervisorAgyModel(project.id, session, { waitAfterMs: injectProtocol ? 420 : 0 }).catch(() => {});
     }
     void this.syncProjectWorkerModels(project.id).catch(() => {});
@@ -7171,7 +7181,7 @@ export class TeamCoordinator extends EventEmitter {
     }
     if (this.syncSupervisorIdIfDrifted(projectId, team, session, sid)) {
       this.onSupervisorTurnEnd(projectId, team, session, turn);
-      if (session.kind === 'agy' && isAgyNotHigh(session)) {
+      if (session.kind === 'agy' && needsSupervisorAgyAlign(session)) {
         Promise.resolve(this.ensureSupervisorAgyModel(projectId, session)).catch((err) => log('warn', 'team.leader_model_turn_end', { message: err.message }));
       }
       if (session.status === 'idle') this.onSessionIdle(session);
