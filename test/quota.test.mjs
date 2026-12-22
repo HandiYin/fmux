@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -416,17 +417,22 @@ test('QuotaMonitor filters stale bounce-back, persists agy-quota-best.json acros
     assert.equal(snapOldBlocked.geminiWeekly.remainingPct, 100);
     assert.equal(snapOldBlocked.geminiWeekly.resetTime, wkCycle2);
 
-    // 6. Authoritative account switch via dedicated probe file resets quota and updates
-    //    agy-quota-best.json (old-account agy-quota.json is ignored once authoritative is known).
-    writeAtomicJson(path.join(stateDir, 'agy-quota-probe.json'), {
+    // 6. Authoritative account switch happens ONLY via live probe (refresh()), never via
+    //    stale disk cache replay once authoritativeEmail is already established.
+    const otherRaw = {
       email: 'other@example.com',
       plan_tier: 'pro',
       quota: {
         'gemini-weekly': { remaining_fraction: 0.72, reset_time: wkCycle2 },
         'gemini-5h': { remaining_fraction: 0.99, reset_time: h5Cycle1 },
       },
-    });
-    const snapSwitched = mon2.snapshot(t0 + 360_000);
+    };
+    writeAtomicJson(path.join(stateDir, 'agy-quota-probe.json'), otherRaw);
+    const snapDiskIgnored = mon2.snapshot(t0 + 350_000);
+    assert.equal(snapDiskIgnored.email, 'dev@example.com');
+    mon2.probeAgy = async () => ({ ok: true, raw: otherRaw, mtimeMs: t0 + 360_000 });
+    mon2.probeCodex = async () => null;
+    const snapSwitched = await mon2.refresh({ force: false });
     assert.equal(snapSwitched.email, 'other@example.com');
     assert.equal(snapSwitched.geminiWeekly.remainingPct, 72);
     assert.equal(snapSwitched.gemini5h.remainingPct, 99);
@@ -920,5 +926,280 @@ test('POST /api/sessions/relaunch-agy enforces same-origin check and preserves d
     assert.equal(typeof body.pendingSwitchCount, 'number');
   } finally {
     await srv.close();
+  }
+});
+
+test('QuotaMonitor concurrent snapshot() during refresh does not swallow onAccountSwitch and rejects same-ms stale probe', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-race-'));
+  try {
+    const switches = [];
+    const probeFile = path.join(stateDir, 'agy-quota-probe.json');
+    const wk = '2026-12-25T00:00:00.000Z';
+    const t0 = Date.now() - 5000;
+    writeAtomicJson(probeFile, {
+      email: 'alice@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.8, reset_time: wk } },
+    });
+    const mon = new QuotaMonitor({
+      stateDir,
+      autoProbe: false,
+      onAccountSwitch: (ev) => switches.push(ev),
+    });
+    mon.snapshot(t0);
+    assert.equal(mon.authoritativeEmail, 'alice@example.com');
+
+    // Simulate slow Codex probe while AGY probe completes early and triggers concurrent snapshot().
+    let resolveCodex;
+    mon.probeCodex = () => new Promise((r) => { resolveCodex = r; });
+    mon.probeAgy = async () => {
+      const bobRaw = {
+        email: 'bob@example.com',
+        plan_tier: 'ultra',
+        quota: { 'gemini-weekly': { remaining_fraction: 0.99, reset_time: wk } },
+      };
+      writeAtomicJson(probeFile, bobRaw);
+      mon.probeCachedRev = '';
+      // Concurrent snapshot() while refresh is still waiting on Codex.
+      mon.snapshot(t0 + 2000);
+      return { ok: true, raw: bobRaw, mtimeMs: t0 + 2000 };
+    };
+    const refreshP = mon.refresh({ force: true });
+    await new Promise((r) => setTimeout(r, 20));
+    // Must already have switched and emitted onAccountSwitch BEFORE Codex resolves.
+    assert.equal(mon.authoritativeEmail, 'bob@example.com');
+    assert.equal(switches.length, 1);
+    assert.equal(switches[0].from, 'alice@example.com');
+    assert.equal(switches[0].to, 'bob@example.com');
+    resolveCodex(null);
+    await refreshP;
+
+    // Same-millisecond stale probe (mtimeMs === bestAgy.updatedAt) must NOT roll back authoritativeEmail.
+    const sameMs = mon.bestAgy.updatedAt;
+    writeAtomicJson(probeFile, {
+      email: 'alice@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.1, reset_time: wk } },
+    });
+    fs.utimesSync(probeFile, new Date(sameMs), new Date(sameMs));
+    mon.probeCachedRev = '';
+    const afterSameMs = mon.snapshot(sameMs + 1000);
+    assert.equal(afterSameMs.email, 'bob@example.com');
+    assert.equal(mon.authoritativeEmail, 'bob@example.com');
+    assert.equal(switches.length, 1);
+    mon.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('AgyRelaunchCoordinator enforces pre-SIGTERM working recheck, pre-SIGKILL parent shell check, seq=9 preservation, in-flight queueing, sweep fault isolation, capture(), and cmdline yolo fallback', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map(),
+    policies: new Map(), // intentionally empty to test cmdline fallback
+    starting: new Set(),
+    list() { return [...this.sessions.values()]; },
+    async poll() {},
+  });
+  const sent = [];
+  const kills = [];
+  const alive = new Set([201, 202, 203, 204, 205]);
+  let shellChecks = new Map();
+  let procArgsMap = new Map([
+    [201, 'agy -r ' + convId],
+    [202, 'agy --dangerously-skip-permissions -r ' + convId],
+    [203, 'agy -r ' + convId], // non-yolo!
+    [204, 'agy --dangerously-skip-permissions -r ' + convId],
+    [205, 'agy --dangerously-skip-permissions -r ' + convId],
+  ]);
+  let capturedKeys = [];
+  let releaseMidFlight;
+  const midFlightGate = new Promise((r) => { releaseMidFlight = r; });
+
+  const coord = new AgyRelaunchCoordinator({
+    router: {
+      registry,
+      tmux: {
+        async sendText(key, text, opts) {
+          sent.push({ key, text, opts });
+        },
+        async capture(key) {
+          capturedKeys.push(key);
+          if (key === '%5') return 'Error: Individual quota reached';
+          return 'still working';
+        },
+      },
+      touchAttached() {},
+    },
+    psParentIsShell: async (pid) => {
+      const c = (shellChecks.get(pid) || 0) + 1;
+      shellChecks.set(pid, c);
+      if (pid === 201 && c === 1) {
+        // Flip session to working right before SIGTERM during non-force relaunch.
+        registry.sessions.get('%1').status = 'working';
+      }
+      if (pid === 202 && c === 2) {
+        // Parent shell check fails immediately before SIGKILL.
+        return false;
+      }
+      return true;
+    },
+    readProcStartMs: async (pid) => pid * 100,
+    readProcArgs: async (pid) => procArgsMap.get(pid) || '',
+    pidIsAlive: (pid) => alive.has(pid),
+    killPid: (pid, sig) => {
+      kills.push({ pid, sig });
+      if (pid === 202 && sig === 'SIGTERM') return; // force SIGKILL path
+      alive.delete(pid);
+    },
+    sleepFn: async () => {},
+    termWaitMs: 30,
+    killWaitMs: 30,
+    shellSettleMs: 0,
+    sweepMs: 60_000,
+  });
+
+  try {
+    // 1. Non-force relaunch aborts if session becomes working before SIGTERM.
+    registry.sessions.set('%1', { key: '%1', paneId: '%1', name: 'flip', kind: 'agy', status: 'idle', agentPid: 201, conversationId: convId });
+    const flipRes = await coord.relaunchOne('%1', { force: false });
+    assert.equal(flipRes.ok, false);
+    assert.equal(flipRes.reason, 'working');
+    assert.equal(kills.some((k) => k.pid === 201), false);
+
+    // 2. SIGKILL aborts if parent shell check fails right before kill.
+    registry.sessions.set('%2', { key: '%2', paneId: '%2', name: 'shellgone', kind: 'agy', status: 'working', agentPid: 202, conversationId: convId });
+    const sgRes = await coord.relaunchOne('%2', { force: true });
+    assert.equal(sgRes.ok, false);
+    assert.equal(sgRes.reason, 'parent-not-shell');
+    assert.deepEqual(kills.filter((k) => k.pid === 202), [{ pid: 202, sig: 'SIGTERM' }]);
+
+    // 3. Missing launchPolicy reads cmdline and preserves non-yolo (no --dangerously-skip-permissions).
+    registry.sessions.set('%3', { key: '%3', paneId: '%3', name: 'nonyolo', kind: 'agy', status: 'idle', agentPid: 203, conversationId: convId });
+    const nyRes = await coord.relaunchOne('%3');
+    assert.equal(nyRes.ok, true);
+    const nySent = sent.find((s) => s.key === '%3');
+    assert.ok(nySent);
+    assert.equal(nySent.text.includes('--dangerously-skip-permissions'), false);
+
+    // 4. force(seq=0) completion does NOT delete a newer seq=9 queued mid-flight; in-flight switch queues into pendingSwitch.
+    registry.sessions.set('%4', { key: '%4', paneId: '%4', name: 'inflight', kind: 'agy', status: 'idle', agentPid: 204, conversationId: convId });
+    const origKill = coord.killPid;
+    coord.killPid = (pid, sig) => {
+      if (pid === 204) {
+        return origKill(pid, sig);
+      }
+      return origKill(pid, sig);
+    };
+    const origSleep = coord.sleepFn;
+    coord.shellSettleMs = 10;
+    let firstSleep = true;
+    coord.sleepFn = async () => {
+      if (firstSleep) {
+        firstSleep = false;
+        // New account switch seq=9 arrives while %4 is inFlight!
+        await coord.handleAccountSwitch({ seq: 9, from: 'a@x', to: 'c@x', at: Date.now() });
+        await midFlightGate;
+      }
+      return origSleep();
+    };
+    const p4 = coord.relaunchOne('%4', { force: true, seq: 0 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(coord.pendingSwitch.get('%4')?.seq, 9, 'in-flight session must queue new switch seq=9');
+    releaseMidFlight();
+    const r4 = await p4;
+    assert.equal(r4.ok, true);
+    assert.equal(coord.pendingSwitch.get('%4')?.seq, 9, 'force(seq=0) completion must NOT erase newer seq=9');
+    coord.sleepFn = origSleep;
+    coord.shellSettleMs = 0;
+
+    // 5. sweepPending isolates throwing item and uses tmux.capture() to detect quota-exhausted working screen.
+    registry.sessions.set('%5', { key: '%5', paneId: '%5', name: 'quota-screen', kind: 'agy', status: 'working', agentPid: 205, conversationId: convId });
+    coord.pendingSwitch.set('%bad', { seq: 1, queuedAt: Date.now(), retries: 0, nextRetryAt: 0 });
+    coord.pendingSwitch.set('%5', { seq: 10, queuedAt: Date.now(), retries: 0, nextRetryAt: 0 });
+    const origTry = coord._tryPendingOne.bind(coord);
+    coord._tryPendingOne = async (k) => {
+      if (k === '%bad') throw new Error('boom');
+      return origTry(k);
+    };
+    await coord._sweepPending();
+    assert.ok(capturedKeys.includes('%5'), 'sweepPending must call tmux.capture() for working sessions');
+    assert.ok(sent.some((s) => s.key === '%5' && s.opts.allowBlocked === true), 'quota-exhausted screen must trigger force relaunch');
+    assert.equal(coord.pendingSwitch.has('%5'), false);
+  } finally {
+    coord.close();
+  }
+});
+
+test('HTTP POST /api/session/:key/relaunch returns 400 for shell/missing-id and POST /send returns 409 while relaunching', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const child = spawn('bash', ['-c', 'node -e "process.on(\'SIGTERM\',()=>setTimeout(()=>process.exit(0),350));setInterval(()=>{},1000)" ; true'], {
+    stdio: 'ignore',
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  const psKids = await new Promise((resolve) => {
+    const p = spawn('ps', ['--ppid', String(child.pid), '-o', 'pid='], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    p.stdout.on('data', (c) => { out += c.toString(); });
+    p.on('close', () => resolve(Number(out.trim().split(/\s+/)[0]) || 0));
+  });
+
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map([
+      ['%shell', { key: '%shell', paneId: '%shell', name: 'sh', kind: 'shell', status: 'shell' }],
+      ['%noid', { key: '%noid', paneId: '%noid', name: 'noid', kind: 'agy', status: 'idle', agentPid: 0 }],
+      ['%live', { key: '%live', paneId: '%live', name: 'live', kind: 'agy', status: 'idle', agentPid: psKids, conversationId: convId }],
+    ]),
+    policies: new Map([['%live', '--dangerously-skip-permissions']]),
+    list() { return [...this.sessions.values()]; },
+    resolve(k) { return this.sessions.get(k) || null; },
+    async poll() {},
+  });
+  const router = {
+    registry,
+    api: { status: async () => ({ ok: true }) },
+    tmux: { async sendText() {} },
+    touchAttached() {},
+  };
+  const srv = await startWebServer({
+    router,
+    cfg: {
+      stateDir: '/nonexistent',
+      agents: { agy: { flags: '--dangerously-skip-permissions' } },
+      web: { host: '127.0.0.1', port: 0, quotaProbe: false },
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const hdrs = { 'Content-Type': 'application/json', Origin: base, 'X-Fmux-Request': '1' };
+
+    const shRes = await fetch(`${base}/api/session/${encodeURIComponent('%shell')}/relaunch`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify({}),
+    });
+    assert.equal(shRes.status, 400);
+
+    const noIdRes = await fetch(`${base}/api/session/${encodeURIComponent('%noid')}/relaunch`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify({}),
+    });
+    assert.equal(noIdRes.status, 400);
+
+    if (psKids > 0) {
+      const relaunchP = fetch(`${base}/api/session/${encodeURIComponent('%live')}/relaunch`, {
+        method: 'POST', headers: hdrs, body: JSON.stringify({}),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const sendRes = await fetch(`${base}/api/session/${encodeURIComponent('%live')}/send`, {
+        method: 'POST', headers: hdrs, body: JSON.stringify({ text: 'hello' }),
+      });
+      assert.equal(sendRes.status, 409);
+      const sendBody = await sendRes.json();
+      assert.equal(sendBody.reason, 'relaunch-in-progress');
+      const relRes = await relaunchP;
+      assert.equal(relRes.status, 200);
+    }
+  } finally {
+    await srv.close();
+    try { child.kill('SIGKILL'); } catch {}
   }
 });

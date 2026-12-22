@@ -752,14 +752,20 @@ export class QuotaMonitor {
       const parsedProbe = parseAgyQuotaPayload(probeRec.raw, { updatedAt: probeRec.mtimeMs, now });
       if (parsedProbe) {
         const prevAuth = String(this.authoritativeEmail || '').trim();
-        const bestUpdatedAt = Number(this.bestAgy?.updatedAt || 0);
-        const probeIsOlder = Boolean(prevAuth && bestUpdatedAt > 0 && probeRec.mtimeMs > 0 && probeRec.mtimeMs < bestUpdatedAt);
-        if (!probeIsOlder) {
+        const norm = (value) => String(value || '').trim().toLowerCase();
+        if (!prevAuth) {
           this.applyAgyCandidate(parsedProbe, { fromProbe: true, liveProbe: false, now });
           return;
         }
-        // Disk probe is older than the authoritative baseline: never roll authoritativeEmail back.
-        if (this.bestAgy) this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
+        const bestUpdatedAt = Number(this.bestAgy?.updatedAt || 0);
+        const probeEmailDiffers = Boolean(parsedProbe.email && norm(parsedProbe.email) !== norm(prevAuth));
+        const probeNotNewer = Boolean(bestUpdatedAt > 0 && probeRec.mtimeMs <= bestUpdatedAt);
+        if (probeEmailDiffers || probeNotNewer) {
+          // Never let a cached disk probe overwrite or roll back an established authoritativeEmail.
+          if (this.bestAgy) this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
+          return;
+        }
+        this.applyAgyCandidate(parsedProbe, { fromProbe: false, liveProbe: false, now });
         return;
       }
     }
@@ -820,7 +826,7 @@ export class QuotaMonitor {
     }
   }
 
-  probeAgy() {
+  probeAgy({ force = false } = {}) {
     if (!this.probeFile || !this.hookFile) return Promise.resolve({ ok: false });
     this.ensureHookScript();
 
@@ -873,12 +879,21 @@ export class QuotaMonitor {
           const parsed = JSON.parse(fs.readFileSync(probeFile, 'utf8'));
           if (parsed?.quota) {
             const mtimeMs = Math.trunc(st.mtimeMs);
+            const now = Date.now();
+            // Apply live probe result BEFORE renaming into probeFile so concurrent snapshot()
+            // cannot steal the email change and suppress onAccountSwitch.
+            let applied = false;
+            const parsedAgy = parseAgyQuotaPayload(parsed, { updatedAt: mtimeMs, now });
+            if (parsedAgy) {
+              this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: true, force, now, persist: true });
+              applied = true;
+            }
             try {
               fs.renameSync(probeFile, this.probeFile);
             } catch {
               try { fs.unlinkSync(probeFile); } catch {}
             }
-            result = { ok: true, raw: parsed, mtimeMs };
+            result = { ok: true, raw: parsed, mtimeMs, applied };
           } else {
             try { fs.unlinkSync(probeFile); } catch {}
           }
@@ -934,8 +949,27 @@ export class QuotaMonitor {
     this.refreshing = true;
     this.onChange?.();
 
+    let agyAppliedEarly = false;
+    const agyProbePromise = Promise.resolve()
+      .then(() => this.probeAgy({ force }))
+      .then((agyRes) => {
+        if (agyRes && typeof agyRes === 'object' && agyRes.ok && agyRes.raw) {
+          if (!agyRes.applied) {
+            const now = Date.now();
+            const parsedAgy = parseAgyQuotaPayload(agyRes.raw, { updatedAt: agyRes.mtimeMs || now, now });
+            if (parsedAgy) {
+              this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: true, force, now, persist: true });
+              agyAppliedEarly = true;
+            }
+          } else {
+            agyAppliedEarly = true;
+          }
+        }
+        return agyRes;
+      });
+
     this.refreshPromise = Promise.allSettled([
-      this.probeAgy(),
+      agyProbePromise,
       this.probeCodex(),
     ]).then((results) => {
       this.refreshing = false;
@@ -945,21 +979,18 @@ export class QuotaMonitor {
       this.codexCachedRev = '';
 
       const now = Date.now();
-      let agyHandled = false;
+      let agyHandled = agyAppliedEarly;
       let codexForced = false;
 
       const agyRes = results[0].status === 'fulfilled' ? results[0].value : null;
-      let freshAgyRec = null;
-      if (agyRes && typeof agyRes === 'object' && agyRes.ok && agyRes.raw) {
-        freshAgyRec = { raw: agyRes.raw, mtimeMs: agyRes.mtimeMs || now };
-      } else if (force && (agyRes === true || (agyRes === undefined && this.readFileRev(this.file) !== beforeAgyRev))) {
-        freshAgyRec = this.readRawFromDisk();
-      }
-      if (freshAgyRec) {
-        const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
-        if (parsedAgy) {
-          this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: true, force, now, persist: true });
-          agyHandled = true;
+      if (!agyHandled && force && (agyRes === true || (agyRes === undefined && this.readFileRev(this.file) !== beforeAgyRev))) {
+        const freshAgyRec = this.readRawFromDisk();
+        if (freshAgyRec) {
+          const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
+          if (parsedAgy) {
+            this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: true, force, now, persist: true });
+            agyHandled = true;
+          }
         }
       }
 

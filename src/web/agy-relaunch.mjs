@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isAgyQuotaExhaustedScreen, planAgyRelaunch, selectRelaunchableAgySessions } from '../agy.mjs';
-import { procStartMs } from '../procs.mjs';
+import { procArgs, procStartMs } from '../procs.mjs';
 import { extractSessionPaneInstanceId } from '../team.mjs';
 import { log, sh, sleep } from '../util.mjs';
 
@@ -42,6 +42,7 @@ export class AgyRelaunchCoordinator {
     handoffGuard = null,
     getLaunchPolicy = null,
     readProcStartMs = procStartMs,
+    readProcArgs = procArgs,
     psParentIsShell = defaultPsParentIsShell,
     pidIsAlive = defaultPidIsAlive,
     killPid = (pid, sig) => process.kill(pid, sig),
@@ -59,6 +60,7 @@ export class AgyRelaunchCoordinator {
     this.handoffGuard = typeof handoffGuard === 'function' ? handoffGuard : null;
     this.customGetLaunchPolicy = typeof getLaunchPolicy === 'function' ? getLaunchPolicy : null;
     this.readProcStartMs = readProcStartMs;
+    this.readProcArgs = readProcArgs;
     this.psParentIsShell = psParentIsShell;
     this.pidIsAlive = pidIsAlive;
     this.killPid = killPid;
@@ -73,6 +75,8 @@ export class AgyRelaunchCoordinator {
 
     this.inFlight = new Set();
     this.pendingSwitch = new Map();
+    this.completedSwitchSeq = new Map();
+    this.latestSwitchSeq = 0;
     this.sweepTimer = null;
     this.sweeping = false;
     this.closed = false;
@@ -88,13 +92,26 @@ export class AgyRelaunchCoordinator {
     }
   }
 
-  getLaunchPolicy(session) {
+  async resolveLaunchPolicy(session, pid) {
     if (this.customGetLaunchPolicy) return this.customGetLaunchPolicy(session);
     const key = session?.key;
     const policies = this.router?.registry?.policies;
-    if (!key || !policies?.has?.(key)) return { yolo: true };
-    const flags = String(policies.get(key) || '').trim();
-    return { yolo: Boolean(flags) };
+    if (key && policies?.has?.(key)) {
+      const flags = String(policies.get(key) || '').trim();
+      return { yolo: Boolean(flags) };
+    }
+    // Policy missing (e.g. after fmux service restart): inspect live process cmdline.
+    // Default safely to false if unreadable — never silently escalate to yolo=true.
+    if (pid && this.readProcArgs) {
+      try {
+        const args = String(await this.readProcArgs(pid) || '');
+        if (!args.trim()) return { yolo: false };
+        return { yolo: args.includes('--dangerously-skip-permissions') };
+      } catch {
+        return { yolo: false };
+      }
+    }
+    return { yolo: false };
   }
 
   isRelaunching(key) {
@@ -142,27 +159,27 @@ export class AgyRelaunchCoordinator {
     const paneInstanceId = extractSessionPaneInstanceId(session);
     const prev = this.pendingSwitch.get(key);
     const nextSeq = Math.max(Number(prev?.seq || 0), Number(seq || 0));
+    const isNewer = Number(seq || 0) > Number(prev?.seq || 0);
     const entry = {
       seq: nextSeq,
-      toEmail: toEmail || prev?.toEmail || '',
+      toEmail: isNewer ? (toEmail || prev?.toEmail || '') : (prev?.toEmail || toEmail || ''),
       paneInstanceId: paneInstanceId || prev?.paneInstanceId || '',
-      queuedAt: prev && prev.seq >= seq ? prev.queuedAt : now,
-      retries: prev && prev.seq >= seq ? prev.retries : 0,
-      nextRetryAt: prev && prev.seq >= seq ? prev.nextRetryAt : now,
+      queuedAt: !prev || isNewer ? now : prev.queuedAt,
+      retries: !prev || isNewer ? 0 : prev.retries,
+      nextRetryAt: !prev || isNewer ? now : prev.nextRetryAt,
     };
     this.pendingSwitch.set(key, entry);
     this._scheduleSweepIfNeeded();
     return entry;
   }
 
-  _clearPendingIfCovered(key, { seq = 0, force = false } = {}) {
+  _clearPendingIfCovered(key, { baselineSeq = 0 } = {}) {
     const pending = this.pendingSwitch.get(key);
     if (!pending) return;
     const pendingSeq = Number(pending.seq || 0);
-    const doneSeq = Number(seq || 0);
-    // Clear pending only when this completion covers the latest queued switch seq,
-    // or when explicitly force/manually triggered with seq === 0.
-    if (pendingSeq <= doneSeq || (force && doneSeq === 0)) {
+    // Only clear when this completion covers the latest queued switch seq.
+    // A manual force/seq=0 completion MUST NOT erase a newer switch seq queued mid-flight.
+    if (pendingSeq <= Number(baselineSeq || 0)) {
       this.pendingSwitch.delete(key);
       this._scheduleSweepIfNeeded();
     }
@@ -177,6 +194,35 @@ export class AgyRelaunchCoordinator {
     return !this.pidIsAlive(pid);
   }
 
+  async _verifyTargetBeforeSignal({ key, paneId, paneInstanceId, pid, pidStartMs, force }) {
+    const checkLive = () => {
+      const cur = this._liveSession(key);
+      if (!cur) return { ok: false, reason: 'session-not-found' };
+      if (cur.dormant) return { ok: false, reason: 'dormant' };
+      if (cur.pending) return { ok: false, reason: 'pending' };
+      if (cur.paneId !== paneId) return { ok: false, reason: 'pane-changed' };
+      if (paneInstanceId && extractSessionPaneInstanceId(cur) !== paneInstanceId) {
+        return { ok: false, reason: 'pane-instance-changed' };
+      }
+      if (!force && cur.status === 'working') {
+        return { ok: false, reason: 'working' };
+      }
+      return { ok: true, live: cur };
+    };
+    const first = checkLive();
+    if (!first.ok) return first;
+    if (!(await this.psParentIsShell(pid))) {
+      return { ok: false, reason: 'parent-not-shell' };
+    }
+    const curStartMs = await this.readProcStartMs(pid);
+    if (!curStartMs || curStartMs !== pidStartMs) {
+      return { ok: false, reason: 'pid-reused' };
+    }
+    // Re-check live session synchronously right before returning so async shell/proc probes
+    // cannot miss a concurrent transition to working/dormant/pending/pane-change.
+    return checkLive();
+  }
+
   async relaunchOne(key, {
     force = false,
     allowNoConversation = false,
@@ -185,7 +231,16 @@ export class AgyRelaunchCoordinator {
   } = {}) {
     void callerSelf;
     if (!key) return { ok: false, reason: 'session-not-found' };
+    const reqSeq = Number(seq || 0);
+    if (reqSeq > 0 && (this.completedSwitchSeq.get(key) || 0) >= reqSeq) {
+      return { ok: true, key, status: 'already-completed', seq: reqSeq };
+    }
     if (this.inFlight.has(key)) return { ok: false, reason: 'relaunch-in-progress' };
+
+    const baselineSeq = reqSeq > 0
+      ? reqSeq
+      : Math.max(Number(this.pendingSwitch.get(key)?.seq || 0), this.latestSwitchSeq);
+
     this.inFlight.add(key);
     try {
       const live = this._liveSession(key);
@@ -203,21 +258,24 @@ export class AgyRelaunchCoordinator {
       const pidStartMs = await this.readProcStartMs(pid);
       if (!pidStartMs) return { ok: false, reason: 'no-proc-start-time' };
 
-      const policy = this.getLaunchPolicy(live);
+      const policy = await this.resolveLaunchPolicy(live, pid);
       const plan = planAgyRelaunch(live, {
         force: force === true,
         allowNoConversation: allowNoConversation === true,
-        yolo: policy?.yolo !== false,
+        yolo: policy?.yolo === true,
       });
       if (!plan.ok) return { ok: false, reason: plan.reason };
 
-      if (!(await this.psParentIsShell(pid))) return { ok: false, reason: 'parent-not-shell' };
-
-      // Re-verify process start time immediately before SIGTERM to guard against PID reuse.
-      const beforeTermStart = await this.readProcStartMs(pid);
-      if (!beforeTermStart || beforeTermStart !== pidStartMs) {
-        return { ok: false, reason: 'pid-reused' };
-      }
+      // Re-verify live state, pane identity, working guard, parent shell, and PID startMs right before SIGTERM.
+      const preTerm = await this._verifyTargetBeforeSignal({
+        key,
+        paneId,
+        paneInstanceId,
+        pid,
+        pidStartMs,
+        force: force === true,
+      });
+      if (!preTerm.ok) return preTerm;
 
       let exited = false;
       try {
@@ -234,17 +292,23 @@ export class AgyRelaunchCoordinator {
       }
 
       if (!exited && force === true) {
-        // Re-verify start time before escalating to SIGKILL.
-        const beforeKillStart = await this.readProcStartMs(pid);
-        if (beforeKillStart && beforeKillStart === pidStartMs) {
-          try {
-            this.killPid(pid, 'SIGKILL');
-          } catch (err) {
-            if (err?.code === 'ESRCH') exited = true;
-          }
-          if (!exited) {
-            exited = await this._waitForExit(pid, this.killWaitMs);
-          }
+        // Re-verify live state, parent shell, and PID startMs again right before escalating to SIGKILL.
+        const preKill = await this._verifyTargetBeforeSignal({
+          key,
+          paneId,
+          paneInstanceId,
+          pid,
+          pidStartMs,
+          force: true,
+        });
+        if (!preKill.ok) return preKill;
+        try {
+          this.killPid(pid, 'SIGKILL');
+        } catch (err) {
+          if (err?.code === 'ESRCH') exited = true;
+        }
+        if (!exited) {
+          exited = await this._waitForExit(pid, this.killWaitMs);
         }
       }
 
@@ -267,7 +331,10 @@ export class AgyRelaunchCoordinator {
       }
 
       this.router.touchAttached?.(afterLive);
-      this._clearPendingIfCovered(key, { seq, force: force === true });
+      if (baselineSeq > 0) {
+        this.completedSwitchSeq.set(key, Math.max(this.completedSwitchSeq.get(key) || 0, baselineSeq));
+      }
+      this._clearPendingIfCovered(key, { baselineSeq });
       return {
         ok: true,
         key,
@@ -293,6 +360,7 @@ export class AgyRelaunchCoordinator {
     seq = 0,
     toEmail = '',
   } = {}) {
+    const reqSeq = Number(seq || 0);
     const sessions = this._listSessions();
     const { restartable, skipped } = selectRelaunchableAgySessions(sessions, {
       minAgeSec,
@@ -309,21 +377,40 @@ export class AgyRelaunchCoordinator {
     const allSkipped = [...skipped];
 
     for (const item of restartable) {
+      if (reqSeq > 0 && (this.completedSwitchSeq.get(item.key) || 0) >= reqSeq) {
+        allSkipped.push({ key: item.key, name: item.name, reason: 'already-completed' });
+        continue;
+      }
+      if (this.inFlight.has(item.key)) {
+        if (queueWorking && reqSeq > 0) {
+          const live = this._liveSession(item.key) || item.session;
+          if (live && !live.dormant && !live.pending && live.kind === 'agy') {
+            this._enqueuePending(live, { seq: reqSeq, toEmail });
+            queued.push({ key: item.key, name: item.name, seq: reqSeq });
+          }
+        }
+        allSkipped.push({ key: item.key, name: item.name, reason: 'relaunch-in-progress' });
+        continue;
+      }
       try {
         const out = await this.relaunchOne(item.key, {
           force: force === true,
           allowNoConversation: Boolean(includeAll || includeNoConversation),
-          seq,
+          seq: reqSeq,
         });
         if (!out.ok) {
           allSkipped.push({ key: item.key, name: item.name, reason: out.reason });
-          if (queueWorking && out.reason === 'working') {
+          if (queueWorking && (out.reason === 'working' || out.reason === 'relaunch-in-progress')) {
             const live = this._liveSession(item.key);
             if (live) {
-              this._enqueuePending(live, { seq, toEmail });
-              queued.push({ key: item.key, name: item.name, seq });
+              this._enqueuePending(live, { seq: reqSeq, toEmail });
+              queued.push({ key: item.key, name: item.name, seq: reqSeq });
             }
           }
+          continue;
+        }
+        if (out.status === 'already-completed') {
+          allSkipped.push({ key: item.key, name: item.name, reason: 'already-completed' });
           continue;
         }
         restarted.push({
@@ -340,10 +427,11 @@ export class AgyRelaunchCoordinator {
     if (queueWorking) {
       for (const sk of skipped) {
         if (sk.reason !== 'working' || !sk.key) continue;
+        if (reqSeq > 0 && (this.completedSwitchSeq.get(sk.key) || 0) >= reqSeq) continue;
         const live = this._liveSession(sk.key);
         if (!live || live.dormant || live.pending || live.kind !== 'agy') continue;
-        this._enqueuePending(live, { seq, toEmail });
-        queued.push({ key: sk.key, name: sk.name, seq });
+        this._enqueuePending(live, { seq: reqSeq, toEmail });
+        queued.push({ key: sk.key, name: sk.name, seq: reqSeq });
       }
     }
 
@@ -365,12 +453,26 @@ export class AgyRelaunchCoordinator {
 
   async handleAccountSwitch({ seq = 0, from = '', to = '', at = this.nowFn() } = {}) {
     if (this.closed) return { ok: false, reason: 'closed' };
-    log('info', 'agy.account_switch.detected', { seq, from, to, at });
+    const nextSeq = Number(seq || 0);
+    if (nextSeq > 0) this.latestSwitchSeq = Math.max(this.latestSwitchSeq, nextSeq);
+    log('info', 'agy.account_switch.detected', { seq: nextSeq, from, to, at });
+
+    // Pre-enqueue any AGY session currently inFlight so a newer switch arriving mid-relaunch
+    // is never silently dropped.
+    if (nextSeq > 0) {
+      for (const session of this._listSessions()) {
+        if (!session?.key || session.kind !== 'agy' || session.dormant || session.pending) continue;
+        if (this.inFlight.has(session.key)) {
+          this._enqueuePending(session, { seq: nextSeq, toEmail: to });
+        }
+      }
+    }
+
     return this.relaunchBatch({
       includeAll: true,
       force: false,
       queueWorking: true,
-      seq,
+      seq: nextSeq,
       toEmail: to,
     });
   }
@@ -378,6 +480,7 @@ export class AgyRelaunchCoordinator {
   onSessionRemoved(session) {
     const key = session?.key;
     if (!key) return;
+    this.completedSwitchSeq.delete(key);
     if (this.pendingSwitch.delete(key)) {
       this._scheduleSweepIfNeeded();
     }
@@ -391,6 +494,20 @@ export class AgyRelaunchCoordinator {
         log('warn', 'agy.relaunch.pending', { key: session.key, message: err?.message || String(err) });
       });
     }
+  }
+
+  async _captureQuotaExhausted(live) {
+    if (isAgyQuotaExhaustedScreen(live?.screen)) return true;
+    const capture = this.router?.tmux?.capture;
+    if (live?.status === 'working' && typeof capture === 'function') {
+      try {
+        const text = await capture.call(this.router.tmux, live.key);
+        return isAgyQuotaExhaustedScreen(text);
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   async _tryPendingOne(key) {
@@ -417,7 +534,7 @@ export class AgyRelaunchCoordinator {
       return;
     }
 
-    const quotaExhausted = isAgyQuotaExhaustedScreen(live.screen);
+    const quotaExhausted = await this._captureQuotaExhausted(live);
     if (live.status === 'working' && !quotaExhausted) return;
 
     const out = await this.relaunchOne(key, {
@@ -426,7 +543,8 @@ export class AgyRelaunchCoordinator {
       seq: pending.seq,
     });
     if (out.ok) {
-      this.broadcast?.({ immediate: true });
+      if (out.status !== 'already-completed') this.broadcast?.({ immediate: true });
+      else this._clearPendingIfCovered(key, { baselineSeq: pending.seq });
       return;
     }
     if (out.reason === 'working' || out.reason === 'relaunch-in-progress' || out.reason === 'handoff-in-progress' || out.reason === 'starting') {
@@ -451,7 +569,11 @@ export class AgyRelaunchCoordinator {
     try {
       for (const key of [...this.pendingSwitch.keys()]) {
         if (this.closed) break;
-        await this._tryPendingOne(key);
+        try {
+          await this._tryPendingOne(key);
+        } catch (err) {
+          log('warn', 'agy.relaunch.sweep_item', { key, message: err?.message || String(err) });
+        }
       }
       this._scheduleSweepIfNeeded();
     } finally {

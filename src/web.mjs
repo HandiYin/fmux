@@ -494,7 +494,7 @@ export function startWebServer({
   const onRegSessionProgress = (session) => {
     if (session) {
       queueMgr.reconcile(session);
-      if (session.status !== 'working' && session.status !== 'blocked') {
+      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isRelaunching(session.key)) {
         queueMgr.maybeFlush(session);
       }
     }
@@ -548,7 +548,7 @@ export function startWebServer({
   });
   teamCoordinator.setGpuRegistry(gpuRegistry);
   teamCoordinator.setHandoffGuard(
-    (session) => handoffMgr.isHandingOff(session),
+    (session) => handoffMgr.isHandingOff(session) || Boolean(agyRelaunch?.isRelaunching(session?.key)),
     (projectId) => handoffMgr.isProjectHandingOff(projectId),
   );
   teamCoordinator.setAutorunHandoffTrigger((session) => handoffMgr.maybeAutoHandoff(session, { fromAutorun: true }));
@@ -2279,9 +2279,24 @@ export function startWebServer({
         if (req.method === 'POST' && action === 'relaunch') {
           if (!verifySameOriginWrite(req, res)) return;
           const body = await readJsonBody(req);
+          const force = body.force === true;
+          const allowNoConversation = body.allowNoConversation === true;
+          const plan = planAgyRelaunch(session, { force, allowNoConversation });
+          if (!plan.ok) {
+            const isBadReq = plan.reason === 'not-agy' || plan.reason === 'invalid-conversation-id';
+            const status = isBadReq ? 400 : 409;
+            const msg = plan.reason === 'working'
+              ? '当前会话正在工作中，请等待完成或传 force=true 强制热重启'
+              : (plan.reason === 'not-agy'
+                ? '仅支持 agy 会话原地热重启'
+                : (plan.reason === 'invalid-conversation-id'
+                  ? '会话缺少有效的 AGY conversationId，无法原地热重启'
+                  : `无法热重启会话：${plan.reason}`));
+            return sendJson(res, status, { ok: false, error: msg, reason: plan.reason });
+          }
           const out = await agyRelaunch.relaunchOne(session.key, {
-            force: body.force === true,
-            allowNoConversation: body.allowNoConversation === true,
+            force,
+            allowNoConversation,
           });
           if (!out.ok) {
             const isBadReq = out.reason === 'not-agy' || out.reason === 'invalid-conversation-id';
@@ -2429,6 +2444,9 @@ export function startWebServer({
           return;
         }
         if (req.method === 'POST' && action === 'send') {
+          if (agyRelaunch?.isRelaunching(session.key)) {
+            return sendJson(res, 409, { error: '会话正在切换账号重启中，请稍后再试', reason: 'relaunch-in-progress' });
+          }
           const body = await readJsonBody(req);
           const trimmed = String(body.text || '').trim();
           if (!trimmed) return sendJson(res, 400, { error: 'text is empty' });

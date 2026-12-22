@@ -366,6 +366,19 @@ test('AGY relaunch planner handles includeAll, force, excludeKeys, yolo=false, f
     planAgyRelaunch({ kind: 'agy', status: 'idle', transcript: '/tmp/existing.jsonl' }, { allowNoConversation: true }),
     { ok: false, reason: 'invalid-conversation-id' },
   );
+  // Sessions with prior history (turns / lastText / title) must NOT be reopened as fresh empty conversations.
+  assert.deepEqual(
+    planAgyRelaunch({ kind: 'agy', status: 'idle', lastText: 'previous answer' }, { allowNoConversation: true }),
+    { ok: false, reason: 'invalid-conversation-id' },
+  );
+  assert.deepEqual(
+    planAgyRelaunch({ kind: 'agy', status: 'idle', title: 'Existing task title' }, { allowNoConversation: true }),
+    { ok: false, reason: 'invalid-conversation-id' },
+  );
+  assert.deepEqual(
+    planAgyRelaunch({ kind: 'agy', status: 'idle', turns: [{ role: 'user', text: 'hi' }] }, { allowNoConversation: true }),
+    { ok: false, reason: 'invalid-conversation-id' },
+  );
   const freshPlan = planAgyRelaunch({ kind: 'agy', status: 'idle', model: 'gemini-helium-high' }, { allowNoConversation: true, yolo: false });
   assert.equal(freshPlan.ok, true);
   assert.equal(freshPlan.command, 'agy --model gemini-helium-high');
