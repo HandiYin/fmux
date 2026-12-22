@@ -255,6 +255,15 @@ function fallbackPaneInstanceId(session) {
 // persists queued items across daemon restarts, auto-dispatches on turn completion, pauses on
 // manual STOP, and reconciles injected prompts strictly against real USER_INPUT transcript
 // segments (never false-evicting on assistant/tool byte growth) with zero full-file hashing.
+function sanitizeRelaunchGuard(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const targetKind = String(raw.targetKind || 'agy').trim();
+  const paneId = String(raw.paneId || '').trim();
+  const oldPid = Number(raw.oldPid || 0);
+  if (!targetKind || !paneId || !Number.isInteger(oldPid) || oldPid < 0) return null;
+  return { targetKind, paneId, oldPid };
+}
+
 export class SessionQueueManager {
   constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS, stateDir = '', isRelaunching = null }) {
     this.router = router;
@@ -284,8 +293,9 @@ export class SessionQueueManager {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       const entries = parsed?.queues && typeof parsed.queues === 'object' ? parsed.queues : {};
       for (const [sid, entry] of Object.entries(entries)) {
-        if (!sid || !Array.isArray(entry?.items) || !entry.items.length) continue;
-        const cleanItems = entry.items
+        if (!sid || !entry || typeof entry !== 'object') continue;
+        const rawItems = Array.isArray(entry.items) ? entry.items : [];
+        const cleanItems = rawItems
           .filter((x) => x && typeof x.text === 'string' && x.text.trim())
           .map((x, idx) => ({
             id: String(x.id || `q-restored-${idx + 1}`),
@@ -301,8 +311,13 @@ export class SessionQueueManager {
             enterRetries: 0,
             ...(x.guard && typeof x.guard === 'object' ? { guard: sanitizeGuard(x.guard) } : {}),
           }));
-        if (cleanItems.length) {
-          this.restoredById.set(sid, { items: cleanItems, paused: Boolean(entry.paused) });
+        const relaunchGuard = sanitizeRelaunchGuard(entry.relaunchGuard);
+        if (cleanItems.length || relaunchGuard) {
+          this.restoredById.set(sid, {
+            items: cleanItems,
+            paused: Boolean(entry.paused),
+            ...(relaunchGuard ? { relaunchGuard } : {}),
+          });
         }
       }
     } catch (err) {
@@ -315,13 +330,14 @@ export class SessionQueueManager {
     try {
       const out = {};
       for (const [sid, entry] of this.restoredById) {
-        if (entry?.items?.length) out[sid] = entry;
+        if (entry?.items?.length || entry?.relaunchGuard) out[sid] = entry;
       }
       for (const [key, q] of this.queues) {
         const s = this.router?.registry?.sessions?.get?.(key);
         const sid = s ? sessionProjectIdentity(s) : key;
         const persistable = (q.items || []).filter((x) => x.state === 'queued');
-        if (persistable.length) {
+        const relaunchGuard = sanitizeRelaunchGuard(q.relaunchGuard);
+        if (persistable.length || relaunchGuard) {
           out[sid] = {
             paused: Boolean(q.paused),
             items: persistable.map((x) => ({
@@ -333,6 +349,7 @@ export class SessionQueueManager {
               failedNote: x.failedNote || '',
               ...(x.guard && sanitizeGuard(x.guard) ? { guard: sanitizeGuard(x.guard) } : {}),
             })),
+            ...(relaunchGuard ? { relaunchGuard } : {}),
           };
         } else {
           delete out[sid];
@@ -355,20 +372,64 @@ export class SessionQueueManager {
     this.restoredById.delete(sid);
     this.restoredById.delete(session.key);
     const q = this.get(session.key);
-    if (!q.items.length) {
+    if (!q.items.length && saved.items?.length) {
       q.items.push(...saved.items);
       q.paused = Boolean(saved.paused);
       q.nextSeq = Math.max(q.nextSeq, q.items.length + 1);
+    }
+    if (!q.relaunchGuard && saved.relaunchGuard) {
+      q.relaunchGuard = sanitizeRelaunchGuard(saved.relaunchGuard);
     }
   }
 
   get(key) {
     let q = this.queues.get(key);
     if (!q) {
-      q = { items: [], paused: false, flushing: false, nextSeq: 1 };
+      q = { items: [], paused: false, flushing: false, nextSeq: 1, relaunchGuard: null };
       this.queues.set(key, q);
     }
     return q;
+  }
+
+  setRelaunchGuard(key, guard) {
+    if (!key) return;
+    const clean = sanitizeRelaunchGuard(guard);
+    if (!clean) return;
+    const q = this.get(key);
+    q.relaunchGuard = clean;
+    this.save();
+  }
+
+  clearRelaunchGuard(key) {
+    if (!key) return;
+    const q = this.queues.get(key);
+    if (q && q.relaunchGuard) {
+      q.relaunchGuard = null;
+      this.save();
+    }
+  }
+
+  isRelaunchGuardBlocking(key, session) {
+    if (!key) return false;
+    if (session) this.hydrateSession(session);
+    const q = this.queues.get(key);
+    const guard = q?.relaunchGuard || null;
+    if (!guard) return false;
+    const ready = Boolean(
+      session
+      && session.paneId === guard.paneId
+      && session.kind === (guard.targetKind || 'agy')
+      && Number(session.agentPid || 0) > 0
+      && Number(session.agentPid || 0) !== Number(guard.oldPid || 0)
+      && (session.status === 'idle' || session.status === 'background'),
+    );
+    if (ready) {
+      q.relaunchGuard = null;
+      this.save();
+      return false;
+    }
+    // Keep blocking across bare shell, oldPid, paneId swap, or unknown target.
+    return true;
   }
 
   clearVerifyTimers(key) {
@@ -854,7 +915,7 @@ export class SessionQueueManager {
   }
 
   async inject(session, item) {
-    if (this.isRelaunching?.(session?.key)) return false;
+    if (this.isRelaunching?.(session?.key) || this.isRelaunchGuardBlocking(session?.key, session)) return false;
     if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
@@ -918,7 +979,7 @@ export class SessionQueueManager {
         return false;
       }
     }
-    if (this.isRelaunching?.(session?.key)) {
+    if (this.isRelaunching?.(session?.key) || this.isRelaunchGuardBlocking(session?.key, session)) {
       item.state = prevState;
       return false;
     }
@@ -964,7 +1025,7 @@ export class SessionQueueManager {
       this.flushTimers.delete(sessionKey);
       if (this.isRelaunching?.(sessionKey)) return;
       const live = this.router?.registry?.sessions?.get?.(sessionKey);
-      if (live) this.maybeFlush(live).catch(() => {});
+      if (live && !this.isRelaunchGuardBlocking(sessionKey, live)) this.maybeFlush(live).catch(() => {});
     }, Math.max(120, delayMs));
     timer.unref?.();
     this.flushTimers.set(sessionKey, timer);
@@ -993,7 +1054,7 @@ export class SessionQueueManager {
 
   async maybeFlush(session) {
     if (!session) return;
-    if (this.isRelaunching?.(session.key)) return;
+    if (this.isRelaunching?.(session.key) || this.isRelaunchGuardBlocking(session.key, session)) return;
     this.hydrateSession(session);
     this.reconcile(session);
     const q = this.queues.get(session.key);
@@ -1017,7 +1078,7 @@ export class SessionQueueManager {
     }
     this.clearFlushTimer(session.key);
     await this.withInjectLock(session.key, async () => {
-      if (this.isRelaunching?.(session.key)) return;
+      if (this.isRelaunching?.(session.key) || this.isRelaunchGuardBlocking(session.key, session)) return;
       if (q.paused || !q.items.includes(head) || head.state !== 'queued') return;
       if (session.status === 'working' || session.status === 'blocked') return;
       q.flushing = true;

@@ -1492,3 +1492,132 @@ test('T-100 regressions: awaitingNewAgy blocks queue delivery to bare shell afte
     coord.close();
   }
 });
+
+test('T-102 regressions: persisted relaunchGuard survives pane swap and full coordinator/queue restart until new AGY is ready', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t102-queue-guard-'));
+  try {
+    const alive = new Set([701, 702]);
+    const delivered = [];
+    const registry1 = Object.assign(new EventEmitter(), {
+      sessions: new Map([
+        ['%swap', { key: '%swap', paneId: '%paneA', name: 'swap-s', kind: 'agy', status: 'idle', agentPid: 701, conversationId: convId }],
+        ['%rst', { key: '%rst', paneId: '%paneR', name: 'rst-s', kind: 'agy', status: 'idle', agentPid: 702, conversationId: convId }],
+      ]),
+      policies: new Map(),
+      starting: new Set(),
+      list() { return [...this.sessions.values()]; },
+      async poll() {},
+      commit() {},
+    });
+
+    let qm1 = null;
+    const coord1 = new AgyRelaunchCoordinator({
+      router: {
+        registry: registry1,
+        tmux: { async sendText() { throw new Error('send failed'); } },
+        touchAttached() {},
+      },
+      setQueueGuard: (k, g) => qm1.setRelaunchGuard(k, g),
+      clearQueueGuard: (k) => qm1.clearRelaunchGuard(k),
+      onRelaunchReady: (s) => { void qm1.drain(s.key); },
+      psParentIsShell: async () => true,
+      readProcStartMs: async (pid) => pid * 10,
+      readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+      pidIsAlive: (pid) => alive.has(pid),
+      killPid: (pid) => { alive.delete(pid); },
+      sleepFn: async () => {},
+      shellSettleMs: 0,
+      sweepMs: 60_000,
+    });
+    qm1 = new SessionQueueManager({
+      router: {
+        registry: registry1,
+        tmux: {},
+        deliver: async (s, text) => { delivered.push({ key: s.key, paneId: s.paneId, kind: s.kind, pid: s.agentPid, text }); return true; },
+      },
+      broadcast() {},
+      stateDir,
+      isRelaunching: (k) => coord1.isQueueDeliveryBlocked(k),
+    });
+
+    // 1. Same logical session swaps to a different paneId (%paneB) as shell during relaunch:
+    //    guard MUST stay active and MUST NOT deliver to %paneB shell.
+    qm1.get('%swap').items.push({ id: 'q-s1', text: 'swap-protected', state: 'queued', createdAt: Date.now() });
+    const swapRes = await coord1.relaunchOne('%swap');
+    assert.equal(swapRes.ok, false);
+    registry1.sessions.get('%swap').paneId = '%paneB';
+    registry1.sessions.get('%swap').kind = 'shell';
+    registry1.sessions.get('%swap').status = 'idle';
+    registry1.sessions.get('%swap').agentPid = 0;
+    registry1.emit('status', registry1.sessions.get('%swap'));
+    registry1.emit('turn_end', registry1.sessions.get('%swap'));
+    await qm1.maybeFlush(registry1.sessions.get('%swap'));
+    assert.equal(delivered.filter((d) => d.key === '%swap').length, 0, 'pane swap must NOT drop relaunchGuard or deliver to new shell');
+    assert.equal(qm1.isRelaunchGuardBlocking('%swap', registry1.sessions.get('%swap')), true);
+
+    // 2. Relaunch send fails -> persist queues.json -> close & recreate queueMgr + coordinator.
+    qm1.get('%rst').items.push({ id: 'q-r1', text: 'persisted-agy-msg', state: 'queued', createdAt: Date.now() });
+    const rstRes = await coord1.relaunchOne('%rst');
+    assert.equal(rstRes.ok, false);
+    qm1.save();
+    qm1.clearFlushTimer('%swap');
+    qm1.clearFlushTimer('%rst');
+    coord1.close();
+
+    const queuesDisk = JSON.parse(fs.readFileSync(path.join(stateDir, 'queues.json'), 'utf8'));
+    const rstDiskEntry = Object.values(queuesDisk.queues).find((e) => e?.relaunchGuard?.paneId === '%paneR');
+    assert.deepEqual(rstDiskEntry?.relaunchGuard, { targetKind: 'agy', paneId: '%paneR', oldPid: 702 });
+
+    // Simulated daemon restart with fresh empty coordinator and disk-loaded queueMgr while pane is still shell.
+    const registry2 = Object.assign(new EventEmitter(), {
+      sessions: new Map([
+        ['%rst', { key: '%rst', paneId: '%paneR', name: 'rst-s', kind: 'shell', status: 'idle', agentPid: 0 }],
+      ]),
+      policies: new Map(),
+      starting: new Set(),
+      list() { return [...this.sessions.values()]; },
+      async poll() {},
+      commit() {},
+    });
+    let qm2 = null;
+    const coord2 = new AgyRelaunchCoordinator({
+      router: { registry: registry2, tmux: { async sendText() {} }, touchAttached() {} },
+      setQueueGuard: (k, g) => qm2.setRelaunchGuard(k, g),
+      clearQueueGuard: (k) => qm2.clearRelaunchGuard(k),
+      onRelaunchReady: (s) => { void qm2.drain(s.key); },
+      sweepMs: 60_000,
+    });
+    qm2 = new SessionQueueManager({
+      router: {
+        registry: registry2,
+        tmux: {},
+        deliver: async (s, text) => { delivered.push({ key: s.key, paneId: s.paneId, kind: s.kind, pid: s.agentPid, text }); return true; },
+      },
+      broadcast() {},
+      stateDir,
+      isRelaunching: (k) => coord2.isQueueDeliveryBlocked(k),
+    });
+
+    // Enqueue a new message while still shell (triggers 800ms deferred flush) -> MUST STILL BE BLOCKED by persisted guard!
+    await qm2.enqueueOrSend(registry2.sessions.get('%rst'), 'after-restart-msg', { immediate: false });
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(delivered.filter((d) => d.key === '%rst').length, 0, 'persisted relaunchGuard must block 800ms deferred flush to shell after restart');
+
+    // Once same pane (%paneR) brings up new AGY PID 802 in idle state, guard clears and drains cleanly.
+    registry2.sessions.get('%rst').kind = 'agy';
+    registry2.sessions.get('%rst').status = 'idle';
+    registry2.sessions.get('%rst').agentPid = 802;
+    await qm2.drain('%rst');
+    const rstDelivered = delivered.filter((d) => d.key === '%rst');
+    assert.equal(rstDelivered.length, 1);
+    assert.equal(rstDelivered[0].kind, 'agy');
+    assert.equal(rstDelivered[0].pid, 802);
+    assert.equal(rstDelivered[0].text, 'persisted-agy-msg');
+
+    qm2.clearFlushTimer('%rst');
+    coord2.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

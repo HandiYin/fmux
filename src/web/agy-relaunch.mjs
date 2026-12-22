@@ -76,6 +76,8 @@ export class AgyRelaunchCoordinator {
     broadcast = null,
     handoffGuard = null,
     onRelaunchReady = null,
+    setQueueGuard = null,
+    clearQueueGuard = null,
     getLaunchPolicy = null,
     readProcStartMs = procStartMs,
     readProcCmdline = defaultReadProcCmdline,
@@ -96,6 +98,8 @@ export class AgyRelaunchCoordinator {
     this.broadcast = typeof broadcast === 'function' ? broadcast : null;
     this.handoffGuard = typeof handoffGuard === 'function' ? handoffGuard : null;
     this.onRelaunchReady = typeof onRelaunchReady === 'function' ? onRelaunchReady : null;
+    this.setQueueGuard = typeof setQueueGuard === 'function' ? setQueueGuard : null;
+    this.clearQueueGuard = typeof clearQueueGuard === 'function' ? clearQueueGuard : null;
     this.customGetLaunchPolicy = typeof getLaunchPolicy === 'function' ? getLaunchPolicy : null;
     this.readProcStartMs = readProcStartMs;
     this.readProcCmdline = typeof readProcArgs === 'function' ? readProcArgs : readProcCmdline;
@@ -200,17 +204,17 @@ export class AgyRelaunchCoordinator {
       const live = this._liveSession(key);
       if (!live || live.dormant) {
         this._clearAwaitingReady(key);
-        this.awaitingNewAgy.delete(key);
         return;
       }
       if (entry.paneId && live.paneId !== entry.paneId) {
+        // Pane swapped: stop polling timer ONLY, preserve awaitingNewAgy and persisted queue guard.
         this._clearAwaitingReady(key);
-        this.awaitingNewAgy.delete(key);
         return;
       }
       if (!this.inFlight.has(key) && this._isNewAgyReady(live, entry)) {
         this._clearAwaitingReady(key);
         this.awaitingNewAgy.delete(key);
+        this.clearQueueGuard?.(key);
         this.onRelaunchReady?.(live);
         return;
       }
@@ -394,9 +398,10 @@ export class AgyRelaunchCoordinator {
       });
       if (!preTerm.ok) return preTerm;
 
-      // Mark awaitingNewAgy right before sending SIGTERM; decoupled from the 15s poll timer
-      // so send failures or poll timeouts can never leak queued AGY messages into bare shell.
+      // Mark awaitingNewAgy AND persist queue relaunchGuard right before sending SIGTERM;
+      // decoupled from the 15s poll timer and surviving send failures, timeouts, pane swaps, and restarts.
       this.awaitingNewAgy.set(key, { paneId, oldPid: pid });
+      this.setQueueGuard?.(key, { targetKind: 'agy', paneId, oldPid: pid });
 
       let exited = false;
       try {
@@ -601,7 +606,6 @@ export class AgyRelaunchCoordinator {
     if (!key) return;
     this.completedSwitchSeq.delete(key);
     this._clearAwaitingReady(key);
-    this.awaitingNewAgy.delete(key);
     if (this.pendingSwitch.delete(key)) {
       this._scheduleSweepIfNeeded();
     }
@@ -613,11 +617,12 @@ export class AgyRelaunchCoordinator {
     const awaiting = this.awaitingNewAgy.get(key) || this.awaitingReady.get(key);
     if (awaiting) {
       if (awaiting.paneId && session.paneId !== awaiting.paneId) {
+        // Pane swapped: stop active poll timer ONLY, keep awaitingNewAgy and persisted queue guard.
         this._clearAwaitingReady(key);
-        this.awaitingNewAgy.delete(key);
       } else if (!this.inFlight.has(key) && this._isNewAgyReady(session, awaiting)) {
         this._clearAwaitingReady(key);
         this.awaitingNewAgy.delete(key);
+        this.clearQueueGuard?.(key);
         this.onRelaunchReady?.(session);
       }
     }

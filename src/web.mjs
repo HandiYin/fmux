@@ -568,6 +568,8 @@ export function startWebServer({
     router,
     broadcast,
     handoffGuard: (session) => handoffMgr.isHandingOff(session),
+    setQueueGuard: (k, guard) => queueMgr.setRelaunchGuard(k, guard),
+    clearQueueGuard: (k) => queueMgr.clearRelaunchGuard(k),
     onRelaunchReady: (session) => {
       if (session?.key && session.status !== 'working' && session.status !== 'blocked') {
         void queueMgr.drain(session.key);
