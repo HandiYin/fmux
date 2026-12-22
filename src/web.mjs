@@ -297,7 +297,7 @@ export function startWebServer({
   const queueMgr = new SessionQueueManager({
     router,
     broadcast,
-    isRelaunching: (k) => Boolean(agyRelaunch?.isRelaunching(k)),
+    isRelaunching: (k) => Boolean(agyRelaunch?.isQueueDeliveryBlocked(k)),
     ...(typeof webCfg.queueVerifyMs === 'number' ? { verifyDelayMs: webCfg.queueVerifyMs } : {}),
   });
   const quotaMonitor = new QuotaMonitor({
@@ -495,7 +495,7 @@ export function startWebServer({
   const onRegSessionProgress = (session) => {
     if (session) {
       queueMgr.reconcile(session);
-      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isRelaunching(session.key)) {
+      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isQueueDeliveryBlocked(session.key)) {
         queueMgr.maybeFlush(session);
       }
     }
@@ -584,7 +584,7 @@ export function startWebServer({
     if (session) {
       queueMgr.onTurnEnd(session);
       queueMgr.reconcile(session);
-      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isRelaunching(session.key)) {
+      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isQueueDeliveryBlocked(session.key)) {
         queueMgr.maybeFlush(session);
       }
       scheduleAutoHandoff(session);
@@ -2219,6 +2219,9 @@ export function startWebServer({
           }
         }
         if (req.method === 'POST' && action === 'handoff') {
+          if (agyRelaunch?.isRelaunching(session.key)) {
+            return sendJson(res, 409, { error: '会话正在切换账号重启中，请稍后再试', reason: 'relaunch-in-progress' });
+          }
           if (session.kind === 'shell') return sendJson(res, 400, { error: 'Shell 会话没有 Agent 对话上下文，不支持交接。' });
           const body = await readJsonBody(req, 512 * 1024);
           const op = String(body?.action || 'draft').trim().toLowerCase();

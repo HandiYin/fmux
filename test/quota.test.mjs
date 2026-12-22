@@ -1378,3 +1378,117 @@ test('T-96 regressions: queue blocks during relaunch & drains on ready, full-fie
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('T-100 regressions: awaitingNewAgy blocks queue delivery to bare shell after send failure or 15s poll timeout until new AGY is ready', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const alive = new Set([501, 502]);
+  const delivered = [];
+  let nowVal = 1_000_000;
+  let failSend = true;
+
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map([
+      ['%f1', { key: '%f1', paneId: '%f1', name: 'fail-send', kind: 'agy', status: 'idle', agentPid: 501, conversationId: convId }],
+      ['%t1', { key: '%t1', paneId: '%t1', name: 'timeout-shell', kind: 'agy', status: 'idle', agentPid: 502, conversationId: convId }],
+    ]),
+    policies: new Map(),
+    starting: new Set(),
+    list() { return [...this.sessions.values()]; },
+    async poll() {},
+    commit() {},
+  });
+
+  let qm = null;
+  const coord = new AgyRelaunchCoordinator({
+    router: {
+      registry,
+      tmux: {
+        async sendText() {
+          if (failSend) throw new Error('tmux send failed');
+        },
+      },
+      touchAttached() {},
+    },
+    onRelaunchReady: (s) => { void qm.drain(s.key); },
+    psParentIsShell: async () => true,
+    readProcStartMs: async (pid) => pid * 10,
+    readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+    pidIsAlive: (pid) => alive.has(pid),
+    killPid: (pid) => { alive.delete(pid); },
+    sleepFn: async () => {},
+    nowFn: () => nowVal,
+    shellSettleMs: 0,
+    sweepMs: 60_000,
+  });
+
+  qm = new SessionQueueManager({
+    router: {
+      registry,
+      tmux: {},
+      deliver: async (s, text) => { delivered.push({ key: s.key, kind: s.kind, pid: s.agentPid, text }); return true; },
+    },
+    broadcast() {},
+    stateDir: '/nonexistent',
+    isRelaunching: (k) => coord.isQueueDeliveryBlocked(k),
+  });
+
+  try {
+    // 1. sendText throws -> awaitingNewAgy stays active -> subsequent shell event must NOT deliver queued msg.
+    qm.get('%f1').items.push({ id: 'q-f1', text: 'must-not-hit-shell', state: 'queued', createdAt: nowVal });
+    const f1Res = await coord.relaunchOne('%f1');
+    assert.equal(f1Res.ok, false);
+    assert.match(f1Res.reason, /^send-failed:/);
+    assert.equal(coord.isQueueDeliveryBlocked('%f1'), true);
+    registry.sessions.get('%f1').kind = 'shell';
+    registry.sessions.get('%f1').status = 'idle';
+    registry.sessions.get('%f1').agentPid = 0;
+    registry.emit('status', registry.sessions.get('%f1'));
+    await qm.maybeFlush(registry.sessions.get('%f1'));
+    assert.equal(delivered.filter((d) => d.key === '%f1').length, 0);
+
+    // 2. 15s poll timeout clears awaitingReady (so manual relaunch isn't stuck),
+    //    but keeps awaitingNewAgy so blocked->shell event still must NOT deliver to shell.
+    failSend = false;
+    qm.get('%t1').items.push({ id: 'q-t1', text: 'original-agy-msg', state: 'queued', createdAt: nowVal });
+    const t1Res = await coord.relaunchOne('%t1');
+    assert.equal(t1Res.ok, true);
+    assert.equal(coord.isRelaunching('%t1'), true);
+    assert.equal(coord.isQueueDeliveryBlocked('%t1'), true);
+
+    registry.sessions.get('%t1').kind = 'shell';
+    registry.sessions.get('%t1').status = 'blocked';
+    registry.sessions.get('%t1').agentPid = 0;
+    // Advance clock past 15s timeout and wait for one poll tick.
+    nowVal += 20_000;
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(coord.isRelaunching('%t1'), false, 'active poll window must stop after 15s timeout');
+    assert.equal(coord.isQueueDeliveryBlocked('%t1'), true, 'awaitingNewAgy must survive 15s timeout');
+
+    registry.sessions.get('%t1').status = 'idle';
+    registry.emit('status', registry.sessions.get('%t1'));
+    await qm.maybeFlush(registry.sessions.get('%t1'));
+    assert.equal(delivered.filter((d) => d.key === '%t1').length, 0, 'blocked->shell after timeout must not leak to shell');
+
+    // 3. Enqueueing another message while still shell triggers 800ms deferred flush -> STILL must NOT hit shell;
+    //    once a new AGY PID (602) becomes idle on the same pane, queue drains cleanly to PID 602.
+    await qm.enqueueOrSend(registry.sessions.get('%t1'), 'second-msg', { immediate: false });
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(delivered.filter((d) => d.key === '%t1').length, 0, '800ms deferred flush must not leak to shell');
+
+    registry.sessions.get('%t1').kind = 'agy';
+    registry.sessions.get('%t1').status = 'idle';
+    registry.sessions.get('%t1').agentPid = 602;
+    registry.emit('status', registry.sessions.get('%t1'));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(coord.isQueueDeliveryBlocked('%t1'), false);
+    const t1Delivered = delivered.filter((d) => d.key === '%t1');
+    assert.equal(t1Delivered.length, 1);
+    assert.equal(t1Delivered[0].kind, 'agy');
+    assert.equal(t1Delivered[0].pid, 602);
+    assert.equal(t1Delivered[0].text, 'original-agy-msg');
+  } finally {
+    qm.clearFlushTimer('%f1');
+    qm.clearFlushTimer('%t1');
+    coord.close();
+  }
+});

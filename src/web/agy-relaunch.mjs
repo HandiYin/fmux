@@ -115,6 +115,7 @@ export class AgyRelaunchCoordinator {
     this.pendingSwitch = new Map();
     this.completedSwitchSeq = new Map();
     this.awaitingReady = new Map(); // key -> { paneId, oldPid, startedAt, timer }
+    this.awaitingNewAgy = new Map(); // key -> { paneId, oldPid } (persistent until removed, pane changed, or new agy ready)
     this.latestSwitchSeq = 0;
     this.sweepTimer = null;
     this.sweeping = false;
@@ -156,12 +157,32 @@ export class AgyRelaunchCoordinator {
     return Boolean(key && (this.inFlight.has(key) || this.awaitingReady.has(key)));
   }
 
+  isQueueDeliveryBlocked(key) {
+    return Boolean(key && (this.inFlight.has(key) || this.awaitingNewAgy.has(key)));
+  }
+
+  isQueueBlocked(key) {
+    return this.isQueueDeliveryBlocked(key);
+  }
+
   _clearAwaitingReady(key) {
     const entry = this.awaitingReady.get(key);
     if (!entry) return null;
     if (entry.timer) clearInterval(entry.timer);
     this.awaitingReady.delete(key);
     return entry;
+  }
+
+  _isNewAgyReady(session, rec) {
+    return Boolean(
+      session
+      && rec
+      && (!rec.paneId || session.paneId === rec.paneId)
+      && session.kind === 'agy'
+      && Number(session.agentPid || 0) > 0
+      && Number(session.agentPid || 0) !== Number(rec.oldPid || 0)
+      && (session.status === 'idle' || session.status === 'background'),
+    );
   }
 
   _startAwaitingReady(key, { paneId = '', oldPid = 0 } = {}) {
@@ -179,22 +200,23 @@ export class AgyRelaunchCoordinator {
       const live = this._liveSession(key);
       if (!live || live.dormant) {
         this._clearAwaitingReady(key);
+        this.awaitingNewAgy.delete(key);
         return;
       }
-      if (
-        (!entry.paneId || live.paneId === entry.paneId)
-        && live.kind === 'agy'
-        && Number(live.agentPid || 0) > 0
-        && Number(live.agentPid || 0) !== Number(entry.oldPid || 0)
-        && (live.status === 'idle' || live.status === 'background')
-        && !this.inFlight.has(key)
-      ) {
+      if (entry.paneId && live.paneId !== entry.paneId) {
         this._clearAwaitingReady(key);
+        this.awaitingNewAgy.delete(key);
+        return;
+      }
+      if (!this.inFlight.has(key) && this._isNewAgyReady(live, entry)) {
+        this._clearAwaitingReady(key);
+        this.awaitingNewAgy.delete(key);
         this.onRelaunchReady?.(live);
         return;
       }
       if (this.nowFn() - entry.startedAt >= maxWaitMs) {
-        // Timed out still on shell/starting: release the guard WITHOUT draining into shell.
+        // Timed out still on shell/starting: stop the active poll timer ONLY.
+        // Keep awaitingNewAgy intact so queued AGY messages can never leak into bare shell.
         this._clearAwaitingReady(key);
       }
     };
@@ -371,6 +393,10 @@ export class AgyRelaunchCoordinator {
         force: force === true,
       });
       if (!preTerm.ok) return preTerm;
+
+      // Mark awaitingNewAgy right before sending SIGTERM; decoupled from the 15s poll timer
+      // so send failures or poll timeouts can never leak queued AGY messages into bare shell.
+      this.awaitingNewAgy.set(key, { paneId, oldPid: pid });
 
       let exited = false;
       try {
@@ -575,6 +601,7 @@ export class AgyRelaunchCoordinator {
     if (!key) return;
     this.completedSwitchSeq.delete(key);
     this._clearAwaitingReady(key);
+    this.awaitingNewAgy.delete(key);
     if (this.pendingSwitch.delete(key)) {
       this._scheduleSweepIfNeeded();
     }
@@ -583,18 +610,16 @@ export class AgyRelaunchCoordinator {
   onSessionChange(session) {
     if (this.closed || !session?.key) return;
     const key = session.key;
-    const awaiting = this.awaitingReady.get(key);
-    if (
-      awaiting
-      && !this.inFlight.has(key)
-      && (!awaiting.paneId || session.paneId === awaiting.paneId)
-      && session.kind === 'agy'
-      && Number(session.agentPid || 0) > 0
-      && Number(session.agentPid || 0) !== Number(awaiting.oldPid || 0)
-      && (session.status === 'idle' || session.status === 'background')
-    ) {
-      this._clearAwaitingReady(key);
-      this.onRelaunchReady?.(session);
+    const awaiting = this.awaitingNewAgy.get(key) || this.awaitingReady.get(key);
+    if (awaiting) {
+      if (awaiting.paneId && session.paneId !== awaiting.paneId) {
+        this._clearAwaitingReady(key);
+        this.awaitingNewAgy.delete(key);
+      } else if (!this.inFlight.has(key) && this._isNewAgyReady(session, awaiting)) {
+        this._clearAwaitingReady(key);
+        this.awaitingNewAgy.delete(key);
+        this.onRelaunchReady?.(session);
+      }
     }
     if (!this.pendingSwitch.has(key)) return;
     if (session.status !== 'working' || isAgyQuotaExhaustedScreen(session.screen)) {
@@ -709,6 +734,7 @@ export class AgyRelaunchCoordinator {
     }
     this.pendingSwitch.clear();
     for (const key of [...this.awaitingReady.keys()]) this._clearAwaitingReady(key);
+    this.awaitingNewAgy.clear();
     const reg = this.router?.registry;
     if (reg?.off) {
       reg.off('status', this._onRegChange);
