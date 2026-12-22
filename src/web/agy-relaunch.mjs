@@ -114,7 +114,7 @@ export class AgyRelaunchCoordinator {
     this.inFlight = new Set();
     this.pendingSwitch = new Map();
     this.completedSwitchSeq = new Map();
-    this.awaitingReady = new Set();
+    this.awaitingReady = new Map(); // key -> { paneId, oldPid, startedAt, timer }
     this.latestSwitchSeq = 0;
     this.sweepTimer = null;
     this.sweeping = false;
@@ -153,7 +153,54 @@ export class AgyRelaunchCoordinator {
   }
 
   isRelaunching(key) {
-    return Boolean(key && this.inFlight.has(key));
+    return Boolean(key && (this.inFlight.has(key) || this.awaitingReady.has(key)));
+  }
+
+  _clearAwaitingReady(key) {
+    const entry = this.awaitingReady.get(key);
+    if (!entry) return null;
+    if (entry.timer) clearInterval(entry.timer);
+    this.awaitingReady.delete(key);
+    return entry;
+  }
+
+  _startAwaitingReady(key, { paneId = '', oldPid = 0 } = {}) {
+    this._clearAwaitingReady(key);
+    const startedAt = this.nowFn();
+    const maxWaitMs = 15_000;
+    const pollMs = 300;
+    const check = () => {
+      const entry = this.awaitingReady.get(key);
+      if (!entry) return;
+      if (this.closed) {
+        this._clearAwaitingReady(key);
+        return;
+      }
+      const live = this._liveSession(key);
+      if (!live || live.dormant) {
+        this._clearAwaitingReady(key);
+        return;
+      }
+      if (
+        (!entry.paneId || live.paneId === entry.paneId)
+        && live.kind === 'agy'
+        && Number(live.agentPid || 0) > 0
+        && Number(live.agentPid || 0) !== Number(entry.oldPid || 0)
+        && (live.status === 'idle' || live.status === 'background')
+        && !this.inFlight.has(key)
+      ) {
+        this._clearAwaitingReady(key);
+        this.onRelaunchReady?.(live);
+        return;
+      }
+      if (this.nowFn() - entry.startedAt >= maxWaitMs) {
+        // Timed out still on shell/starting: release the guard WITHOUT draining into shell.
+        this._clearAwaitingReady(key);
+      }
+    };
+    const timer = setInterval(check, pollMs);
+    timer.unref?.();
+    this.awaitingReady.set(key, { paneId, oldPid, startedAt, timer });
   }
 
   pendingSwitchCount() {
@@ -382,7 +429,7 @@ export class AgyRelaunchCoordinator {
         this.completedSwitchSeq.set(key, Math.max(this.completedSwitchSeq.get(key) || 0, baselineSeq));
       }
       this._clearPendingIfCovered(key, { baselineSeq });
-      this.awaitingReady.add(key);
+      this._startAwaitingReady(key, { paneId, oldPid: pid });
       return {
         ok: true,
         key,
@@ -527,7 +574,7 @@ export class AgyRelaunchCoordinator {
     const key = session?.key;
     if (!key) return;
     this.completedSwitchSeq.delete(key);
-    this.awaitingReady.delete(key);
+    this._clearAwaitingReady(key);
     if (this.pendingSwitch.delete(key)) {
       this._scheduleSweepIfNeeded();
     }
@@ -536,14 +583,17 @@ export class AgyRelaunchCoordinator {
   onSessionChange(session) {
     if (this.closed || !session?.key) return;
     const key = session.key;
-    // Once the freshly relaunched AGY process settles into idle/ready, resume any queued messages.
+    const awaiting = this.awaitingReady.get(key);
     if (
-      this.awaitingReady.has(key)
+      awaiting
       && !this.inFlight.has(key)
+      && (!awaiting.paneId || session.paneId === awaiting.paneId)
       && session.kind === 'agy'
-      && session.status === 'idle'
+      && Number(session.agentPid || 0) > 0
+      && Number(session.agentPid || 0) !== Number(awaiting.oldPid || 0)
+      && (session.status === 'idle' || session.status === 'background')
     ) {
-      this.awaitingReady.delete(key);
+      this._clearAwaitingReady(key);
       this.onRelaunchReady?.(session);
     }
     if (!this.pendingSwitch.has(key)) return;
@@ -658,7 +708,7 @@ export class AgyRelaunchCoordinator {
       this.sweepTimer = null;
     }
     this.pendingSwitch.clear();
-    this.awaitingReady.clear();
+    for (const key of [...this.awaitingReady.keys()]) this._clearAwaitingReady(key);
     const reg = this.router?.registry;
     if (reg?.off) {
       reg.off('status', this._onRegChange);

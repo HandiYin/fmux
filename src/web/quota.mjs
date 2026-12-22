@@ -988,7 +988,7 @@ export class QuotaMonitor {
         if (freshAgyRec) {
           const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
           if (parsedAgy) {
-            this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: false, force, now, persist: true });
+            this.applyAgyCandidate(parsedAgy, { fromProbe: false, liveProbe: false, force, now, persist: true });
             agyHandled = true;
           }
         }

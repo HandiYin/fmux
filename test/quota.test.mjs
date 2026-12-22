@@ -1196,6 +1196,12 @@ test('HTTP POST /api/session/:key/relaunch returns 400 for shell/missing-id and 
       assert.equal(sendRes.status, 409);
       const sendBody = await sendRes.json();
       assert.equal(sendBody.reason, 'relaunch-in-progress');
+      const handoffRes = await fetch(`${base}/api/session/${encodeURIComponent('%live')}/handoff`, {
+        method: 'POST', headers: hdrs, body: JSON.stringify({ action: 'launch', brief: 'continue work' }),
+      });
+      assert.equal(handoffRes.status, 409);
+      const handoffBody = await handoffRes.json();
+      assert.equal(handoffBody.reason, 'relaunch-in-progress');
       const relRes = await relaunchP;
       assert.equal(relRes.status, 200);
     }
@@ -1214,11 +1220,13 @@ test('T-96 regressions: queue blocks during relaunch & drains on ready, full-fie
   assert.equal(parseAgyYoloFromCmdline('agy\0--prompt=--dangerously-skip-permissions\0'), false);
   assert.equal(parseAgyYoloFromCmdline('agy\0--\0--dangerously-skip-permissions\0'), false);
 
-  // 2. Queue does NOT flush to shell during relaunch lock, and drains once new agy settles to idle.
+  // 2. Real coord.relaunchOne() keeps isRelaunching===true through awaitingReady so shell/turn_end
+  //    does NOT flush queued msg to shell; once new agy PID settles to idle, drain() delivers to new agy.
   const delivered = [];
+  const alive = new Set([301, 302, 303, 304]);
   const registry = Object.assign(new EventEmitter(), {
     sessions: new Map([
-      ['%q1', { key: '%q1', paneId: '%q1', name: 'q1', kind: 'shell', status: 'idle', agentPid: 301, conversationId: convId }],
+      ['%q1', { key: '%q1', paneId: '%q1', name: 'q1', kind: 'agy', status: 'idle', agentPid: 301, conversationId: convId }],
     ]),
     policies: new Map(),
     starting: new Set(),
@@ -1226,27 +1234,52 @@ test('T-96 regressions: queue blocks during relaunch & drains on ready, full-fie
     async poll() {},
     commit() {},
   });
-  let relaunching = true;
-  const qm = new SessionQueueManager({
+  let qm = null;
+  const qCoord = new AgyRelaunchCoordinator({
+    router: { registry, tmux: { async sendText() {} }, touchAttached() {} },
+    onRelaunchReady: (s) => { void qm.drain(s.key); },
+    psParentIsShell: async () => true,
+    readProcStartMs: async (pid) => pid * 10,
+    readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+    pidIsAlive: (pid) => alive.has(pid),
+    killPid: (pid) => { alive.delete(pid); },
+    sleepFn: async () => {},
+    shellSettleMs: 0,
+    sweepMs: 60_000,
+  });
+  qm = new SessionQueueManager({
     router: {
       registry,
       tmux: {},
-      deliver: async (s, text) => { delivered.push({ key: s.key, kind: s.kind, text }); return true; },
+      deliver: async (s, text) => { delivered.push({ key: s.key, kind: s.kind, pid: s.agentPid, text }); return true; },
     },
     broadcast() {},
     stateDir: '/nonexistent',
-    isRelaunching: (k) => k === '%q1' && relaunching,
+    isRelaunching: (k) => qCoord.isRelaunching(k),
   });
   qm.get('%q1').items.push({ id: 'q-1', text: 'queued msg', state: 'queued', createdAt: Date.now() });
+  const qRel = await qCoord.relaunchOne('%q1');
+  assert.equal(qRel.ok, true);
+  assert.equal(qCoord.isRelaunching('%q1'), true, 'awaitingReady must keep isRelaunching true until new agy PID is ready');
+  // Simulate transient shell state + turn_end during boot window.
+  registry.sessions.get('%q1').kind = 'shell';
+  registry.sessions.get('%q1').status = 'idle';
+  registry.sessions.get('%q1').agentPid = 0;
+  registry.emit('turn_end', registry.sessions.get('%q1'));
   await qm.maybeFlush(registry.sessions.get('%q1'));
-  assert.equal(delivered.length, 0, 'must NOT flush queued msg into shell while relaunching');
-  relaunching = false;
+  assert.equal(delivered.length, 0, 'must NOT flush queued msg into shell during awaitingReady');
+  // Now new agy PID 401 starts and becomes idle.
   registry.sessions.get('%q1').kind = 'agy';
   registry.sessions.get('%q1').status = 'idle';
-  await qm.drain('%q1');
+  registry.sessions.get('%q1').agentPid = 401;
+  registry.emit('status', registry.sessions.get('%q1'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(qCoord.isRelaunching('%q1'), false);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].kind, 'agy');
+  assert.equal(delivered[0].pid, 401);
   assert.equal(delivered[0].text, 'queued msg');
+  qCoord.close();
 
   // 3. Same pane changing PID or entering starting aborts before SIGTERM; capture() drift aborts without killing new instance.
   const kills = [];
@@ -1329,7 +1362,17 @@ test('T-96 regressions: queue blocks during relaunch & drains on ready, full-fie
     mon.probeCodex = async () => null;
     await mon.refresh({ force: true });
     await new Promise((r) => setImmediate(r));
+    assert.equal(mon.authoritativeEmail, 'alice@example.com', 'legacy boolean return must not overwrite authoritativeEmail');
     assert.equal(switches.length, 0, 'legacy boolean return path must not fire liveProbe onAccountSwitch');
+    // Subsequent live probe returning alice@example.com must NOT emit a spurious switch event.
+    mon.probeAgy = async () => ({
+      ok: true,
+      raw: { email: 'alice@example.com', plan_tier: 'pro', quota: { 'gemini-weekly': { remaining_fraction: 0.7, reset_time: wk } } },
+      mtimeMs: Date.now() + 1000,
+    });
+    await mon.refresh({ force: true });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(switches.length, 0);
     mon.close();
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });

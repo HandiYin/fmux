@@ -2256,7 +2256,15 @@ export function startWebServer({
           }
           if (op === 'launch') {
             if (!String(body?.brief || '').trim()) return sendJson(res, 400, { error: '交接简报内容不能为空。' });
-            const { created, worktree, archivedOld, interactive, handoverId } = await executeHandoffLaunch(session, body);
+            if (agyRelaunch?.isRelaunching(session.key)) {
+              return sendJson(res, 409, { error: '会话正在切换账号重启中，请稍后再试', reason: 'relaunch-in-progress' });
+            }
+            const launchRes = await executeHandoffLaunch(session, body);
+            if (!launchRes || launchRes.ok === false || !launchRes.created) {
+              const reason = launchRes?.reason || 'relaunch-in-progress';
+              return sendJson(res, 409, { error: `会话正在切换账号重启中，请稍后再试 (${reason})`, reason });
+            }
+            const { created, worktree, archivedOld, interactive, handoverId } = launchRes;
             const nextSnap = await snapshot();
             const enriched = nextSnap.sessions.find((x) => x.key === created.key) || created;
             sendJson(res, 200, { ok: true, session: enriched, worktree, archivedOld, interactive: Boolean(interactive), handoverId: handoverId || '' });
