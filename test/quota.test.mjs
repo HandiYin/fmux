@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AgyRelaunchCoordinator } from '../src/web/agy-relaunch.mjs';
+import { AgyRelaunchCoordinator, parseAgyYoloFromCmdline } from '../src/web/agy-relaunch.mjs';
+import { SessionQueueManager } from '../src/web/queue.mjs';
 import { startWebServer } from '../src/web.mjs';
 import {
   mergeAgyQuotaMonotonic,
@@ -1007,11 +1008,11 @@ test('AgyRelaunchCoordinator enforces pre-SIGTERM working recheck, pre-SIGKILL p
   const alive = new Set([201, 202, 203, 204, 205]);
   let shellChecks = new Map();
   let procArgsMap = new Map([
-    [201, 'agy -r ' + convId],
-    [202, 'agy --dangerously-skip-permissions -r ' + convId],
-    [203, 'agy -r ' + convId], // non-yolo!
-    [204, 'agy --dangerously-skip-permissions -r ' + convId],
-    [205, 'agy --dangerously-skip-permissions -r ' + convId],
+    [201, `agy\0-r\0${convId}\0`],
+    [202, `agy\0--dangerously-skip-permissions\0-r\0${convId}\0`],
+    [203, `agy\0-r\0${convId}\0`], // non-yolo!
+    [204, `agy\0--dangerously-skip-permissions\0-r\0${convId}\0`],
+    [205, `agy\0--dangerously-skip-permissions\0-r\0${convId}\0`],
   ]);
   let capturedKeys = [];
   let releaseMidFlight;
@@ -1201,5 +1202,136 @@ test('HTTP POST /api/session/:key/relaunch returns 400 for shell/missing-id and 
   } finally {
     await srv.close();
     try { child.kill('SIGKILL'); } catch {}
+  }
+});
+
+test('T-96 regressions: queue blocks during relaunch & drains on ready, full-field pre-signal & capture recheck, NUL cmdline yolo, and legacy quota bool', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+
+  // 1. NUL-delimited cmdline parser never treats flag text inside -i prompt as yolo=true.
+  assert.equal(parseAgyYoloFromCmdline('agy\0--dangerously-skip-permissions\0-r\0' + convId + '\0'), true);
+  assert.equal(parseAgyYoloFromCmdline('agy\0-i\0please pass --dangerously-skip-permissions\0'), false);
+  assert.equal(parseAgyYoloFromCmdline('agy\0--prompt=--dangerously-skip-permissions\0'), false);
+  assert.equal(parseAgyYoloFromCmdline('agy\0--\0--dangerously-skip-permissions\0'), false);
+
+  // 2. Queue does NOT flush to shell during relaunch lock, and drains once new agy settles to idle.
+  const delivered = [];
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map([
+      ['%q1', { key: '%q1', paneId: '%q1', name: 'q1', kind: 'shell', status: 'idle', agentPid: 301, conversationId: convId }],
+    ]),
+    policies: new Map(),
+    starting: new Set(),
+    list() { return [...this.sessions.values()]; },
+    async poll() {},
+    commit() {},
+  });
+  let relaunching = true;
+  const qm = new SessionQueueManager({
+    router: {
+      registry,
+      tmux: {},
+      deliver: async (s, text) => { delivered.push({ key: s.key, kind: s.kind, text }); return true; },
+    },
+    broadcast() {},
+    stateDir: '/nonexistent',
+    isRelaunching: (k) => k === '%q1' && relaunching,
+  });
+  qm.get('%q1').items.push({ id: 'q-1', text: 'queued msg', state: 'queued', createdAt: Date.now() });
+  await qm.maybeFlush(registry.sessions.get('%q1'));
+  assert.equal(delivered.length, 0, 'must NOT flush queued msg into shell while relaunching');
+  relaunching = false;
+  registry.sessions.get('%q1').kind = 'agy';
+  registry.sessions.get('%q1').status = 'idle';
+  await qm.drain('%q1');
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].kind, 'agy');
+  assert.equal(delivered[0].text, 'queued msg');
+
+  // 3. Same pane changing PID or entering starting aborts before SIGTERM; capture() drift aborts without killing new instance.
+  const kills = [];
+  const coord = new AgyRelaunchCoordinator({
+    router: {
+      registry,
+      tmux: {
+        async sendText() {},
+        async capture(k) {
+          if (k === '%c1') {
+            // Pane instance & PID changed while capture() was in flight!
+            registry.sessions.set('%c1', {
+              key: '%c1', paneId: '%c1', paneInstanceId: 'inst-NEW', name: 'c1', kind: 'agy', status: 'working', agentPid: 999, conversationId: convId,
+            });
+            return 'Error: Individual quota reached';
+          }
+          return '';
+        },
+      },
+      touchAttached() {},
+    },
+    psParentIsShell: async (pid) => {
+      if (pid === 302) registry.sessions.get('%p1').agentPid = 888;
+      if (pid === 303) registry.starting.add('%s1');
+      return true;
+    },
+    readProcStartMs: async (pid) => pid * 10,
+    readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+    pidIsAlive: () => true,
+    killPid: (pid, sig) => { kills.push({ pid, sig }); },
+    sleepFn: async () => {},
+    sweepMs: 60_000,
+  });
+  try {
+    registry.sessions.set('%p1', { key: '%p1', paneId: '%p1', name: 'p1', kind: 'agy', status: 'idle', agentPid: 302, conversationId: convId });
+    const p1Res = await coord.relaunchOne('%p1');
+    assert.equal(p1Res.ok, false);
+    assert.equal(p1Res.reason, 'pid-changed');
+    assert.equal(kills.some((k) => k.pid === 302), false);
+
+    registry.sessions.set('%s1', { key: '%s1', paneId: '%s1', name: 's1', kind: 'agy', status: 'idle', agentPid: 303, conversationId: convId });
+    const s1Res = await coord.relaunchOne('%s1');
+    assert.equal(s1Res.ok, false);
+    assert.equal(s1Res.reason, 'starting');
+    assert.equal(kills.some((k) => k.pid === 303), false);
+
+    registry.sessions.set('%c1', {
+      key: '%c1', paneId: '%c1', paneInstanceId: 'inst-OLD', name: 'c1', kind: 'agy', status: 'working', agentPid: 304, conversationId: convId,
+    });
+    coord.pendingSwitch.set('%c1', { seq: 5, paneInstanceId: 'inst-OLD', queuedAt: Date.now(), retries: 0, nextRetryAt: 0 });
+    await coord._tryPendingOne('%c1');
+    assert.equal(kills.some((k) => k.pid === 999 || k.pid === 304), false, 'capture drift must not kill old or new instance');
+  } finally {
+    coord.close();
+  }
+
+  // 4. QuotaMonitor legacy boolean probeAgy return path uses liveProbe: false and never emits onAccountSwitch.
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-legacy-bool-'));
+  try {
+    const switches = [];
+    const wk = '2026-12-25T00:00:00.000Z';
+    const mon = new QuotaMonitor({
+      stateDir,
+      autoProbe: false,
+      onAccountSwitch: (ev) => switches.push(ev),
+    });
+    writeAtomicJson(path.join(stateDir, 'agy-quota-probe.json'), {
+      email: 'alice@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.8, reset_time: wk } },
+    });
+    mon.snapshot(Date.now());
+    assert.equal(mon.authoritativeEmail, 'alice@example.com');
+    writeAtomicJson(path.join(stateDir, 'agy-quota.json'), {
+      email: 'bob@example.com',
+      plan_tier: 'ultra',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.99, reset_time: wk } },
+    });
+    mon.probeAgy = async () => true; // legacy boolean return
+    mon.probeCodex = async () => null;
+    await mon.refresh({ force: true });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(switches.length, 0, 'legacy boolean return path must not fire liveProbe onAccountSwitch');
+    mon.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

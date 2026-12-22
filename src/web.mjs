@@ -293,12 +293,13 @@ export function startWebServer({
     pushTimer.unref?.();
   };
 
+  let agyRelaunch = null;
   const queueMgr = new SessionQueueManager({
     router,
     broadcast,
+    isRelaunching: (k) => Boolean(agyRelaunch?.isRelaunching(k)),
     ...(typeof webCfg.queueVerifyMs === 'number' ? { verifyDelayMs: webCfg.queueVerifyMs } : {}),
   });
-  let agyRelaunch = null;
   const quotaMonitor = new QuotaMonitor({
     stateDir: cfg.stateDir,
     onChange: broadcast,
@@ -556,6 +557,9 @@ export function startWebServer({
   void teamCoordinator.recoverPendingDispatches().catch((err) => log('warn', 'web.outbox_recover', { message: err?.message || String(err) }));
 
   function executeHandoffLaunch(session, body = {}) {
+    if (agyRelaunch?.isRelaunching(session?.key)) {
+      return Promise.resolve({ ok: false, reason: 'relaunch-in-progress' });
+    }
     return handoffMgr.executeHandoffLaunch(session, body);
   }
 
@@ -564,9 +568,15 @@ export function startWebServer({
     router,
     broadcast,
     handoffGuard: (session) => handoffMgr.isHandingOff(session),
+    onRelaunchReady: (session) => {
+      if (session?.key && session.status !== 'working' && session.status !== 'blocked') {
+        void queueMgr.drain(session.key);
+      }
+    },
   });
 
   function scheduleAutoHandoff(session) {
+    if (agyRelaunch?.isRelaunching(session?.key)) return null;
     return handoffMgr.scheduleAutoHandoff(session);
   }
 
@@ -574,7 +584,7 @@ export function startWebServer({
     if (session) {
       queueMgr.onTurnEnd(session);
       queueMgr.reconcile(session);
-      if (session.status !== 'working' && session.status !== 'blocked') {
+      if (session.status !== 'working' && session.status !== 'blocked' && !agyRelaunch?.isRelaunching(session.key)) {
         queueMgr.maybeFlush(session);
       }
       scheduleAutoHandoff(session);

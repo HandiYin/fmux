@@ -680,7 +680,10 @@ function isFreshEmptyAgySession(session) {
     && !String(session.agy_conversation_id || '').trim()
     && !(Array.isArray(session.turns) && session.turns.length > 0)
     && !String(session.lastText || '').trim()
-    && !String(session.title || '').trim(),
+    && !String(session.lastPrompt || '').trim()
+    && !String(session.title || '').trim()
+    && !session.turn
+    && !(Number(session.turnCount || 0) > 0),
   );
 }
 

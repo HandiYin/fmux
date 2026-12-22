@@ -256,10 +256,11 @@ function fallbackPaneInstanceId(session) {
 // manual STOP, and reconciles injected prompts strictly against real USER_INPUT transcript
 // segments (never false-evicting on assistant/tool byte growth) with zero full-file hashing.
 export class SessionQueueManager {
-  constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS, stateDir = '' }) {
+  constructor({ router, broadcast, verifyDelayMs = VERIFY_DELAY_MS, stateDir = '', isRelaunching = null }) {
     this.router = router;
     this.broadcast = broadcast;
     this.verifyDelayMs = verifyDelayMs;
+    this.isRelaunching = typeof isRelaunching === 'function' ? isRelaunching : null;
     const resolvedStateDir = stateDir || router?.cfg?.stateDir || '';
     this.file = (resolvedStateDir && resolvedStateDir !== '/nonexistent')
       ? path.join(resolvedStateDir, 'queues.json')
@@ -853,6 +854,7 @@ export class SessionQueueManager {
   }
 
   async inject(session, item) {
+    if (this.isRelaunching?.(session?.key)) return false;
     if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
@@ -916,6 +918,10 @@ export class SessionQueueManager {
         return false;
       }
     }
+    if (this.isRelaunching?.(session?.key)) {
+      item.state = prevState;
+      return false;
+    }
     let sent = false;
     try {
       sent = await this.router.deliver(session, deliverText);
@@ -956,11 +962,19 @@ export class SessionQueueManager {
     if (this.flushTimers.has(sessionKey)) return;
     const timer = setTimeout(() => {
       this.flushTimers.delete(sessionKey);
+      if (this.isRelaunching?.(sessionKey)) return;
       const live = this.router?.registry?.sessions?.get?.(sessionKey);
       if (live) this.maybeFlush(live).catch(() => {});
     }, Math.max(120, delayMs));
     timer.unref?.();
     this.flushTimers.set(sessionKey, timer);
+  }
+
+  drain(sessionKey) {
+    if (!sessionKey || this.isRelaunching?.(sessionKey)) return Promise.resolve();
+    const live = this.router?.registry?.sessions?.get?.(sessionKey);
+    if (!live) return Promise.resolve();
+    return this.maybeFlush(live).catch(() => {});
   }
 
   async withInjectLock(sessionKey, fn) {
@@ -979,6 +993,7 @@ export class SessionQueueManager {
 
   async maybeFlush(session) {
     if (!session) return;
+    if (this.isRelaunching?.(session.key)) return;
     this.hydrateSession(session);
     this.reconcile(session);
     const q = this.queues.get(session.key);
@@ -1002,6 +1017,7 @@ export class SessionQueueManager {
     }
     this.clearFlushTimer(session.key);
     await this.withInjectLock(session.key, async () => {
+      if (this.isRelaunching?.(session.key)) return;
       if (q.paused || !q.items.includes(head) || head.state !== 'queued') return;
       if (session.status === 'working' || session.status === 'blocked') return;
       q.flushing = true;
