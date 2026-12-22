@@ -502,12 +502,15 @@ export class QuotaMonitor {
     stateDir = '',
     codexHome = '',
     onChange = null,
+    onAccountSwitch = null,
     refreshIntervalMs = 5 * 60 * 1000,
     autoProbe = true,
   } = {}) {
     this.stateDir = stateDir;
     this.codexHome = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
     this.onChange = onChange;
+    this.onAccountSwitch = typeof onAccountSwitch === 'function' ? onAccountSwitch : null;
+    this.accountSwitchSeq = 0;
     this.refreshIntervalMs = refreshIntervalMs;
     this.autoProbe = Boolean(autoProbe && stateDir && !stateDir.startsWith('/nonexistent'));
     this.file = stateDir ? path.join(stateDir, 'agy-quota.json') : '';
@@ -696,16 +699,21 @@ export class QuotaMonitor {
     };
   }
 
-  applyAgyCandidate(parsedAgy, { fromProbe = false, force = false, now = Date.now(), persist = false } = {}) {
+  applyAgyCandidate(parsedAgy, { fromProbe = false, liveProbe = false, force = false, now = Date.now(), persist = false } = {}) {
     if (!parsedAgy) return false;
     const email = String(parsedAgy.email || '').trim();
     const prevBest = this.bestAgy;
     const prevAuth = String(this.authoritativeEmail || '').trim();
     const norm = (value) => String(value || '').trim().toLowerCase();
+    let switchEvent = null;
     if (fromProbe) {
       // A successful active probe is authoritative: a different email means the user switched
       // accounts, so discard the old account baseline regardless of what agy-quota.json says.
       if (email && (!prevAuth || norm(prevAuth) !== norm(email))) {
+        if (liveProbe === true && prevAuth && norm(prevAuth) !== norm(email)) {
+          this.accountSwitchSeq += 1;
+          switchEvent = { seq: this.accountSwitchSeq, from: prevAuth, to: email, at: now };
+        }
         this.authoritativeEmail = email;
         force = true;
       }
@@ -722,6 +730,19 @@ export class QuotaMonitor {
     if (changed || persist) {
       this.writeBestAgyToDisk(this.bestAgy);
     }
+    if (switchEvent && this.onAccountSwitch) {
+      const cb = this.onAccountSwitch;
+      queueMicrotask(() => {
+        try {
+          const out = cb(switchEvent);
+          if (out && typeof out.catch === 'function') {
+            out.catch((err) => log('warn', 'quota.account_switch', { message: err?.message || String(err) }));
+          }
+        } catch (err) {
+          log('warn', 'quota.account_switch', { message: err?.message || String(err) });
+        }
+      });
+    }
     return changed;
   }
 
@@ -730,14 +751,22 @@ export class QuotaMonitor {
     if (probeRec) {
       const parsedProbe = parseAgyQuotaPayload(probeRec.raw, { updatedAt: probeRec.mtimeMs, now });
       if (parsedProbe) {
-        this.applyAgyCandidate(parsedProbe, { fromProbe: true, now });
+        const prevAuth = String(this.authoritativeEmail || '').trim();
+        const bestUpdatedAt = Number(this.bestAgy?.updatedAt || 0);
+        const probeIsOlder = Boolean(prevAuth && bestUpdatedAt > 0 && probeRec.mtimeMs > 0 && probeRec.mtimeMs < bestUpdatedAt);
+        if (!probeIsOlder) {
+          this.applyAgyCandidate(parsedProbe, { fromProbe: true, liveProbe: false, now });
+          return;
+        }
+        // Disk probe is older than the authoritative baseline: never roll authoritativeEmail back.
+        if (this.bestAgy) this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
         return;
       }
     }
     const agyRec = this.readRawFromDisk();
     const parsedAgy = agyRec ? parseAgyQuotaPayload(agyRec.raw, { updatedAt: agyRec.mtimeMs, now }) : null;
     if (parsedAgy) {
-      this.applyAgyCandidate(parsedAgy, { fromProbe: false, now });
+      this.applyAgyCandidate(parsedAgy, { fromProbe: false, liveProbe: false, now });
     } else if (this.bestAgy) {
       this.bestAgy = refreshAgyResetInSec(this.bestAgy, now);
     }
@@ -849,10 +878,6 @@ export class QuotaMonitor {
             } catch {
               try { fs.unlinkSync(probeFile); } catch {}
             }
-            const parsedAgy = parseAgyQuotaPayload(parsed, { updatedAt: mtimeMs, now: Date.now() });
-            if (parsedAgy) {
-              this.applyAgyCandidate(parsedAgy, { fromProbe: true, now: Date.now(), persist: true });
-            }
             result = { ok: true, raw: parsed, mtimeMs };
           } else {
             try { fs.unlinkSync(probeFile); } catch {}
@@ -933,7 +958,7 @@ export class QuotaMonitor {
       if (freshAgyRec) {
         const parsedAgy = parseAgyQuotaPayload(freshAgyRec.raw, { updatedAt: freshAgyRec.mtimeMs || now, now });
         if (parsedAgy) {
-          this.applyAgyCandidate(parsedAgy, { fromProbe: true, force, now, persist: true });
+          this.applyAgyCandidate(parsedAgy, { fromProbe: true, liveProbe: true, force, now, persist: true });
           agyHandled = true;
         }
       }

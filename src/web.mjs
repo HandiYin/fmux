@@ -17,6 +17,7 @@ import { detectSessionAttention } from './attention.mjs';
 import { DEFAULT_WORKER_AGENT, DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { log, sh, sleep } from './util.mjs';
+import { createAgyRelaunchCoordinator } from './web/agy-relaunch.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
 import { createLocalDir, handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
@@ -297,9 +298,11 @@ export function startWebServer({
     broadcast,
     ...(typeof webCfg.queueVerifyMs === 'number' ? { verifyDelayMs: webCfg.queueVerifyMs } : {}),
   });
+  let agyRelaunch = null;
   const quotaMonitor = new QuotaMonitor({
     stateDir: cfg.stateDir,
     onChange: broadcast,
+    onAccountSwitch: (ev) => agyRelaunch?.handleAccountSwitch(ev),
     autoProbe: cfg.web?.quotaProbe !== false,
   });
   const voiceEngine = new VoiceEngine({
@@ -556,44 +559,12 @@ export function startWebServer({
     return handoffMgr.executeHandoffLaunch(session, body);
   }
 
-  // In-place hot restart for an AGY session after account switch: terminate the old agy
-  // process (verified to sit directly under the pane's shell) and relaunch in the same pane
-  // with the same conversation/model, keeping tmux pane and project ownership intact.
-  const relaunchInFlight = new Set();
-  async function relaunchAgyInPlace(session, plan) {
-    const key = session?.key;
-    if (key && relaunchInFlight.has(key)) return { ok: false, reason: 'relaunch-in-progress' };
-    if (key) relaunchInFlight.add(key);
-    try {
-      const pid = Number(session?.agentPid);
-      if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'no-agent-pid' };
-      if (!(await psParentIsShell(pid))) return { ok: false, reason: 'parent-not-shell' };
-      let exited = false;
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch (err) {
-        if (err?.code !== 'ESRCH') return { ok: false, reason: `kill-failed:${err?.code || err?.message || 'unknown'}` };
-        exited = true;
-      }
-      if (!exited) {
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline) {
-          if (!pidIsAlive(pid)) {
-            exited = true;
-            break;
-          }
-          await sleep(100);
-        }
-        if (!exited && !pidIsAlive(pid)) exited = true;
-      }
-      if (!exited) return { ok: false, reason: 'old-process-did-not-exit' };
-      await router.tmux.sendText(session.key, plan.command, { keys: true });
-      router.touchAttached?.(session);
-      return { ok: true };
-    } finally {
-      if (key) relaunchInFlight.delete(key);
-    }
-  }
+  // In-place hot restart & automatic account-switch coordinator for AGY sessions.
+  agyRelaunch = createAgyRelaunchCoordinator({
+    router,
+    broadcast,
+    handoffGuard: (session) => handoffMgr.isHandingOff(session),
+  });
 
   function scheduleAutoHandoff(session) {
     return handoffMgr.scheduleAutoHandoff(session);
@@ -1205,31 +1176,29 @@ export function startWebServer({
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/sessions/relaunch-agy') {
+        if (!verifySameOriginWrite(req, res)) return;
         const body = await readJsonBody(req);
         const minAgeSec = Math.max(0, Number(body.minAgeSec ?? body.min_age_sec ?? 0) || 0);
-        const sessions = router.registry.list ? router.registry.list() : [...router.registry.sessions.values()];
-        const { restartable, skipped } = selectRelaunchableAgySessions(sessions, { minAgeSec, now: Date.now() });
-        const restarted = [];
-        const allSkipped = [...skipped];
-        for (const item of restartable) {
-          const live = router.registry.sessions.get(item.key) || item.session;
-          const plan = planAgyRelaunch(live, { force: false });
-          if (!plan.ok) {
-            allSkipped.push({ key: item.key, name: item.name, reason: plan.reason });
-            continue;
-          }
-          const out = await relaunchAgyInPlace(live, plan);
-          if (!out.ok) {
-            allSkipped.push({ key: item.key, name: item.name, reason: out.reason });
-            continue;
-          }
-          restarted.push({ key: item.key, name: item.name, conversationId: plan.conversationId, model: plan.model });
+        const excludeKeys = Array.isArray(body.excludeKeys) ? body.excludeKeys : null;
+        const out = await agyRelaunch.relaunchBatch({
+          minAgeSec,
+          includeAll: body.includeAll === true,
+          force: body.force === true,
+          includeBackground: body.includeBackground === true,
+          includeBlocked: body.includeBlocked === true,
+          includeNoConversation: body.includeNoConversation === true,
+          excludeKeys,
+        });
+        if (body.refreshQuota === true) {
+          quotaMonitor.refresh({ force: true }).catch(() => {});
         }
-        if (restarted.length) {
-          setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 600);
-          broadcast({ immediate: true });
-        }
-        sendJson(res, 200, { ok: true, restarted, skipped: allSkipped });
+        sendJson(res, 200, {
+          ok: true,
+          restarted: out.restarted,
+          queued: out.queued,
+          skipped: out.skipped,
+          pendingSwitchCount: out.pendingSwitchCount,
+        });
         return;
       }
 
@@ -2308,22 +2277,27 @@ export function startWebServer({
           return;
         }
         if (req.method === 'POST' && action === 'relaunch') {
+          if (!verifySameOriginWrite(req, res)) return;
           const body = await readJsonBody(req);
-          const plan = planAgyRelaunch(session, { force: body.force === true });
-          if (!plan.ok) {
-            const status = plan.reason === 'working' ? 409 : 400;
-            const msg = plan.reason === 'working'
+          const out = await agyRelaunch.relaunchOne(session.key, {
+            force: body.force === true,
+            allowNoConversation: body.allowNoConversation === true,
+          });
+          if (!out.ok) {
+            const isBadReq = out.reason === 'not-agy' || out.reason === 'invalid-conversation-id';
+            const status = isBadReq ? 400 : 409;
+            const msg = out.reason === 'working'
               ? '当前会话正在工作中，请等待完成或传 force=true 强制热重启'
-              : (plan.reason === 'not-agy'
+              : (out.reason === 'not-agy'
                 ? '仅支持 agy 会话原地热重启'
-                : '会话缺少有效的 AGY conversationId，无法原地热重启');
-            return sendJson(res, status, { error: msg, reason: plan.reason });
+                : (out.reason === 'invalid-conversation-id'
+                  ? '会话缺少有效的 AGY conversationId，无法原地热重启'
+                  : `无法热重启会话：${out.reason}`));
+            return sendJson(res, status, { ok: false, error: msg, reason: out.reason });
           }
-          const out = await relaunchAgyInPlace(session, plan);
-          if (!out.ok) return sendJson(res, 409, { ok: false, error: `无法热重启会话：${out.reason}`, reason: out.reason });
           setTimeout(() => router.registry.poll().then(() => broadcast()).catch(() => {}), 400);
           broadcast({ immediate: true });
-          sendJson(res, 200, { ok: true, key: session.key, conversationId: plan.conversationId, model: plan.model });
+          sendJson(res, 200, { ok: true, key: out.key, conversationId: out.conversationId, model: out.model });
           return;
         }
         if (req.method === 'POST' && action === 'model') {
@@ -2853,6 +2827,7 @@ export function startWebServer({
             new Promise((done) => server.close(() => done())),
             httpsServer ? new Promise((done) => httpsServer.close(() => done())) : Promise.resolve(),
           ]);
+          agyRelaunch?.close();
         },
       });
     });

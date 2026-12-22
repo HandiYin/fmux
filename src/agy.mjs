@@ -642,43 +642,96 @@ export function resolveAgyModelSlug(session) {
   return hit ? hit.id : '';
 }
 
+export function isAgyQuotaExhaustedScreen(screen) {
+  return /\b(?:individual quota reached|quota exhausted|usage limit reached)\b/i.test(String(screen || ''));
+}
+
 export function buildAgyRelaunchCommand({
-  conversationId,
+  conversationId = '',
   model = '',
-  flags = AGY_RELAUNCH_FLAGS,
+  yolo = true,
+  allowNoConversation = false,
+  flags = null,
   bin = 'agy',
 } = {}) {
   const id = String(conversationId || '').trim();
-  if (!isValidAgyConversationId(id)) throw new Error(`invalid agy conversation id: ${id || '(empty)'}`);
   const slug = String(model || '').trim();
   if (slug && !isValidAgyModelSlug(slug)) throw new Error(`invalid agy model slug: ${slug}`);
-  const parts = [String(bin || 'agy').trim() || 'agy', String(flags || '').trim(), '-r', id];
+  const effFlags = flags !== null && flags !== undefined
+    ? String(flags).trim()
+    : (yolo ? AGY_RELAUNCH_FLAGS : '');
+  const parts = [String(bin || 'agy').trim() || 'agy', effFlags];
+  if (isValidAgyConversationId(id)) {
+    parts.push('-r', id);
+  } else if (!(allowNoConversation === true && !id)) {
+    return '';
+  }
   if (slug) parts.push('--model', slug);
   return parts.filter(Boolean).join(' ');
 }
 
-export function planAgyRelaunch(session, { force = false } = {}) {
+function isFreshEmptyAgySession(session) {
+  return Boolean(
+    session
+    && !String(session.transcript || '').trim()
+    && !String(session.conversationId || '').trim()
+    && !String(session.conversation_id || '').trim()
+    && !String(session.agyConversationId || '').trim()
+    && !String(session.agy_conversation_id || '').trim(),
+  );
+}
+
+export function planAgyRelaunch(session, { force = false, allowNoConversation = false, yolo = true } = {}) {
   if (!session) return { ok: false, reason: 'session-not-found' };
   if (session.kind !== 'agy') return { ok: false, reason: 'not-agy' };
+  if (session.dormant) return { ok: false, reason: 'dormant' };
+  if (session.pending) return { ok: false, reason: 'pending' };
   if (session.status === 'working' && !force) return { ok: false, reason: 'working' };
   const conversationId = resolveAgyConversationId(session);
-  if (!conversationId) return { ok: false, reason: 'invalid-conversation-id' };
+  const canSkipConv = !conversationId && allowNoConversation === true && isFreshEmptyAgySession(session);
+  if (!conversationId && !canSkipConv) return { ok: false, reason: 'invalid-conversation-id' };
   const model = resolveAgyModelSlug(session);
+  const command = buildAgyRelaunchCommand({
+    conversationId,
+    model,
+    yolo,
+    allowNoConversation: canSkipConv,
+  });
+  if (!command) return { ok: false, reason: 'invalid-conversation-id' };
   return {
     ok: true,
     conversationId,
     model,
-    command: buildAgyRelaunchCommand({ conversationId, model }),
+    command,
   };
 }
 
-export function selectRelaunchableAgySessions(sessions, { minAgeSec = 0, now = Date.now() } = {}) {
+export function selectRelaunchableAgySessions(sessions, {
+  minAgeSec = 0,
+  includeAll = false,
+  force = false,
+  includeBackground = false,
+  includeBlocked = false,
+  includeNoConversation = false,
+  excludeKeys = null,
+  now = Date.now(),
+} = {}) {
   const minAge = Math.max(0, Number(minAgeSec) || 0);
+  const effIncludeBackground = Boolean(includeAll || includeBackground);
+  const effIncludeBlocked = Boolean(includeAll || includeBlocked);
+  const effIncludeNoConversation = Boolean(includeAll || includeNoConversation);
+  const excluded = excludeKeys instanceof Set
+    ? excludeKeys
+    : (excludeKeys ? new Set(excludeKeys) : null);
   const restartable = [];
   const skipped = [];
   for (const session of Array.isArray(sessions) ? sessions : []) {
     if (!session) continue;
     const base = { key: session.key || '', name: session.name || session.tmuxSession || '' };
+    if (excluded && base.key && excluded.has(base.key)) {
+      skipped.push({ ...base, reason: 'excluded' });
+      continue;
+    }
     if (session.kind !== 'agy') {
       skipped.push({ ...base, reason: 'not-agy' });
       continue;
@@ -687,16 +740,32 @@ export function selectRelaunchableAgySessions(sessions, { minAgeSec = 0, now = D
       skipped.push({ ...base, reason: 'dormant' });
       continue;
     }
-    if (session.status === 'working') {
-      skipped.push({ ...base, reason: 'working' });
+    if (session.pending) {
+      skipped.push({ ...base, reason: 'pending' });
       continue;
     }
-    if (session.status !== 'idle') {
+    if (session.status === 'working') {
+      if (!force) {
+        skipped.push({ ...base, reason: 'working' });
+        continue;
+      }
+    } else if (session.status === 'background') {
+      if (!effIncludeBackground) {
+        skipped.push({ ...base, reason: 'not-idle:background' });
+        continue;
+      }
+    } else if (session.status === 'blocked') {
+      if (!effIncludeBlocked) {
+        skipped.push({ ...base, reason: 'not-idle:blocked' });
+        continue;
+      }
+    } else if (session.status !== 'idle') {
       skipped.push({ ...base, reason: `not-idle:${session.status || 'unknown'}` });
       continue;
     }
     const conversationId = resolveAgyConversationId(session);
-    if (!conversationId) {
+    const canSkipConv = !conversationId && effIncludeNoConversation && isFreshEmptyAgySession(session);
+    if (!conversationId && !canSkipConv) {
       skipped.push({ ...base, reason: 'no-conversation-id' });
       continue;
     }
@@ -707,12 +776,21 @@ export function selectRelaunchableAgySessions(sessions, { minAgeSec = 0, now = D
       continue;
     }
     const model = resolveAgyModelSlug(session);
+    const command = buildAgyRelaunchCommand({
+      conversationId,
+      model,
+      allowNoConversation: canSkipConv,
+    });
+    if (!command) {
+      skipped.push({ ...base, reason: 'no-conversation-id' });
+      continue;
+    }
     restartable.push({
       ...base,
       session,
       conversationId,
       model,
-      command: buildAgyRelaunchCommand({ conversationId, model }),
+      command,
     });
   }
   return { restartable, skipped };

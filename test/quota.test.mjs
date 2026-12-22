@@ -1,8 +1,11 @@
+import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { AgyRelaunchCoordinator } from '../src/web/agy-relaunch.mjs';
+import { startWebServer } from '../src/web.mjs';
 import {
   mergeAgyQuotaMonotonic,
   mergeCodexQuotaMonotonic,
@@ -183,8 +186,9 @@ test('UI and app.js render AGY + Codex weekly quota and remove Claude/3P labels'
   assert.match(appJs, /CODEX WEEKLY/);
   assert.match(appJs, /CODEX 5H 滚动窗口/);
   assert.match(uiHtml, /quotaRelaunchAgyBtn/);
-  assert.match(uiHtml, /热重启空闲 AGY（切号）/);
+  assert.match(uiHtml, /全量即刻切换 AGY 账号/);
   assert.match(appJs, /\/api\/sessions\/relaunch-agy/);
+  assert.match(appJs, /includeAll:\s*true,\s*force:\s*true,\s*refreshQuota:\s*true/);
   assert.match(appJs, /window\.confirm\(/);
 });
 
@@ -648,7 +652,7 @@ test('AGY relaunch helpers validate conversation/model, build commands, plan sin
     buildAgyRelaunchCommand({ conversationId: convId, model: 'gemini-4-neon-high' }),
     `agy --dangerously-skip-permissions -r ${convId} --model gemini-4-neon-high`,
   );
-  assert.throws(() => buildAgyRelaunchCommand({ conversationId: 'bad' }));
+  assert.equal(buildAgyRelaunchCommand({ conversationId: 'bad' }), '');
   assert.throws(() => buildAgyRelaunchCommand({ conversationId: convId, model: 'bad model' }));
 
   // Conversation ID can be resolved from explicit field or transcript path.
@@ -702,4 +706,219 @@ test('AGY relaunch helpers validate conversation/model, build commands, plan sin
   assert.equal(pickedHelium.restartable.length, 1);
   assert.equal(pickedHelium.restartable[0].model, 'gemini-helium-medium');
   assert.equal(pickedHelium.restartable[0].command, `agy --dangerously-skip-permissions -r ${convId} --model gemini-helium-medium`);
+});
+
+test('QuotaMonitor fires onAccountSwitch only on liveProbe account change and never rolls back on older disk probe', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-quota-switch-cb-'));
+  try {
+    const switches = [];
+    const probeFile = path.join(stateDir, 'agy-quota-probe.json');
+    const wk = '2026-12-25T00:00:00.000Z';
+    const mon = new QuotaMonitor({
+      stateDir,
+      autoProbe: false,
+      onAccountSwitch: (ev) => switches.push(ev),
+    });
+
+    // 1. Cold start via disk probe does not fire onAccountSwitch.
+    writeAtomicJson(probeFile, {
+      email: 'alice@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.8, reset_time: wk } },
+    });
+    const tBase = Math.trunc(fs.statSync(probeFile).mtimeMs);
+    mon.snapshot(tBase);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(switches.length, 0);
+    assert.equal(mon.authoritativeEmail, 'alice@example.com');
+
+    // 2. Live probe returning same email does not fire.
+    mon.probeAgy = async () => ({
+      ok: true,
+      raw: { email: 'Alice@Example.com', plan_tier: 'pro', quota: { 'gemini-weekly': { remaining_fraction: 0.75, reset_time: wk } } },
+      mtimeMs: tBase + 5000,
+    });
+    mon.probeCodex = async () => null;
+    await mon.refresh({ force: true });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(switches.length, 0);
+
+    // 3. Live probe returning different email fires exactly once with seq=1.
+    mon.probeAgy = async () => ({
+      ok: true,
+      raw: { email: 'bob@example.com', plan_tier: 'ultra', quota: { 'gemini-weekly': { remaining_fraction: 0.99, reset_time: wk } } },
+      mtimeMs: tBase + 10_000,
+    });
+    await mon.refresh({ force: true });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(switches.length, 1);
+    assert.equal(switches[0].seq, 1);
+    assert.equal(switches[0].from, 'alice@example.com');
+    assert.equal(switches[0].to, 'bob@example.com');
+
+    // 4. Older disk probe must NOT roll authoritativeEmail back to alice@example.com.
+    writeAtomicJson(probeFile, {
+      email: 'alice@example.com',
+      plan_tier: 'pro',
+      quota: { 'gemini-weekly': { remaining_fraction: 0.1, reset_time: wk } },
+    });
+    const oldDate = new Date(tBase + 1000);
+    fs.utimesSync(probeFile, oldDate, oldDate);
+    mon.probeCachedRev = '';
+    const afterOldDisk = mon.snapshot(tBase + 20_000);
+    assert.equal(afterOldDisk.email, 'bob@example.com');
+    assert.equal(mon.authoritativeEmail, 'bob@example.com');
+    assert.equal(switches.length, 1);
+    mon.close();
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('AgyRelaunchCoordinator handles allowBlocked, PID reuse guard, SIGKILL escalation, pending queue, seq safety, and mutex', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map(),
+    policies: new Map(),
+    starting: new Set(),
+    list() { return [...this.sessions.values()]; },
+    async poll() {},
+  });
+  const sent = [];
+  const kills = [];
+  const alive = new Set([101, 102, 103, 104]);
+  let startMsMap = new Map([[101, 1000], [102, 2000], [103, 3000], [104, 4000]]);
+  let reusedCall = 0;
+
+  const coord = new AgyRelaunchCoordinator({
+    router: {
+      registry,
+      tmux: {
+        async sendText(key, text, opts) {
+          sent.push({ key, text, opts });
+        },
+      },
+      touchAttached() {},
+    },
+    psParentIsShell: async () => true,
+    readProcStartMs: async (pid) => {
+      if (pid === 102) {
+        reusedCall += 1;
+        return reusedCall === 1 ? 2000 : 9999; // Simulate PID reuse before SIGTERM
+      }
+      return startMsMap.get(pid) || 0;
+    },
+    pidIsAlive: (pid) => alive.has(pid),
+    killPid: (pid, sig) => {
+      kills.push({ pid, sig });
+      if (pid === 103 && sig === 'SIGTERM') return; // Ignore SIGTERM to test SIGKILL escalation
+      alive.delete(pid);
+    },
+    sleepFn: async () => {},
+    termWaitMs: 50,
+    killWaitMs: 50,
+    shellSettleMs: 0,
+    sweepMs: 60_000,
+  });
+
+  try {
+    // 1. Blocked session succeeds with allowBlocked: true.
+    registry.sessions.set('%1', { key: '%1', paneId: '%1', name: 'blk', kind: 'agy', status: 'blocked', agentPid: 101, conversationId: convId, model: 'gemini-helium-medium' });
+    const blkRes = await coord.relaunchOne('%1');
+    assert.equal(blkRes.ok, true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].opts.allowBlocked, true);
+
+    // 2. PID reuse refuses to send SIGTERM.
+    registry.sessions.set('%2', { key: '%2', paneId: '%2', name: 'reuse', kind: 'agy', status: 'idle', agentPid: 102, conversationId: convId });
+    const reuseRes = await coord.relaunchOne('%2');
+    assert.equal(reuseRes.ok, false);
+    assert.equal(reuseRes.reason, 'pid-reused');
+    assert.equal(kills.some((k) => k.pid === 102), false);
+
+    // 3. force=true escalates to SIGKILL when SIGTERM times out.
+    registry.sessions.set('%3', { key: '%3', paneId: '%3', name: 'stubborn', kind: 'agy', status: 'working', agentPid: 103, conversationId: convId });
+    const forceRes = await coord.relaunchOne('%3', { force: true });
+    assert.equal(forceRes.ok, true);
+    assert.deepEqual(kills.filter((k) => k.pid === 103), [{ pid: 103, sig: 'SIGTERM' }, { pid: 103, sig: 'SIGKILL' }]);
+
+    // 4. handleAccountSwitch immediately relaunches non-working and queues working; working->idle auto-relaunches.
+    alive.add(104);
+    registry.sessions.set('%4', { key: '%4', paneId: '%4', name: 'busy', kind: 'agy', status: 'working', agentPid: 104, conversationId: convId });
+    const sw = await coord.handleAccountSwitch({ seq: 2, from: 'a@x', to: 'b@x', at: Date.now() });
+    assert.ok(sw.queued.some((x) => x.key === '%4'));
+    assert.equal(coord.pendingSwitch.get('%4')?.seq, 2);
+
+    // Older completion seq=1 must NOT clear pending seq=2.
+    coord._clearPendingIfCovered('%4', { seq: 1 });
+    assert.equal(coord.pendingSwitch.has('%4'), true);
+
+    // Transition working -> idle triggers automatic relaunch and clears pending.
+    registry.sessions.get('%4').status = 'idle';
+    registry.emit('status', registry.sessions.get('%4'));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sent.some((s) => s.key === '%4' && s.opts.allowBlocked === true), true);
+    assert.equal(coord.pendingSwitch.has('%4'), false);
+
+    // 5. Concurrent calls for the same key are mutually exclusive.
+    coord.inFlight.add('%1');
+    const busyLock = await coord.relaunchOne('%1');
+    assert.equal(busyLock.ok, false);
+    assert.equal(busyLock.reason, 'relaunch-in-progress');
+    coord.inFlight.delete('%1');
+  } finally {
+    coord.close();
+  }
+});
+
+test('POST /api/sessions/relaunch-agy enforces same-origin check and preserves default idle-only compatibility', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const registry = Object.assign(new EventEmitter(), {
+    sessions: new Map([
+      ['%1', { key: '%1', paneId: '%1', name: 'working-s', kind: 'agy', status: 'working', agentPid: 999999, conversationId: convId }],
+    ]),
+    policies: new Map(),
+    list() { return [...this.sessions.values()]; },
+    async poll() {},
+  });
+  const router = {
+    registry,
+    api: { status: async () => ({ ok: true }) },
+    tmux: { async sendText() {} },
+    touchAttached() {},
+  };
+  const srv = await startWebServer({
+    router,
+    cfg: {
+      stateDir: '/nonexistent',
+      agents: { agy: { flags: '--dangerously-skip-permissions' } },
+      web: { host: '127.0.0.1', port: 0, quotaProbe: false },
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    // Cross-origin POST is rejected with 403.
+    const cross = await fetch(`${base}/api/sessions/relaunch-agy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(cross.status, 403);
+
+    // Same-origin default POST skips working session (backward compat).
+    const same = await fetch(`${base}/api/sessions/relaunch-agy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, 'X-Fmux-Request': '1' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(same.status, 200);
+    const body = await same.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.restarted.length, 0);
+    assert.ok(body.skipped.some((x) => x.key === '%1' && x.reason === 'working'));
+    assert.equal(Array.isArray(body.queued), true);
+    assert.equal(typeof body.pendingSwitchCount, 'number');
+  } finally {
+    await srv.close();
+  }
 });

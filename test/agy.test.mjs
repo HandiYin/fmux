@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { agyAdapter, createAgyLocator, DEFAULT_AGY_MODELS, parseAgyModelsOutput } from '../src/agy.mjs';
+import {
+  agyAdapter,
+  buildAgyRelaunchCommand,
+  createAgyLocator,
+  DEFAULT_AGY_MODELS,
+  isAgyQuotaExhaustedScreen,
+  parseAgyModelsOutput,
+  planAgyRelaunch,
+  selectRelaunchableAgySessions,
+} from '../src/agy.mjs';
 import { listTasks, readTaskLog, seedTasksFromTranscript } from '../src/agy-tasks.mjs';
 import * as cards from '../src/cards.mjs';
 import { classify, drivenByScript } from '../src/procs.mjs';
@@ -332,4 +341,63 @@ test('agy locator ignores transient ListConversations startup DB opens and Regis
   presenceId = FRESH_ID;
   await registry.poll();
   assert.equal(s.transcript, null, 'stale transcript from another UUID must be unbound once presence lock targets a new conversation');
+});
+
+test('AGY relaunch planner handles includeAll, force, excludeKeys, yolo=false, fresh empty conversations, and quota-exhausted screens', () => {
+  const now = 1_000_000;
+  assert.equal(isAgyQuotaExhaustedScreen('Error: Individual quota reached for this account'), true);
+  assert.equal(isAgyQuotaExhaustedScreen('Your quota exhausted, try later'), true);
+  assert.equal(isAgyQuotaExhaustedScreen('usage limit reached'), true);
+  assert.equal(isAgyQuotaExhaustedScreen('All tests passed'), false);
+
+  assert.equal(
+    buildAgyRelaunchCommand({ conversationId: CONV_ID, model: 'gemini-helium-medium', yolo: false }),
+    `agy -r ${CONV_ID} --model gemini-helium-medium`,
+  );
+  assert.equal(
+    buildAgyRelaunchCommand({ conversationId: '', model: 'gemini-helium-medium', allowNoConversation: true, yolo: true }),
+    'agy --dangerously-skip-permissions --model gemini-helium-medium',
+  );
+  assert.equal(buildAgyRelaunchCommand({ conversationId: '', allowNoConversation: false }), '');
+
+  assert.deepEqual(planAgyRelaunch({ kind: 'agy', status: 'idle', dormant: true, conversationId: CONV_ID }), { ok: false, reason: 'dormant' });
+  assert.deepEqual(planAgyRelaunch({ kind: 'agy', status: 'idle', pending: true, conversationId: CONV_ID }), { ok: false, reason: 'pending' });
+  assert.deepEqual(
+    planAgyRelaunch({ kind: 'agy', status: 'idle', transcript: '/tmp/existing.jsonl' }, { allowNoConversation: true }),
+    { ok: false, reason: 'invalid-conversation-id' },
+  );
+  const freshPlan = planAgyRelaunch({ kind: 'agy', status: 'idle', model: 'gemini-helium-high' }, { allowNoConversation: true, yolo: false });
+  assert.equal(freshPlan.ok, true);
+  assert.equal(freshPlan.command, 'agy --model gemini-helium-high');
+
+  const sessions = [
+    { key: '%1', name: 'idle', kind: 'agy', status: 'idle', statusSince: now - 10_000, conversationId: CONV_ID },
+    { key: '%2', name: 'bg', kind: 'agy', status: 'background', statusSince: now - 10_000, conversationId: CONV_ID },
+    { key: '%3', name: 'blocked', kind: 'agy', status: 'blocked', statusSince: now - 10_000, conversationId: CONV_ID },
+    { key: '%4', name: 'working', kind: 'agy', status: 'working', statusSince: now - 10_000, conversationId: CONV_ID },
+    { key: '%5', name: 'fresh-empty', kind: 'agy', status: 'idle', statusSince: now - 10_000 },
+    { key: '%6', name: 'has-transcript-no-id', kind: 'agy', status: 'idle', statusSince: now - 10_000, transcript: '/tmp/x.jsonl' },
+    { key: '%7', name: 'dormant', kind: 'agy', status: 'idle', dormant: true, conversationId: CONV_ID },
+    { key: '%8', name: 'pending', kind: 'agy', status: 'idle', pending: true, conversationId: CONV_ID },
+    { key: '%9', name: 'claude', kind: 'claude', status: 'idle', conversationId: CONV_ID },
+    { key: '%10', name: 'excluded', kind: 'agy', status: 'idle', conversationId: CONV_ID },
+  ];
+
+  // Default backward compat: only idle + valid convId.
+  const def = selectRelaunchableAgySessions(sessions, { now });
+  assert.deepEqual(def.restartable.map((x) => x.key), ['%1', '%10']);
+
+  // includeAll: true covers background/blocked/fresh-empty, still skips working/dormant/pending/non-agy/has-transcript-no-id.
+  const allNonWorking = selectRelaunchableAgySessions(sessions, { includeAll: true, excludeKeys: ['%10'], now });
+  assert.deepEqual(allNonWorking.restartable.map((x) => x.key), ['%1', '%2', '%3', '%5']);
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%4' && x.reason === 'working'));
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%6' && x.reason === 'no-conversation-id'));
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%7' && x.reason === 'dormant'));
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%8' && x.reason === 'pending'));
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%9' && x.reason === 'not-agy'));
+  assert.ok(allNonWorking.skipped.some((x) => x.key === '%10' && x.reason === 'excluded'));
+
+  // includeAll: true + force: true covers all online AGY including working.
+  const allForce = selectRelaunchableAgySessions(sessions, { includeAll: true, force: true, excludeKeys: ['%10'], now });
+  assert.deepEqual(allForce.restartable.map((x) => x.key), ['%1', '%2', '%3', '%4', '%5']);
 });
