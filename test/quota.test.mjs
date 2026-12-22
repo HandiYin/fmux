@@ -1621,3 +1621,213 @@ test('T-102 regressions: persisted relaunchGuard survives pane swap and full coo
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('T-104 regressions: repeat relaunch hydrates before guard save and rejects cross-pane guard mismatch before SIGTERM', async () => {
+  const convId = '46bb36cb-e450-4407-8515-42f82eea482d';
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t104-repeat-'));
+  try {
+    // --- Case 1: Pane A send fails -> swap to Pane B -> restart -> relaunch Pane B rejected before SIGTERM ---
+    const alive1 = new Set([901, 902]);
+    const kills1 = [];
+    const delivered1 = [];
+    const regA = Object.assign(new EventEmitter(), {
+      sessions: new Map([
+        ['%s', { key: '%s', paneId: '%paneA', name: 'sess-ab', kind: 'agy', status: 'idle', agentPid: 901, conversationId: convId }],
+      ]),
+      policies: new Map(),
+      starting: new Set(),
+      list() { return [...this.sessions.values()]; },
+      async poll() {},
+      commit() {},
+    });
+    let qmA = null;
+    const coordA = new AgyRelaunchCoordinator({
+      router: {
+        registry: regA,
+        tmux: { async sendText() { throw new Error('send failed'); } },
+        touchAttached() {},
+      },
+      setQueueGuard: (k, g) => qmA.setRelaunchGuard(k, g),
+      clearQueueGuard: (k) => qmA.clearRelaunchGuard(k),
+      onRelaunchReady: (s) => { void qmA.drain(s.key); },
+      psParentIsShell: async () => true,
+      readProcStartMs: async (pid) => pid * 10,
+      readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+      pidIsAlive: (pid) => alive1.has(pid),
+      killPid: (pid, sig) => { kills1.push({ pid, sig }); alive1.delete(pid); },
+      sleepFn: async () => {},
+      shellSettleMs: 0,
+      sweepMs: 60_000,
+    });
+    qmA = new SessionQueueManager({
+      router: { registry: regA, tmux: {}, deliver: async (s, t) => { delivered1.push({ paneId: s.paneId, t }); return true; } },
+      broadcast() {},
+      stateDir,
+      isRelaunching: (k) => coordA.isQueueDeliveryBlocked(k),
+    });
+    qmA.get('%s').items.push({ id: 'q-a1', text: 'paneA-secret-msg', state: 'queued', createdAt: Date.now() });
+    const resA = await coordA.relaunchOne('%s');
+    assert.equal(resA.ok, false);
+    qmA.save();
+    coordA.close();
+
+    // Restart with same logical session now on %paneB with PID 902.
+    const regB = Object.assign(new EventEmitter(), {
+      sessions: new Map([
+        ['%s', { key: '%s', paneId: '%paneB', name: 'sess-ab', kind: 'agy', status: 'idle', agentPid: 902, conversationId: convId }],
+      ]),
+      policies: new Map(),
+      starting: new Set(),
+      list() { return [...this.sessions.values()]; },
+      async poll() {},
+      commit() {},
+    });
+    const killsB = [];
+    let qmB = null;
+    const coordB = new AgyRelaunchCoordinator({
+      router: {
+        registry: regB,
+        tmux: { async sendText() {} },
+        touchAttached() {},
+      },
+      setQueueGuard: (k, g) => qmB.setRelaunchGuard(k, g),
+      clearQueueGuard: (k) => qmB.clearRelaunchGuard(k),
+      onRelaunchReady: (s) => { void qmB.drain(s.key); },
+      psParentIsShell: async () => true,
+      readProcStartMs: async (pid) => pid * 10,
+      readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+      pidIsAlive: (pid) => alive1.has(pid),
+      killPid: (pid, sig) => { killsB.push({ pid, sig }); alive1.delete(pid); },
+      sleepFn: async () => {},
+      shellSettleMs: 0,
+      sweepMs: 60_000,
+    });
+    qmB = new SessionQueueManager({
+      router: { registry: regB, tmux: {}, deliver: async (s, t) => { delivered1.push({ paneId: s.paneId, t }); return true; } },
+      broadcast() {},
+      stateDir,
+      isRelaunching: (k) => coordB.isQueueDeliveryBlocked(k),
+    });
+
+    // Directly call relaunchOne on %paneB WITHOUT calling any other queue method first!
+    const resB = await coordB.relaunchOne('%s');
+    assert.equal(resB.ok, false);
+    assert.equal(resB.reason, 'relaunch-guard-pane-mismatch');
+    assert.equal(killsB.length, 0, 'cross-pane guard mismatch must abort before SIGTERM');
+    assert.equal(coordB.awaitingNewAgy.has('%s'), false);
+    await qmB.drain('%s');
+    assert.equal(delivered1.length, 0, 'pane B must never receive pane A old queued message');
+    const diskAfterB = JSON.parse(fs.readFileSync(path.join(stateDir, 'queues.json'), 'utf8'));
+    const entryAfterB = Object.values(diskAfterB.queues).find((e) => e?.relaunchGuard);
+    assert.equal(entryAfterB?.relaunchGuard?.paneId, '%paneA');
+    assert.equal(entryAfterB?.items?.length, 1);
+    coordB.close();
+
+    // --- Case 2: Same-pane repeat relaunch after restart hydrates old message (never 1 -> 0) ---
+    const stateDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t104-samepane-'));
+    try {
+      const alive2 = new Set([911, 912]);
+      const delivered2 = [];
+      const reg1 = Object.assign(new EventEmitter(), {
+        sessions: new Map([
+          ['%r', { key: '%r', paneId: '%pSame', name: 'sess-same', kind: 'agy', status: 'idle', agentPid: 911, conversationId: convId }],
+        ]),
+        policies: new Map(),
+        starting: new Set(),
+        list() { return [...this.sessions.values()]; },
+        async poll() {},
+        commit() {},
+      });
+      let q1 = null;
+      const c1 = new AgyRelaunchCoordinator({
+        router: { registry: reg1, tmux: { async sendText() { throw new Error('send fail 1'); } }, touchAttached() {} },
+        setQueueGuard: (k, g) => q1.setRelaunchGuard(k, g),
+        clearQueueGuard: (k) => q1.clearRelaunchGuard(k),
+        psParentIsShell: async () => true,
+        readProcStartMs: async (pid) => pid * 10,
+        readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+        pidIsAlive: (pid) => alive2.has(pid),
+        killPid: (pid) => { alive2.delete(pid); },
+        sleepFn: async () => {},
+        shellSettleMs: 0,
+        sweepMs: 60_000,
+      });
+      q1 = new SessionQueueManager({
+        router: { registry: reg1, tmux: {}, deliver: async (s, t) => { delivered2.push({ pid: s.agentPid, t }); return true; } },
+        broadcast() {},
+        stateDir: stateDir2,
+        isRelaunching: (k) => c1.isQueueDeliveryBlocked(k),
+      });
+      q1.get('%r').items.push({ id: 'q-r1', text: 'survives-repeat', state: 'queued', createdAt: Date.now() });
+      assert.equal((await c1.relaunchOne('%r')).ok, false);
+      q1.save();
+      c1.close();
+
+      // Recreate fresh queueMgr & coordinator, call relaunchOne directly (NO prior queue method calls!).
+      const reg2 = Object.assign(new EventEmitter(), {
+        sessions: new Map([
+          ['%r', { key: '%r', paneId: '%pSame', name: 'sess-same', kind: 'agy', status: 'idle', agentPid: 912, conversationId: convId }],
+        ]),
+        policies: new Map(),
+        starting: new Set(),
+        list() { return [...this.sessions.values()]; },
+        async poll() {},
+        commit() {},
+      });
+      let q2 = null;
+      const c2 = new AgyRelaunchCoordinator({
+        router: { registry: reg2, tmux: { async sendText() { throw new Error('send fail 2'); } }, touchAttached() {} },
+        setQueueGuard: (k, g) => q2.setRelaunchGuard(k, g),
+        clearQueueGuard: (k) => q2.clearRelaunchGuard(k),
+        psParentIsShell: async () => true,
+        readProcStartMs: async (pid) => pid * 10,
+        readProcCmdline: async () => `agy\0-r\0${convId}\0`,
+        pidIsAlive: (pid) => alive2.has(pid),
+        killPid: (pid) => { alive2.delete(pid); },
+        sleepFn: async () => {},
+        shellSettleMs: 0,
+        sweepMs: 60_000,
+      });
+      q2 = new SessionQueueManager({
+        router: { registry: reg2, tmux: {}, deliver: async (s, t) => { delivered2.push({ pid: s.agentPid, t }); return true; } },
+        broadcast() {},
+        stateDir: stateDir2,
+        isRelaunching: (k) => c2.isQueueDeliveryBlocked(k),
+      });
+      const res2 = await c2.relaunchOne('%r');
+      assert.equal(res2.ok, false);
+      c2.close();
+
+      const disk2 = JSON.parse(fs.readFileSync(path.join(stateDir2, 'queues.json'), 'utf8'));
+      const entry2 = Object.values(disk2.queues).find((e) => e?.relaunchGuard?.paneId === '%pSame');
+      assert.equal(entry2?.items?.length, 1, 'repeat relaunch must hydrate existing queued message instead of overwriting 1 -> 0');
+      assert.equal(entry2?.relaunchGuard?.oldPid, 912);
+
+      // Third restart: new AGY PID 913 becomes ready on %pSame and receives the original message.
+      const reg3 = Object.assign(new EventEmitter(), {
+        sessions: new Map([
+          ['%r', { key: '%r', paneId: '%pSame', name: 'sess-same', kind: 'agy', status: 'idle', agentPid: 913, conversationId: convId }],
+        ]),
+        policies: new Map(),
+        starting: new Set(),
+        list() { return [...this.sessions.values()]; },
+        async poll() {},
+        commit() {},
+      });
+      const q3 = new SessionQueueManager({
+        router: { registry: reg3, tmux: {}, deliver: async (s, t) => { delivered2.push({ pid: s.agentPid, t }); return true; } },
+        broadcast() {},
+        stateDir: stateDir2,
+      });
+      await q3.drain('%r');
+      assert.equal(delivered2.length, 1);
+      assert.equal(delivered2[0].pid, 913);
+      assert.equal(delivered2[0].t, 'survives-repeat');
+      q3.clearFlushTimer('%r');
+    } finally {
+      fs.rmSync(stateDir2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

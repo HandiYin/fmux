@@ -398,10 +398,13 @@ export class AgyRelaunchCoordinator {
       });
       if (!preTerm.ok) return preTerm;
 
-      // Mark awaitingNewAgy AND persist queue relaunchGuard right before sending SIGTERM;
-      // decoupled from the 15s poll timer and surviving send failures, timeouts, pane swaps, and restarts.
+      // Hydrate & validate persisted queue relaunchGuard BEFORE killing or mutating awaitingNewAgy:
+      // cross-pane conflict aborts cleanly before SIGTERM without overwriting original binding/messages.
+      const gRes = this.setQueueGuard?.(key, { targetKind: 'agy', paneId, oldPid: pid });
+      if (gRes && gRes.ok === false) {
+        return { ok: false, reason: gRes.reason || 'relaunch-guard-conflict' };
+      }
       this.awaitingNewAgy.set(key, { paneId, oldPid: pid });
-      this.setQueueGuard?.(key, { targetKind: 'agy', paneId, oldPid: pid });
 
       let exited = false;
       try {

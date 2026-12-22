@@ -392,12 +392,33 @@ export class SessionQueueManager {
   }
 
   setRelaunchGuard(key, guard) {
-    if (!key) return;
+    if (!key) return { ok: false, reason: 'invalid-key' };
     const clean = sanitizeRelaunchGuard(guard);
-    if (!clean) return;
+    if (!clean) return { ok: false, reason: 'invalid-guard' };
+    const session = this.router?.registry?.sessions?.get?.(key) || null;
+    if (session) {
+      this.hydrateSession(session);
+    } else if (this.restoredById.has(key)) {
+      const saved = this.restoredById.get(key);
+      this.restoredById.delete(key);
+      const qRest = this.get(key);
+      if (!qRest.items.length && saved?.items?.length) {
+        qRest.items.push(...saved.items);
+        qRest.paused = Boolean(saved.paused);
+        qRest.nextSeq = Math.max(qRest.nextSeq, qRest.items.length + 1);
+      }
+      if (!qRest.relaunchGuard && saved?.relaunchGuard) {
+        qRest.relaunchGuard = sanitizeRelaunchGuard(saved.relaunchGuard);
+      }
+    }
     const q = this.get(key);
+    const existing = sanitizeRelaunchGuard(q.relaunchGuard);
+    if (existing && existing.paneId && clean.paneId && existing.paneId !== clean.paneId) {
+      return { ok: false, reason: 'relaunch-guard-pane-mismatch' };
+    }
     q.relaunchGuard = clean;
     this.save();
+    return { ok: true };
   }
 
   clearRelaunchGuard(key) {
