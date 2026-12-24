@@ -15,13 +15,14 @@ import { OpsEngine } from './ops.mjs';
 import { findDialog, keysFor, keysForMulti, looksWorking } from './screen.mjs';
 import { detectSessionAttention } from './attention.mjs';
 import { DEFAULT_WORKER_AGENT, DEFAULT_WORKER_AGY_EFFORT, extractSessionPaneInstanceId, hasAgyPromptDraft, TeamCoordinator, TeamError } from './team.mjs';
-import { adapters, lastTurns } from './transcript.mjs';
+import { adapters, lastTurnsWithMeta } from './transcript.mjs';
 import { log, sh, sleep } from './util.mjs';
 import { createAgyRelaunchCoordinator } from './web/agy-relaunch.mjs';
 import { BtwBranchManager } from './web/btw.mjs';
 import { createLocalDir, handleLoopbackProxy, handleLoopbackUpgrade, listLocalDirs, readFileMetaPayload, resolveOpenLocalTarget, serveLocalFile } from './web/files.mjs';
 import { computeSessionHealth, generateHandoffBrief, suggestSuccessorName } from './web/handoff.mjs';
 import { HandoffCoordinator } from './web/handoff-coordinator.mjs';
+import { createKeyResultsStore, handleKeyResultsHttp, keyResultSessionIdentity } from './web/key-results.mjs';
 import { renderOidcLoginGate } from './web/login-page.mjs';
 import { findWorkspaceMentions } from './web/mentions.mjs';
 import { createPaperLibrary, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_PAPERS_DIR, PaperError } from './web/papers.mjs';
@@ -43,6 +44,7 @@ const STATIC_ASSETS = new Map([
   ['/assets/voice.js', { file: path.join(WEB_DIR, 'assets', 'voice.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/projects.js', { file: path.join(WEB_DIR, 'assets', 'projects.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/papers.js', { file: path.join(WEB_DIR, 'assets', 'papers.js'), mime: 'application/javascript; charset=utf-8' }],
+  ['/assets/key-results.js', { file: path.join(WEB_DIR, 'assets', 'key-results.js'), mime: 'application/javascript; charset=utf-8' }],
   ['/assets/app.js', { file: path.join(WEB_DIR, 'assets', 'app.js'), mime: 'application/javascript; charset=utf-8' }],
 ]);
 
@@ -178,6 +180,7 @@ export function startWebServer({
   ops = null,
   gpu = null,
   projectStore: customProjectStore = null,
+  keyResultsStore: customKeyResultsStore = null,
   team: customTeam = null,
   getAppSecret,
   oidc: customOidc = null,
@@ -323,19 +326,22 @@ export function startWebServer({
   const MAX_DISPLAY_TURNS = 80;
   const turnsCache = new Map(); // file -> { rev, turns, omittedTurns, truncatedByBytes }
   function getCachedTurns(session) {
-    if (!session?.transcript || !adapters[session.kind]) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false };
+    if (!session?.transcript || !adapters[session.kind]) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false, transcriptPath: '' };
     const file = session.transcript;
     const rev = readTranscriptRev(file);
-    if (!rev) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false };
+    if (!rev) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false, transcriptPath: file };
     const hit = turnsCache.get(file);
     if (hit && hit.rev === rev) return hit;
-    let fileSize = 0;
-    try { fileSize = fs.statSync(file).size; } catch {}
-    const parsed = lastTurns(file, adapters[session.kind], MAX_TRANSCRIPT_TAIL_BYTES);
-    const turns = parsed.slice(-MAX_DISPLAY_TURNS);
-    const omittedTurns = Math.max(0, parsed.length - turns.length);
-    const truncatedByBytes = fileSize > MAX_TRANSCRIPT_TAIL_BYTES;
-    const entry = { rev, turns, omittedTurns, truncatedByBytes };
+    const { turns: parsed, truncatedByBytes } = lastTurnsWithMeta(file, adapters[session.kind], MAX_TRANSCRIPT_TAIL_BYTES);
+    const sliced = parsed.slice(-MAX_DISPLAY_TURNS);
+    const omittedTurns = Math.max(0, parsed.length - sliced.length);
+    const turns = sliced.map((t, idx) => ({
+      ...t,
+      eventId: t.eventId ?? null,
+      byteOffset: typeof t.byteOffset === 'number' && Number.isFinite(t.byteOffset) ? t.byteOffset : null,
+      absTurnIndex: truncatedByBytes ? null : (omittedTurns + idx),
+    }));
+    const entry = { rev, turns, omittedTurns, truncatedByBytes, transcriptPath: file };
     turnsCache.set(file, entry);
     if (turnsCache.size > 32) turnsCache.delete(turnsCache.keys().next().value);
     return entry;
@@ -376,6 +382,8 @@ export function startWebServer({
   });
   const projectStore = customProjectStore || router.projectStore || createProjectStore(cfg.stateDir);
   router.projectStore ??= projectStore;
+  const keyResultsStore = customKeyResultsStore || router.keyResultsStore || createKeyResultsStore(cfg.stateDir, { onChange: () => broadcast({ immediate: true }) });
+  router.keyResultsStore ??= keyResultsStore;
   const ownedTeam = !customTeam && !router.team;
   const teamCoordinator = customTeam || router.team || new TeamCoordinator({
     router,
@@ -455,6 +463,7 @@ export function startWebServer({
         isBtwBranch,
         projectId: proj.projectId,
         projectAuto: proj.auto,
+        krSessionId: keyResultSessionIdentity(live),
         isSuperadmin: Boolean(projectStore.isSuperadmin?.(live)),
         health,
         team: teamBadge,
@@ -474,9 +483,12 @@ export function startWebServer({
         queuePaused,
       };
     });
+    const krSnap = keyResultsStore.countsSnapshot();
     return {
       sessions,
       projects: projectSnap.projects.map((p) => ({ ...p, hidden: hiddenProjSet.has(p.id) })),
+      keyResultsVersion: krSnap.version,
+      keyResultCounts: krSnap.counts,
       teams: fullTeams ? teamCoordinator.snapshotAll() : teamCoordinator.snapshotAllSummary(),
       status: await router.api.status(),
       agents: Object.keys(cfg.agents || {}),
@@ -1501,6 +1513,8 @@ export function startWebServer({
         }
       }
 
+      if (await handleKeyResultsHttp(req, res, url, { store: keyResultsStore, router, projectStore, readJsonBody, sendJson, verifySameOriginWrite, broadcast })) return;
+
       // ---- Project-Based Multi-Session Management APIs ----
       if (req.method === 'GET' && url.pathname === '/api/projects') {
         const hiddenProjSet = getHiddenProjectsSet();
@@ -1543,6 +1557,7 @@ export function startWebServer({
         if (!sub && req.method === 'DELETE') {
           projectStore.remove(projId);
           teamCoordinator.deleteProject(projId);
+          keyResultsStore.deleteProject(projId);
           const hid = getHiddenProjectsSet();
           if (hid.delete(projId)) saveHiddenProjectsSet(hid);
           broadcast({ immediate: true });
@@ -2160,7 +2175,7 @@ export function startWebServer({
           }
           const entry = getCachedTurns(session);
           const { turns, omittedTurns, truncatedByBytes } = entry;
-          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, turns, omittedTurns, truncatedByBytes, health: computeSessionHealth(session, entry), pendingQueue, queuePaused }, req);
+          sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, transcriptPath: session.transcript || '', turns, omittedTurns, truncatedByBytes, health: computeSessionHealth(session, entry), pendingQueue, queuePaused }, req);
           return;
         }
         if (req.method === 'GET' && action === 'mentions') {
@@ -2713,6 +2728,8 @@ export function startWebServer({
         if (req.method === 'POST' && action === 'rename') {
           const body = await readJsonBody(req);
           const prevProjId = sessionProjectIdentity(session);
+          const prevKrSid = keyResultSessionIdentity(session, { allowRuntime: false });
+          const curProjId = projectStore.resolveForSession(session)?.projectId || '';
           try {
             const out = await router.renameSession(session, {
               tmuxName: body.tmuxName ?? '',
@@ -2722,6 +2739,10 @@ export function startWebServer({
             if (prevProjId && nextProjId && prevProjId !== nextProjId) {
               projectStore.renameSession(prevProjId, nextProjId);
               teamCoordinator.renameSession(prevProjId, nextProjId);
+            }
+            const nextKrSid = keyResultSessionIdentity(session, { allowRuntime: false });
+            if (prevKrSid && nextKrSid && prevKrSid !== nextKrSid) {
+              keyResultsStore.renameSession(prevKrSid, nextKrSid, { projectId: curProjId, sessionName: session.name });
             }
             broadcast();
             sendJson(res, 200, out);

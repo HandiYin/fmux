@@ -124,6 +124,8 @@
         </div>
       </div>
 
+      <section id="projKrCard" class="proj-kr-card collapsed" style="display:none"></section>
+
       <section id="projTeamCard" class="proj-team-card collapsed">
         <div class="proj-team-head">
           <div class="proj-team-title">
@@ -367,6 +369,7 @@
 
       <div class="ws-actions">
         <button id="handoffBtn" class="btn ghost" title="提纯长会话核心上下文并开启全新干净接力会话 (/handoff)">HANDOFF</button>
+        <button id="krToggleBtn" type="button" class="btn ghost kr-toggle-btn" title="打开 / 收起关键成果 (Key Results)">★ KR <span id="krBtnCnt" class="kr-btn-cnt" style="display:none"></span></button>
         <button id="outlineBtn" class="btn ghost" title="查看本会话轮次目录并快速跳转">OUTLINE</button>
         <button id="renameBtn" class="btn ghost ws-act-secondary" title="重命名 tmux 会话与内部对话标题">RENAME</button>
         <button id="hideBtn" class="btn ghost ws-act-secondary" title="隐藏到左侧折叠区（不关闭 tmux 会话）">HIDE</button>
@@ -387,6 +390,8 @@
         <label class="hl-toggle"><input type="checkbox" id="chkFade" />FADE</label>
       </div>
     </div>
+
+    <div id="krSessionStrip" class="kr-session-strip" style="display:none"></div>
 
     <div class="panel-wrap">
       <!-- Top-Right Async Mini-HUD directly below the Highlight bar (collapsed by default) -->
@@ -1077,6 +1082,7 @@
     <div class="fm-actions">
       <button id="fmModeBtn" type="button" class="btn xs ghost" style="display:none">SOURCE</button>
       <button id="fmCopyBtn" type="button" class="btn xs ghost" style="display:none">COPY PATH</button>
+      <button id="fmSaveKrBtn" type="button" class="btn xs ghost" style="display:none" title="保存到当前会话的 Key Results">★ 存到 KR</button>
       <a id="fmOpenTab" class="btn xs cyan" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none">OPEN TAB ↗</a>
       <a id="fmDownload" class="btn xs ghost" style="display:none;text-decoration:none">DOWNLOAD ⬇</a>
       <button id="fmCloseBtn" type="button" class="btn xs danger">✕</button>
@@ -1107,6 +1113,7 @@
     <button id="wsmMoveProject" type="button" class="wsm-item" style="display:none"><span>PROJECT // 移入或切换项目</span><span class="wsm-tag">📁</span></button>
     <button id="wsmSuperadmin" type="button" class="wsm-item"><span id="wsmSuperadminLabel">SUPER // 设为超管</span><span class="wsm-tag">🛡️</span></button>
     <button id="wsmOutline" type="button" class="wsm-item"><span>OUTLINE // 轮次目录跳转</span><span id="wsmOutlineCnt" class="wsm-tag">0</span></button>
+    <button id="wsmKr" type="button" class="wsm-item"><span>KEY RESULTS // 关键成果</span><span id="wsmKrCnt" class="wsm-tag">0</span></button>
     <button id="wsmHlToggle" type="button" class="wsm-item"><span>HIGHLIGHTS // 高亮栏</span><span id="wsmHlState" class="wsm-tag">OFF</span></button>
     <button id="wsmRename" type="button" class="wsm-item"><span>RENAME // 重命名会话</span><span class="wsm-tag">EDIT</span></button>
     <button id="wsmHide" type="button" class="wsm-item"><span>HIDE // 隐藏会话（不关闭）</span><span class="wsm-tag">◇</span></button>
@@ -1332,6 +1339,7 @@
 <script src="/assets/markdown.js"></script>
 <script src="/assets/wallpaper.js"></script>
 <script src="/assets/voice.js"></script>
+<script src="/assets/key-results.js"></script>
 <script src="/assets/projects.js"></script>
 <script src="/assets/papers.js"></script>
 <script src="/assets/app.js"></script>

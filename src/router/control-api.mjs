@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { listTasks, readTaskLog, runningTasks } from '../agy-tasks.mjs';
@@ -7,6 +8,7 @@ import { extractActiveSubagents } from '../registry.mjs';
 import { expandHome } from '../util.mjs';
 import { DEFAULT_WORKER_AGENT } from '../team.mjs';
 import { resolveGitCommonRoot, sessionProjectIdentity } from '../web/projects.mjs';
+import { keyResultSessionIdentity } from '../web/key-results.mjs';
 
 const MAX_ANCESTOR_DEPTH = 16;
 
@@ -40,6 +42,53 @@ export function collectAncestorPids(pid, { maxDepth = MAX_ANCESTOR_DEPTH, readPp
     cur = Number(readPpid(cur)) || 0;
   }
   return out;
+}
+
+// Strictly trace ancestry from `pid` up toward PID 1 while recording completeness.
+// Fails closed (complete: false) on truncation, cycles, or unreadable/dead parent hops.
+export function traceSessionAncestry(pid, sessions = [], { maxDepth = 64, readPpid = readProcPpid } = {}) {
+  const pids = [];
+  const seen = new Set();
+  const list = Array.isArray(sessions) ? sessions : [];
+  let cur = Number(pid);
+  if (!Number.isInteger(cur) || cur <= 0) {
+    return { ancestor: null, pids, complete: false, truncated: false, failed: true };
+  }
+  for (let depth = 0; depth <= maxDepth; depth++) {
+    if (!Number.isInteger(cur) || cur <= 0 || seen.has(cur)) {
+      return { ancestor: null, pids, complete: false, truncated: false, failed: true };
+    }
+    seen.add(cur);
+    pids.push(cur);
+    const match = list.find((s) => Number(s?.panePid) === cur || Number(s?.agentPid) === cur) || null;
+    if (match) {
+      return { ancestor: match, pids, complete: true, truncated: false, failed: false };
+    }
+    if (cur === 1) {
+      return { ancestor: null, pids, complete: true, truncated: false, failed: false };
+    }
+    let nextRaw;
+    try {
+      nextRaw = readPpid(cur);
+    } catch {
+      return { ancestor: null, pids, complete: false, truncated: false, failed: true };
+    }
+    const next = Number(nextRaw);
+    if (!Number.isInteger(next) || next <= 0) {
+      return { ancestor: null, pids, complete: false, truncated: false, failed: true };
+    }
+    if (next === 1) {
+      return { ancestor: null, pids, complete: true, truncated: false, failed: false };
+    }
+    if (seen.has(next)) {
+      return { ancestor: null, pids, complete: false, truncated: false, failed: true };
+    }
+    if (depth === maxDepth) {
+      return { ancestor: null, pids, complete: false, truncated: true, failed: false };
+    }
+    cur = next;
+  }
+  return { ancestor: null, pids, complete: false, truncated: true, failed: false };
 }
 
 // Match the nearest ancestor PID (including the starting PID) against live sessions' pane/agent PIDs.
@@ -216,6 +265,152 @@ export function createControlApi(router) {
       return scopeFromCwd(params._callerCwd);
     }
     return null;
+  };
+
+  const isServerAuthorizedHost = (peer, params = {}, ctx = {}) => {
+    if (typeof router.authorizeKrHost === 'function' && router.authorizeKrHost(peer, params, ctx) === true) {
+      return true;
+    }
+    const serverToken = String(router.krHostAdminToken || router.cfg?.krHostAdminToken || process.env.FMUX_HOST_ADMIN_TOKEN || '').trim();
+    const clientToken = typeof params?._hostAdminToken === 'string' ? params._hostAdminToken.trim() : '';
+    if (serverToken.length >= 16 && clientToken.length >= 16) {
+      const a = Buffer.from(serverToken, 'utf8');
+      const b = Buffer.from(clientToken, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+    }
+    if (peer?.uid === 0) return true;
+    return false;
+  };
+
+  const resolveKrCallerAuth = (params = {}, ctx = {}) => {
+    const p = params || {};
+    const peer = ctx?.peer || null;
+    if (!peer || !Number.isInteger(peer.pid) || peer.pid <= 0) {
+      throw forbidden('严格项目隔离拦截：缺少服务端内核校验的对端身份 ctx.peer，拒绝访问 Key Results。');
+    }
+    if (typeof process.getuid === 'function' && Number.isInteger(peer.uid) && peer.uid !== process.getuid() && peer.uid !== 0) {
+      throw forbidden('严格项目隔离拦截：Unix Socket 对端 uid 与当前服务用户不一致，拒绝访问 Key Results。');
+    }
+    if (p._callerPid !== undefined && p._callerPid !== null && p._callerPid !== '' && Number(p._callerPid) !== peer.pid) {
+      throw forbidden('严格项目隔离拦截：自报 _callerPid 与内核校验对端 PID 不一致，拒绝伪造调用者身份。');
+    }
+
+    const pane = String(p._callerPane || '').trim();
+    const claimedCwd = String(p._callerCwd || '').trim();
+    const peerCwd = String(peer.cwd || '').trim();
+    if (claimedCwd && peerCwd && path.resolve(claimedCwd) !== path.resolve(peerCwd)) {
+      throw forbidden('严格项目隔离拦截：自报 _callerCwd 与内核校验对端工作目录不一致，拒绝伪造工作目录。');
+    }
+
+    const all = router.registry?.list ? router.registry.list() : [];
+    const readPpid = typeof router._krReadPpid === 'function' ? router._krReadPpid : readProcPpid;
+    const ancestry = traceSessionAncestry(peer.pid, all, { readPpid });
+    const ancestor = ancestry.ancestor;
+
+    if (pane) {
+      const claimed = all.find((s) => s.key === pane || s.paneId === pane || s.tmuxSession === pane || s.name === pane) || null;
+      if (!claimed) {
+        throw forbidden(`严格项目隔离拦截：调用者窗格「${pane}」不是当前运行的已知会话，拒绝访问 Key Results。`);
+      }
+      if (!ancestor) {
+        throw forbidden(`严格项目隔离拦截：无法通过进程祖先校验确认窗格「${claimed.name || claimed.key}」的调用者身份，拒绝访问 Key Results。`);
+      }
+      if (ancestor.key !== claimed.key) {
+        throw forbidden(`严格项目隔离拦截：声称的窗格「${claimed.name || claimed.key}」与进程祖先所属会话「${ancestor.name || ancestor.key}」不一致，拒绝伪造调用者身份。`);
+      }
+    }
+
+    if (ancestor) {
+      if (router.projectStore?.isSuperadmin?.(ancestor)) {
+        return { mode: 'host' };
+      }
+      const projScope = scopeFromSession(ancestor);
+      if (projScope) {
+        return {
+          mode: 'project',
+          projectId: projScope.projectId,
+          projectName: projScope.projectName,
+          callerSession: ancestor,
+          callerSessionId: keyResultSessionIdentity(ancestor, { allowRuntime: true }),
+        };
+      }
+      const callerSessionId = keyResultSessionIdentity(ancestor, { allowRuntime: true });
+      if (!callerSessionId) {
+        throw forbidden('严格项目隔离拦截：无法为当前独立会话解析稳定身份，拒绝访问 Key Results。');
+      }
+      return {
+        mode: 'standalone',
+        callerSession: ancestor,
+        callerSessionId,
+      };
+    }
+
+    // Fail closed if ancestry chain was truncated, cyclic, or unreadable (cannot prove non-session origin)
+    if (!ancestry.complete) {
+      throw forbidden('严格项目隔离拦截：无法完整追溯调用者进程祖先链（可能超出深度限制、存在环或读取失败），拒绝访问 Key Results。');
+    }
+
+    if (!pane && !ancestor && ancestry.complete === true) {
+      if (!peerCwd) {
+        throw forbidden('严格项目隔离拦截：无法从内核读取宿主进程 cwd，拒绝访问 Key Results。');
+      }
+      const cwdScope = scopeFromCwd(peerCwd);
+      if (cwdScope) {
+        return {
+          mode: 'project',
+          projectId: cwdScope.projectId,
+          projectName: cwdScope.projectName,
+          callerSession: null,
+          callerSessionId: '',
+        };
+      }
+      if (peer.inTmux === false && p._crossProject === true && isServerAuthorizedHost(peer, p, ctx) === true) {
+        return { mode: 'host' };
+      }
+      throw forbidden('严格项目隔离拦截：宿主跨项目访问 Key Results 需同时满足非会话进程、显式 --cross-project 意图与服务端独立宿主授权（FMUX_HOST_ADMIN_TOKEN 或 authorizeKrHost 或 root）。');
+    }
+
+    throw forbidden('严格项目隔离拦截：无法判定调用者身份，拒绝访问 Key Results。');
+  };
+
+  const resolveProjectRef = (raw) => {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    const direct = router.projectStore?.get?.(text);
+    if (direct) return direct;
+    const list = router.projectStore?.snapshot?.()?.projects || [];
+    const lower = text.toLowerCase();
+    return list.find((proj) => String(proj.name || '').toLowerCase() === lower) || null;
+  };
+
+  const findLiveSession = (ref) => {
+    const text = String(ref || '').trim();
+    if (!text) return null;
+    const all = router.registry?.list ? router.registry.list() : [];
+    return all.find((s) => (
+      s.key === text
+      || s.paneId === text
+      || s.tmuxSession === text
+      || s.name === text
+      || keyResultSessionIdentity(s, { allowRuntime: false }) === text
+    )) || null;
+  };
+
+  const isSameCallerSessionRef = (auth, rawSess) => {
+    if (!rawSess) return true;
+    const s = auth.callerSession;
+    return rawSess === auth.callerSessionId
+      || rawSess === s?.key
+      || rawSess === s?.paneId
+      || rawSess === s?.name
+      || rawSess === s?.tmuxSession;
+  };
+
+  const needKrStore = () => {
+    if (!router.keyResultsStore) {
+      throw new Error('Key Results store is not initialized');
+    }
+    return router.keyResultsStore;
   };
 
   const isSessionInScope = (scope, session) => {
@@ -847,6 +1042,251 @@ export function createControlApi(router) {
         }
       }
       return router.team.dispatchSessionAutorun(ref, action, params);
+    },
+    'kr.list': async (params = {}, ctx = {}) => {
+      const store = needKrStore();
+      const auth = resolveKrCallerAuth(params, ctx);
+      const rawProj = String(params.project ?? params.projectId ?? '').trim();
+      const rawSess = String(params.session ?? params.sessionId ?? '').trim();
+      const scope = String(params.scope ?? '').trim().toLowerCase();
+      const kind = String(params.kind ?? '').trim().toLowerCase();
+      const q = String(params.q ?? '').trim();
+
+      if (auth.mode === 'standalone') {
+        if (rawProj) throw forbidden('严格项目隔离拦截：独立会话禁止查询项目 Key Results。');
+        if (scope === 'project') throw forbidden('严格项目隔离拦截：独立会话无权查询 scope=project 记录。');
+        if (!isSameCallerSessionRef(auth, rawSess)) {
+          throw forbidden('严格项目隔离拦截：独立会话禁止查看其他会话的 Key Results。');
+        }
+        return {
+          items: store.list({ projectId: '', sessionId: auth.callerSessionId, scope: 'session', kind, q }),
+          mode: auth.mode,
+        };
+      }
+
+      if (auth.mode === 'project') {
+        if (rawProj) {
+          const targetProj = resolveProjectRef(rawProj);
+          if (!targetProj || targetProj.id !== auth.projectId) {
+            throw forbidden(`严格项目隔离拦截：当前会话属于项目「${auth.projectName}」，禁止跨项目查询 Key Results。`);
+          }
+        }
+        let sessionId = '';
+        if (rawSess) {
+          const live = findLiveSession(rawSess);
+          if (live) {
+            const liveProj = router.projectStore?.resolveForSession?.(live)?.projectId || '';
+            if (liveProj !== auth.projectId) {
+              throw forbidden('严格项目隔离拦截：禁止查询其他项目或独立会话的 Key Results。');
+            }
+            sessionId = keyResultSessionIdentity(live, { allowRuntime: true });
+          } else {
+            sessionId = rawSess;
+          }
+        }
+        const effScope = scope || (sessionId ? 'session' : 'all');
+        return {
+          items: store.list({ projectId: auth.projectId, sessionId, scope: effScope, kind, q }),
+          mode: auth.mode,
+        };
+      }
+
+      // host mode
+      let projectId = '';
+      if (rawProj) {
+        const proj = resolveProjectRef(rawProj);
+        projectId = proj ? proj.id : rawProj;
+      }
+      let sessionId = '';
+      if (rawSess) {
+        const live = findLiveSession(rawSess);
+        sessionId = live ? keyResultSessionIdentity(live, { allowRuntime: true }) : rawSess;
+      }
+      if (!projectId && !sessionId) {
+        let items = store.listAll();
+        if (kind) items = items.filter((x) => x.kind === kind);
+        if (q) {
+          const ql = q.toLowerCase();
+          items = items.filter((x) => (
+            String(x.title || '').toLowerCase().includes(ql)
+            || String(x.note || '').toLowerCase().includes(ql)
+            || String(x.target || '').toLowerCase().includes(ql)
+            || String(x.sessionName || '').toLowerCase().includes(ql)
+          ));
+        }
+        return { items, mode: auth.mode };
+      }
+      return {
+        items: store.list({ projectId, sessionId, scope: scope || 'all', kind, q }),
+        mode: auth.mode,
+      };
+    },
+    'kr.add': async (params = {}, ctx = {}) => {
+      const store = needKrStore();
+      const auth = resolveKrCallerAuth(params, ctx);
+      const rawProj = String(params.project ?? params.projectId ?? '').trim();
+      const rawSess = String(params.session ?? params.sessionId ?? '').trim();
+      const rawScope = String(params.scope ?? '').trim().toLowerCase();
+
+      if (auth.mode === 'standalone') {
+        if (rawProj) throw forbidden('严格项目隔离拦截：独立会话禁止向项目添加 Key Result。');
+        if (rawScope === 'project') throw forbidden('严格项目隔离拦截：独立会话禁止创建 scope=project 的 Key Result。');
+        if (!isSameCallerSessionRef(auth, rawSess)) {
+          throw forbidden('严格项目隔离拦截：独立会话禁止向其他会话添加 Key Result。');
+        }
+        return store.add({
+          projectId: '',
+          sessionId: auth.callerSessionId,
+          sessionName: auth.callerSession?.name || auth.callerSession?.tmuxSession || '',
+          scope: 'session',
+          title: params.title,
+          target: params.target,
+          kind: params.kind,
+          cwd: params.cwd || auth.callerSession?.cwd || params._callerCwd || '',
+          note: params.note,
+          pinned: params.pinned,
+          sourceTurn: params.sourceTurn,
+          createdBy: params.createdBy || auth.callerSession?.name || 'cli',
+        });
+      }
+
+      if (auth.mode === 'project') {
+        if (rawProj) {
+          const targetProj = resolveProjectRef(rawProj);
+          if (!targetProj || targetProj.id !== auth.projectId) {
+            throw forbidden(`严格项目隔离拦截：当前会话属于项目「${auth.projectName}」，禁止跨项目添加 Key Result。`);
+          }
+        }
+        let sessionId = auth.callerSessionId;
+        let sessionName = auth.callerSession?.name || auth.callerSession?.tmuxSession || '';
+        let cwd = params.cwd || auth.callerSession?.cwd || params._callerCwd || '';
+        if (rawSess) {
+          const live = findLiveSession(rawSess);
+          if (live) {
+            const liveProj = router.projectStore?.resolveForSession?.(live)?.projectId || '';
+            if (liveProj !== auth.projectId) {
+              throw forbidden('严格项目隔离拦截：禁止向其他项目或独立会话添加 Key Result。');
+            }
+            sessionId = keyResultSessionIdentity(live, { allowRuntime: true });
+            sessionName = live.name || live.tmuxSession || sessionName;
+            if (!params.cwd && live.cwd) cwd = live.cwd;
+          } else {
+            sessionId = rawSess;
+          }
+        }
+        const scope = rawScope || (sessionId ? 'session' : 'project');
+        return store.add({
+          projectId: auth.projectId,
+          sessionId,
+          sessionName,
+          scope,
+          title: params.title,
+          target: params.target,
+          kind: params.kind,
+          cwd,
+          note: params.note,
+          pinned: params.pinned,
+          sourceTurn: params.sourceTurn,
+          createdBy: params.createdBy || sessionName || 'cli',
+        });
+      }
+
+      // host mode
+      let projectId = '';
+      if (rawProj) {
+        const proj = resolveProjectRef(rawProj);
+        if (!proj) throw Object.assign(new Error(`找不到项目：${rawProj}`), { statusCode: 404 });
+        projectId = proj.id;
+      }
+      let sessionId = '';
+      let sessionName = String(params.sessionName || '').trim();
+      let cwd = params.cwd || params._callerCwd || '';
+      if (rawSess) {
+        const live = findLiveSession(rawSess);
+        if (live) {
+          sessionId = keyResultSessionIdentity(live, { allowRuntime: true });
+          sessionName = live.name || live.tmuxSession || sessionName;
+          if (!params.cwd && live.cwd) cwd = live.cwd;
+          if (!projectId) {
+            projectId = router.projectStore?.resolveForSession?.(live)?.projectId || '';
+          }
+        } else {
+          sessionId = rawSess;
+        }
+      }
+      const scope = rawScope || (projectId && !sessionId ? 'project' : 'session');
+      return store.add({
+        projectId,
+        sessionId,
+        sessionName,
+        scope,
+        title: params.title,
+        target: params.target,
+        kind: params.kind,
+        cwd,
+        note: params.note,
+        pinned: params.pinned,
+        sourceTurn: params.sourceTurn,
+        createdBy: params.createdBy || 'host-cli',
+      });
+    },
+    'kr.update': async (params = {}, ctx = {}) => {
+      const store = needKrStore();
+      const auth = resolveKrCallerAuth(params, ctx);
+      const id = String(params.id || '').trim();
+      if (!id) throw new Error('id is required');
+      const existing = store.get(id);
+      if (!existing) throw Object.assign(new Error(`找不到 Key Result：${id}`), { statusCode: 404 });
+
+      if (auth.mode === 'standalone') {
+        if (existing.projectId !== '' || existing.sessionId !== auth.callerSessionId) {
+          throw forbidden('严格项目隔离拦截：独立会话无权修改他人或项目的 Key Result。');
+        }
+        if (params.projectId !== undefined || params.project !== undefined) {
+          throw forbidden('严格项目隔离拦截：独立会话禁止修改 Key Result 的项目归属。');
+        }
+        if (params.scope !== undefined && String(params.scope).trim().toLowerCase() !== 'session') {
+          throw forbidden('严格项目隔离拦截：独立会话禁止修改 Key Result 的 scope。');
+        }
+      } else if (auth.mode === 'project') {
+        if (existing.projectId !== auth.projectId) {
+          throw forbidden(`严格项目隔离拦截：当前会话属于项目「${auth.projectName}」，禁止跨项目修改 Key Result。`);
+        }
+        if (params.projectId !== undefined || params.project !== undefined) {
+          const targetProj = resolveProjectRef(params.project ?? params.projectId);
+          if (!targetProj || targetProj.id !== auth.projectId) {
+            throw forbidden('严格项目隔离拦截：禁止将 Key Result 转移至其他项目。');
+          }
+        }
+      }
+
+      const patch = {};
+      for (const k of ['title', 'note', 'pinned', 'kind', 'scope', 'target', 'cwd', 'sourceTurn']) {
+        if (params[k] !== undefined) patch[k] = params[k];
+      }
+      if (auth.mode === 'standalone') delete patch.scope;
+      return { ok: true, item: store.update(id, patch) };
+    },
+    'kr.rm': async (params = {}, ctx = {}) => {
+      const store = needKrStore();
+      const auth = resolveKrCallerAuth(params, ctx);
+      const id = String(params.id || '').trim();
+      if (!id) throw new Error('id is required');
+      const existing = store.get(id);
+      if (!existing) throw Object.assign(new Error(`找不到 Key Result：${id}`), { statusCode: 404 });
+
+      if (auth.mode === 'standalone') {
+        if (existing.projectId !== '' || existing.sessionId !== auth.callerSessionId) {
+          throw forbidden('严格项目隔离拦截：独立会话无权删除他人或项目的 Key Result。');
+        }
+      } else if (auth.mode === 'project') {
+        if (existing.projectId !== auth.projectId) {
+          throw forbidden(`严格项目隔离拦截：当前会话属于项目「${auth.projectName}」，禁止跨项目删除 Key Result。`);
+        }
+      }
+
+      store.remove(id);
+      return { ok: true, removed: id };
     },
   };
 }

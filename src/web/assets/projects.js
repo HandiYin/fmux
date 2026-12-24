@@ -1016,6 +1016,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       return;
     }
     hub.style.display = 'flex';
+    window.FMUX_KR?.renderProjectCard?.();
     const ctxData = hubCache.get(projId) || null;
     if (!ctxData) fetchProjectHubContext(projId);
 

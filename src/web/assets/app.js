@@ -2278,6 +2278,11 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
           }
         });
         wireTurnButtons(block);
+        const krSc = getSessionCache(s.key);
+        window.FMUX_KR?.attachTurnBookmarkButtons?.(block, s, t, {
+          transcriptPath: krSc?.transcriptPath || '',
+          truncatedByBytes: Boolean(krSc?.truncatedByBytes),
+        });
       }
     }
   }
@@ -2664,6 +2669,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     $('queueTray').style.display = 'none';
     $('modelBar').style.display = 'none';
     $('hlBar').style.display = 'none';
+    if ($('krSessionStrip')) $('krSessionStrip').style.display = 'none';
     $('cornerBg').style.display = 'none';
     projectWs?.renderProjectHub();
     syncHeaderRestoreNeed?.();
@@ -2680,6 +2686,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     $('queueTray').style.display = 'none';
     $('modelBar').style.display = 'none';
     $('hlBar').style.display = 'none';
+    if ($('krSessionStrip')) $('krSessionStrip').style.display = 'none';
     $('wsWatermark').textContent = 'PRTS';
     $('cornerBg').style.display = 'none';
     $('panel').dataset.view = 'empty';
@@ -2688,6 +2695,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     return;
   }
   projectWs?.syncSessionProjectControls(s);
+  window.FMUX_KR?.renderSessionBar?.();
   renderBtwPane?.({ syncOnly: true });
   $('wsWatermark').textContent = (KIND_LABEL[s.kind] || s.kind).toUpperCase();
   if ($('wsTitle').textContent !== s.name) $('wsTitle').textContent = s.name;
@@ -2832,6 +2840,7 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
         cache.turns = turnsRes.turns;
         cache.omittedTurns = Number(turnsRes.omittedTurns || 0);
         cache.truncatedByBytes = Boolean(turnsRes.truncatedByBytes);
+        cache.transcriptPath = String(turnsRes.transcriptPath || '');
       }
       if (turnsRes.rev !== undefined) cache.rev = turnsRes.rev;
       cache.dialog = screenData?.dialog || (live.status === 'blocked' ? (live.dialog || null) : null);
@@ -4482,12 +4491,15 @@ function connectSSE() {
     if (data.ops) state.ops = data.ops;
     if (data.gpu) state.gpu = data.gpu;
     if (data.quota) state.quota = data.quota;
+    if (typeof data.keyResultsVersion === 'number') state.keyResultsVersion = data.keyResultsVersion;
+    if (data.keyResultCounts) state.keyResultCounts = data.keyResultCounts;
     if (data.voice) window.PRTSVoice?.setStatus(data.voice);
     if (data.user) state.user = data.user;
     if (data.authMode) state.authMode = data.authMode;
     if (data.wallpaperVersion !== undefined && data.wallpaperVersion !== state.wp.version) {
       applyWallpaper(data.wallpaperVersion);
     }
+    window.FMUX_KR?.syncState?.(state);
     renderSessions();
     if (state.mode === 'sessions') renderWorkspace();
     else if (state.mode === 'gpu') renderGpu();
@@ -4589,12 +4601,17 @@ function renderFileModalContent(meta, { mode = 'rendered' } = {}) {
 }
 
 let fileReqSeq = 0;
-async function openFilePreview({ filePath = '', cwd = '', lineStart = 0, lineEnd = 0, imgSrc = '', alt = '' } = {}) {
+async function openFilePreview({ filePath = '', cwd = '', lineStart = 0, lineEnd = 0, imgSrc = '', alt = '', sourceTurn = null } = {}) {
   const dlg = $('fileModal');
   if (!dlg) return;
   const reqId = ++fileReqSeq;
   if (!dlg.open) dlg.showModal();
   $('fmModeBtn').style.display = 'none';
+  if ($('fmSaveKrBtn')) {
+    const hasSess = Boolean(selectedSession());
+    $('fmSaveKrBtn').style.display = hasSess ? '' : 'none';
+    $('fmSaveKrBtn').disabled = true;
+  }
 
   // External remote image lightbox (no server fetch needed)
   if (!filePath && imgSrc) {
@@ -4605,7 +4622,8 @@ async function openFilePreview({ filePath = '', cwd = '', lineStart = 0, lineEnd
     $('fmOpenTab').style.display = '';
     $('fmOpenTab').href = imgSrc;
     $('fmDownload').style.display = 'none';
-    fileModalState = { meta: { kind: 'image', name, rawUrl: imgSrc }, mode: 'rendered' };
+    fileModalState = { meta: { kind: 'image', name, rawUrl: imgSrc }, mode: 'rendered', sourceTurn };
+    if ($('fmSaveKrBtn')) $('fmSaveKrBtn').disabled = false;
     renderFileModalContent(fileModalState.meta);
     return;
   }
@@ -4633,7 +4651,8 @@ async function openFilePreview({ filePath = '', cwd = '', lineStart = 0, lineEnd
       $('fmDownload').href = meta.downloadUrl || `${meta.rawUrl}&download=1`;
     }
     const defaultMode = (meta.kind === 'markdown' && meta.lineStart > 0) ? 'source' : 'rendered';
-    fileModalState = { meta, mode: defaultMode };
+    fileModalState = { meta, mode: defaultMode, sourceTurn };
+    if ($('fmSaveKrBtn')) $('fmSaveKrBtn').disabled = false;
     renderFileModalContent(meta, { mode: defaultMode });
   } catch (err) {
     if (reqId !== fileReqSeq || !dlg.open) return;
@@ -4658,6 +4677,11 @@ if ($('fmCopyBtn')) {
     setTimeout(() => { $('fmCopyBtn').textContent = 'COPY PATH'; }, 1200);
   };
 }
+if ($('fmSaveKrBtn')) {
+  $('fmSaveKrBtn').onclick = () => {
+    window.FMUX_KR?.saveFromFileModal?.(fileModalState?.meta, fileModalState?.sourceTurn || null);
+  };
+}
 if ($('fileModal')) {
   $('fileModal').addEventListener('click', (e) => {
     if (e.target === $('fileModal')) $('fileModal').close();
@@ -4666,6 +4690,21 @@ if ($('fileModal')) {
     fileReqSeq++;
     fileModalState = null;
     if ($('fileModalBody')) $('fileModalBody').innerHTML = '';
+  });
+}
+
+function resolveClickSourceTurn(targetEl) {
+  const s = selectedSession();
+  const block = targetEl?.closest?.('.turn-block');
+  const wrap = $('chatTurns');
+  if (!s || !block || !wrap || !window.FMUX_KR?.buildSourceTurn) return null;
+  const idx = Array.prototype.indexOf.call(wrap.children, block);
+  const sc = getSessionCache(s.key);
+  const turn = idx >= 0 && Array.isArray(sc?.turns) ? sc.turns[idx] : null;
+  if (!turn) return null;
+  return window.FMUX_KR.buildSourceTurn(turn, {
+    transcriptPath: sc?.transcriptPath || '',
+    truncatedByBytes: Boolean(sc?.truncatedByBytes),
   });
 }
 
@@ -4680,6 +4719,7 @@ function handleRichMediaClick(e) {
       cwd: img.dataset.fileCwd || selectedSession()?.cwd || '',
       imgSrc: img.dataset.imgSrc || img.getAttribute('src') || '',
       alt: img.getAttribute('alt') || '',
+      sourceTurn: resolveClickSourceTurn(img),
     });
     return;
   }
@@ -4691,6 +4731,7 @@ function handleRichMediaClick(e) {
       cwd: link.dataset.fileCwd || selectedSession()?.cwd || '',
       lineStart: Number(link.dataset.lineStart || 0),
       lineEnd: Number(link.dataset.lineEnd || 0),
+      sourceTurn: resolveClickSourceTurn(link),
     });
   }
 }
@@ -4699,6 +4740,46 @@ $('fileModalBody')?.addEventListener('click', handleRichMediaClick);
 $('btwList')?.addEventListener('click', handleRichMediaClick);
 $('projCtxPreview')?.addEventListener('click', handleRichMediaClick);
 $('viewPapers')?.addEventListener('click', handleRichMediaClick);
+
+// Initialize Key Results UI module (Session strip + Project Hub card + one-click bookmarking)
+window.FMUX_KR?.init?.({
+  api,
+  getState: () => state,
+  getSelectedSession: () => selectedSession(),
+  getSessionCache: (key) => getSessionCache(key),
+  openFilePreview,
+  copyText: copyPlainText,
+  closeWsMenu,
+  jumpToSessionTurn: async (targetSess, turnIndex) => {
+    if (!targetSess) return;
+    if (state.selectedProjectId || state.selectedKey !== targetSess.key) {
+      state.selectedProjectId = null;
+      state.selectedKey = targetSess.key;
+      state.tab = 'chat';
+      renderSessions();
+      await renderWorkspace({ forceScroll: false });
+    } else if (state.tab !== 'chat') {
+      state.tab = 'chat';
+      await renderWorkspace({ forceScroll: false });
+    }
+    if (Number.isInteger(turnIndex) && turnIndex >= 0) {
+      const block = $('chatTurns')?.children[turnIndex];
+      if (block) {
+        const det = block.querySelector('details.sys-turn-fold');
+        if (det && !det.open) {
+          det.open = true;
+          if (det.dataset.syskey) state.expandedSysTurns.add(det.dataset.syskey);
+          applyAllHighlights();
+          applyAllThoughtSummaries();
+        }
+        chatScroll.sticky = false;
+        block.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        triggerAnim(block, 'turn-jump-flash', 900);
+        setTimeout(syncScrollBottomBtn, 320);
+      }
+    }
+  },
+});
 
 // ---- Smart Sticky-Scroll + ResizeObserver + Floating Jump-to-Bottom (from chat-demo MessageList.tsx) ----
 const chatScroll = { sticky: true, lastTop: 0, observer: null };

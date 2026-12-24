@@ -13,9 +13,10 @@ export function readFileSlice(file, start, length) {
   }
 }
 
-// Read up to the last `maxBytes` of a line-oriented file, discarding a partial leading line.
+// Read up to the last `maxBytes` of a line-oriented file with exact UTF-8 byte offset metadata,
+// discarding a partial leading line (and its trailing LF) when truncated.
 // Returns null if the file cannot be read.
-export function readTailSlice(file, maxBytes) {
+export function readTailSliceWithMeta(file, maxBytes) {
   let size;
   try {
     size = fs.statSync(file).size;
@@ -23,9 +24,67 @@ export function readTailSlice(file, maxBytes) {
     return null;
   }
   const start = Math.max(0, size - maxBytes);
-  let text = readFileSlice(file, start, size - start);
-  if (start > 0) text = text.slice(text.indexOf('\n') + 1);
-  return text;
+  const length = size - start;
+  let rawBuf = Buffer.alloc(0);
+  if (length > 0) {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      const n = fs.readSync(fd, buf, 0, length, start);
+      rawBuf = n === buf.length ? buf : buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  let bodyBuf = rawBuf;
+  let baseByteOffset = start;
+  if (start > 0) {
+    const nlIdx = rawBuf.indexOf(0x0a);
+    if (nlIdx < 0) {
+      bodyBuf = Buffer.alloc(0);
+      baseByteOffset = size;
+    } else {
+      bodyBuf = rawBuf.subarray(nlIdx + 1);
+      baseByteOffset = start + nlIdx + 1;
+    }
+  }
+  return {
+    text: bodyBuf.toString('utf8'),
+    bodyBuf,
+    baseByteOffset,
+    truncatedByBytes: start > 0,
+    fileSize: size,
+  };
+}
+
+// Read up to the last `maxBytes` of a line-oriented file, discarding a partial leading line.
+// Returns null if the file cannot be read.
+export function readTailSlice(file, maxBytes) {
+  const meta = readTailSliceWithMeta(file, maxBytes);
+  return meta ? meta.text : null;
+}
+
+// Parse complete JSON objects from a raw UTF-8 Buffer, recording each line's exact file byte offset.
+export function parseJsonLinesWithOffsets(buf, baseByteOffset = 0) {
+  if (!buf) return [];
+  const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+  const out = [];
+  let pos = 0;
+  while (pos < rawBuf.length) {
+    const nl = rawBuf.indexOf(0x0a, pos);
+    const end = nl < 0 ? rawBuf.length : nl;
+    const trimmed = rawBuf.subarray(pos, end).toString('utf8').trim();
+    if (trimmed) {
+      try {
+        out.push({ raw: JSON.parse(trimmed), byteOffset: baseByteOffset + pos });
+      } catch {
+        // ignore partial or malformed lines
+      }
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return out;
 }
 
 // Parse complete JSON objects from newline-delimited text, skipping blank or partial lines.

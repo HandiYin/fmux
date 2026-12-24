@@ -65,6 +65,13 @@ const USAGE = `fmuxctl — control the running fmux
   fmuxctl team pause|resume [--project P] pause or resume automatic supervisor dispatch & wakeups
   fmuxctl team takeover <worker> [--release] [--project P]
                                           lock/release human takeover protection on a worker
+  fmuxctl kr ls [--project P] [--session S] [--scope session|project|all] [--kind K] [--q TEXT] [--json]
+                                          list Key Results within caller scope
+  fmuxctl kr add --target|--url|--path VALUE [--title T] [--scope session|project] [--kind K] [--note N] [--pin] [--project P] [--session S] [--json]
+                                          save a file or http(s) URL as a Key Result
+  fmuxctl kr pin <id> [--unpin] [--json]  pin or unpin a Key Result
+  fmuxctl kr rm <id> [--json]             delete a Key Result by ID
+                                          (host calls outside a project dir require --cross-project AND server host auth via FMUX_HOST_ADMIN_TOKEN or authorizeKrHost or root)
   fmuxctl rename <session> [new-tmux-name] [--title TITLE]
                                           rename the tmux session and/or inner agent conversation (/rename)
   fmuxctl kill <session> --yes            end the tmux session
@@ -103,6 +110,7 @@ async function main() {
     _callerPid: process.pid,
     _callerCwd: process.cwd(),
     ...(crossProject ? { _crossProject: true } : {}),
+    ...(process.env.FMUX_HOST_ADMIN_TOKEN ? { _hostAdminToken: process.env.FMUX_HOST_ADMIN_TOKEN } : {}),
   };
   const call = (method, params) => callControl(socket, method, { ...callerMeta, ...(params || {}) });
   const callWeb = async (method, apiPath, body) => {
@@ -1040,6 +1048,72 @@ async function main() {
         }));
       }
       throw new Error('usage: fmuxctl autorun [--session S] status|start|pause|resume|stop|wave|finish [flags]');
+    }
+    case 'kr': {
+      const sub = args.shift() || 'ls';
+      const asJson = has(args, '--json');
+      if (sub === 'ls' || sub === 'list') {
+        const project = take(args, '--project');
+        const session = take(args, '--session');
+        const scope = take(args, '--scope');
+        const kind = take(args, '--kind');
+        const q = take(args, '--q') ?? (args.length ? args.join(' ').trim() : undefined);
+        const res = await call('kr.list', {
+          ...(project !== undefined ? { project } : {}),
+          ...(session !== undefined ? { session } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(kind !== undefined ? { kind } : {}),
+          ...(q ? { q } : {}),
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        const rows = res?.items || [];
+        if (!rows.length) return console.log('(no key results)');
+        for (const r of rows) {
+          const pin = r.pinned ? '📌 ' : '';
+          console.log(`${r.id}  [${r.scope}/${r.kind}] ${pin}${r.title} -> ${r.target}`);
+        }
+        return undefined;
+      }
+      if (sub === 'add') {
+        const target = take(args, '--target') ?? take(args, '--url') ?? take(args, '--path') ?? args.shift() ?? '';
+        const title = take(args, '--title');
+        const scope = take(args, '--scope');
+        const kind = take(args, '--kind');
+        const note = take(args, '--note');
+        const project = take(args, '--project');
+        const session = take(args, '--session');
+        const unpin = has(args, '--unpin');
+        const pin = has(args, '--pin');
+        const res = await call('kr.add', {
+          target,
+          ...(title !== undefined ? { title } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(kind !== undefined ? { kind } : {}),
+          ...(note !== undefined ? { note } : {}),
+          ...(project !== undefined ? { project } : {}),
+          ...(session !== undefined ? { session } : {}),
+          ...(pin ? { pinned: true } : unpin ? { pinned: false } : {}),
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(`${res.created ? 'Added' : 'Updated'} ${res.item.id}: ${res.item.title} -> ${res.item.target}`);
+        return undefined;
+      }
+      if (sub === 'pin' || sub === 'unpin') {
+        const unpinFlag = has(args, '--unpin') || sub === 'unpin';
+        const id = args.shift() || '';
+        const res = await call('kr.update', { id, pinned: !unpinFlag });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(`${res.item.pinned ? 'Pinned' : 'Unpinned'} ${res.item.id}: ${res.item.title}`);
+        return undefined;
+      }
+      if (sub === 'rm' || sub === 'remove' || sub === 'delete') {
+        const id = args.shift() || '';
+        const res = await call('kr.rm', { id });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(`Removed ${res.removed}`);
+        return undefined;
+      }
+      throw new Error('usage: fmuxctl kr ls|add|pin|rm [flags]');
     }
     case 'dev': {
       const sub = args.shift();

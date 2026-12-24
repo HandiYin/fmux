@@ -5,7 +5,7 @@ import { readClaudeMeta } from './agent-files.mjs';
 import { agyAdapter, createAgyLocator } from './agy.mjs';
 import { createCodexLocator } from './codex-transcript.mjs';
 import { createDshLocator, dshAdapter, readZstdText } from './dsh.mjs';
-import { parseJsonLines, readTailSlice } from './jsonl.mjs';
+import { parseJsonLines, parseJsonLinesWithOffsets, readTailSlice, readTailSliceWithMeta } from './jsonl.mjs';
 import { procCwd, procStartMs } from './procs.mjs';
 import { oneLine } from './util.mjs';
 export { readClaudeMeta };
@@ -185,19 +185,34 @@ export const adapters = {
   dsh: dshAdapter,
 };
 
-const adaptLines = (text, adapter) => parseJsonLines(text).flatMap((raw) => {
+function extractEventId(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw.uuid ?? raw.event_id ?? raw.turn_id ?? raw.message_id ?? raw.id;
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  return trimmed || null;
+}
+
+const adaptEntries = (entries, adapter) => entries.flatMap(({ raw, byteOffset = null }) => {
   const events = adapter(raw) || [];
   if (!events.length) return events;
   const rawTs = raw && typeof raw === 'object'
     ? (raw.ts ?? raw.timestamp ?? raw.created_at ?? raw.createdAt ?? raw.updatedAt ?? raw.time ?? null)
     : null;
-  if (rawTs == null || rawTs === '') return events;
+  const eventId = extractEventId(raw);
   return events.map((ev) => {
     if (!ev || typeof ev !== 'object') return ev;
-    if (ev.ts != null || ev.timestamp != null) return ev;
-    return { ...ev, ts: rawTs };
+    const next = { ...ev };
+    if (rawTs != null && rawTs !== '' && next.ts == null && next.timestamp == null) next.ts = rawTs;
+    if (eventId && !next.eventId) next.eventId = eventId;
+    if (typeof byteOffset === 'number' && Number.isFinite(byteOffset) && next.byteOffset == null) {
+      next.byteOffset = byteOffset;
+    }
+    return next;
   });
 });
+
+const adaptLines = (text, adapter) => adaptEntries(parseJsonLines(text).map((raw) => ({ raw, byteOffset: null })), adapter);
 
 function readTranscriptText(file, maxBytes) {
   if (String(file || '').endsWith('.zstd')) {
@@ -293,11 +308,29 @@ export function lastExchange(file, adapter, maxBytes = 768 * 1024) {
   return result;
 }
 
-// The turns near the end of a transcript, oldest first: { prompt, texts, thoughts, tools, done }.
-// A turn starts at a prompt typed by the user. `done` is false for a turn the agent is still working on.
-export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
-  const text = readTranscriptText(file, maxBytes);
-  if (text === null) return [];
+// The turns near the end of a transcript with stable anchor metadata (eventId, byteOffset, truncatedByBytes, fileSize).
+export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
+  let events = [];
+  let truncatedByBytes = false;
+  let fileSize = 0;
+
+  if (String(file || '').endsWith('.zstd')) {
+    const full = readZstdText(file);
+    if (full === null) return { turns: [], truncatedByBytes: false, fileSize: 0 };
+    try { fileSize = fs.statSync(file).size; } catch {}
+    truncatedByBytes = full.length > maxBytes;
+    const slice = truncatedByBytes ? full.slice(-maxBytes) : full;
+    const nlIdx = slice.indexOf('\n');
+    const bodyText = truncatedByBytes ? (nlIdx >= 0 ? slice.slice(nlIdx + 1) : '') : slice;
+    events = adaptEntries(parseJsonLines(bodyText).map((raw) => ({ raw, byteOffset: null })), adapter);
+  } else {
+    const meta = readTailSliceWithMeta(file, maxBytes);
+    if (!meta) return { turns: [], truncatedByBytes: false, fileSize: 0 };
+    truncatedByBytes = meta.truncatedByBytes;
+    fileSize = meta.fileSize;
+    events = adaptEntries(parseJsonLinesWithOffsets(meta.bodyBuf, meta.baseByteOffset), adapter);
+  }
+
   const turns = [];
   let current = null;
   const eventTs = (ev) => {
@@ -306,30 +339,38 @@ export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
     if (ev.timestamp != null && ev.timestamp !== '') return ev.timestamp;
     return null;
   };
-  const touchTurnTs = (turn, ts) => {
-    if (!turn || ts == null || ts === '') return;
-    if (turn.ts == null) turn.ts = ts;
-    turn.updatedAt = ts;
+  const touchTurnMeta = (turn, ev, ts) => {
+    if (!turn) return;
+    if (ts != null && ts !== '') {
+      if (turn.ts == null) turn.ts = ts;
+      turn.updatedAt = ts;
+    }
+    if (turn.eventId == null && typeof ev?.eventId === 'string' && ev.eventId) {
+      turn.eventId = ev.eventId;
+    }
+    if (turn.byteOffset == null && typeof ev?.byteOffset === 'number' && Number.isFinite(ev.byteOffset)) {
+      turn.byteOffset = ev.byteOffset;
+    }
   };
   const ensure = () => {
     if (!current || current.done) {
-      current = { prompt: '', texts: [], thoughts: [], tools: [], done: false };
+      current = { prompt: '', texts: [], thoughts: [], tools: [], done: false, eventId: null, byteOffset: null };
       turns.push(current);
     }
     return current;
   };
-  for (const ev of adaptLines(text, adapter)) {
+  for (const ev of events) {
     const ts = eventTs(ev);
     if (ev.type === 'user') {
       if (current) current.done = true;
-      current = { prompt: ev.text, texts: [], thoughts: [], tools: [], done: false };
-      touchTurnTs(current, ts);
+      current = { prompt: ev.text, texts: [], thoughts: [], tools: [], done: false, eventId: null, byteOffset: null };
+      touchTurnMeta(current, ev, ts);
       turns.push(current);
     } else if (ev.type === 'thinking') {
       const t = ensure();
       t.thoughts.push(ev.text.slice(0, 2000));
       if (t.thoughts.length > 8) t.thoughts.shift();
-      touchTurnTs(t, ts);
+      touchTurnMeta(t, ev, ts);
     } else if (ev.type === 'tool') {
       const t = ensure();
       t.toolCount = (Number(t.toolCount) || 0) + 1;
@@ -337,17 +378,23 @@ export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
       if (ts != null) tool.ts = ts;
       t.tools.push(tool);
       if (t.tools.length > 20) t.tools.shift();
-      touchTurnTs(t, ts);
+      touchTurnMeta(t, ev, ts);
     } else if (ev.type === 'text') {
       const t = ensure();
       t.texts.push(ev.text);
-      touchTurnTs(t, ts);
+      touchTurnMeta(t, ev, ts);
     } else if (ev.type === 'turn_end' && current) {
       current.done = true;
-      touchTurnTs(current, ts);
+      touchTurnMeta(current, ev, ts);
     }
   }
-  return turns;
+  return { turns, truncatedByBytes, fileSize };
+}
+
+// The turns near the end of a transcript, oldest first: { prompt, texts, thoughts, tools, done }.
+// A turn starts at a prompt typed by the user. `done` is false for a turn the agent is still working on.
+export function lastTurns(file, adapter, maxBytes = 2 * 1024 * 1024) {
+  return lastTurnsWithMeta(file, adapter, maxBytes).turns;
 }
 
 // ---- locating the transcript of a running agent process ----
