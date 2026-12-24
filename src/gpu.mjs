@@ -86,6 +86,16 @@ function normalizeGpuLiveName(name) {
   return raw.replace(LIVE_NAME_REPEATED_HANDI_RE, 'handi-');
 }
 
+function stripGpuNameDecoration(name) {
+  return normalizeGpuLiveName(name).replace(LIVE_NAME_RANDOM_SUFFIX_RE, '');
+}
+
+function isStrippedGpuNameEqual(a, b) {
+  const sa = stripGpuNameDecoration(a);
+  const sb = stripGpuNameDecoration(b);
+  return Boolean(sa && sb && sa === sb);
+}
+
 function isNormalizedGpuNameMatch(taskName, liveName) {
   const taskNorm = normalizeGpuLiveName(taskName);
   const liveNorm = normalizeGpuLiveName(liveName);
@@ -695,8 +705,29 @@ function pickVolcRoleSpecs(...candidates) {
   return [];
 }
 
-// Parse top-level JSON array output from `volc` CLI by stripping leading non-JSON
-// upgrade/notice banner lines before requiring a strict top-level JSON array through EOF.
+const VOLC_CLI_BANNER_ALLOWLIST_RE = [
+  /^volc\s+当前版本:/,
+  /^升级方法[:：]?$/,
+  /^1\.\s*(?:如当前版本|pip\s+install\s+--upgrade\s+volc)/i,
+  /^2\.\s*(?:如果\s*volc\s+upgrade|重启)/i,
+  /^没有匹配条件的任务/,
+  /^请运行以下命令升级[:：]?$/,
+  /^pip\s+install\s+--upgrade\s+volc/i,
+  /^提示[:：]\s*可升级/,
+  /^运行\s+volc\s+upgrade/i,
+  /^-{3,}$/,
+];
+
+function isAllowedVolcCliBannerLine(line) {
+  const t = String(line || '').trim();
+  if (!t) return true;
+  if (t.startsWith('{') || t.startsWith('[') || t.startsWith('"')) return false;
+  if (/\b(?:error|fail|failed|timeout|exception|null)\b/i.test(t)) return false;
+  return VOLC_CLI_BANNER_ALLOWLIST_RE.some((re) => re.test(t));
+}
+
+// Parse top-level JSON array output from `volc` CLI by stripping ONLY allowlisted
+// upgrade/empty-notice banner lines before requiring a strict top-level JSON array through EOF.
 export function parseVolcCliJsonArray(raw) {
   const text = String(raw ?? '').trim();
   if (!text) throw new Error('volc CLI returned empty output');
@@ -704,27 +735,12 @@ export function parseVolcCliJsonArray(raw) {
     const parsed = JSON.parse(text);
     if (Array.isArray(parsed)) return parsed;
   } catch {
-    // fall through to leading-banner stripping
+    // fall through to allowlisted leading-banner stripping
   }
 
   const lines = text.split(/\r?\n/);
   let startLine = 0;
-  while (startLine < lines.length) {
-    const t = lines[startLine].trim();
-    if (!t) {
-      startLine += 1;
-      continue;
-    }
-    // Stop immediately on any JSON-like fragment line (never skip past truncated JSON body).
-    if (
-      t.startsWith('{')
-      || t.startsWith('[')
-      || t.startsWith('"')
-      || /"[^"]+"\s*:/.test(t)
-      || (/^[A-Za-z0-9_]+:\s*$/.test(t) && !/升级|提示|方法|notice|update|upgrade/i.test(t))
-    ) {
-      break;
-    }
+  while (startLine < lines.length && isAllowedVolcCliBannerLine(lines[startLine])) {
     startLine += 1;
   }
 
@@ -1297,20 +1313,23 @@ export class GpuRegistry extends EventEmitter {
           if (exact) bindClusterJob(exact, pj);
         }
 
-        // Global Pass 2: same state class exact display name or normalized base name match.
+        // Global Pass 2a: same state class + exact stripped name equality.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           const pjClass = classifyGpuJobState(pj.status);
-          const nameLower = pj.name.toLowerCase();
-          const exactSameState = clusterJobs.find((j) => {
+          const exactStripped = clusterJobs.find((j) => {
             if (matchedClusterIds.has(j.jobId)) return false;
             if (classifyGpuJobState(j.status) !== pjClass) return false;
-            return nameLower && String(j.name || '').trim().toLowerCase() === nameLower;
+            return isStrippedGpuNameEqual(pj.name, j.name)
+              || (pj.execTaskName && isStrippedGpuNameEqual(pj.execTaskName, j.name));
           });
-          if (exactSameState) {
-            bindClusterJob(exactSameState, pj);
-            continue;
-          }
+          if (exactStripped) bindClusterJob(exactStripped, pj);
+        }
+
+        // Global Pass 2b: same state class + prefix match fallback.
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          const pjClass = classifyGpuJobState(pj.status);
           let bestJob = null;
           let bestLen = -1;
           for (const j of clusterJobs) {
@@ -1327,7 +1346,18 @@ export class GpuRegistry extends EventEmitter {
           if (bestJob) bindClusterJob(bestJob, pj);
         }
 
-        // Global Pass 3: cross-state normalized base name fallback for remaining unmatched jobs.
+        // Global Pass 3a: cross-state + exact stripped name equality.
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          const exactStripped = clusterJobs.find((j) => {
+            if (matchedClusterIds.has(j.jobId)) return false;
+            return isStrippedGpuNameEqual(pj.name, j.name)
+              || (pj.execTaskName && isStrippedGpuNameEqual(pj.execTaskName, j.name));
+          });
+          if (exactStripped) bindClusterJob(exactStripped, pj);
+        }
+
+        // Global Pass 3b: cross-state + prefix match fallback.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           let bestJob = null;
