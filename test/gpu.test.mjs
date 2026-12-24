@@ -2083,3 +2083,105 @@ test('Astra T-116: retain volcBin-only cached Queue 8 GPUs on CLI failure even w
   assert.equal(gpu.snapshot().summary.volcQueuedGpus, 0);
   assert.equal(gpu.volcError, '');
 });
+
+test('Astra T-118: cached CLI job is shallow-cloned and refreshed by fresh Primatix status transitions', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t118-clone-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_t118_clone\n');
+
+  let round = 1;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 0, available_by_quota: 48 },
+          running_jobs: [],
+        });
+      }
+      if (args[0] === 'ml_task') {
+        if (round === 1) {
+          return JSON.stringify([
+            {
+              JobId: 't-stale-8',
+              JobName: 'handi-stale-refresh-8',
+              Status: 'Queue',
+              ResourceQueueId: 'q-20260723185157-pwvrx',
+              TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.hpcpni2.28xlarge' } }],
+            },
+          ]);
+        }
+        throw new Error('volc cli timeout');
+      }
+      return '';
+    },
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      const pmxItem = {
+        id: 'job_stale_8',
+        name: 'handi-stale-refresh-8',
+        placement: { target_id: 'mlp-bj', offer_id: 'gpu-8' },
+        resources: { accelerators: [{ count: 8, model: 'A100' }] },
+      };
+      if (round === 1 && st === 'queued') {
+        return new Response(JSON.stringify({ items: [{ ...pmxItem, state: 'queued' }] }), { status: 200 });
+      }
+      if (round === 2 && st === 'running') {
+        return new Response(JSON.stringify({ items: [{ ...pmxItem, state: 'running' }] }), { status: 200 });
+      }
+      if (round === 3 && st === 'retrying') {
+        return new Response(JSON.stringify({ items: [{ ...pmxItem, state: 'retrying' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  // Round 1: both CLI + Primatix report Queue 8 GPUs
+  await gpu.pollVolc({ force: true });
+  const snap1 = gpu.snapshot();
+  const job1 = snap1.volcJobs[0];
+  assert.equal(snap1.summary.volcGpus, 0);
+  assert.equal(snap1.summary.volcQueuedGpus, 8);
+  assert.equal(job1.status, 'Queue');
+  assert.equal(job1.primatixRawState, 'queued');
+  assert.equal('_staleCache' in job1, false);
+
+  // Round 2: CLI fails, Primatix reports running -> Running 8 / Queue 0, round-1 snapshot untouched!
+  round = 2;
+  await gpu.pollVolc({ force: true });
+  const snap2 = gpu.snapshot();
+  const job2 = snap2.volcJobs[0];
+  assert.equal(snap2.summary.volcGpus, 8);
+  assert.equal(snap2.summary.volcQueuedGpus, 0);
+  assert.equal(job2.status, 'Running');
+  assert.equal(job2.primatixRawState, 'running');
+  assert.equal('_staleCache' in job2, false);
+  // Prior snapshot object must NOT be mutated!
+  assert.equal(job1.status, 'Queue');
+  assert.equal(job1.primatixRawState, 'queued');
+
+  // Round 3: CLI fails, Primatix reports retrying -> Running 0 / Queue 8, round-2 snapshot untouched!
+  round = 3;
+  await gpu.pollVolc({ force: true });
+  const snap3 = gpu.snapshot();
+  const job3 = snap3.volcJobs[0];
+  assert.equal(snap3.summary.volcGpus, 0);
+  assert.equal(snap3.summary.volcQueuedGpus, 8);
+  assert.equal(job3.status, 'Queue');
+  assert.equal(job3.primatixRawState, 'retrying');
+  assert.equal('_staleCache' in job3, false);
+  assert.equal(job2.status, 'Running');
+  assert.equal(job2.primatixRawState, 'running');
+});

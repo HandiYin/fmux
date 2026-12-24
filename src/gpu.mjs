@@ -1165,7 +1165,7 @@ export class GpuRegistry extends EventEmitter {
       for (const cached of this.volcJobs || []) {
         if (cached._source !== 'volc_cli') continue;
         if (jobsById.has(cached.jobId) || isRemovedVolcA800(cached)) continue;
-        jobsById.set(cached.jobId, cached);
+        jobsById.set(cached.jobId, { ...cached, _staleCache: true });
       }
     }
 
@@ -1280,6 +1280,7 @@ export class GpuRegistry extends EventEmitter {
             if (!(existingPmx.gpuCount > 0) && Number(cached.gpuCount) > 0) existingPmx.gpuCount = Number(cached.gpuCount);
           } else {
             primatixById.set(pid, {
+              _staleCache: true,
               primatixJobId: pid,
               primatixRawState: cachedRaw,
               name: String(cached.name || pid),
@@ -1306,6 +1307,9 @@ export class GpuRegistry extends EventEmitter {
           clusterJob.primatixJobId = pj.primatixJobId;
           clusterJob.primatixRawState = pj.primatixRawState;
           if (pj.execTaskName) clusterJob.primatixTaskName = pj.execTaskName;
+          if (clusterJob._staleCache && !pj._staleCache && pj.status) {
+            clusterJob.status = pj.status;
+          }
           if (!(Number(clusterJob.gpuCount) > 0) && pj.gpuCount > 0) clusterJob.gpuCount = pj.gpuCount;
           if ((!clusterJob.model || clusterJob.model === 'GPU') && pj.model) clusterJob.model = pj.model;
         };
@@ -1438,12 +1442,16 @@ export class GpuRegistry extends EventEmitter {
     if (failedQueueIds.size > 0 && !volcBinOk && !primatixOk) {
       for (const j of this.volcJobs || []) {
         if (failedQueueIds.has(j.queueId) && !jobsById.has(j.jobId) && !isRemovedVolcA800(j)) {
-          jobsById.set(j.jobId, j);
+          jobsById.set(j.jobId, { ...j, _staleCache: true });
         }
       }
     }
 
-    const volcJobs = [...jobsById.values()];
+    const volcJobs = [...jobsById.values()].map((j) => {
+      if (!('_staleCache' in j)) return j;
+      const { _staleCache, ...clean } = j;
+      return clean;
+    });
     for (const q of queueSnaps) {
       const qJobs = volcJobs.filter((j) => j.queueId === q.id || j.queueName.toUpperCase() === q.name.toUpperCase());
       const runningJobs = qJobs.filter((j) => classifyGpuJobState(j.status) === 'running');
