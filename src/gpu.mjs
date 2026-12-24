@@ -86,14 +86,12 @@ function normalizeGpuLiveName(name) {
   return raw.replace(LIVE_NAME_REPEATED_HANDI_RE, 'handi-');
 }
 
-function stripGpuNameDecoration(name) {
-  return normalizeGpuLiveName(name).replace(LIVE_NAME_RANDOM_SUFFIX_RE, '');
-}
-
-function isStrippedGpuNameEqual(a, b) {
-  const sa = stripGpuNameDecoration(a);
-  const sb = stripGpuNameDecoration(b);
-  return Boolean(sa && sb && sa === sb);
+function isClusterStrippedNameEqual(pmxName, clusterName) {
+  const pjNorm = normalizeGpuLiveName(pmxName);
+  const clusterNorm = normalizeGpuLiveName(clusterName);
+  if (!pjNorm || !clusterNorm) return false;
+  const clusterStripped = clusterNorm.replace(LIVE_NAME_RANDOM_SUFFIX_RE, '');
+  return clusterNorm === pjNorm || clusterStripped === pjNorm;
 }
 
 function isNormalizedGpuNameMatch(taskName, liveName) {
@@ -1144,6 +1142,7 @@ export class GpuRegistry extends EventEmitter {
             jobId: jid,
             name: jname,
             own: true,
+            _source: prev?._source || (prev ? 'mlpctl' : 'volc_cli'),
             queueId: qid || prev?.queueId || '',
             queueName: qMeta?.name || prev?.queueName || (mergedModel.includes('A100') ? 'A100' : qid || 'MLP'),
             region: qMeta?.region || prev?.region || 'cn-beijing',
@@ -1157,6 +1156,16 @@ export class GpuRegistry extends EventEmitter {
         }
       } catch (err) {
         errors.push(`volc cli: ${err.message}`);
+      }
+    }
+
+    // Retain volcBin-only cached jobs when volcBin failed this round (even if mlpctl/Primatix
+    // returned empty), BEFORE Primatix 1-to-1 dedup so they participate in deduplication.
+    if (volcBin && !volcBinOk) {
+      for (const cached of this.volcJobs || []) {
+        if (cached._source !== 'volc_cli') continue;
+        if (jobsById.has(cached.jobId) || isRemovedVolcA800(cached)) continue;
+        jobsById.set(cached.jobId, cached);
       }
     }
 
@@ -1313,15 +1322,29 @@ export class GpuRegistry extends EventEmitter {
           if (exact) bindClusterJob(exact, pj);
         }
 
-        // Global Pass 2a: same state class + exact stripped name equality.
+        // Global Pass 2a-1: same state class + exact normalized name (no suffix stripped).
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          const pjClass = classifyGpuJobState(pj.status);
+          const exactNorm = clusterJobs.find((j) => {
+            if (matchedClusterIds.has(j.jobId)) return false;
+            if (classifyGpuJobState(j.status) !== pjClass) return false;
+            const cNorm = normalizeGpuLiveName(j.name);
+            return cNorm && (cNorm === normalizeGpuLiveName(pj.name)
+              || (pj.execTaskName && cNorm === normalizeGpuLiveName(pj.execTaskName)));
+          });
+          if (exactNorm) bindClusterJob(exactNorm, pj);
+        }
+
+        // Global Pass 2a-2: same state class + cluster-side suffix stripped exact equality.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           const pjClass = classifyGpuJobState(pj.status);
           const exactStripped = clusterJobs.find((j) => {
             if (matchedClusterIds.has(j.jobId)) return false;
             if (classifyGpuJobState(j.status) !== pjClass) return false;
-            return isStrippedGpuNameEqual(pj.name, j.name)
-              || (pj.execTaskName && isStrippedGpuNameEqual(pj.execTaskName, j.name));
+            return isClusterStrippedNameEqual(pj.name, j.name)
+              || (pj.execTaskName && isClusterStrippedNameEqual(pj.execTaskName, j.name));
           });
           if (exactStripped) bindClusterJob(exactStripped, pj);
         }
@@ -1346,13 +1369,25 @@ export class GpuRegistry extends EventEmitter {
           if (bestJob) bindClusterJob(bestJob, pj);
         }
 
-        // Global Pass 3a: cross-state + exact stripped name equality.
+        // Global Pass 3a-1: cross-state + exact normalized name (no suffix stripped).
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          const exactNorm = clusterJobs.find((j) => {
+            if (matchedClusterIds.has(j.jobId)) return false;
+            const cNorm = normalizeGpuLiveName(j.name);
+            return cNorm && (cNorm === normalizeGpuLiveName(pj.name)
+              || (pj.execTaskName && cNorm === normalizeGpuLiveName(pj.execTaskName)));
+          });
+          if (exactNorm) bindClusterJob(exactNorm, pj);
+        }
+
+        // Global Pass 3a-2: cross-state + cluster-side suffix stripped exact equality.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           const exactStripped = clusterJobs.find((j) => {
             if (matchedClusterIds.has(j.jobId)) return false;
-            return isStrippedGpuNameEqual(pj.name, j.name)
-              || (pj.execTaskName && isStrippedGpuNameEqual(pj.execTaskName, j.name));
+            return isClusterStrippedNameEqual(pj.name, j.name)
+              || (pj.execTaskName && isClusterStrippedNameEqual(pj.execTaskName, j.name));
           });
           if (exactStripped) bindClusterJob(exactStripped, pj);
         }

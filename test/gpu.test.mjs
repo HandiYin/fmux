@@ -1935,3 +1935,151 @@ test('Astra T-114: strict banner allowlist rejects unknown text and preserves ca
   assert.equal(gpu.snapshot().summary.volcGpus, 8);
   assert.match(gpu.volcError, /volc cli:/i);
 });
+
+test('Astra T-116: preserve Primatix date suffix (-20261224) across 1 and 2 CLI jobs in all orders', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t116-date-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_t116_date\n');
+
+  const pmxBase = {
+    id: 'job_base_4',
+    name: 'handi-train-base',
+    state: 'running',
+    placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+    resources: { accelerators: [{ count: 4, model: 'A100' }] },
+  };
+  const pmxDate = {
+    id: 'job_date_8',
+    name: 'handi-train-base-20261224',
+    state: 'running',
+    placement: { target_id: 'mlp-bj', offer_id: 'gpu-8' },
+    resources: { accelerators: [{ count: 8, model: 'A100' }] },
+  };
+  const cliBase = {
+    Id: 't-base-4',
+    Name: 'Handi-handi-train-base-11223344',
+    Status: { State: 'Running' },
+    ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+  };
+  const cliDate = {
+    Id: 't-date-8',
+    Name: 'Handi-handi-train-base-20261224-55667788',
+    Status: { State: 'Running' },
+    ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.28xlarge' } }] },
+  };
+
+  const cases = [
+    { label: '2cli-AB-AB', pmx: [pmxBase, pmxDate], cli: [cliBase, cliDate], expect: { 't-base-4': 'job_base_4', 't-date-8': 'job_date_8' } },
+    { label: '2cli-AB-BA', pmx: [pmxBase, pmxDate], cli: [cliDate, cliBase], expect: { 't-base-4': 'job_base_4', 't-date-8': 'job_date_8' } },
+    { label: '2cli-BA-AB', pmx: [pmxDate, pmxBase], cli: [cliBase, cliDate], expect: { 't-base-4': 'job_base_4', 't-date-8': 'job_date_8' } },
+    { label: '2cli-BA-BA', pmx: [pmxDate, pmxBase], cli: [cliDate, cliBase], expect: { 't-base-4': 'job_base_4', 't-date-8': 'job_date_8' } },
+    { label: '1cli-base-AB', pmx: [pmxBase, pmxDate], cli: [cliBase], expect: { 't-base-4': 'job_base_4', 'job_date_8': 'job_date_8' } },
+    { label: '1cli-base-BA', pmx: [pmxDate, pmxBase], cli: [cliBase], expect: { 't-base-4': 'job_base_4', 'job_date_8': 'job_date_8' } },
+    { label: '1cli-date-AB', pmx: [pmxBase, pmxDate], cli: [cliDate], expect: { 't-date-8': 'job_date_8', 'job_base_4': 'job_base_4' } },
+    { label: '1cli-date-BA', pmx: [pmxDate, pmxBase], cli: [cliDate], expect: { 't-date-8': 'job_date_8', 'job_base_4': 'job_base_4' } },
+  ];
+
+  for (const c of cases) {
+    const h = harness({ sessions: [] });
+    const gpu = new GpuRegistry({
+      registry: h.router.registry,
+      stateDir: tmp,
+      hetaoEnabled: false,
+      huaweiEnabled: false,
+      gongjiEnabled: false,
+      volcEnabled: true,
+      volcMlpctlPath: '/mock/mlpctl.py',
+      volcBinPath: '/mock/volc',
+      primatixEnvPath: envPath,
+      exec: async (cmd, args = []) => {
+        if (cmd === 'python3') {
+          return JSON.stringify({
+            region: 'cn-beijing',
+            queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+            gpu: { total: 48, allocated: 12, available_by_quota: 36 },
+            running_jobs: c.cli,
+          });
+        }
+        if (args[0] === 'ml_task') return '[]';
+        return '';
+      },
+      fetchImpl: async (url) => {
+        const st = new URL(String(url)).searchParams.get('state');
+        if (st === 'running') return new Response(JSON.stringify({ items: c.pmx }), { status: 200 });
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      },
+    });
+    await gpu.pollVolc({ force: true });
+    assert.equal(gpu.volcJobs.length, 2, c.label);
+    assert.equal(gpu.snapshot().summary.volcGpus, 12, c.label);
+    for (const [jobId, pmxId] of Object.entries(c.expect)) {
+      assert.equal(gpu.volcJobs.find((j) => j.jobId === jobId)?.primatixJobId, pmxId, `${c.label}:${jobId}`);
+    }
+  }
+});
+
+test('Astra T-116: retain volcBin-only cached Queue 8 GPUs on CLI failure even when mlpctl/Primatix return empty, then clear on []', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t116-clicache-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_t116_cli\n');
+
+  let round = 1;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 0, available_by_quota: 48 },
+          running_jobs: [],
+        });
+      }
+      if (args[0] === 'ml_task') {
+        if (round === 1) {
+          return JSON.stringify([
+            {
+              JobId: 't-cli-q8',
+              JobName: 'handi-cli-queued-8',
+              Status: 'Queue',
+              ResourceQueueId: 'q-20260723185157-pwvrx',
+              TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.hpcpni2.28xlarge' } }],
+            },
+          ]);
+        }
+        if (round === 2) throw new Error('network error');
+        return '[]';
+      }
+      return '';
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ items: [] }), { status: 200 }),
+  });
+
+  // Round 1: CLI returns Queue 8 GPUs
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.snapshot().summary.volcQueuedGpus, 8);
+  assert.equal(gpu.volcError, '');
+
+  // Round 2: CLI throws network error while mlpctl + Primatix return empty -> keep 8 GPUs + record error
+  round = 2;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.snapshot().summary.volcQueuedGpus, 8);
+  assert.match(gpu.volcError, /volc cli:/i);
+
+  // Round 3: CLI succeeds returning [] -> clear to 0 GPUs and clear error
+  round = 3;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.snapshot().summary.volcQueuedGpus, 0);
+  assert.equal(gpu.volcError, '');
+});
