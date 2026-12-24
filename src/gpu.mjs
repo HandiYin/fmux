@@ -54,7 +54,7 @@ export function isHandiJobName(name, prefix = DEFAULT_GPU_TASK_PREFIX) {
 }
 
 const GPU_QUEUED_STATUS_RE = /queue|queueing|queued|pending|staging|waiting|submitted|creating|scheduling|init|initializing/i;
-const GPU_RUNNING_STATUS_RE = /running|busy|active|killing/i;
+const GPU_RUNNING_STATUS_RE = /running|busy|active|killing|scaling|recovering/i;
 
 // Distinguish jobs that actually occupy GPUs from jobs merely waiting in queue.
 // Empty/unknown status keeps the historical default of "running" only when absent.
@@ -84,6 +84,26 @@ function normalizeGpuLiveName(name) {
   const raw = String(name ?? '').trim().toLowerCase();
   if (!raw) return '';
   return raw.replace(LIVE_NAME_REPEATED_HANDI_RE, 'handi-');
+}
+
+function isNormalizedGpuNameMatch(taskName, liveName) {
+  const taskNorm = normalizeGpuLiveName(taskName);
+  const liveNorm = normalizeGpuLiveName(liveName);
+  if (!taskNorm || !liveNorm) return { hit: false, liveBaseLen: 0 };
+  const liveBase = liveNorm.replace(LIVE_NAME_RANDOM_SUFFIX_RE, '');
+  let hit = liveNorm === taskNorm || liveBase === taskNorm;
+  if (!hit && taskNorm.length >= 12) {
+    hit = liveBase.startsWith(`${taskNorm}-`)
+      || (liveBase.length >= 20 && taskNorm.startsWith(liveBase));
+  }
+  return { hit, liveBaseLen: liveBase.length };
+}
+
+function redactSecret(text, secret) {
+  const s = String(text ?? '');
+  const sec = String(secret ?? '');
+  if (!s || sec.length < 8) return s;
+  return s.split(sec).join('***');
 }
 
 // Primatix leases carry Primatix job IDs and task names, while the underlying
@@ -378,17 +398,25 @@ export function readSchedClientConfig(configPath = '') {
   }
 }
 
+const MAX_VALID_TIMESTAMP_MS = 8.64e15;
+
 function toTimestampMs(val) {
   if (val == null || val === '') return 0;
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+  let ms = 0;
+  if (typeof val === 'number') {
+    if (Number.isFinite(val) && val > 0) {
+      ms = val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+    }
+  } else {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      ms = num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+    } else {
+      const parsed = Date.parse(String(val));
+      if (Number.isFinite(parsed) && parsed > 0) ms = parsed;
+    }
   }
-  const num = Number(val);
-  if (Number.isFinite(num) && num > 0) {
-    return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
-  }
-  const parsed = Date.parse(String(val));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  return Number.isFinite(ms) && ms > 0 && ms < MAX_VALID_TIMESTAMP_MS ? ms : 0;
 }
 
 export const HUAWEI_DIES_PER_CARD = 2;
@@ -641,8 +669,9 @@ export function readPrimatixJobsConfig(envPath = '') {
 }
 
 const VOLC_TASK_LIST_STATUSES = 'Initialized,Waiting,Queue,Staging,Running,Scaling,Killing,Recovering';
-const VOLC_TASK_LIST_FALLBACK_STATUSES = 'Initialized,Queue,Staging,Running,Killing';
+const VOLC_TASK_LIST_FALLBACK_STATUSES = 'Queue,Staging,Running,Killing';
 const PRIMATIX_ACTIVE_STATES = ['queued', 'running', 'pending', 'submitted', 'starting', 'retrying', 'stopping'];
+const PRIMATIX_MAX_PAGES = 5;
 
 function mapPrimatixStateToVolcStatus(state) {
   const s = String(state || '').trim().toLowerCase();
@@ -652,36 +681,22 @@ function mapPrimatixStateToVolcStatus(state) {
   return 'Queue';
 }
 
-function extractBalancedJsonArray(text, startIdx) {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = startIdx; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === '[') {
-      depth += 1;
-    } else if (ch === ']') {
-      depth -= 1;
-      if (depth === 0) return text.slice(startIdx, i + 1);
-    }
-  }
-  return null;
+function primatixStatusPriority(status) {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'running') return 3;
+  if (s === 'killing') return 2;
+  return 1;
 }
 
-// Parse JSON array output from `volc` CLI, tolerating leading upgrade banners or
-// "没有匹配条件的任务" notices while throwing on truncated/corrupt output.
+function pickVolcRoleSpecs(...candidates) {
+  for (const c of candidates) {
+    if (Array.isArray(c) && c.length > 0) return c;
+  }
+  return [];
+}
+
+// Parse top-level JSON array output from `volc` CLI, tolerating leading upgrade banners
+// while strictly rejecting non-array objects (e.g. {"error":"x","items":[]}) and truncated output.
 export function parseVolcCliJsonArray(raw) {
   const text = String(raw ?? '').trim();
   if (!text) throw new Error('volc CLI returned empty output');
@@ -689,43 +704,23 @@ export function parseVolcCliJsonArray(raw) {
     const parsed = JSON.parse(text);
     if (Array.isArray(parsed)) return parsed;
   } catch {
-    // fall through to banner-tolerant extraction
+    // fall through to line-start top-level array parsing
   }
 
-  // First try lines beginning with '[' (typical JSON payload after upgrade banner).
+  // Only accept '[' starting a line (preceded solely by horizontal whitespace)
+  // that parses cleanly all the way to EOF as a top-level Array.
   const lineStartRe = /(?:^|\n)[ \t]*\[/g;
   let match;
   while ((match = lineStartRe.exec(text)) !== null) {
     const startIdx = text.indexOf('[', match.index);
-    const slice = extractBalancedJsonArray(text, startIdx);
-    if (!slice) continue;
     try {
-      const parsed = JSON.parse(slice);
+      const parsed = JSON.parse(text.slice(startIdx));
       if (Array.isArray(parsed)) return parsed;
     } catch {
-      // keep trying
+      // keep trying later line starts
     }
   }
 
-  // Fallback: try balanced [...] blocks from the end of output.
-  const openPositions = [];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === '[') openPositions.push(i);
-  }
-  for (let k = openPositions.length - 1; k >= 0; k--) {
-    const slice = extractBalancedJsonArray(text, openPositions[k]);
-    if (!slice) continue;
-    try {
-      const parsed = JSON.parse(slice);
-      if (Array.isArray(parsed)) return parsed;
-    } catch {
-      // keep trying
-    }
-  }
-
-  if (text.includes('没有匹配条件的任务') && /\[\s*\]/.test(text.slice(text.indexOf('没有匹配条件的任务')))) {
-    return [];
-  }
   throw new Error('volc CLI output does not contain a valid JSON array');
 }
 
@@ -751,11 +746,11 @@ export function parseVolcRoleSpecs(specs, fallbackModel = 'GPU') {
       model = known.model;
     } else if (fid) {
       const inf = inferGpuSpecFromName(fid);
-      total += replicas * (inf.count || 8);
+      total += replicas * (inf.count || 0);
       if (inf.model) model = inf.model;
     }
   }
-  return { gpuCount: total || 8, model, flavor };
+  return { gpuCount: total, model, flavor };
 }
 
 // Unified 5-cluster GPU telemetry & registration hub:
@@ -1007,11 +1002,12 @@ export class GpuRegistry extends EventEmitter {
             const jid = String(j.Id || j.ID || j.JobId || j.JobID || '');
             const jname = String(j.Name || j.TaskName || j.JobName || '');
             if (!jid || !isHandiJobName(jname, prefix)) continue;
-            const roleSpecs = j.ResourceConfig?.TaskRoleSpecs
-              || j.ResourceConfig?.Roles
-              || j.TaskRoleSpecs
-              || j.Roles
-              || [];
+            const roleSpecs = pickVolcRoleSpecs(
+              j.ResourceConfig?.TaskRoleSpecs,
+              j.ResourceConfig?.Roles,
+              j.TaskRoleSpecs,
+              j.Roles,
+            );
             const specInfo = parseVolcRoleSpecs(roleSpecs, q.model || q.name);
             if (isRemovedVolcA800({ queueId: q.id, queueName: qName, model: specInfo.model, flavor: specInfo.flavor })) continue;
             jobsById.set(jid, {
@@ -1075,7 +1071,7 @@ export class GpuRegistry extends EventEmitter {
           );
         } catch (primaryErr) {
           const msg = String(primaryErr?.message || '');
-          if (/unsupported|invalid|unknown|illegal|参数|不支持|非法/i.test(msg) && /status|状态|waiting|scaling|recovering/i.test(msg)) {
+          if (/flag|arg|param|option|status|invalid|unknown|unsupported|illegal|参数|不支持|非法|状态|waiting|scaling|recovering|initialized/i.test(msg)) {
             raw = await this.exec(
               volcBin,
               ['ml_task', 'list', '--status', VOLC_TASK_LIST_FALLBACK_STATUSES, '--limit', '200', '--output', 'json'],
@@ -1093,7 +1089,12 @@ export class GpuRegistry extends EventEmitter {
           if (!jid || !isHandiJobName(jname, prefix)) continue;
           const qid = String(j.ResourceQueueId || '').trim();
           const qMeta = queueById.get(qid);
-          const roleSpecs = j.TaskRoleSpecs || j.ResourceConfig?.TaskRoleSpecs || j.ResourceConfig?.Roles || j.Roles || [];
+          const roleSpecs = pickVolcRoleSpecs(
+            j.TaskRoleSpecs,
+            j.ResourceConfig?.TaskRoleSpecs,
+            j.ResourceConfig?.Roles,
+            j.Roles,
+          );
           const specInfo = parseVolcRoleSpecs(roleSpecs, qMeta?.model || 'GPU');
           if (isRemovedVolcA800({
             queueId: qid,
@@ -1122,92 +1123,184 @@ export class GpuRegistry extends EventEmitter {
           });
         }
       } catch (err) {
-        if (!succeededQueueIds.size) errors.push(`volc cli: ${err.message}`);
+        errors.push(`volc cli: ${err.message}`);
       }
     }
 
     let primatixOk = false;
+    const failedPrimatixBuckets = new Set();
     if (primatixConfigured) {
+      const redact = (v) => redactSecret(v, primatixCfg.token);
       const primatixById = new Map();
       const primatixResults = await Promise.all(PRIMATIX_ACTIVE_STATES.map(async (st) => {
+        const collected = [];
+        const seenCursors = new Set();
+        let cursor = '';
         try {
-          const url = `${primatixCfg.url}/v1/jobs?project_id=user-jobs&state=${encodeURIComponent(st)}&limit=100`;
-          const res = await this.fetchImpl(url, {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${primatixCfg.token}` },
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!res.ok) return { ok: false, items: [] };
-          const payload = await res.json();
-          const items = Array.isArray(payload?.items)
-            ? payload.items
-            : (Array.isArray(payload?.jobs) ? payload.jobs : (Array.isArray(payload) ? payload : []));
-          return { ok: true, items };
+          for (let page = 0; page < PRIMATIX_MAX_PAGES; page++) {
+            const cursorQs = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+            const url = `${primatixCfg.url}/v1/jobs?project_id=user-jobs&state=${encodeURIComponent(st)}&limit=100${cursorQs}`;
+            const res = await this.fetchImpl(url, {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${primatixCfg.token}` },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) return { ok: false, state: st, items: [] };
+            const payload = await res.json();
+            const items = Array.isArray(payload?.items)
+              ? payload.items
+              : (Array.isArray(payload?.jobs) ? payload.jobs : (Array.isArray(payload) ? payload : []));
+            collected.push(...items);
+            const nextCursor = String(payload?.next_cursor || '').trim();
+            if (!nextCursor || seenCursors.has(nextCursor) || items.length === 0) break;
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+          }
+          return { ok: true, state: st, items: collected };
         } catch {
-          return { ok: false, items: [] };
+          return { ok: false, state: st, items: [] };
         }
       }));
+
       for (const r of primatixResults) {
-        if (!r.ok) continue;
+        if (!r.ok) {
+          failedPrimatixBuckets.add(mapPrimatixStateToVolcStatus(r.state));
+          continue;
+        }
         primatixOk = true;
         for (const item of r.items) {
           if (!item || typeof item !== 'object') continue;
           if (String(item.placement?.target_id || '').trim() !== 'mlp-bj') continue;
-          const pid = String(item.id || '').trim();
-          if (!pid || primatixById.has(pid)) continue;
-          const pname = String(item.name || pid).trim();
+          const pid = redact(String(item.id || '').trim());
+          if (!pid) continue;
+          const rawName = redact(String(item.name || pid).trim());
+          const execTaskName = redact(String(item.execution?.task_name || item.executions?.[0]?.task_name || '').trim());
+          if (!isHandiJobName(rawName, prefix) && !isHandiJobName(execTaskName, prefix)) continue;
+
           const accels = Array.isArray(item.resources?.accelerators) ? item.resources.accelerators : [];
           let gpuCount = accels.reduce((sum, a) => sum + (Number(a?.count) || 0), 0);
-          const offerId = String(item.placement?.offer_id || '').trim();
+          const offerId = redact(String(item.placement?.offer_id || '').trim());
           if (!(gpuCount > 0) && offerId) {
             const m = offerId.match(/gpu[-_]?(\d+)/i);
             if (m) gpuCount = Number(m[1]) || 0;
           }
           const acc0 = accels[0] || {};
-          const rawModel = String(acc0.model || '').trim();
+          const rawModel = redact(String(acc0.model || '').trim());
           const memBytes = Number(acc0.memory_bytes_each || 0) || 0;
           let model = rawModel || 'A100-80G';
           if (/^a100$/i.test(model) && (memBytes >= 75e9 || memBytes === 0)) model = 'A100-80G';
           const createdMs = toTimestampMs(item.created_at);
           const createTime = createdMs > 0 ? new Date(createdMs).toISOString().slice(0, 19).replace('T', ' ') : '';
-          primatixById.set(pid, {
-            primatixJobId: pid,
-            name: pname,
-            status: mapPrimatixStateToVolcStatus(item.state),
-            gpuCount,
-            model,
-            offerId,
-            createTime,
+          const mappedStatus = mapPrimatixStateToVolcStatus(item.state || r.state);
+
+          const existingPmx = primatixById.get(pid);
+          if (existingPmx) {
+            if (primatixStatusPriority(mappedStatus) > primatixStatusPriority(existingPmx.status)) {
+              existingPmx.status = mappedStatus;
+            }
+            if (!(existingPmx.gpuCount > 0) && gpuCount > 0) existingPmx.gpuCount = gpuCount;
+            if (!existingPmx.execTaskName && execTaskName) existingPmx.execTaskName = execTaskName;
+            if (!existingPmx.createTime && createTime) existingPmx.createTime = createTime;
+            if (!existingPmx.offerId && offerId) existingPmx.offerId = offerId;
+          } else {
+            primatixById.set(pid, {
+              primatixJobId: pid,
+              name: rawName,
+              execTaskName,
+              status: mappedStatus,
+              gpuCount,
+              model,
+              offerId,
+              createTime,
+            });
+          }
+        }
+      }
+
+      if (primatixById.size) {
+        const pmxList = [...primatixById.values()];
+        const clusterJobs = [...jobsById.values()].filter((j) => j.source !== 'primatix');
+        const matchedClusterIds = new Set();
+        const matchedPmxIds = new Set();
+
+        const bindClusterJob = (clusterJob, pj) => {
+          matchedClusterIds.add(clusterJob.jobId);
+          matchedPmxIds.add(pj.primatixJobId);
+          clusterJob.primatixJobId = pj.primatixJobId;
+          if (!(Number(clusterJob.gpuCount) > 0) && pj.gpuCount > 0) clusterJob.gpuCount = pj.gpuCount;
+          if ((!clusterJob.model || clusterJob.model === 'GPU') && pj.model) clusterJob.model = pj.model;
+        };
+
+        // Pass 1: exact ID or case-insensitive task/job name match against unused cluster jobs.
+        for (const pj of pmxList) {
+          const execLower = pj.execTaskName.toLowerCase();
+          const nameLower = pj.name.toLowerCase();
+          const exact = clusterJobs.find((j) => {
+            if (matchedClusterIds.has(j.jobId)) return false;
+            if (j.jobId === pj.primatixJobId) return true;
+            const jNameLower = String(j.name || '').trim().toLowerCase();
+            if (!jNameLower) return false;
+            return (execLower && jNameLower === execLower) || (nameLower && jNameLower === nameLower);
+          });
+          if (exact) bindClusterJob(exact, pj);
+        }
+
+        // Pass 2: strict 1-to-1 normalized base name match against remaining unused cluster jobs.
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          let bestJob = null;
+          let bestLen = -1;
+          for (const j of clusterJobs) {
+            if (matchedClusterIds.has(j.jobId)) continue;
+            const m1 = isNormalizedGpuNameMatch(pj.name, j.name);
+            const m2 = pj.execTaskName ? isNormalizedGpuNameMatch(pj.execTaskName, j.name) : { hit: false, liveBaseLen: 0 };
+            const len = Math.max(m1.hit ? m1.liveBaseLen : -1, m2.hit ? m2.liveBaseLen : -1);
+            if (len > bestLen) {
+              bestLen = len;
+              bestJob = j;
+            }
+          }
+          if (bestJob) bindClusterJob(bestJob, pj);
+        }
+
+        // Insert unmatched Primatix jobs independently so totals are never lost.
+        for (const pj of pmxList) {
+          if (matchedPmxIds.has(pj.primatixJobId)) continue;
+          jobsById.set(pj.primatixJobId, {
+            jobId: pj.primatixJobId,
+            primatixJobId: pj.primatixJobId,
+            name: pj.name,
+            own: true,
+            source: 'primatix',
+            queueId: defaultVolcQueue?.id || 'q-20260723185157-pwvrx',
+            queueName: defaultVolcQueue?.name || 'A100',
+            region: defaultVolcQueue?.region || 'cn-beijing',
+            status: pj.status,
+            gpuCount: pj.gpuCount,
+            model: pj.model,
+            flavor: pj.offerId,
+            createTime: pj.createTime,
+            elapsedSec: 0,
           });
         }
       }
-      if (primatixById.size) {
-        for (const pj of primatixById.values()) {
-          const liveList = [...jobsById.values()];
-          const existing = jobsById.get(pj.primatixJobId)
-            || matchLeaseToLiveJob({ jobId: pj.primatixJobId, task: pj.name }, liveList);
-          if (existing) {
-            existing.primatixJobId = pj.primatixJobId;
-            if (!(Number(existing.gpuCount) > 0) && pj.gpuCount > 0) existing.gpuCount = pj.gpuCount;
-            if ((!existing.model || existing.model === 'GPU') && pj.model) existing.model = pj.model;
-          } else {
-            jobsById.set(pj.primatixJobId, {
-              jobId: pj.primatixJobId,
-              primatixJobId: pj.primatixJobId,
-              name: pj.name,
-              own: true,
-              source: 'primatix',
-              queueId: defaultVolcQueue?.id || 'q-20260723185157-pwvrx',
-              queueName: defaultVolcQueue?.name || 'A100',
-              region: defaultVolcQueue?.region || 'cn-beijing',
-              status: pj.status,
-              gpuCount: pj.gpuCount,
-              model: pj.model,
-              flavor: pj.offerId,
-              createTime: pj.createTime,
-              elapsedSec: 0,
-            });
+
+      // Preserve previously cached Primatix-only jobs whose state bucket failed to poll.
+      if (failedPrimatixBuckets.size > 0) {
+        const boundPmxIds = new Set([...jobsById.values()].map((j) => j.primatixJobId).filter(Boolean));
+        for (const j of this.volcJobs || []) {
+          if (j.source !== 'primatix') continue;
+          const bucket = mapPrimatixStateToVolcStatus(j.status);
+          if (!failedPrimatixBuckets.has(bucket)) continue;
+          const cur = jobsById.get(j.jobId);
+          if (cur) {
+            if (cur.source === 'primatix' && primatixStatusPriority(j.status) > primatixStatusPriority(cur.status)) {
+              cur.status = j.status;
+            }
+            continue;
           }
+          if (boundPmxIds.has(j.primatixJobId)) continue;
+          jobsById.set(j.jobId, j);
         }
       }
     }
@@ -1232,10 +1325,7 @@ export class GpuRegistry extends EventEmitter {
       q.handiTotalJobs = qJobs.length;
     }
 
-    const sanitizeVolcErr = (msg) => {
-      const s = String(msg || '');
-      return primatixCfg.token ? s.split(primatixCfg.token).join('***') : s;
-    };
+    const sanitizeVolcErr = (msg) => redactSecret(msg, primatixCfg.token);
 
     if (succeededQueueIds.size || volcBinOk || primatixOk || !errors.length) {
       this.volcQueues = queueSnaps;

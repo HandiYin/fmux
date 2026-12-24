@@ -944,7 +944,7 @@ test('pollVolc passes --limit 200 and full statuses, handles upgrade banner, and
   ]);
   assert.deepEqual(calls[1], [
     'ml_task', 'list',
-    '--status', 'Initialized,Queue,Staging,Running,Killing',
+    '--status', 'Queue,Staging,Running,Killing',
     '--limit', '200',
     '--output', 'json',
   ]);
@@ -1105,4 +1105,309 @@ test('pollVolc merges Primatix Jobs API, deduplicates matched jobs, backfills mi
   assert.equal(snap.summary.totalRunningGpus, 8);
   assert.equal(snap.summary.totalQueuedGpus, 4);
   assert.equal(JSON.stringify(snap).includes(secretToken), false);
+});
+
+test('Astra regression: strict 1-to-1 matching for two same-name 4-GPU Primatix jobs across 0/1/2 cluster records', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-astra-1to1-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_astra_test_01\n');
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const runCase = async (clusterJobs) => {
+    const h = harness({ sessions: [] });
+    const gpu = new GpuRegistry({
+      registry: h.router.registry,
+      stateDir: tmp,
+      hetaoEnabled: false,
+      huaweiEnabled: false,
+      gongjiEnabled: false,
+      volcEnabled: true,
+      volcMlpctlPath: '/mock/mlpctl.py',
+      volcBinPath: '/mock/volc',
+      primatixEnvPath: envPath,
+      exec: async (cmd, args = []) => {
+        if (cmd === 'python3') {
+          return JSON.stringify({
+            region: 'cn-beijing',
+            queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+            gpu: { total: 48, allocated: 8, available_by_quota: 40 },
+            running_jobs: clusterJobs,
+          });
+        }
+        if (args[0] === 'ml_task') return '[]';
+        return '';
+      },
+      fetchImpl: async (url) => {
+        const st = new URL(String(url)).searchParams.get('state');
+        if (st === 'running') {
+          return new Response(JSON.stringify({
+            items: [
+              {
+                id: 'job_same_1',
+                name: 'Handi-Same-Name',
+                state: 'running',
+                created_at: nowSec - 10,
+                placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+                resources: { accelerators: [{ count: 4, model: 'A100', memory_bytes_each: 85899345920 }] },
+              },
+              {
+                id: 'job_same_2',
+                name: 'handi-same-name',
+                state: 'running',
+                created_at: nowSec - 9,
+                placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+                resources: { accelerators: [{ count: 4, model: 'A100', memory_bytes_each: 85899345920 }] },
+              },
+            ],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      },
+    });
+    await gpu.pollVolc({ force: true });
+    return gpu;
+  };
+
+  // 0 cluster records -> 2 independent Primatix jobs = 8 GPUs
+  const g0 = await runCase([]);
+  assert.equal(g0.volcJobs.length, 2);
+  assert.equal(g0.snapshot().summary.volcGpus, 8);
+
+  // 1 cluster record -> 1 matched + 1 independent = 8 GPUs (never 4, never 12)
+  const g1 = await runCase([
+    {
+      Id: 't-only-1',
+      Name: 'Handi-handi-same-name-aabbccdd',
+      Status: { State: 'Running' },
+      ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+    },
+  ]);
+  assert.equal(g1.volcJobs.length, 2);
+  assert.equal(g1.snapshot().summary.volcGpus, 8);
+  const bound1 = g1.volcJobs.filter((j) => j.primatixJobId);
+  assert.equal(bound1.length, 2);
+  assert.equal(new Set(bound1.map((j) => j.primatixJobId)).size, 2);
+
+  // 2 cluster records -> strict 1-to-1 binding = 8 GPUs
+  const g2 = await runCase([
+    {
+      Id: 't-pair-1',
+      Name: 'Handi-handi-same-name-11223344',
+      Status: { State: 'Running' },
+      ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+    },
+    {
+      Id: 't-pair-2',
+      Name: 'Handi-handi-same-name-55667788',
+      Status: { State: 'Running' },
+      ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+    },
+  ]);
+  assert.equal(g2.volcJobs.length, 2);
+  assert.equal(g2.snapshot().summary.volcGpus, 8);
+  assert.deepEqual(
+    g2.volcJobs.map((j) => j.primatixJobId).sort(),
+    ['job_same_1', 'job_same_2'],
+  );
+});
+
+test('Astra regression: strict top-level JSON array rejects object items:[] and truncated TaskRoleSpecs:[]', async (t) => {
+  assert.throws(() => parseVolcCliJsonArray('{"error":"x","items":[]}'), /valid JSON array/i);
+  assert.throws(() => parseVolcCliJsonArray('volc 当前版本:1.2.57\n[{"JobId":"t-1","TaskRoleSpecs":[]'), /valid JSON array/i);
+  assert.throws(() => parseVolcCliJsonArray('[{"JobId":"t-1"}] trailing garbage'), /valid JSON array/i);
+  assert.deepEqual(parseVolcCliJsonArray('volc 当前版本:1.2.57\n  [{"JobId":"t-ok"}]'), [{ JobId: 't-ok' }]);
+
+  // volcBin error must be retained even when mlpctl succeeds.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-astra-err-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: path.join(tmp, 'none.env'),
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 0, available_by_quota: 48 },
+          running_jobs: [],
+        });
+      }
+      if (args[0] === 'ml_task') return '{"error":"x","items":[]}';
+      return '';
+    },
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+  await gpu.pollVolc({ force: true });
+  assert.match(gpu.volcError, /volc cli:/i);
+});
+
+test('Astra regression: [{}] returns 0 GPUs and empty TaskRoleSpecs:[] falls back to valid ResourceConfig.Roles', async (t) => {
+  assert.deepEqual(parseVolcRoleSpecs([{}], 'A100-80G'), { gpuCount: 0, model: 'A100-80G', flavor: '' });
+  assert.deepEqual(parseVolcRoleSpecs([{ RoleReplicas: 2 }], 'A100-80G'), { gpuCount: 0, model: 'A100-80G', flavor: '' });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-astra-roles-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: path.join(tmp, 'none.env'),
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 4, available_by_quota: 44 },
+          running_jobs: [
+            {
+              Id: 't-roles-fallback',
+              Name: 'handi-roles-fallback',
+              Status: { State: 'Running' },
+              ResourceConfig: {
+                TaskRoleSpecs: [],
+                Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }],
+              },
+            },
+          ],
+        });
+      }
+      if (args[0] === 'ml_task') {
+        return JSON.stringify([
+          {
+            JobId: 't-roles-fallback',
+            JobName: 'handi-roles-fallback',
+            Status: 'Running',
+            ResourceQueueId: 'q-20260723185157-pwvrx',
+            TaskRoleSpecs: [{}], // must yield 0 and NOT overwrite known 4 GPUs with 8
+          },
+        ]);
+      }
+      return '';
+    },
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.equal(gpu.volcJobs[0].gpuCount, 4);
+});
+
+test('Astra regression: Primatix pagination, prefix filter, partial failure cache, running priority, bad timestamp, and snapshot redaction', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-astra-pmx-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const secretToken = 'pmx_super_secret_echo_987';
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, `PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=${secretToken}\n`);
+
+  let failRunning = false;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '',
+    volcBinPath: '',
+    primatixEnvPath: envPath,
+    exec: async () => '',
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      const st = u.searchParams.get('state');
+      const cur = u.searchParams.get('cursor') || '';
+      if (st === 'running') {
+        if (failRunning) return new Response('upstream error', { status: 502 });
+        if (!cur) {
+          return new Response(JSON.stringify({
+            items: [
+              {
+                id: 'job_page_1',
+                name: `handi-p1-${secretToken}`,
+                state: 'running',
+                created_at: 1e18, // absurd timestamp must not throw RangeError
+                placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+                resources: { accelerators: [{ count: 4, model: 'A100' }] },
+              },
+              {
+                id: 'job_other_prefix',
+                name: 'colleague-not-handi',
+                state: 'running',
+                placement: { target_id: 'mlp-bj', offer_id: 'gpu-8' },
+                resources: { accelerators: [{ count: 8, model: 'A100' }] },
+              },
+            ],
+            next_cursor: 'cur_2',
+          }), { status: 200 });
+        }
+        if (cur === 'cur_2') {
+          return new Response(JSON.stringify({
+            items: [
+              {
+                id: 'job_page_2',
+                name: 'handi-p2',
+                state: 'running',
+                placement: { target_id: 'mlp-bj', offer_id: 'gpu-2' },
+                resources: { accelerators: [{ count: 2, model: 'A100' }] },
+              },
+            ],
+            next_cursor: null,
+          }), { status: 200 });
+        }
+      }
+      if (st === 'queued') {
+        // Same ID as running job_page_1 -> must NOT downgrade running to queued
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_page_1',
+              name: 'handi-p1',
+              state: 'queued',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 2); // colleague-not-handi excluded, both pages included
+  const p1 = gpu.volcJobs.find((j) => j.jobId === 'job_page_1');
+  const p2 = gpu.volcJobs.find((j) => j.jobId === 'job_page_2');
+  assert.equal(p1.status, 'Running'); // queued did NOT override running
+  assert.equal(p1.createTime, ''); // 1e18 safely became ''
+  assert.equal(p2.gpuCount, 2);
+  assert.equal(JSON.stringify(gpu.snapshot()).includes(secretToken), false);
+
+  // Now simulate running state failing while queued returns []: cached running jobs must be kept!
+  failRunning = true;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 2);
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 'job_page_1')?.status, 'Running');
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 'job_page_2')?.gpuCount, 2);
+});
+
+test('Astra regression: Scaling and Recovering classify as running consistently', () => {
+  for (const st of ['Scaling', 'SCALING', 'Recovering', 'RECOVERING']) {
+    assert.equal(classifyGpuJobState(st), 'running', st);
+    assert.equal(isRunningGpuStatus(st), true, st);
+    assert.equal(isQueuedGpuStatus(st), false, st);
+  }
 });
