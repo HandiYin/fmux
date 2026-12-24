@@ -1630,4 +1630,178 @@ test('Astra final polish: stopping 502 preserves Killing 4 GPUs and retrying fai
 test('Astra final polish: parseVolcCliJsonArray rejects truncated JSON with newline TaskRoleSpecs:\\n[]', () => {
   const truncated = 'volc 当前版本:1.2.57\n[{"JobId":"t-trunc","TaskRoleSpecs":\n[]';
   assert.throws(() => parseVolcCliJsonArray(truncated), /valid JSON array/i);
+  const truncatedQuoted = 'volc 当前版本:1.2.57\n[{"JobId":"t-trunc","TaskRoleSpecs":\n[]';
+  assert.throws(() => parseVolcCliJsonArray(truncatedQuoted), /valid JSON array/i);
+  const truncatedLineKey = 'volc 当前版本:1.2.57\n"TaskRoleSpecs":\n[]';
+  assert.throws(() => parseVolcCliJsonArray(truncatedLineKey), /valid JSON array/i);
+  const truncatedBareKey = 'volc 当前版本:1.2.57\nTaskRoleSpecs:\n[]';
+  assert.throws(() => parseVolcCliJsonArray(truncatedBareKey), /valid JSON array/i);
+});
+
+test('Astra T-112: global 3-pass dedup prevents queued-first display name from stealing CLI Running match', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t112-global-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_t112_global\n');
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 4, available_by_quota: 44 },
+          running_jobs: [
+            {
+              Id: 't-cli-exact-display',
+              Name: 'handi-exact-shared-name',
+              Status: { State: 'Running' },
+              ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+            },
+          ],
+        });
+      }
+      if (args[0] === 'ml_task') return '[]';
+      return '';
+    },
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      // queued appears BEFORE running with exact same display name!
+      if (st === 'queued') {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_q_first',
+              name: 'handi-exact-shared-name',
+              state: 'queued',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      if (st === 'running') {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_r_second',
+              name: 'handi-exact-shared-name',
+              state: 'running',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  const snap = gpu.snapshot();
+  assert.equal(gpu.volcJobs.length, 2);
+  assert.equal(snap.summary.volcGpus, 4);
+  assert.equal(snap.summary.volcQueuedGpus, 4);
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 't-cli-exact-display')?.primatixJobId, 'job_r_second');
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 'job_q_first')?.status, 'Queue');
+});
+
+test('Astra T-112: cached primatixTaskName dedups displayName != taskName on 502 recovery', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-t112-taskname-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_t112_task\n');
+
+  let round = 1;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 4, available_by_quota: 44 },
+          running_jobs: round === 1 ? [] : [
+            {
+              Id: 't-cli-by-exec-name',
+              Name: 'Handi-exec-task-999',
+              Status: { State: 'Running' },
+              ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+            },
+          ],
+        });
+      }
+      if (args[0] === 'ml_task') return '[]';
+      return '';
+    },
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      if (st === 'running') {
+        if (round === 2) return new Response('bad gateway', { status: 502 });
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_pmx_diff_name',
+              name: 'handi-display-only',
+              execution: { task_name: 'Handi-exec-task-999' },
+              state: 'running',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.equal(gpu.volcJobs[0].primatixTaskName, 'Handi-exec-task-999');
+
+  round = 2;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.equal(gpu.volcJobs[0].jobId, 't-cli-by-exec-name');
+  assert.equal(gpu.volcJobs[0].primatixJobId, 'job_pmx_diff_name');
+  assert.equal(gpu.snapshot().summary.volcGpus, 4);
+});
+
+test('Astra T-112: parseVolcCliJsonArray accepts legacy upgrade banners while rejecting truncated JSON', () => {
+  const legacyBanner1 = [
+    'volc 当前版本:1.2.57,最新版本:1.2.58',
+    '请运行以下命令升级:',
+    'pip install --upgrade volc-cli',
+    '--------------------------------',
+    '[{"JobId":"t-legacy-1"}]',
+  ].join('\n');
+  assert.deepEqual(parseVolcCliJsonArray(legacyBanner1), [{ JobId: 't-legacy-1' }]);
+
+  const legacyBanner2 = [
+    'volc 当前版本:1.2.57,最新版本:1.2.58',
+    '提示: 可升级',
+    '运行 volc upgrade',
+    '---',
+    '[{"JobId":"t-legacy-2"}]',
+  ].join('\n');
+  assert.deepEqual(parseVolcCliJsonArray(legacyBanner2), [{ JobId: 't-legacy-2' }]);
 });

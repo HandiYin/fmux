@@ -695,8 +695,8 @@ function pickVolcRoleSpecs(...candidates) {
   return [];
 }
 
-// Parse top-level JSON array output from `volc` CLI by stripping only known leading
-// notice/banner lines before requiring a strict top-level JSON array through EOF.
+// Parse top-level JSON array output from `volc` CLI by stripping leading non-JSON
+// upgrade/notice banner lines before requiring a strict top-level JSON array through EOF.
 export function parseVolcCliJsonArray(raw) {
   const text = String(raw ?? '').trim();
   if (!text) throw new Error('volc CLI returned empty output');
@@ -715,18 +715,17 @@ export function parseVolcCliJsonArray(raw) {
       startLine += 1;
       continue;
     }
-    if (t.startsWith('{') || t.startsWith('[') || t.startsWith('"')) break;
+    // Stop immediately on any JSON-like fragment line (never skip past truncated JSON body).
     if (
-      t.startsWith('volc ')
-      || t.startsWith('升级方法')
-      || t.startsWith('1.')
-      || t.startsWith('2.')
-      || t.startsWith('没有匹配条件的任务')
+      t.startsWith('{')
+      || t.startsWith('[')
+      || t.startsWith('"')
+      || /"[^"]+"\s*:/.test(t)
+      || (/^[A-Za-z0-9_]+:\s*$/.test(t) && !/升级|提示|方法|notice|update|upgrade/i.test(t))
     ) {
-      startLine += 1;
-      continue;
+      break;
     }
-    break;
+    startLine += 1;
   }
 
   const body = lines.slice(startLine).join('\n').trim();
@@ -1259,7 +1258,7 @@ export class GpuRegistry extends EventEmitter {
               primatixJobId: pid,
               primatixRawState: cachedRaw,
               name: String(cached.name || pid),
-              execTaskName: String(cached.execTaskName || ''),
+              execTaskName: String(cached.primatixTaskName || cached.execTaskName || ''),
               status: String(cached.status || mapPrimatixStateToVolcStatus(cachedRaw)),
               gpuCount: Number(cached.gpuCount) || 0,
               model: String(cached.model || 'A100-80G'),
@@ -1281,28 +1280,37 @@ export class GpuRegistry extends EventEmitter {
           matchedPmxIds.add(pj.primatixJobId);
           clusterJob.primatixJobId = pj.primatixJobId;
           clusterJob.primatixRawState = pj.primatixRawState;
+          if (pj.execTaskName) clusterJob.primatixTaskName = pj.execTaskName;
           if (!(Number(clusterJob.gpuCount) > 0) && pj.gpuCount > 0) clusterJob.gpuCount = pj.gpuCount;
           if ((!clusterJob.model || clusterJob.model === 'GPU') && pj.model) clusterJob.model = pj.model;
         };
 
-        // Pass 1: exact ID or case-insensitive execution.task_name / job name match.
+        // Global Pass 1: exact ID (jobId/primatixJobId) or exact execution.task_name (case-insensitive).
         for (const pj of pmxList) {
           const execLower = pj.execTaskName.toLowerCase();
-          const nameLower = pj.name.toLowerCase();
           const exact = clusterJobs.find((j) => {
             if (matchedClusterIds.has(j.jobId)) return false;
-            if (j.jobId === pj.primatixJobId) return true;
-            const jNameLower = String(j.name || '').trim().toLowerCase();
-            if (!jNameLower) return false;
-            return (execLower && jNameLower === execLower) || (nameLower && jNameLower === nameLower);
+            if (j.jobId === pj.primatixJobId || (j.primatixJobId && j.primatixJobId === pj.primatixJobId)) return true;
+            if (!execLower) return false;
+            return String(j.name || '').trim().toLowerCase() === execLower;
           });
           if (exact) bindClusterJob(exact, pj);
         }
 
-        // Pass 2a: strict 1-to-1 normalized base name match preferring same state class.
+        // Global Pass 2: same state class exact display name or normalized base name match.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           const pjClass = classifyGpuJobState(pj.status);
+          const nameLower = pj.name.toLowerCase();
+          const exactSameState = clusterJobs.find((j) => {
+            if (matchedClusterIds.has(j.jobId)) return false;
+            if (classifyGpuJobState(j.status) !== pjClass) return false;
+            return nameLower && String(j.name || '').trim().toLowerCase() === nameLower;
+          });
+          if (exactSameState) {
+            bindClusterJob(exactSameState, pj);
+            continue;
+          }
           let bestJob = null;
           let bestLen = -1;
           for (const j of clusterJobs) {
@@ -1319,7 +1327,7 @@ export class GpuRegistry extends EventEmitter {
           if (bestJob) bindClusterJob(bestJob, pj);
         }
 
-        // Pass 2b: cross-state normalized base name fallback for remaining unmatched jobs.
+        // Global Pass 3: cross-state normalized base name fallback for remaining unmatched jobs.
         for (const pj of pmxList) {
           if (matchedPmxIds.has(pj.primatixJobId)) continue;
           let bestJob = null;
@@ -1343,6 +1351,7 @@ export class GpuRegistry extends EventEmitter {
           jobsById.set(pj.primatixJobId, {
             jobId: pj.primatixJobId,
             primatixJobId: pj.primatixJobId,
+            primatixTaskName: pj.execTaskName,
             primatixRawState: pj.primatixRawState,
             name: pj.name,
             own: true,
