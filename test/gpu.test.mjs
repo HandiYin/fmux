@@ -16,6 +16,9 @@ import {
   normalizeCluster,
   parseHuaweiSchedCapacity,
   parseHuaweiSchedJobs,
+  parseVolcCliJsonArray,
+  parseVolcRoleSpecs,
+  readPrimatixJobsConfig,
   readSchedClientConfig,
 } from '../src/gpu.mjs';
 import { buildHandoffSnapshot } from '../src/web/handoff-snapshot.mjs';
@@ -495,12 +498,12 @@ test('volc A100 queue splits 1 running + 2 queued 8-GPU jobs and resolves lease 
         queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
         gpu: { total: 48, allocated: 40, available_by_quota: 8 },
         running_jobs: [
-          { Id: 't-run', Name: 'handi-a100-run', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] } },
+          { Id: 't-run', Name: 'handi-a100-run', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] } },
         ],
       });
     }
     if (args[0] === 'ml_task') {
-      const spec = [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }];
+      const spec = [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }];
       return JSON.stringify([
         { JobId: 't-run', JobName: 'handi-a100-run', Status: 'Running', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: spec },
         { JobId: 't-queue-1', JobName: 'handi-a100-queue-1', Status: 'Queue', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: spec },
@@ -803,4 +806,303 @@ test('matchLeaseToLiveJob links Primatix leases to Volcano/Gongji jobs by normal
   assert.equal(snap.clusters.gongji.queuedGpus, 0);
   assert.equal(snap.clusters.gongji.extraLeaseRunningGpus, 0);
   assert.equal(snap.clusters.gongji.extraLeaseQueuedGpus, 0);
+});
+
+test('parseVolcCliJsonArray handles upgrade banner, empty Chinese notice, and throws on corrupt output', () => {
+  const banner = [
+    'volc 当前版本:1.2.57,最新版本:1.2.58',
+    '请运行以下命令升级:',
+    'pip install --upgrade volc-cli',
+    '--------------------------------',
+  ].join('\n');
+
+  const withBanner = `${banner}\n${JSON.stringify([{ JobId: 't-1', JobName: 'handi-job-1', Status: 'Queue' }])}\n`;
+  const parsed = parseVolcCliJsonArray(withBanner);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].JobId, 't-1');
+
+  const emptyNotice = `${banner}\n没有匹配条件的任务\n[]\n`;
+  assert.deepEqual(parseVolcCliJsonArray(emptyNotice), []);
+
+  assert.deepEqual(parseVolcCliJsonArray('[{"JobId":"t-direct"}]'), [{ JobId: 't-direct' }]);
+  assert.throws(() => parseVolcCliJsonArray(`${banner}\n[{"JobId":"truncated`), /valid JSON array/i);
+  assert.throws(() => parseVolcCliJsonArray('error: network timeout'), /valid JSON array/i);
+  assert.throws(() => parseVolcCliJsonArray(''), /empty output/i);
+});
+
+test('parseVolcRoleSpecs supports mlpctl ResourceConfig.Roles and volc CLI TaskRoleSpecs flavors', () => {
+  // mlpctl format: Replicas + Resource.InstanceTypeId
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ Name: 'worker', Replicas: 1, Resource: { Type: 'Preset', InstanceTypeId: 'ml.pni2.3xlarge' } }]),
+    { gpuCount: 1, model: 'A100-80G', flavor: 'ml.pni2.3xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ Name: 'worker', Replicas: 2, Resource: { Type: 'Preset', InstanceTypeId: 'ml.hpcpni2.16xlarge' } }]),
+    { gpuCount: 8, model: 'A100-80G', flavor: 'ml.hpcpni2.16xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ Name: 'worker', Replicas: 1, Resource: { Type: 'Preset', InstanceTypeId: 'ml.hpcpni2.28xlarge' } }]),
+    { gpuCount: 8, model: 'A100-80G', flavor: 'ml.hpcpni2.28xlarge' },
+  );
+  // volc CLI format: RoleReplicas + ResourceSpec.FlavorID
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.hpcpni2.16xlarge' } }]),
+    { gpuCount: 4, model: 'A100-80G', flavor: 'ml.hpcpni2.16xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.hpcpni2.7xlarge' } }]),
+    { gpuCount: 2, model: 'A100-80G', flavor: 'ml.hpcpni2.7xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.pni2.28xlarge' } }]),
+    { gpuCount: 8, model: 'A100-80G', flavor: 'ml.pni2.28xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.pni2.7xlarge' } }]),
+    { gpuCount: 2, model: 'A100-80G', flavor: 'ml.pni2.7xlarge' },
+  );
+  assert.deepEqual(
+    parseVolcRoleSpecs([], 'A100-80G'),
+    { gpuCount: 0, model: 'A100-80G', flavor: '' },
+  );
+});
+
+test('pollVolc passes --limit 200 and full statuses, handles upgrade banner, and falls back on unsupported status', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-volc-banner-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const banner = 'volc 当前版本:1.2.57,最新版本:1.2.58\n提示: 可升级\n运行 volc upgrade\n---\n';
+  const calls = [];
+  let failUnsupportedOnce = true;
+
+  const mockExec = async (cmd, args = []) => {
+    if (cmd === 'python3') {
+      return JSON.stringify({
+        region: 'cn-beijing',
+        queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+        gpu: { total: 48, allocated: 16, available_by_quota: 32 },
+        running_jobs: [
+          {
+            Id: 't-mlp-1',
+            Name: 'handi-mlp-single',
+            Status: { State: 'Running' },
+            ResourceConfig: {
+              Roles: [{ Name: 'worker', Replicas: 1, Resource: { Type: 'Preset', InstanceTypeId: 'ml.pni2.3xlarge' } }],
+            },
+          },
+        ],
+      });
+    }
+    if (args[0] === 'ml_task') {
+      calls.push([...args]);
+      if (failUnsupportedOnce && args.includes('Initialized,Waiting,Queue,Staging,Running,Scaling,Killing,Recovering')) {
+        failUnsupportedOnce = false;
+        throw new Error('invalid status value: Waiting');
+      }
+      return `${banner}${JSON.stringify([
+        {
+          JobId: 't-mlp-1',
+          JobName: 'handi-mlp-single',
+          Status: 'Running',
+          ResourceQueueId: 'q-20260723185157-pwvrx',
+          TaskRoleSpecs: [],
+        },
+        {
+          JobId: 't-queue-4',
+          JobName: 'handi-mlp-queued',
+          Status: 'Waiting',
+          ResourceQueueId: 'q-20260723185157-pwvrx',
+          TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpec: { FlavorID: 'ml.hpcpni2.16xlarge' } }],
+        },
+      ])}\n`;
+    }
+    return '';
+  };
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: path.join(tmp, 'nonexistent.env'),
+    exec: mockExec,
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+
+  await gpu.pollVolc({ force: true });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], [
+    'ml_task', 'list',
+    '--status', 'Initialized,Waiting,Queue,Staging,Running,Scaling,Killing,Recovering',
+    '--limit', '200',
+    '--output', 'json',
+  ]);
+  assert.deepEqual(calls[1], [
+    'ml_task', 'list',
+    '--status', 'Initialized,Queue,Staging,Running,Killing',
+    '--limit', '200',
+    '--output', 'json',
+  ]);
+
+  assert.equal(gpu.volcJobs.length, 2);
+  const runJob = gpu.volcJobs.find((j) => j.jobId === 't-mlp-1');
+  const qJob = gpu.volcJobs.find((j) => j.jobId === 't-queue-4');
+  assert.equal(runJob.gpuCount, 1); // preserved from mlpctl ResourceConfig.Roles
+  assert.equal(runJob.model, 'A100-80G');
+  assert.equal(qJob.gpuCount, 4); // ml.hpcpni2.16xlarge = 4 GPUs
+  assert.equal(gpu.volcQueues[0].handiGpus, 1);
+  assert.equal(gpu.volcQueues[0].handiQueueingGpus, 4);
+
+  // Corrupt volc CLI output must record an error instead of silently succeeding.
+  const gpuBad = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: path.join(tmp, 'nonexistent.env'),
+    exec: async () => `${banner}[{"JobId":"truncated`,
+    fetchImpl: async () => new Response('{}', { status: 500 }),
+  });
+  await gpuBad.pollVolc({ force: true });
+  assert.match(gpuBad.volcError, /volc cli:/i);
+});
+
+test('pollVolc merges Primatix Jobs API, deduplicates matched jobs, backfills missing mlp-bj jobs, and hides token', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-volc-primatix-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const secretToken = 'pmx_tok_do_not_leak_42';
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, [
+    'PRIMATIX_JOBS_URL=https://portal.test.local/board/',
+    `PRIMATIX_JOBS_TOKEN=${secretToken}`,
+  ].join('\n'));
+
+  const cfg = readPrimatixJobsConfig(envPath);
+  assert.equal(cfg.url, 'https://portal.test.local/board');
+  assert.equal(cfg.token, secretToken);
+  assert.equal(readPrimatixJobsConfig(path.join(tmp, 'missing.env')).exists, false);
+
+  const mockExec = async (cmd, args = []) => {
+    if (cmd === 'python3') {
+      return JSON.stringify({
+        region: 'cn-beijing',
+        queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+        gpu: { total: 48, allocated: 16, available_by_quota: 32 },
+        running_jobs: [
+          {
+            Id: 't-volc-existing',
+            Name: 'Handi-handi-p40-matched-job-a1b2c3d4',
+            Status: { State: 'Running' },
+            ResourceConfig: { Roles: [] }, // empty -> gpuCount 0, should be filled from Primatix
+          },
+        ],
+      });
+    }
+    if (args[0] === 'ml_task') {
+      return 'volc 当前版本:1.2.57\n没有匹配条件的任务\n[]\n';
+    }
+    return '';
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mockFetch = async (url, init = {}) => {
+    assert.equal(init.headers?.Authorization, `Bearer ${secretToken}`);
+    const u = new URL(String(url));
+    const st = u.searchParams.get('state');
+    if (st === 'running') {
+      return new Response(JSON.stringify({
+        items: [
+          {
+            id: 'job_pmx_matched',
+            name: 'handi-p40-matched-job',
+            state: 'running',
+            created_at: nowSec - 120,
+            placement: { target_id: 'mlp-bj', offer_id: 'gpu-8' },
+            resources: { accelerators: [{ count: 8, model: 'A100', memory_bytes_each: 85899345920 }] },
+          },
+          {
+            id: 'job_pmx_other_cluster',
+            name: 'handi-gongji-ignore',
+            state: 'running',
+            created_at: nowSec - 60,
+            placement: { target_id: 'gongji-tj', offer_id: 'gpu-4' },
+            resources: { accelerators: [{ count: 4, model: 'RTX 5090' }] },
+          },
+        ],
+      }), { status: 200 });
+    }
+    if (st === 'queued') {
+      return new Response(JSON.stringify({
+        items: [
+          {
+            id: 'job_pmx_missed_q',
+            name: 'handi-p40-missed-queue',
+            state: 'queued',
+            created_at: nowSec - 30,
+            placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+            resources: { accelerators: [] }, // fallback to offer_id gpu-4
+          },
+        ],
+      }), { status: 200 });
+    }
+    if (st === 'retrying') {
+      return new Response('bad request', { status: 400 }); // single-state error must degrade quietly
+    }
+    return new Response(JSON.stringify({ items: [] }), { status: 200 });
+  };
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: mockExec,
+    fetchImpl: mockFetch,
+  });
+
+  await gpu.pollVolc({ force: true });
+  // Must have exactly 2 jobs: matched existing + missed queued (NOT double counted, NOT gongji).
+  assert.equal(gpu.volcJobs.length, 2);
+  const matched = gpu.volcJobs.find((j) => j.jobId === 't-volc-existing');
+  const missed = gpu.volcJobs.find((j) => j.jobId === 'job_pmx_missed_q');
+  assert.equal(matched.primatixJobId, 'job_pmx_matched');
+  assert.equal(matched.gpuCount, 8); // backfilled from Primatix
+  assert.equal(matched.model, 'A100-80G');
+  assert.equal(missed.status, 'Queue');
+  assert.equal(missed.gpuCount, 4); // parsed from offer_id gpu-4
+  assert.equal(missed.queueId, 'q-20260723185157-pwvrx');
+
+  // Register a lease with the Primatix jobId -> matchLeaseToLiveJob must hit exact primatixJobId.
+  gpu.register({
+    cluster: 'volc',
+    jobId: 'job_pmx_matched',
+    gpus: '8',
+    task: 'completely-different-display-name',
+    session: 'train_volc',
+    model: 'A100-80G',
+  });
+  const snap = gpu.snapshot();
+  const lease = snap.leases.find((l) => l.jobId === 'job_pmx_matched');
+  assert.equal(lease.matchedJobId, 't-volc-existing');
+  assert.equal(snap.summary.volcGpus, 8);
+  assert.equal(snap.summary.volcQueuedGpus, 4);
+  assert.equal(snap.summary.totalRunningGpus, 8);
+  assert.equal(snap.summary.totalQueuedGpus, 4);
+  assert.equal(JSON.stringify(snap).includes(secretToken), false);
 });

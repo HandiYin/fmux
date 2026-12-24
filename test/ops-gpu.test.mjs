@@ -159,7 +159,7 @@ test('GpuRegistry filters Gongji & Volcano A100 live jobs strictly to handi* pre
         gpu: { total: 48, allocated: 40, available_by_quota: 8 },
         running_jobs: [
           { Id: 't-other-1', Name: 'yihan-pear-eval-a', Status: { State: 'Running' } },
-          { Id: 't-handi-a100', Name: 'handi-sft-a100x8', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] } },
+          { Id: 't-handi-a100', Name: 'handi-sft-a100x8', Status: { State: 'Running' }, ResourceConfig: { TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] } },
         ],
       });
     }
@@ -169,7 +169,7 @@ test('GpuRegistry filters Gongji & Volcano A100 live jobs strictly to handi* pre
     if (args[0] === 'ml_task') {
       return JSON.stringify([
         { JobId: 't-other-1', JobName: 'yihan-pear-eval-a', Status: 'Running', ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] },
-        { JobId: 't-handi-a100', JobName: 'handi-sft-a100x8', Status: 'Running', Elapsed: 600, ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.16xlarge' }] },
+        { JobId: 't-handi-a100', JobName: 'handi-sft-a100x8', Status: 'Running', Elapsed: 600, ResourceQueueId: 'q-20260723185157-pwvrx', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2.28xlarge' }] },
         { JobId: 't-handi-a800', JobName: 'handi-body-a800x8', Status: 'Running', Elapsed: 120, ResourceQueueId: 'q-20260926181759-hj7bc', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.28xlarge' }] },
         { JobId: 't-handi-a800-noqid', JobName: 'handi-eval-a800', Status: 'Running', Elapsed: 60, ResourceQueueId: '', TaskRoleSpecs: [{ RoleReplicas: 1, ResourceSpecId: 'ml.hpcpni2l.16xlarge' }] },
       ]);
@@ -193,6 +193,7 @@ test('GpuRegistry filters Gongji & Volcano A100 live jobs strictly to handi* pre
     gongjiEnvFile: gjEnv,
     volcMlpctlPath: '/mock/mlpctl.py',
     volcBinPath: '/mock/volc',
+    primatixEnvPath: path.join(dir, 'no-primatix.env'),
     exec: mockExec,
     fetchImpl: mockFetch,
   });
