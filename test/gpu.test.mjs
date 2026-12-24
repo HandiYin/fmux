@@ -811,9 +811,9 @@ test('matchLeaseToLiveJob links Primatix leases to Volcano/Gongji jobs by normal
 test('parseVolcCliJsonArray handles upgrade banner, empty Chinese notice, and throws on corrupt output', () => {
   const banner = [
     'volc 当前版本:1.2.57,最新版本:1.2.58',
-    '请运行以下命令升级:',
-    'pip install --upgrade volc-cli',
-    '--------------------------------',
+    '升级方法:',
+    '1. pip install --upgrade volc-cli',
+    '2. 重启终端',
   ].join('\n');
 
   const withBanner = `${banner}\n${JSON.stringify([{ JobId: 't-1', JobName: 'handi-job-1', Status: 'Queue' }])}\n`;
@@ -871,7 +871,7 @@ test('pollVolc passes --limit 200 and full statuses, handles upgrade banner, and
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-volc-banner-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-  const banner = 'volc 当前版本:1.2.57,最新版本:1.2.58\n提示: 可升级\n运行 volc upgrade\n---\n';
+  const banner = 'volc 当前版本:1.2.57,最新版本:1.2.58\n升级方法:\n1. pip install --upgrade volc-cli\n2. 重启\n';
   const calls = [];
   let failUnsupportedOnce = true;
 
@@ -1410,4 +1410,224 @@ test('Astra regression: Scaling and Recovering classify as running consistently'
     assert.equal(isRunningGpuStatus(st), true, st);
     assert.equal(isQueuedGpuStatus(st), false, st);
   }
+});
+
+test('Astra final polish: same-name Running + Queued prefers state-consistent 1-to-1 match', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-polish-state-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_polish_01\n');
+
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 4, available_by_quota: 44 },
+          running_jobs: [
+            {
+              Id: 't-cli-run',
+              Name: 'Handi-handi-dup-job-11223344',
+              Status: { State: 'Running' },
+              ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+            },
+          ],
+        });
+      }
+      if (args[0] === 'ml_task') return '[]';
+      return '';
+    },
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      if (st === 'queued') {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_dup_q',
+              name: 'handi-dup-job',
+              state: 'queued',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      if (st === 'running') {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_dup_r',
+              name: 'handi-dup-job',
+              state: 'running',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  const snap = gpu.snapshot();
+  assert.equal(gpu.volcJobs.length, 2);
+  assert.equal(snap.summary.volcGpus, 4);
+  assert.equal(snap.summary.volcQueuedGpus, 4);
+  const cliJob = gpu.volcJobs.find((j) => j.jobId === 't-cli-run');
+  assert.equal(cliJob.primatixJobId, 'job_dup_r');
+});
+
+test('Astra final polish: cached Primatix running job dedups with newly appeared CLI job on 502', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-polish-dedup-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_polish_02\n');
+
+  let round = 1;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '/mock/mlpctl.py',
+    volcBinPath: '/mock/volc',
+    primatixEnvPath: envPath,
+    exec: async (cmd, args = []) => {
+      if (cmd === 'python3') {
+        return JSON.stringify({
+          region: 'cn-beijing',
+          queue: { Id: 'q-20260723185157-pwvrx', Name: 'A100' },
+          gpu: { total: 48, allocated: 4, available_by_quota: 44 },
+          running_jobs: round === 1 ? [] : [
+            {
+              Id: 't-cli-appeared',
+              Name: 'Handi-handi-race-job-aabbccdd',
+              Status: { State: 'Running' },
+              ResourceConfig: { Roles: [{ Name: 'worker', Replicas: 1, Resource: { InstanceTypeId: 'ml.hpcpni2.16xlarge' } }] },
+            },
+          ],
+        });
+      }
+      if (args[0] === 'ml_task') return '[]';
+      return '';
+    },
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      if (st === 'running') {
+        if (round === 2) return new Response('bad gateway', { status: 502 });
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_race_pmx',
+              name: 'handi-race-job',
+              state: 'running',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.equal(gpu.snapshot().summary.volcGpus, 4);
+
+  // Round 2: running API returns 502, CLI now shows same job -> MUST dedup to 4 GPUs (not 8).
+  round = 2;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  assert.equal(gpu.volcJobs[0].jobId, 't-cli-appeared');
+  assert.equal(gpu.volcJobs[0].primatixJobId, 'job_race_pmx');
+  assert.equal(gpu.snapshot().summary.volcGpus, 4);
+});
+
+test('Astra final polish: stopping 502 preserves Killing 4 GPUs and retrying failure does not revive queued', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-polish-rawstate-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const envPath = path.join(tmp, 'primatix.env');
+  fs.writeFileSync(envPath, 'PRIMATIX_JOBS_URL=https://pmx.test\nPRIMATIX_JOBS_TOKEN=tok_polish_03\n');
+
+  let round = 1;
+  const h = harness({ sessions: [] });
+  const gpu = new GpuRegistry({
+    registry: h.router.registry,
+    stateDir: tmp,
+    hetaoEnabled: false,
+    huaweiEnabled: false,
+    gongjiEnabled: false,
+    volcEnabled: true,
+    volcMlpctlPath: '',
+    volcBinPath: '',
+    primatixEnvPath: envPath,
+    exec: async () => '',
+    fetchImpl: async (url) => {
+      const st = new URL(String(url)).searchParams.get('state');
+      if (st === 'stopping') {
+        if (round === 2) return new Response('bad gateway', { status: 502 });
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_stop_1',
+              name: 'handi-stopping-job',
+              state: 'stopping',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      if (st === 'queued' && round === 1) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job_q_cleared',
+              name: 'handi-queued-cleared',
+              state: 'queued',
+              placement: { target_id: 'mlp-bj', offer_id: 'gpu-4' },
+              resources: { accelerators: [{ count: 4, model: 'A100' }] },
+            },
+          ],
+        }), { status: 200 });
+      }
+      if (st === 'retrying' && round === 2) {
+        return new Response('bad gateway', { status: 502 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    },
+  });
+
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 2);
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 'job_stop_1')?.status, 'Killing');
+
+  round = 2;
+  await gpu.pollVolc({ force: true });
+  assert.equal(gpu.volcJobs.length, 1);
+  const kept = gpu.volcJobs.find((j) => j.jobId === 'job_stop_1');
+  assert.equal(kept?.status, 'Killing');
+  assert.equal(kept?.gpuCount, 4);
+  assert.equal(gpu.volcJobs.find((j) => j.jobId === 'job_q_cleared'), undefined);
+});
+
+test('Astra final polish: parseVolcCliJsonArray rejects truncated JSON with newline TaskRoleSpecs:\\n[]', () => {
+  const truncated = 'volc 当前版本:1.2.57\n[{"JobId":"t-trunc","TaskRoleSpecs":\n[]';
+  assert.throws(() => parseVolcCliJsonArray(truncated), /valid JSON array/i);
 });
