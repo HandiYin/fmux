@@ -31,6 +31,7 @@ import { ProjectContextRefresher } from './web/project-context-refresh.mjs';
 import { buildProjectInjectPrompt, createProjectStore, createProjectWorktree, ProjectError, readProjectGitInfo, sessionProjectIdentity } from './web/projects.mjs';
 import { SessionQueueManager } from './web/queue.mjs';
 import { QuotaMonitor } from './web/quota.mjs';
+import { computeAutoHideCandidates, DEFAULT_AUTO_HIDE_IDLE_USER_MS } from './web/session-hygiene.mjs';
 import { ensureLocalTlsCerts } from './web/tls.mjs';
 import { VoiceEngine } from './web/voice.mjs';
 import { createWallpaperStore } from './web/wallpaper.mjs';
@@ -361,6 +362,19 @@ export function startWebServer({
     router.store?.set?.('hiddenSessions', arr);
   };
 
+  const memUnhiddenAt = {};
+  const getUnhiddenAtMap = () => {
+    const saved = router.store?.get?.('unhiddenAtSessions');
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return { ...saved };
+    return { ...memUnhiddenAt };
+  };
+  const saveUnhiddenAtMap = (nextMap) => {
+    const clean = (nextMap && typeof nextMap === 'object' && !Array.isArray(nextMap)) ? { ...nextMap } : {};
+    for (const k of Object.keys(memUnhiddenAt)) delete memUnhiddenAt[k];
+    Object.assign(memUnhiddenAt, clean);
+    router.store?.set?.('unhiddenAtSessions', clean);
+  };
+
   const memHiddenProjects = new Set();
   const getHiddenProjectsSet = () => {
     const saved = router.store?.get?.('hiddenProjects');
@@ -539,6 +553,54 @@ export function startWebServer({
     });
   }, 30 * 60 * 1000);
   projectContextSweepTimer.unref?.();
+  const rawAutoHideMs = webCfg.autoHideIdleUserSessionMs;
+  const autoHideIdleUserMs = typeof rawAutoHideMs === 'number' && Number.isFinite(rawAutoHideMs)
+    ? (rawAutoHideMs <= 0 ? 0 : rawAutoHideMs)
+    : DEFAULT_AUTO_HIDE_IDLE_USER_MS;
+  const sweepAutoHideIdleUserSessions = () => {
+    if (autoHideIdleUserMs <= 0) return [];
+    const sessions = router.registry.list();
+    const { byParent, byBranch } = btwMgr.liveState();
+    const hid = getHiddenSet();
+    const unhiddenAtMap = getUnhiddenAtMap();
+    const candidates = computeAutoHideCandidates({
+      sessions,
+      teams: teamCoordinator?.data?.teams || {},
+      isSuperadmin: (s) => Boolean(projectStore.isSuperadmin?.(s)),
+      hiddenSet: hid,
+      unhiddenAtMap,
+      btwParentKeys: new Set(byParent.keys()),
+      btwBranchKeys: new Set(byBranch.keys()),
+      hasPendingQueue: (s) => queueMgr.serialize(s).length > 0,
+      now: Date.now(),
+      idleMs: autoHideIdleUserMs,
+    });
+    if (!candidates.length) return [];
+    for (const c of candidates) hid.add(c.hideId);
+    saveHiddenSet(hid);
+    log('info', 'web.auto_hide_idle_sessions', {
+      count: candidates.length,
+      sessions: candidates.map((c) => c.hideId),
+      idleThresholdMs: autoHideIdleUserMs,
+    });
+    broadcast({ immediate: true });
+    return candidates;
+  };
+  const autoHideStartupDelayMs = typeof webCfg.autoHideStartupDelayMs === 'number' && Number.isFinite(webCfg.autoHideStartupDelayMs) && webCfg.autoHideStartupDelayMs >= 0
+    ? webCfg.autoHideStartupDelayMs
+    : 5000;
+  const autoHideStartupTimer = autoHideIdleUserMs > 0
+    ? setTimeout(() => {
+      try { sweepAutoHideIdleUserSessions(); } catch (err) { log('warn', 'web.auto_hide_sweep', { message: err?.message || String(err) }); }
+    }, autoHideStartupDelayMs)
+    : null;
+  autoHideStartupTimer?.unref?.();
+  const autoHideSweepTimer = autoHideIdleUserMs > 0
+    ? setInterval(() => {
+      try { sweepAutoHideIdleUserSessions(); } catch (err) { log('warn', 'web.auto_hide_sweep', { message: err?.message || String(err) }); }
+    }, 5 * 60 * 1000)
+    : null;
+  autoHideSweepTimer?.unref?.();
   const handoffMgr = new HandoffCoordinator({
     router,
     projectStore,
@@ -1194,6 +1256,13 @@ export function startWebServer({
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/sessions/unhide') {
+        const prevHid = getHiddenSet();
+        if (prevHid.size > 0) {
+          const unhiddenAt = getUnhiddenAtMap();
+          const now = Date.now();
+          for (const id of prevHid) unhiddenAt[id] = now;
+          saveUnhiddenAtMap(unhiddenAt);
+        }
         saveHiddenSet(new Set());
         broadcast({ immediate: true });
         sendJson(res, 200, { ok: true, hiddenCount: 0 });
@@ -2757,8 +2826,14 @@ export function startWebServer({
           const hid = getHiddenSet();
           const nextHidden = body.hidden === undefined ? !hid.has(id) : Boolean(body.hidden);
           if (id) {
-            if (nextHidden) hid.add(id);
-            else hid.delete(id);
+            if (nextHidden) {
+              hid.add(id);
+            } else {
+              hid.delete(id);
+              const unhiddenAt = getUnhiddenAtMap();
+              unhiddenAt[id] = Date.now();
+              saveUnhiddenAtMap(unhiddenAt);
+            }
             saveHiddenSet(hid);
           }
           broadcast({ immediate: true });
@@ -2866,6 +2941,8 @@ export function startWebServer({
         close: async () => {
           clearInterval(keepalive);
           clearInterval(projectContextSweepTimer);
+          if (autoHideStartupTimer) clearTimeout(autoHideStartupTimer);
+          if (autoHideSweepTimer) clearInterval(autoHideSweepTimer);
           clearTimeout(pushTimer);
           handoffMgr.close();
           queueMgr.close();

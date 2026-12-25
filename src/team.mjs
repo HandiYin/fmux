@@ -76,9 +76,10 @@ import {
 } from './team-evidence.mjs';
 import { adapters, lastTurns } from './transcript.mjs';
 import { expandHome, log, oneLine, sleep } from './util.mjs';
-import { buildProjectInjectPrompt, createProjectWorktree, isBroadProjectRoot, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
+import { buildProjectInjectPrompt, createProjectWorktree, isBroadProjectRoot, removeCleanMergedWorktree, removeProjectWorktree, resolveGitCommonRoot, sessionProjectIdentity } from './web/projects.mjs';
 
 export { DEFAULT_CODEX_REVIEWER_EFFORT, DEFAULT_CODEX_REVIEWER_MODEL, DEFAULT_COUNCIL_MAX_ROUNDS, DEFAULT_REVIEWER_MODEL, REVIEWER_MODEL_CHOICES };
+export const DEFAULT_STALE_TASK_RETIRE_MS = 30 * 60 * 1000;
 export const DEFAULT_WORKER_AGENT = 'agy';
 export const DEFAULT_LEADER_AGY_MODEL = 'gemini-4-neon-high';
 export const DEFAULT_LEADER_EFFORT = 'high';
@@ -617,6 +618,10 @@ export class TeamCoordinator extends EventEmitter {
     this.defaultIdleTmpRetireMs = typeof cfgIdleTmp === 'number' && Number.isFinite(cfgIdleTmp)
       ? Math.max(0, cfgIdleTmp)
       : 3 * 60 * 1000;
+    const cfgStaleTaskRetire = router?.cfg?.web?.teamStaleTaskRetireMs;
+    this.defaultStaleTaskRetireMs = typeof cfgStaleTaskRetire === 'number' && Number.isFinite(cfgStaleTaskRetire)
+      ? (cfgStaleTaskRetire <= 0 ? 0 : cfgStaleTaskRetire)
+      : DEFAULT_STALE_TASK_RETIRE_MS;
     const cfgTakeoverExpire = router?.cfg?.web?.teamTakeoverIdleExpireMs;
     this.defaultTakeoverIdleExpireMs = typeof cfgTakeoverExpire === 'number' && Number.isFinite(cfgTakeoverExpire)
       ? (cfgTakeoverExpire <= 0 ? 0 : cfgTakeoverExpire)
@@ -977,17 +982,18 @@ export class TeamCoordinator extends EventEmitter {
           if (!mergedTakeover) {
             const newTimerKey = this.retireTimerKey(pid, newSid);
             const reason = oldTimerEntry?.reason || '任务完成且无后续待办';
+            const allowStaleTasks = Boolean(oldTimerEntry?.allowStaleTasks);
             const delay = Number.isFinite(Number(oldTimerEntry?.dueAt))
               ? Math.max(0, Number(oldTimerEntry.dueAt) - Date.now())
               : this.defaultRetireGraceMs;
             const timer = setTimeout(() => {
               this.retireTimers.delete(newTimerKey);
-              this.retireWorker(pid, newSid, { reason, auto: true, actor: 'system' }).catch((err) => {
+              this.retireWorker(pid, newSid, { reason, auto: true, actor: 'system', allowStaleTasks }).catch((err) => {
                 log('info', 'team.auto_retire_skip', { projectId: pid, sid: newSid, message: err.message });
               });
             }, delay);
             timer.unref?.();
-            this.retireTimers.set(newTimerKey, { timer, reason, dueAt: Date.now() + delay });
+            this.retireTimers.set(newTimerKey, { timer, reason, dueAt: Date.now() + delay, allowStaleTasks });
           }
         }
         if (mergedTakeover) {
@@ -1896,17 +1902,18 @@ export class TeamCoordinator extends EventEmitter {
       if (oldTimerEntry) {
         const newKey = this.retireTimerKey(pid, newName);
         const reason = oldTimerEntry?.reason || '任务完成且无后续待办';
+        const allowStaleTasks = Boolean(oldTimerEntry?.allowStaleTasks);
         const delay = Number.isFinite(Number(oldTimerEntry?.dueAt))
           ? Math.max(0, Number(oldTimerEntry.dueAt) - Date.now())
           : this.defaultRetireGraceMs;
         const timer = setTimeout(() => {
           this.retireTimers.delete(newKey);
-          this.retireWorker(pid, newName, { reason, auto: true, actor: 'system' }).catch((err) => {
+          this.retireWorker(pid, newName, { reason, auto: true, actor: 'system', allowStaleTasks }).catch((err) => {
             log('info', 'team.auto_retire_skip', { projectId: pid, sid: newName, message: err.message });
           });
         }, delay);
         timer.unref?.();
-        this.retireTimers.set(newKey, { timer, reason, dueAt: Date.now() + delay });
+        this.retireTimers.set(newKey, { timer, reason, dueAt: Date.now() + delay, allowStaleTasks });
       }
       if (dirty) {
         anyTeamDirty = true;
@@ -2784,7 +2791,23 @@ export class TeamCoordinator extends EventEmitter {
           });
           continue;
         }
-        if (this.hasOpenTasksForMember(team, sid, member.name)) continue;
+        const hasAnyOpen = this.hasOpenTasksForMember(team, sid, member.name);
+        if (hasAnyOpen) {
+          if (this.defaultStaleTaskRetireMs <= 0) continue;
+          if (this.hasOpenTasksForMember(team, sid, member.name, { now, ignoreStaleMs: this.defaultStaleTaskRetireMs })) continue;
+          const live = this.findVerifiedLiveForMember(team, sid, member, { projectId });
+          if (!live) continue;
+          if (!this.isLiveEligibleForStaleAutoRetire(live)) continue;
+          const realLastActive = this.computeMemberRealLastActive(live, member);
+          if (realLastActive > 0 && (now - realLastActive) >= this.defaultStaleTaskRetireMs) {
+            this.maybeScheduleAutoRetire(projectId, sid, {
+              reason: '名下仅剩已停滞/阻塞超时任务且空闲超时，自动回收临时 Worker（历史已保留可随时 resume）',
+              graceMs: Math.min(this.defaultRetireGraceMs, 6000),
+              allowStaleTasks: true,
+            });
+          }
+          continue;
+        }
         const live = this.findVerifiedLiveForMember(team, sid, member, { projectId });
         if (!live) {
           const lastTouch = Math.max(member.updatedAt || 0, member.createdAt || 0, member.lastDispatchedAt || 0);
@@ -2807,7 +2830,9 @@ export class TeamCoordinator extends EventEmitter {
           continue;
         }
         // Idle temporary worker with no open tasks beyond idle threshold -> auto-retire cleanly (history preserved)
-        const sinceMs = live.statusSince || (live.since ? Date.parse(live.since) : 0) || member.lastReportedAt || member.createdAt || 0;
+        if (!this.isLiveEligibleForStaleAutoRetire(live)) continue;
+        const sinceMs = this.computeMemberRealLastActive(live, member)
+          || live.statusSince || (live.since ? Date.parse(live.since) : 0) || member.lastReportedAt || member.createdAt || 0;
         if (sinceMs > 0 && (now - sinceMs) >= this.defaultIdleTmpRetireMs) {
           this.maybeScheduleAutoRetire(projectId, sid, {
             reason: '无待办任务且空闲超时，自动回收临时 Worker（历史已保留可随时 resume）',
@@ -2819,13 +2844,50 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
-  hasOpenTasksForMember(team, sid, name = '') {
+  isLiveEligibleForStaleAutoRetire(live) {
+    if (!live) return false;
+    if (live.status !== 'idle') return false;
+    if (Number(live.clients || 0) !== 0) return false;
+    if (runningTasks(live).length > 0 || Number(live.runningTasks || 0) > 0 || Number(live.footerTaskCount || 0) > 0) return false;
+    if (this.hasPendingQueue?.(live)) return false;
+    return true;
+  }
+
+  computeMemberRealLastActive(live, member) {
+    let transcriptMtime = 0;
+    const tx = live?.transcript;
+    if (tx) {
+      try {
+        const st = fs.statSync(tx);
+        if (st && Number.isFinite(st.mtimeMs)) transcriptMtime = Math.trunc(st.mtimeMs);
+      } catch {}
+    }
+    const maxReal = Math.max(
+      Number(live?.sentAt || 0) || 0,
+      transcriptMtime,
+      Number(member?.lastReportedAt || 0) || 0,
+      Number(member?.lastDispatchedAt || 0) || 0,
+      Number(member?.updatedAt || 0) || 0,
+      Number(member?.spawnedAt || 0) || 0,
+      Number(member?.createdAt || 0) || 0,
+    );
+    if (maxReal > 0) return maxReal;
+    return Number(live?.statusSince || 0) || (live?.since ? Date.parse(live.since) : 0) || 0;
+  }
+
+  hasOpenTasksForMember(team, sid, name = '', { now = Date.now(), ignoreStaleMs = 0 } = {}) {
     if (!team || !Array.isArray(team.tasks)) return false;
     return team.tasks.some((t) => {
       if (t.status === 'done' || t.status === 'cancelled') return false;
-      if (sid && t.assigneeId === sid) return true;
-      if (name && !t.assigneeId && t.assigneeName === name) return true;
-      return false;
+      const assigned = (sid && t.assigneeId === sid) || (name && !t.assigneeId && t.assigneeName === name);
+      if (!assigned) return false;
+      if (ignoreStaleMs > 0) {
+        const lastTaskAt = Math.max(Number(t.updatedAt || 0) || 0, Number(t.createdAt || 0) || 0);
+        const age = now - lastTaskAt;
+        if (t.status === 'blocked' && age >= ignoreStaleMs) return false;
+        if ((t.status === 'in_progress' || t.status === 'review' || t.status === 'todo') && age >= ignoreStaleMs) return false;
+      }
+      return true;
     });
   }
 
@@ -2840,14 +2902,15 @@ export class TeamCoordinator extends EventEmitter {
     return null;
   }
 
-  maybeScheduleAutoRetire(projectId, sid, { reason = '任务完成且无后续待办', graceMs = null } = {}) {
+  maybeScheduleAutoRetire(projectId, sid, { reason = '任务完成且无后续待办', graceMs = null, allowStaleTasks = false } = {}) {
     if (!projectId || !sid) return false;
     const team = this.data.teams[projectId];
     if (!team || sid === team.supervisorId) return false;
     const member = team.members?.[sid];
     // Strict rule: ONLY auto-retire Lead-spawned temporary workers; user-created sessions are ALWAYS preserved!
     if (!member || member.spawnedBy !== 'supervisor' || member.retired || member.humanTakeover) return false;
-    if (this.hasOpenTasksForMember(team, sid, member.name)) {
+    const ignoreStaleMs = (allowStaleTasks && this.defaultStaleTaskRetireMs > 0) ? this.defaultStaleTaskRetireMs : 0;
+    if (this.hasOpenTasksForMember(team, sid, member.name, { now: Date.now(), ignoreStaleMs })) {
       this.cancelAutoRetire(projectId, sid);
       return false;
     }
@@ -2866,16 +2929,16 @@ export class TeamCoordinator extends EventEmitter {
     if (prevEntry) clearTimeout(prevEntry?.timer || prevEntry);
     const timer = setTimeout(() => {
       this.retireTimers.delete(k);
-      this.retireWorker(projectId, sid, { reason, auto: true, actor: 'system' }).catch((err) => {
+      this.retireWorker(projectId, sid, { reason, auto: true, actor: 'system', allowStaleTasks: Boolean(allowStaleTasks) }).catch((err) => {
         log('info', 'team.auto_retire_skip', { projectId, sid, message: err.message });
       });
     }, delay);
     timer.unref?.();
-    this.retireTimers.set(k, { timer, reason, dueAt: Date.now() + delay });
+    this.retireTimers.set(k, { timer, reason, dueAt: Date.now() + delay, allowStaleTasks: Boolean(allowStaleTasks) });
     return true;
   }
 
-  async retireWorker(projectId, workerRef, { reason = '', force = false, auto = false, actor = 'Supervisor' } = {}) {
+  async retireWorker(projectId, workerRef, { reason = '', force = false, auto = false, actor = 'Supervisor', allowStaleTasks = false } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     // Strict lookup: NEVER fuzzy-match and accidentally kill a sibling session (e.g. s0-w1 -> s0-w10)!
@@ -2922,8 +2985,24 @@ export class TeamCoordinator extends EventEmitter {
     if (member.humanTakeover && !force) {
       throw new TeamError(409, `会话「${member.name}」正由人类接管，已保留不回收。`);
     }
-    if (auto && this.hasOpenTasksForMember(team, sid, member.name)) {
+    const ignoreStaleMs = (allowStaleTasks && this.defaultStaleTaskRetireMs > 0) ? this.defaultStaleTaskRetireMs : 0;
+    if (auto && this.hasOpenTasksForMember(team, sid, member.name, { now: Date.now(), ignoreStaleMs })) {
       return { ok: false, skipped: 'has_open_tasks', worker: member.name };
+    }
+    if (auto && live && !this.isLiveEligibleForStaleAutoRetire(live)) {
+      return { ok: false, skipped: 'not_eligible', worker: member.name };
+    }
+    if (auto && allowStaleTasks) {
+      if (!live) {
+        return { ok: false, skipped: 'session_not_found', worker: member.name };
+      }
+      const realLastActive = this.computeMemberRealLastActive(live, member);
+      const recentlyActive = this.defaultStaleTaskRetireMs > 0
+        && realLastActive > 0
+        && (Date.now() - realLastActive) < this.defaultStaleTaskRetireMs;
+      if (recentlyActive) {
+        return { ok: false, skipped: 'recently_active', worker: member.name };
+      }
     }
     if (member.retired && !live) {
       return { ok: true, alreadyRetired: true, projectId: project.id, worker: member.name, conversationId: member.conversationId || '', team: this.snapshotProject(project.id) };
@@ -2962,6 +3041,34 @@ export class TeamCoordinator extends EventEmitter {
     member.retireReason = cleanReason;
     member.retirePending = false;
     member.retirePendingReason = '';
+
+    // Best-effort non-destructive cleanup of clean & merged git worktree created for this temporary worker.
+    if (member.spawnedBy === 'supervisor' && member.worktreePath && project.rootCwd) {
+      const wtPath = member.worktreePath;
+      const wtBranch = member.worktree || '';
+      try {
+        const res = await removeCleanMergedWorktree(project.rootCwd, wtPath, wtBranch);
+        if (res?.removed) {
+          member.worktreePath = '';
+          member.worktree = '';
+        } else {
+          log('info', 'team.retire_worktree_kept', {
+            projectId: project.id,
+            worker: member.name,
+            worktreePath: wtPath,
+            reason: res?.reason || 'unsafe',
+          });
+        }
+      } catch (err) {
+        log('info', 'team.retire_worktree_kept', {
+          projectId: project.id,
+          worker: member.name,
+          worktreePath: wtPath,
+          reason: 'error',
+          message: err?.message || String(err),
+        });
+      }
+    }
 
     const resumable = Boolean(member.conversationId && RESUMABLE_AGENTS.has(String(member.agent || '').toLowerCase()));
     this.pushFeed(team, {

@@ -305,6 +305,103 @@ export async function createProjectWorktree(rootCwd, rawSlug = '', opts = {}) {
   }
 }
 
+export async function isWorktreeCleanAndMerged(rootCwd, wtPath, { worktreeBaseDir, expectedBranch = '', gitRunner } = {}) {
+  const git = typeof gitRunner === 'function' ? gitRunner : runGit;
+  const rootDir = normAbsPath(rootCwd);
+  const wtDir = normAbsPath(wtPath);
+  const baseDir = normAbsPath(worktreeBaseDir || path.join(os.homedir(), '.fmux-worktrees'));
+  if (!rootDir || !wtDir || !fs.existsSync(wtDir)) {
+    return { safe: false, reason: 'missing' };
+  }
+  if (wtDir === rootDir) {
+    return { safe: false, reason: 'same_as_root' };
+  }
+  if (!baseDir || !isSameOrInside(wtDir, baseDir) || wtDir === baseDir) {
+    return { safe: false, reason: 'outside_worktree_base' };
+  }
+  try {
+    const wtCommon = normAbsPath(resolveGitCommonRoot(wtDir));
+    const rootTop = normAbsPath(await resolveWorktreeTop(rootDir, git, 5000));
+    if (!wtCommon || !rootTop || wtCommon !== rootTop) {
+      return { safe: false, reason: 'wrong_repo' };
+    }
+  } catch (err) {
+    return { safe: false, reason: 'wrong_repo', message: err?.message || String(err) };
+  }
+  let actualBranch = '';
+  try {
+    actualBranch = (await git(['-C', wtDir, 'symbolic-ref', '--short', 'HEAD'], wtDir, 5000)).trim();
+  } catch {
+    // Detached HEAD has no symbolic branch ref.
+    actualBranch = '';
+  }
+  const expBranch = String(expectedBranch || '').trim();
+  if (expBranch && expBranch !== 'detached') {
+    if (actualBranch !== expBranch) {
+      return { safe: false, reason: 'branch_mismatch', actualBranch, expectedBranch: expBranch };
+    }
+    try {
+      await git(['-C', rootDir, 'merge-base', '--is-ancestor', `refs/heads/${expBranch}`, 'HEAD'], rootDir, 5000);
+    } catch {
+      return { safe: false, reason: 'unmerged', actualBranch, expectedBranch: expBranch };
+    }
+  }
+  try {
+    const statusOut = await git(['-C', wtDir, 'status', '--porcelain'], wtDir, 5000);
+    if (statusOut.trim().length > 0) {
+      return { safe: false, reason: 'dirty' };
+    }
+  } catch (err) {
+    return { safe: false, reason: 'status_failed', message: err?.message || String(err) };
+  }
+  let wtHead = '';
+  try {
+    wtHead = (await git(['-C', wtDir, 'rev-parse', 'HEAD'], wtDir, 5000)).trim();
+    if (!wtHead) return { safe: false, reason: 'unmerged' };
+  } catch (err) {
+    return { safe: false, reason: 'rev_parse_failed', message: err?.message || String(err) };
+  }
+  try {
+    await git(['-C', rootDir, 'merge-base', '--is-ancestor', wtHead, 'HEAD'], rootDir, 5000);
+  } catch {
+    return { safe: false, reason: 'unmerged' };
+  }
+  return { safe: true, actualBranch, wtHead };
+}
+
+export async function removeCleanMergedWorktree(rootCwd, wtPath, branch = '', { worktreeBaseDir, gitRunner } = {}) {
+  const git = typeof gitRunner === 'function' ? gitRunner : runGit;
+  const rootDir = normAbsPath(rootCwd);
+  const wtDir = normAbsPath(wtPath);
+  const check = await isWorktreeCleanAndMerged(rootDir, wtDir, { worktreeBaseDir, expectedBranch: branch, gitRunner: git });
+  if (!check?.safe) {
+    return { removed: false, reason: check?.reason || 'unsafe' };
+  }
+  let top = '';
+  try {
+    top = normAbsPath(await resolveWorktreeTop(rootDir, git, 5000));
+    if (!top) return { removed: false, reason: 'wrong_repo' };
+    await git(['worktree', 'remove', wtDir], top, 5000);
+  } catch {
+    return { removed: false, reason: 'remove_failed' };
+  }
+  if (fs.existsSync(wtDir)) {
+    return { removed: false, reason: 'remove_failed' };
+  }
+  let branchDeleted = false;
+  const cleanBranch = String(branch || '').trim();
+  if (cleanBranch && cleanBranch !== 'detached' && cleanBranch.startsWith('fmux/') && cleanBranch === check.actualBranch) {
+    try {
+      await git(['-C', rootDir, 'merge-base', '--is-ancestor', `refs/heads/${cleanBranch}`, 'HEAD'], rootDir, 5000);
+      await git(['branch', '-d', cleanBranch], top, 3000);
+      branchDeleted = true;
+    } catch {
+      branchDeleted = false;
+    }
+  }
+  return { removed: true, branchDeleted };
+}
+
 export async function removeProjectWorktree(rootCwd, wtPath, branch = '') {
   const dir = normAbsPath(rootCwd);
   if (!dir || !wtPath) return false;
@@ -315,7 +412,7 @@ export async function removeProjectWorktree(rootCwd, wtPath, branch = '') {
     if (branch && branch !== 'detached' && branch.startsWith('fmux/')) {
       await runGit(['branch', '-D', branch], top, 3000).catch(() => {});
     }
-    return true;
+    return !fs.existsSync(wtPath);
   } catch {
     return false;
   }
