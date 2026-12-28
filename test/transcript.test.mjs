@@ -125,9 +125,9 @@ test('lastTurns splits a transcript at the prompts and knows which turn is finis
   const lines = [user('first'), say('thinking aloud'), say('answer one'), end, user('second'), say('answer two'), end, user('third'), say('working on it')];
   fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   assert.deepEqual(lastTurns(file, adapters.claude), [
-    { prompt: 'first', texts: ['thinking aloud', 'answer one'], thoughts: [], tools: [], done: true },
-    { prompt: 'second', texts: ['answer two'], thoughts: [], tools: [], done: true },
-    { prompt: 'third', texts: ['working on it'], thoughts: [], tools: [], done: false },
+    { prompt: 'first', texts: ['thinking aloud', 'answer one'], thoughts: [], tools: [], done: true, eventId: null, byteOffset: 0 },
+    { prompt: 'second', texts: ['answer two'], thoughts: [], tools: [], done: true, eventId: null, byteOffset: 285 },
+    { prompt: 'third', texts: ['working on it'], thoughts: [], tools: [], done: false, eventId: null, byteOffset: 486 },
   ]);
   assert.deepEqual(lastTurns('/no/such/file', adapters.claude), []);
 });
@@ -151,4 +151,65 @@ test('home paths and quoting work with both kinds of separator', () => {
   assert.equal(shortPath('/home/me/proj', '/home/me'), '~/proj');
   assert.equal(quoteArg("it's", 'linux'), `'it'\\''s'`);
   assert.equal(quoteArg("it's", 'win32'), "'it''s'", 'PowerShell doubles the quote');
+});
+
+test('P1 #10: malformed Codex line is skipped without breaking subsequent valid lines', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-badline-'));
+  const file = path.join(dir, 'rollout.jsonl');
+  const lines = [
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'NOT_AN_ARRAY' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'valid reply' }] } },
+    { type: 'event_msg', payload: { type: 'task_complete', duration_ms: 12 } },
+  ];
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const tail = new Tail(file, adapters.codex, { fromStart: true });
+  const evs = tail.read();
+  assert.deepEqual(evs.map((e) => ({ type: e.type, text: e.text })), [
+    { type: 'text', text: 'valid reply' },
+    { type: 'turn_end', text: undefined },
+  ]);
+  const turns = lastTurns(file, adapters.codex);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].texts, ['valid reply']);
+});
+
+test('P1 #11: lastExchange clears turn text when a new user turn has no reply yet', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmux-exch-'));
+  const file = path.join(dir, 't.jsonl');
+  const lines = [
+    { type: 'user', message: { role: 'user', content: 'Q1' } },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'A1' }] } },
+    { type: 'system', subtype: 'turn_duration', durationMs: 5 },
+    { type: 'user', message: { role: 'user', content: 'Q2' } },
+  ];
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  assert.deepEqual(lastExchange(file, adapters.claude), { prompt: 'Q2', text: '' });
+});
+
+test('P1 #15: Claude adapter accepts PROJECT_CONTEXT wrapper and text-block user arrays while filtering pure tool_result', () => {
+  const wrapped = adapters.claude({
+    type: 'user',
+    message: { role: 'user', content: '<PROJECT_CONTEXT>\nproject info\n</PROJECT_CONTEXT>\n\nDo the fix' },
+  });
+  assert.equal(wrapped.length, 1);
+  assert.equal(wrapped[0].type, 'user');
+  assert.match(wrapped[0].text, /Do the fix/);
+
+  const arrWithText = adapters.claude({
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', data: 'xxx' } },
+        { type: 'text', text: 'inspect this image' },
+      ],
+    },
+  });
+  assert.deepEqual(arrWithText, [{ type: 'user', text: 'inspect this image' }]);
+
+  const pureToolResult = adapters.claude({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] },
+  });
+  assert.deepEqual(pureToolResult, []);
 });

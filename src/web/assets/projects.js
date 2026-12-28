@@ -34,18 +34,44 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   const swarmLatestVerification = new Map(); // `${projId}:${eid}` -> newest verification by verifiedAt (max 200)
   const SWARM_LATEST_VERIFICATION_MAX = 200;
 
-  // Pick the newest verification record strictly by verifiedAt; on ties keep a non-unverified
-  // record, otherwise prefer the latest (incoming) one.
+  function readVerifyVersion(obj) {
+    if (!obj || typeof obj !== 'object') return -1;
+    const direct = obj.verifyVersion;
+    const nested = obj.verification && typeof obj.verification === 'object' ? obj.verification.verifyVersion : undefined;
+    const raw = direct !== undefined && direct !== null ? direct : nested;
+    if (raw === undefined || raw === null || raw === '') return -1;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 0 ? n : -1;
+  }
+
+  function withVerifyVersion(verification, version) {
+    const v = verification && typeof verification === 'object' ? { ...verification } : {};
+    const ver = Number(version);
+    if (Number.isInteger(ver) && ver >= 0) {
+      v.verifyVersion = ver;
+    }
+    return v;
+  }
+
+  // Pick the newest verification record primarily by monotonic verifyVersion; when versions are
+  // missing or tied, fall back to verifiedAt and then prefer a non-unverified record, otherwise incoming.
   function pickNewerVerification(a, b) {
     const va = a && typeof a === 'object' ? a : null;
     const vb = b && typeof b === 'object' ? b : null;
     if (!va && !vb) return null;
     if (!va) return vb;
     if (!vb) return va;
+    const verA = readVerifyVersion(va);
+    const verB = readVerifyVersion(vb);
+    if (verA >= 0 && verB >= 0 && verA !== verB) {
+      return verA > verB ? va : vb;
+    }
     const atA = Number(va.verifiedAt || 0);
     const atB = Number(vb.verifiedAt || 0);
     if (atA > atB) return va;
     if (atB > atA) return vb;
+    if (verA >= 0 && verB < 0) return va;
+    if (verB >= 0 && verA < 0) return vb;
     const aResolved = String(va.status || 'unverified') !== 'unverified';
     const bResolved = String(vb.status || 'unverified') !== 'unverified';
     if (aResolved && !bResolved) return va;
@@ -54,31 +80,46 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
   }
 
   // Merge an incoming evidence entry into a previously cached detail without letting an older
-  // verification response roll back a newer verifiedAt.
+  // verification response roll back a newer verifyVersion (or verifiedAt when unversioned).
   function mergeEvidenceEntry(prev, incoming) {
     const base = prev && typeof prev === 'object' ? prev : {};
     const next = incoming && typeof incoming === 'object' ? incoming : {};
     const merged = { ...base, ...next };
-    const prevV = base.verification && typeof base.verification === 'object' ? base.verification : null;
-    const nextV = next.verification && typeof next.verification === 'object' ? next.verification : null;
+    const prevVer = readVerifyVersion(base);
+    const nextVer = readVerifyVersion(next);
+    const prevV = base.verification && typeof base.verification === 'object'
+      ? withVerifyVersion(base.verification, prevVer)
+      : null;
+    const nextV = next.verification && typeof next.verification === 'object'
+      ? withVerifyVersion(next.verification, nextVer)
+      : null;
     const winner = pickNewerVerification(prevV, nextV);
-    if (winner) merged.verification = { ...winner };
+    if (winner) {
+      merged.verification = { ...winner };
+      const winVer = readVerifyVersion(winner);
+      if (winVer >= 0) merged.verifyVersion = winVer;
+    } else if (prevVer >= 0 || nextVer >= 0) {
+      merged.verifyVersion = Math.max(prevVer, nextVer);
+    }
     return merged;
   }
 
-  function rememberSwarmVerification(key, candidate) {
+  function rememberSwarmVerification(key, candidate, versionHint = -1) {
     if (!key) return null;
-    const cand = candidate && typeof candidate === 'object' ? candidate : null;
+    const cand = candidate && typeof candidate === 'object'
+      ? (versionHint >= 0 ? withVerifyVersion(candidate, versionHint) : { ...candidate })
+      : null;
     const prev = swarmLatestVerification.get(key) || null;
     const winner = pickNewerVerification(prev, cand);
     if (!winner) return null;
+    const stored = { ...winner };
     if (swarmLatestVerification.has(key)) swarmLatestVerification.delete(key);
-    swarmLatestVerification.set(key, winner);
+    swarmLatestVerification.set(key, stored);
     while (swarmLatestVerification.size > SWARM_LATEST_VERIFICATION_MAX) {
       const oldestKey = swarmLatestVerification.keys().next().value;
       swarmLatestVerification.delete(oldestKey);
     }
-    return winner;
+    return stored;
   }
 
   // Resolve the newest verification for an evidence id across all three sources: the expanded/cached
@@ -90,21 +131,27 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     const cachedEv = swarmEvidenceCache.get(key) || null;
     const unfoldedEntry = cachedEv?.detail && typeof cachedEv.detail === 'object' ? cachedEv.detail : null;
     const unfoldedV = unfoldedEntry?.verification && typeof unfoldedEntry.verification === 'object'
-      ? unfoldedEntry.verification
+      ? withVerifyVersion(unfoldedEntry.verification, readVerifyVersion(unfoldedEntry))
       : null;
     const latestV = swarmLatestVerification.get(key) || null;
     const snapshot = snapshotEntry && typeof snapshotEntry === 'object' ? snapshotEntry : null;
     const snapshotV = snapshot?.verification && typeof snapshot.verification === 'object'
-      ? snapshot.verification
+      ? withVerifyVersion(snapshot.verification, readVerifyVersion(snapshot))
       : null;
     const winner = pickNewerVerification(pickNewerVerification(unfoldedV, latestV), snapshotV);
     if (!winner) return {};
     const stored = rememberSwarmVerification(key, winner) || winner;
+    const winVer = readVerifyVersion(stored);
     if (unfoldedEntry) {
-      cachedEv.detail = { ...unfoldedEntry, verification: { ...stored } };
+      cachedEv.detail = {
+        ...unfoldedEntry,
+        ...(winVer >= 0 ? { verifyVersion: winVer } : {}),
+        verification: { ...stored },
+      };
     }
     if (snapshot) {
       snapshot.verification = { ...stored };
+      if (winVer >= 0) snapshot.verifyVersion = winVer;
     }
     return stored;
   }
@@ -3646,15 +3693,29 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
     })();
   }
 
+  function getKnownEvidenceVersion(projId, eid) {
+    const key = `${projId}:${eid}`;
+    const cachedEv = swarmEvidenceCache.get(key);
+    const vCache = readVerifyVersion(cachedEv?.detail);
+    const vLatest = readVerifyVersion(swarmLatestVerification.get(key));
+    const sw = getProjectSwarmNorm(projId);
+    const snapEntry = (sw.evidence.recent || []).find((ev) => String(ev?.id || '') === String(eid));
+    const vSnap = readVerifyVersion(snapEntry);
+    return Math.max(vCache, vLatest, vSnap);
+  }
+
   async function handleSwarmEvidenceVerify(projId, eid, verdict, btn) {
     if (!projId || !eid || !['verified', 'rejected'].includes(verdict)) return;
     if (btn?.disabled) return;
     if (btn) btn.disabled = true;
+    const expectedVersion = getKnownEvidenceVersion(projId, eid);
+    const payload = { verdict, note: '', verifiedBy: 'user' };
+    if (expectedVersion >= 0) payload.expectedVersion = expectedVersion;
     try {
       const res = await api(`/api/projects/${encodeURIComponent(projId)}/team/evidence/${encodeURIComponent(eid)}/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ verdict, note: '', verifiedBy: 'user' }),
+        body: JSON.stringify(payload),
       });
       const key = `${projId}:${eid}`;
       const cur = swarmEvidenceCache.get(key) || {};
@@ -3668,15 +3729,32 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       } else if (prevDetail) {
         nextDetail = { ...prevDetail };
       }
-      const fallbackVerification = { status: verdict, verifiedBy: 'user', verifiedAt: Date.now() };
+      const returnedVersion = readVerifyVersion(updatedEntry);
+      const fallbackVerification = {
+        status: verdict,
+        verifiedBy: 'user',
+        verifiedAt: Date.now(),
+        verificationSource: 'manual',
+        ...(returnedVersion >= 0 ? { verifyVersion: returnedVersion } : {}),
+      };
       const returnedV = updatedEntry?.verification && typeof updatedEntry.verification === 'object'
-        ? updatedEntry.verification
+        ? withVerifyVersion(updatedEntry.verification, returnedVersion)
         : null;
       const candidateV = returnedV || fallbackVerification;
-      const latestV = rememberSwarmVerification(key, candidateV);
+      const latestV = rememberSwarmVerification(key, candidateV, returnedVersion);
       if (nextDetail) {
-        const winner = pickNewerVerification(nextDetail.verification, latestV);
-        if (winner) nextDetail = { ...nextDetail, verification: { ...winner } };
+        const winner = pickNewerVerification(
+          withVerifyVersion(nextDetail.verification, readVerifyVersion(nextDetail)),
+          latestV,
+        );
+        if (winner) {
+          const winVer = readVerifyVersion(winner);
+          nextDetail = {
+            ...nextDetail,
+            ...(winVer >= 0 ? { verifyVersion: winVer } : {}),
+            verification: { ...winner },
+          };
+        }
         swarmEvidenceCache.set(key, {
           ...cur,
           detail: nextDetail,
@@ -3686,7 +3764,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       }
       await refreshSwarmAfterAction(projId, res);
     } catch (err) {
-      alert(err?.message || String(err));
+      const isConflict = Number(err?.statusCode || err?.status) === 409
+        || /409|conflict|版本冲突/i.test(String(err?.message || ''));
+      if (isConflict) {
+        alert('该证据已被其他操作更新（409 版本冲突），正在刷新最新状态。');
+        await fetchProjectSwarm(projId, { force: true });
+        if (state.selectedProjectId === projId) renderProjectHub();
+      } else {
+        alert(err?.message || String(err));
+      }
       if (btn?.isConnected) btn.disabled = false;
     }
   }
@@ -4126,7 +4212,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           const eid = String(ev?.id || '');
           const key = `${projId}:${eid}`;
           const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
-          return [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, resolvedV.status, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote, ev.ts];
+          return [ev.id, ev.taskId, ev.owner, ev.title, ev.preview, ev.previewTruncated, resolvedV.status, resolvedV.verificationSource, resolvedV.verifyVersion, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote, ev.ts];
         }),
         evRows.map((ev) => {
           const eid = String(ev?.id || '');
@@ -4134,7 +4220,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
           const c = swarmEvidenceCache.get(key);
           if (!c) return null;
           const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
-          return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, resolvedV.status, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote];
+          return [c.expanded, c.loading, c.error, c.detail?.summary, c.detail?.evidenceText, c.detail?.artifacts, resolvedV.status, resolvedV.verificationSource, resolvedV.verifyVersion, resolvedV.verifiedBy, resolvedV.verifiedAt, resolvedV.verifyNote];
         }),
       ]);
       if (evListEl.dataset.sig !== evSig) {
@@ -4148,8 +4234,15 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
             const cachedEv = swarmEvidenceCache.get(key);
             const resolvedV = resolvedByEid.get(eid) || reconcileSwarmVerification(key, ev);
             const vStatus = String(resolvedV.status || 'unverified');
-            const vCls = vStatus === 'verified' ? 'st-verified' : (vStatus === 'rejected' ? 'st-rejected' : 'st-unverified');
-            const vLbl = vStatus === 'verified' ? '已核验' : (vStatus === 'rejected' ? '已驳回' : '未核验');
+            const vSource = String(resolvedV.verificationSource || (resolvedV.auto ? 'auto_report' : ''));
+            const isAutoReport = vStatus === 'verified' && vSource === 'auto_report';
+            const isCouncilAccept = vStatus === 'verified' && vSource === 'council_accept';
+            const vCls = vStatus === 'verified'
+              ? (isAutoReport ? 'st-verified is-auto' : 'st-verified')
+              : (vStatus === 'rejected' ? 'st-rejected' : 'st-unverified');
+            const vLbl = vStatus === 'verified'
+              ? (isAutoReport ? '自动采纳' : (isCouncilAccept ? '验收采纳' : '主管亲验'))
+              : (vStatus === 'rejected' ? '已驳回' : '未核验');
             const pChars = Array.from(String(ev.preview || ''));
             const previewTrunc = pChars.length > 300 || Boolean(ev.previewTruncated);
             const previewText = pChars.length > 300 ? pChars.slice(0, 300).join('') : pChars.join('');
@@ -4180,7 +4273,19 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
                 if (d.branch) metaBits.push(`分支: ${esc(String(d.branch))}`);
                 if (d.commitRef) metaBits.push(`提交: ${esc(String(d.commitRef))}`);
                 if (d.worktree) metaBits.push(`Worktree: ${esc(String(d.worktree))}`);
-                if (dv.verifiedBy) metaBits.push(`核验人: ${esc(String(dv.verifiedBy))}`);
+                if (vStatus === 'verified') {
+                  if (isAutoReport) {
+                    metaBits.push('来源: 自动采纳（非主管亲验）');
+                  } else if (isCouncilAccept) {
+                    metaBits.push(`来源: 独立验收采纳${dv.verifiedBy ? ` (${esc(String(dv.verifiedBy))})` : ''}`);
+                  } else if (dv.verifiedBy) {
+                    metaBits.push(`核验人: 主管亲验 (${esc(String(dv.verifiedBy))})`);
+                  }
+                } else if (vStatus === 'rejected' && dv.verifiedBy) {
+                  metaBits.push(`驳回人: ${esc(String(dv.verifiedBy))}`);
+                }
+                const dvVer = readVerifyVersion(dv);
+                if (dvVer > 0) metaBits.push(`版本: v${esc(String(dvVer))}`);
                 if (dv.verifyNote) metaBits.push(`批注: ${esc(String(dv.verifyNote))}`);
                 detailHtml = `<div class="swarm-ev-detail">
                   ${summary ? `<div class="swarm-ev-sec"><div class="swarm-ev-sec-h">摘要</div><div class="swarm-ev-full">${esc(summary)}</div></div>` : ''}

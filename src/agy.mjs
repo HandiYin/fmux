@@ -530,22 +530,34 @@ export async function listAgyModels({ force = false, execImpl = execFile } = {})
   return cachedAgyModels;
 }
 
-// Parse live status, model, reasoning effort, and background task count from the bottom status line
-// of an `agy` tmux pane, e.g.:
+// Parse live status, model, reasoning effort, and background task/subagent counts from the bottom
+// status line of an `agy` tmux pane, e.g.:
 //   "? for shortcuts                                         Gemini 4 Carbon · high"
 //   "? for shortcuts                       Gemini 4 Neon · high · 1 task(s) · /tasks"
+//   "? for shortcuts                     Gemini Neon · high · 2 subagents · /agents"
+//   "? for shortcuts   Gemini Neon · high · 1 task(s) · 2 subagents · /agents"
 //   "esc to cancel                                           Gemini 4 Neon · xhigh"
 //   "? for shortcuts                                         Orchestrator (Carbon)"
 export function parseAgyStatusBar(screen) {
   const lines = String(screen || '').split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-6);
+  const trailingTokenRe = /\s*·\s*(?:(\d+)\s+task\(s\)|(\d+)\s+subagents?|\/tasks|\/agents)\s*$/i;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     const isReady = /^\s*\?\s+for\s+shortcuts\b/i.test(line);
     const isWorking = /^\s*esc\s+to\s+(?:cancel|interrupt)\b/i.test(line)
       || /\besc\s+to\s+(?:cancel|interrupt)\b/i.test(line);
-    const taskMatch = line.match(/·\s*(\d+)\s+task\(s\)(?:\s*·\s*\/tasks)?\s*$/i);
-    const taskCount = taskMatch ? Number(taskMatch[1]) : ((isReady || isWorking) ? 0 : null);
-    const stripped = taskMatch ? line.slice(0, taskMatch.index).trimEnd() : line;
+    let stripped = line;
+    let parsedTaskCount = null;
+    let parsedSubagentCount = null;
+    while (true) {
+      const tok = stripped.match(trailingTokenRe);
+      if (!tok) break;
+      if (tok[1] !== undefined && parsedTaskCount === null) parsedTaskCount = Number(tok[1]);
+      if (tok[2] !== undefined && parsedSubagentCount === null) parsedSubagentCount = Number(tok[2]);
+      stripped = stripped.slice(0, tok.index).trimEnd();
+    }
+    const taskCount = parsedTaskCount !== null ? parsedTaskCount : ((isReady || isWorking) ? 0 : null);
+    const subagentCount = parsedSubagentCount !== null ? parsedSubagentCount : ((isReady || isWorking) ? 0 : null);
     const m = stripped.match(/(?:(?:\?\s+for\s+shortcuts|esc\s+to\s+(?:cancel|interrupt)).*?\s{2,}|\s{6,})([A-Za-z][A-Za-z0-9 .()+-]{2,48}?)(?:\s*·\s*(low|medium|high|xhigh|max))?\s*$/i);
     if (m) {
       const family = m[1].trim();
@@ -557,6 +569,7 @@ export function parseAgyStatusBar(screen) {
           display: effort ? `${family} · ${effort}` : family,
           state: isWorking ? 'working' : (isReady ? 'ready' : ''),
           taskCount,
+          subagentCount,
         };
       }
     }
@@ -567,6 +580,7 @@ export function parseAgyStatusBar(screen) {
         display: '',
         state: isWorking ? 'working' : 'ready',
         taskCount,
+        subagentCount,
       };
     }
   }

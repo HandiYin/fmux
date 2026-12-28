@@ -20,8 +20,8 @@ export const VALID_COUNCIL_PHASES = new Set(['plan', 'accept', 'general']);
 export const VALID_AUTO_COUNCIL_MODES = new Set(['commit_pr', 'all', 'off']);
 export const DEFAULT_AUTO_COUNCIL_MODE = 'commit_pr';
 
-const VERDICT_LINE_RE = /^(?:>\s*)?(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
-const VERDICT_HEADER_RE = /^(?:>\s*)?(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?:(\s*$)|(\s*[（(—\-·。.,，!！:：][^\n]*))/gim;
+const VERDICT_LINE_RE = /^(?:\*{0,2})?\[VERDICT\s*:\s*(APPROVE|REVISE|ESCALATE)\](?:\*{0,2})?\s*$/gim;
+const VERDICT_HEADER_RE = /^(?:\*{0,2})?(?:VERDICT|裁决|结论)(?:\*{0,2})?\s*[:：]\s*(?:\*{0,2})?(APPROVE|REVISE|ESCALATE|通过|驳回修改|升级人类)(?:\*{0,2})?(?:(\s*$)|(\s*[（(—\-·。.,，!！:：][^\n]*))/gim;
 const QUALIFIED_APPROVE_RE = /(?:前提|但是?|不过|条件|需(?:先|要)?(?:修|改|补|解决)|尚需|待修|暂不|不通过|驳回|修改|整改|revise|escalate|conditional|provided|pending|except|after\s+fix|if\s+fix|\bbut\b|\bhowever\b)/i;
 
 const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RESUMED)[\s:|]|<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE))/i;
@@ -173,8 +173,13 @@ export function buildAcceptanceBrief({ proposition, planCouncil = null, tasks = 
 export function parseVerdictFromText(rawText) {
   const raw = String(rawText || '').trim();
   if (!raw) return '';
-  // Strip fenced code blocks so quoted examples or diffs containing [VERDICT: APPROVE] never auto-approve!
-  const text = raw.replace(/```[\s\S]*?```/g, '').trim();
+  // Strip fenced code blocks (closed or unclosed) and Markdown blockquote lines so quoted examples never auto-approve!
+  const unfenced = raw.replace(/```[\s\S]*?```/g, '').replace(/```[\s\S]*$/g, '');
+  const text = unfenced
+    .split('\n')
+    .filter((line) => !/^\s*>/.test(line))
+    .join('\n')
+    .trim();
   if (!text) return '';
   let lastBracket = '';
   VERDICT_LINE_RE.lastIndex = 0;

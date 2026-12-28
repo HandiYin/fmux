@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { agyPresenceConversationId, createAgyAdapter, hasAgyActiveDb, inferEffortFromModel, parseAgyStatusBar, readAgyConversationTitle } from './agy.mjs';
 import { applyTaskEvent, convIdFromTranscript, runningTasks, seedTasksFromTranscript, taskNote } from './agy-tasks.mjs';
-import { formatCodexModelDisplay, parseCodexArgs, parseCodexStatusBar, readCodexDefaults } from './codex.mjs';
+import { formatCodexModelDisplay, parseCodexArgs, parseCodexBackgroundCount, parseCodexStatusBar, readCodexDefaults } from './codex.mjs';
 import { CodexBindingStore } from './codex-bindings.mjs';
 import { pick } from './match.mjs';
 import { findAgent, procArgs, snapshot } from './procs.mjs';
@@ -348,8 +348,17 @@ export class Registry extends EventEmitter {
 
     const detected = await this.detectStatus(pane, snap, kind, meta);
     let { status, note } = detected;
-    const { dialog, footer, statusBar } = detected;
-    s.footerTaskCount = (kind === 'agy' && typeof statusBar?.taskCount === 'number') ? statusBar.taskCount : null;
+    const { dialog, footer, statusBar, codexBar } = detected;
+    const codexBgCount = kind === 'codex'
+      ? (typeof codexBar?.backgroundCount === 'number' ? codexBar.backgroundCount : 0)
+      : 0;
+    const agyHasFooterCount = kind === 'agy' && (typeof statusBar?.taskCount === 'number' || typeof statusBar?.subagentCount === 'number');
+    const agyFooterBgCount = agyHasFooterCount
+      ? ((typeof statusBar?.taskCount === 'number' ? statusBar.taskCount : 0) + (typeof statusBar?.subagentCount === 'number' ? statusBar.subagentCount : 0))
+      : null;
+    s.footerTaskCount = kind === 'agy'
+      ? agyFooterBgCount
+      : (kind === 'codex' ? (codexBgCount > 0 ? codexBgCount : null) : null);
     if (footer) {
       s.modelFamily = footer.family;
       s.effort = footer.effort;
@@ -370,21 +379,27 @@ export class Registry extends EventEmitter {
     } else if (s.model && !s.effort) {
       s.effort = inferEffortFromModel(s.model);
     }
-    // Reconcile ghost running tasks when agy's authoritative footer confirms 0 active tasks.
-    if (kind === 'agy' && statusBar?.taskCount === 0 && s.tasks?.size) {
-      const now = Date.now();
-      let reconciled = false;
-      for (const t of s.tasks.values()) {
-        if (t.status === 'running' && now - (t.lastTickAt || t.startedAt || 0) >= 12000) {
-          t.status = 'done';
-          t.endedAt = now;
-          if (!t.summary) t.summary = '后台任务已结束';
-          reconciled = true;
+    // Reconcile ghost running tasks independently by kind when agy's authoritative footer confirms 0 active tasks/subagents.
+    if (kind === 'agy' && s.tasks?.size) {
+      const zeroTasks = statusBar?.taskCount === 0;
+      const zeroSubagents = statusBar?.subagentCount === 0;
+      if (zeroTasks || zeroSubagents) {
+        const now = Date.now();
+        let reconciled = false;
+        for (const t of s.tasks.values()) {
+          if (t.status !== 'running' || now - (t.lastTickAt || t.startedAt || 0) < 12000) continue;
+          const isSubagent = t.kind === 'subagent';
+          if ((isSubagent && zeroSubagents) || (!isSubagent && zeroTasks)) {
+            t.status = 'done';
+            t.endedAt = now;
+            if (!t.summary) t.summary = isSubagent ? '后台子代理已结束' : '后台任务已结束';
+            reconciled = true;
+          }
         }
-      }
-      if (reconciled) {
-        syncSubagentMetrics(s);
-        this.emit('task_update', s, { type: 'task_reconcile' });
+        if (reconciled) {
+          syncSubagentMetrics(s);
+          this.safeEmit('task_update', s, { type: 'task_reconcile' });
+        }
       }
     }
     // 1) Startup grace right after WebMUX/router delivers a prompt (prevents READY->RUNNING->READY dip).
@@ -415,11 +430,18 @@ export class Registry extends EventEmitter {
     }
     const bgRunning = runningTasks(s);
     const bgCount = Math.max(bgRunning.length, s.footerTaskCount || 0);
+    const fallbackBgNote = () => {
+      if (kind === 'codex' && codexBgCount > 0) return `后台终端 ${codexBgCount} 个`;
+      if (kind === 'agy' && statusBar?.subagentCount > 0 && !(statusBar?.taskCount > 0)) {
+        return `后台子代理 ${statusBar.subagentCount} 个`;
+      }
+      return `后台任务 ${bgCount} 个`;
+    };
     if (status === 'idle' && bgCount > 0) {
       status = 'background';
-      note = taskNote(s) || `后台任务 ${bgCount} 个`;
+      note = taskNote(s) || fallbackBgNote();
     } else if (bgCount > 0 && !note) {
-      note = taskNote(s) || `后台任务 ${bgCount} 个`;
+      note = taskNote(s) || fallbackBgNote();
     }
     s.note = note || (kind === 'codex' && !s.transcript ? '未定位到回复记录，请用 /rename 设置唯一会话名；可点「终端」查看回复。' : '');
     s.dialog = dialog;
@@ -450,14 +472,40 @@ export class Registry extends EventEmitter {
     this.codexBindings.checkpoint(s);
   }
 
+  safeEmit(event, ...args) {
+    const listeners = this.listeners(event);
+    for (const fn of listeners) {
+      try {
+        const res = fn(...args);
+        if (res && typeof res.then === 'function') {
+          res.catch((err) => {
+            log('warn', 'registry.listener_async_error', { event, message: err?.message || String(err) });
+          });
+        }
+      } catch (err) {
+        log('warn', 'registry.listener_error', { event, message: err?.message || String(err) });
+      }
+    }
+  }
+
   applyTranscriptEvents(s, events) {
     let sawTurnEnd = false;
+    const endedTurns = [];
     for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
       if (ev.type === 'user') {
+        sawTurnEnd = false;
+        if (s.turn && s.turn.ended) {
+          endedTurns.push(s.turn);
+          s.turn = null;
+        }
         s.lastPrompt = ev.text;
+        s.lastTurnText = '';
         s.stoppedAt = 0;
-        if (!s.turn || s.turn.ended) s.turn = newTurn(s);
+        if (!s.turn) s.turn = newTurn(s);
         s.turn.prompt = ev.text;
+        s.turn.texts = [];
+        s.turn.finalText = '';
         s.turn.inProgress = true;
         s.turn.ended = false;
         s.lastActivityAt = Date.now();
@@ -480,7 +528,7 @@ export class Registry extends EventEmitter {
             }
           }
           syncSubagentMetrics(s);
-          this.emit('task_update', s, ev);
+          this.safeEmit('task_update', s, ev);
         }
         continue;
       }
@@ -506,17 +554,25 @@ export class Registry extends EventEmitter {
         if (s.turn) {
           s.turn.inProgress = false;
           s.turn.ended = true;
+          s.turn.endedAt = Date.now();
+          s.turn.finalText = s.turn.texts.length ? s.turn.texts[s.turn.texts.length - 1] : '';
         }
         s.sentAt = 0;
         s.lastActivityAt = 0;
         continue;
       }
-      if (!s.turn || s.turn.ended) s.turn = newTurn(s);
+      sawTurnEnd = false;
+      if (s.turn && s.turn.ended) {
+        endedTurns.push(s.turn);
+        s.turn = null;
+      }
+      if (!s.turn) s.turn = newTurn(s);
       s.turn.inProgress = true;
       s.turn.ended = false;
       s.lastActivityAt = Date.now();
       if (ev.type === 'text') {
         s.lastText = ev.text;
+        s.lastTurnText = ev.text;
         s.turn.texts.push(ev.text);
         if (s.turn.texts.length > MAX_TURN_TEXTS) s.turn.texts.shift();
       } else if (ev.type === 'thinking') {
@@ -529,7 +585,10 @@ export class Registry extends EventEmitter {
         s.turn.lastTool = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
       }
     }
-    if (events.length) this.emit('output', s, events);
+    if (events.length) this.safeEmit('output', s, events);
+    for (const finished of endedTurns) {
+      this.safeEmit('turn_end', s, finished);
+    }
     return sawTurnEnd;
   }
 
@@ -557,7 +616,11 @@ export class Registry extends EventEmitter {
     const mainScreen = kind === 'agy' ? screen.replace(/^[ \t]*┃[^\n]*(?:\n|$)/gm, '') : screen;
     const dialog = findDialog(mainScreen);
     const statusBar = kind === 'agy' ? parseAgyStatusBar(screen) : null;
-    const codexBar = kind === 'codex' ? parseCodexStatusBar(screen) : null;
+    const rawCodexBar = kind === 'codex' ? parseCodexStatusBar(screen) : null;
+    const codexBgCount = kind === 'codex' ? parseCodexBackgroundCount(screen) : 0;
+    const codexBar = kind === 'codex'
+      ? (rawCodexBar ? { ...rawCodexBar, backgroundCount: codexBgCount } : { backgroundCount: codexBgCount })
+      : null;
     const footer = statusBar?.family
       ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display }
       : (codexBar?.family ? { family: codexBar.family, effort: codexBar.effort, display: codexBar.display } : null);
@@ -566,7 +629,7 @@ export class Registry extends EventEmitter {
     else if (kind === 'agy' && statusBar?.state === 'working') status = 'working';
     else if (kind === 'agy' && statusBar?.state === 'ready') status = 'idle';
     else status = looksWorking(mainScreen) ? 'working' : 'idle';
-    return { status, note: '', dialog, footer, statusBar };
+    return { status, note: '', dialog, footer, statusBar: kind === 'codex' ? codexBar : statusBar, codexBar };
   }
 
   async followTranscript(s, kind, meta) {
@@ -696,8 +759,8 @@ export class Registry extends EventEmitter {
       s.turn.worked = true;
     }
     if (silent || previous === null) return;
-    this.emit('status', s, previous);
-    if (status === 'blocked') this.emit('blocked', s);
+    this.safeEmit('status', s, previous);
+    if (status === 'blocked') this.safeEmit('blocked', s);
     // Also when the agent exits to the shell in the middle of a turn.
     const active = (st) => st === 'working' || st === 'blocked';
     if (emitTurnEnd && active(previous) && !active(status)) this.endTurn(s);
@@ -707,6 +770,7 @@ export class Registry extends EventEmitter {
     const turn = s.turn || newTurn(s);
     s.turn = null;
     turn.endedAt = Date.now();
-    this.emit('turn_end', s, turn);
+    turn.finalText = Array.isArray(turn.texts) && turn.texts.length ? turn.texts[turn.texts.length - 1] : '';
+    this.safeEmit('turn_end', s, turn);
   }
 }

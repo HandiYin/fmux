@@ -67,12 +67,123 @@ function normalizeArrayField(team, key, cap) {
   team[key] = raw.length > cap ? raw.slice(-cap) : raw;
 }
 
+function normalizeVerificationSource(source, fallback = '') {
+  const s = cleanId(source);
+  if (s === 'manual' || s === 'auto_report' || s === 'council_accept') return s;
+  return fallback;
+}
+
+function getVerifyVersion(entry) {
+  const direct = Number(entry?.verifyVersion);
+  if (Number.isInteger(direct) && direct >= 0) return direct;
+  const nested = Number(entry?.verification?.verifyVersion);
+  if (Number.isInteger(nested) && nested >= 0) return nested;
+  return 0;
+}
+
+function addUnfoldedRelation(team, actor, taskId, evidenceId) {
+  const cleanActor = cleanId(actor) || 'supervisor';
+  const cleanTask = cleanId(taskId);
+  const cleanEv = cleanId(evidenceId);
+  if (!cleanEv) return false;
+  if (!isObject(team.evidenceUnfolded)) team.evidenceUnfolded = {};
+  if (!isObject(team.evidenceUnfolded[cleanActor])) team.evidenceUnfolded[cleanActor] = {};
+  const existing = Array.isArray(team.evidenceUnfolded[cleanActor][cleanTask])
+    ? team.evidenceUnfolded[cleanActor][cleanTask]
+    : [];
+  if (existing.includes(cleanEv)) {
+    team.evidenceUnfolded[cleanActor][cleanTask] = existing;
+    return false;
+  }
+  existing.push(cleanEv);
+  team.evidenceUnfolded[cleanActor][cleanTask] = existing;
+  return true;
+}
+
+function hasUnfoldedRelation(team, actor, taskId, evidenceId) {
+  const cleanActor = cleanId(actor);
+  const cleanTask = cleanId(taskId);
+  const cleanEv = cleanId(evidenceId);
+  if (!cleanActor || !cleanEv || !isObject(team.evidenceUnfolded)) return false;
+  const byTask = team.evidenceUnfolded[cleanActor];
+  if (!isObject(byTask)) return false;
+  if (cleanTask) {
+    const list = byTask[cleanTask];
+    return Array.isArray(list) ? list.includes(cleanEv) : (list instanceof Set ? list.has(cleanEv) : false);
+  }
+  for (const list of Object.values(byTask)) {
+    if (Array.isArray(list) && list.includes(cleanEv)) return true;
+    if (list instanceof Set && list.has(cleanEv)) return true;
+  }
+  return false;
+}
+
+function normalizeUnfoldedMap(team) {
+  const out = {};
+  const raw = team.evidenceUnfolded;
+  if (isObject(raw)) {
+    for (const [actorKey, value] of Object.entries(raw)) {
+      const cleanActor = cleanId(actorKey);
+      if (!cleanActor || !isObject(value)) continue;
+      if (!out[cleanActor]) out[cleanActor] = {};
+      for (const [taskKey, ids] of Object.entries(value)) {
+        const cleanTask = cleanId(taskKey);
+        const src = Array.isArray(ids) ? ids : (ids instanceof Set ? [...ids] : []);
+        const dest = Array.isArray(out[cleanActor][cleanTask]) ? out[cleanActor][cleanTask] : [];
+        const seen = new Set(dest);
+        for (const rawId of src) {
+          const id = cleanId(rawId);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          dest.push(id);
+        }
+        if (dest.length) out[cleanActor][cleanTask] = dest;
+      }
+    }
+  }
+  team.evidenceUnfolded = out;
+  // Backward-compatible migration from rolling evidenceUse log.
+  for (const use of team.evidenceUse) {
+    if (use && use.action === 'unfold' && use.evidenceId) {
+      addUnfoldedRelation(team, use.actor || 'supervisor', use.taskId || '', use.evidenceId);
+    }
+  }
+}
+
+function normalizeCiteCounts(team) {
+  const out = {};
+  const raw = team.evidenceCiteCounts;
+  if (isObject(raw)) {
+    for (const [rawId, val] of Object.entries(raw)) {
+      const id = cleanId(rawId);
+      const n = Number(val);
+      if (id && Number.isFinite(n) && n > 0) out[id] = Math.trunc(n);
+    }
+  }
+  // Backward-compatible migration: never drop historical cite counts from rolling log.
+  const useCounts = {};
+  for (const use of team.evidenceUse) {
+    if (use && use.action === 'cited' && use.evidenceId) {
+      const id = cleanId(use.evidenceId);
+      if (!id) continue;
+      useCounts[id] = (useCounts[id] || 0) + 1;
+    }
+  }
+  for (const [id, count] of Object.entries(useCounts)) {
+    const prev = out[id] || 0;
+    if (count > prev) out[id] = count;
+  }
+  team.evidenceCiteCounts = out;
+}
+
 export function ensureSwarmContainers(team) {
   if (!isObject(team)) return team;
   normalizeArrayField(team, 'evidence', EVIDENCE_CAP);
   normalizeArrayField(team, 'evidenceUse', EVIDENCE_USE_CAP);
   normalizeArrayField(team, 'inbox', INBOX_CAP);
   normalizeArrayField(team, 'swarmEvents', SWARM_EVENTS_CAP);
+  normalizeUnfoldedMap(team);
+  normalizeCiteCounts(team);
   const cursors = {};
   if (isObject(team.inboxCursors)) {
     for (const [key, value] of Object.entries(team.inboxCursors)) {
@@ -83,6 +194,7 @@ export function ensureSwarmContainers(team) {
   team.inboxCursors = cursors;
   let maxSeq = 0;
   for (const entry of team.evidence) {
+    entry.verifyVersion = getVerifyVersion(entry);
     const explicit = Number(entry?.seq);
     if (Number.isFinite(explicit) && explicit > maxSeq) maxSeq = Math.floor(explicit);
     const m = /-(\d+)$/.exec(String(entry?.id || ''));
@@ -104,6 +216,7 @@ function cloneVerification(verification) {
 function cloneEvidenceEntry(entry) {
   return {
     ...entry,
+    verifyVersion: getVerifyVersion(entry),
     artifacts: Array.isArray(entry.artifacts) ? [...entry.artifacts] : [],
     verification: cloneVerification(entry.verification),
     snapshot: isObject(entry.snapshot) ? { ...entry.snapshot } : {},
@@ -247,6 +360,7 @@ export function admitEvidence(
       verifiedAt: 0,
       verifyNote: '',
     },
+    verifyVersion: 0,
     versionTag: `len:${rawLen}:${ts}`,
     ts,
   };
@@ -266,7 +380,7 @@ export function admitEvidence(
 
 export function queryEvidence(
   team,
-  { actor = 'supervisor', taskId = '', query = '', id = '', limit = EVIDENCE_DEFAULT_LIMIT, now = Date.now() } = {},
+  { actor = 'supervisor', taskId = '', query = '', id = '', limit = EVIDENCE_DEFAULT_LIMIT, readOnly = false, now = Date.now() } = {},
 ) {
   requireTeam(team);
   ensureSwarmContainers(team);
@@ -274,18 +388,22 @@ export function queryEvidence(
   const cleanActor = cleanId(actor) || 'supervisor';
   const cleanTask = cleanId(taskId);
   const cleanIdValue = cleanId(id);
+  const isReadOnly = Boolean(readOnly);
 
   if (cleanIdValue) {
     const entry = team.evidence.find((e) => e && String(e.id) === cleanIdValue);
-    if (!entry) return { entries: [], total: 0, rule: EVIDENCE_QUERY_RULE };
-    pushEvidenceUse(team, {
-      actor: cleanActor,
-      taskId: cleanTask,
-      evidenceId: cleanIdValue,
-      action: 'unfold',
-      ts,
-    });
-    return { entries: [cloneEvidenceEntry(entry)], total: 1, rule: EVIDENCE_QUERY_RULE };
+    if (!entry) return { entries: [], total: 0, rule: EVIDENCE_QUERY_RULE, dirty: false };
+    if (!isReadOnly) {
+      addUnfoldedRelation(team, cleanActor, cleanTask, cleanIdValue);
+      pushEvidenceUse(team, {
+        actor: cleanActor,
+        taskId: cleanTask,
+        evidenceId: cleanIdValue,
+        action: 'unfold',
+        ts,
+      });
+    }
+    return { entries: [cloneEvidenceEntry(entry)], total: 1, rule: EVIDENCE_QUERY_RULE, dirty: !isReadOnly };
   }
 
   const q = String(query ?? '').trim().toLowerCase();
@@ -301,15 +419,27 @@ export function queryEvidence(
     }
     matched.push(entry);
   }
-  const entries = matched.slice(0, lim).map((entry) => {
-    pushEvidenceUse(team, {
-      actor: cleanActor,
-      taskId: cleanTask,
-      evidenceId: entry.id,
-      action: 'preview',
-      ts,
-    });
+  if (!matched.length) {
+    return { entries: [], total: 0, rule: EVIDENCE_QUERY_RULE, dirty: false };
+  }
+  const selected = matched.slice(0, lim);
+  let dirty = false;
+  const entries = selected.map((entry) => {
+    if (!isReadOnly) {
+      pushEvidenceUse(team, {
+        actor: cleanActor,
+        taskId: cleanTask,
+        evidenceId: entry.id,
+        action: 'preview',
+        ts,
+      });
+      dirty = true;
+    }
     const { preview, previewTruncated } = makePreview(evidencePreviewSource(entry), PREVIEW_MAX);
+    const unfoldTaskId = cleanTask || cleanId(entry.taskId);
+    const unfoldCommand = unfoldTaskId
+      ? `fmuxctl team evidence --id ${entry.id} --task ${unfoldTaskId}`
+      : `fmuxctl team evidence --id ${entry.id}`;
     return {
       id: entry.id,
       taskId: entry.taskId || '',
@@ -318,12 +448,15 @@ export function queryEvidence(
       preview,
       previewTruncated,
       unfoldHint: `fmuxctl team evidence --id ${entry.id}`,
+      unfoldTaskId,
+      unfoldCommand,
       verification: cloneVerification(entry.verification),
+      verifyVersion: getVerifyVersion(entry),
       versionTag: entry.versionTag || '',
       ts: Number(entry.ts || 0),
     };
   });
-  return { entries, total: matched.length, rule: EVIDENCE_QUERY_RULE };
+  return { entries, total: matched.length, rule: EVIDENCE_QUERY_RULE, dirty };
 }
 
 export function citeEvidence(team, { actor = '', taskId = '', ids = [], now = Date.now() } = {}) {
@@ -348,15 +481,12 @@ export function citeEvidence(team, { actor = '', taskId = '', ids = [], now = Da
   }
 
   for (const id of list) {
-    const unfolded = team.evidenceUse.some((use) => use
-      && use.action === 'unfold'
-      && String(use.actor || '') === cleanActor
-      && String(use.evidenceId || '') === id
-      && (!cleanTask || String(use.taskId || '') === cleanTask));
+    const unfolded = hasUnfoldedRelation(team, cleanActor, cleanTask, id);
     if (!unfolded) throw new Error(`Unfold evidence before citing: ${id}`);
   }
 
   for (const id of list) {
+    team.evidenceCiteCounts[id] = (Number(team.evidenceCiteCounts[id]) || 0) + 1;
     pushEvidenceUse(team, {
       actor: cleanActor,
       taskId: cleanTask,
@@ -370,7 +500,7 @@ export function citeEvidence(team, { actor = '', taskId = '', ids = [], now = Da
 
 export function verifyEvidence(
   team,
-  { id = '', verifiedBy = 'supervisor', verdict = '', note = '', now = Date.now() } = {},
+  { id = '', verifiedBy = 'supervisor', verdict = '', note = '', expectedVersion = undefined, verificationSource = 'manual', now = Date.now() } = {},
 ) {
   requireTeam(team);
   ensureSwarmContainers(team);
@@ -381,17 +511,45 @@ export function verifyEvidence(
   }
   const entry = team.evidence.find((e) => e && String(e.id) === cleanIdValue);
   if (!entry) throw new Error(`Unknown evidence id: ${cleanIdValue}`);
+  const currentVersion = getVerifyVersion(entry);
+  if (expectedVersion !== undefined && expectedVersion !== null && expectedVersion !== '') {
+    const expected = Number(expectedVersion);
+    if (!Number.isInteger(expected) || expected < 0) {
+      const err = new Error(`Invalid expectedVersion: ${expectedVersion}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (expected !== currentVersion) {
+      const err = new Error(`Evidence version conflict for ${cleanIdValue}: expected v${expected}, current v${currentVersion}`);
+      err.statusCode = 409;
+      err.code = 'EVIDENCE_VERSION_CONFLICT';
+      err.expectedVersion = expected;
+      err.currentVersion = currentVersion;
+      err.entry = cloneEvidenceEntry(entry);
+      throw err;
+    }
+  }
   const ts = normalizeNow(now);
+  const nextVersion = currentVersion + 1;
+  const source = normalizeVerificationSource(verificationSource, 'manual');
   if (!isObject(entry.verification)) entry.verification = {};
   entry.verification.status = verdict;
   entry.verification.verifiedBy = cleanId(verifiedBy) || 'supervisor';
   entry.verification.verifiedAt = ts;
   entry.verification.verifyNote = String(note ?? '');
+  entry.verification.verificationSource = source;
+  entry.verifyVersion = nextVersion;
   recordSwarmEvent(team, {
     kind: 'evidence_verified',
     actor: entry.verification.verifiedBy,
     summary: `Evidence ${cleanIdValue} ${verdict}${entry.verification.verifyNote ? `: ${entry.verification.verifyNote}` : ''}`,
-    meta: { evidenceId: cleanIdValue, verdict, verifiedBy: entry.verification.verifiedBy },
+    meta: {
+      evidenceId: cleanIdValue,
+      verdict,
+      verifiedBy: entry.verification.verifiedBy,
+      verificationSource: source,
+      verifyVersion: nextVersion,
+    },
     now: ts,
   });
   return cloneEvidenceEntry(entry);
@@ -400,7 +558,7 @@ export function verifyEvidence(
 export function autoVerifyEvidenceForTasks(
   team,
   taskIds,
-  { verifiedBy = 'supervisor', note = '', now = Date.now() } = {},
+  { verifiedBy = 'supervisor', note = '', evidenceIds = null, verificationSource = 'auto_report', now = Date.now() } = {},
 ) {
   requireTeam(team);
   ensureSwarmContainers(team);
@@ -411,6 +569,15 @@ export function autoVerifyEvidenceForTasks(
       .filter(Boolean),
   );
   if (!wanted.size) return { ok: true, verifiedIds: [], count: 0 };
+  let wantedEvidenceIds = null;
+  if (evidenceIds !== null && evidenceIds !== undefined) {
+    const rawEv = evidenceIds instanceof Set
+      ? [...evidenceIds]
+      : (Array.isArray(evidenceIds) ? evidenceIds : [evidenceIds]);
+    wantedEvidenceIds = new Set(rawEv.map((v) => cleanId(v)).filter(Boolean));
+    if (!wantedEvidenceIds.size) return { ok: true, verifiedIds: [], count: 0 };
+  }
+  const source = normalizeVerificationSource(verificationSource, 'auto_report');
   const ts = normalizeNow(now);
   const actor = cleanId(verifiedBy) || 'supervisor';
   const cleanNote = String(note ?? '').trim().slice(0, 300);
@@ -420,15 +587,33 @@ export function autoVerifyEvidenceForTasks(
     if (entry.verification.status !== 'unverified') continue;
     const entryTaskId = cleanId(entry.taskId).toUpperCase();
     if (!entryTaskId || !wanted.has(entryTaskId)) continue;
+    if (wantedEvidenceIds && !wantedEvidenceIds.has(cleanId(entry.id))) continue;
+    if (source === 'auto_report') {
+      const outcome = cleanId(entry.outcome || entry.snapshot?.outcome).toLowerCase();
+      if (outcome === 'blocked') continue;
+      if (entry.verification.provenance === 'manual_api_submission') continue;
+    }
+    const nextVersion = getVerifyVersion(entry) + 1;
     entry.verification.status = 'verified';
     entry.verification.verifiedBy = actor;
     entry.verification.verifiedAt = ts;
     entry.verification.verifyNote = cleanNote;
+    entry.verification.verificationSource = source;
+    entry.verifyVersion = nextVersion;
+    const sourceLabel = source === 'council_accept' ? 'council_accept' : (source === 'manual' ? 'manual' : 'auto_report');
     recordSwarmEvent(team, {
       kind: 'evidence_verified',
       actor,
-      summary: `Evidence ${entry.id} verified (auto by ${actor})${cleanNote ? `: ${cleanNote}` : ''}`,
-      meta: { evidenceId: entry.id, verdict: 'verified', verifiedBy: actor, auto: true, taskId: entryTaskId },
+      summary: `Evidence ${entry.id} verified (${sourceLabel} by ${actor})${cleanNote ? `: ${cleanNote}` : ''}`,
+      meta: {
+        evidenceId: entry.id,
+        verdict: 'verified',
+        verifiedBy: actor,
+        auto: source !== 'manual',
+        verificationSource: source,
+        verifyVersion: nextVersion,
+        taskId: entryTaskId,
+      },
       now: ts,
     });
     verifiedIds.push(entry.id);
@@ -562,7 +747,8 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
     else if (status === 'rejected') rejectedCount += 1;
   }
   const unverifiedCount = evidenceTotal - verifiedCount - rejectedCount;
-  const citationCount = team.evidenceUse.filter((use) => use?.action === 'cited').length;
+  const citationCount = Object.values(team.evidenceCiteCounts || {})
+    .reduce((acc, n) => acc + (Number.isFinite(Number(n)) && Number(n) > 0 ? Math.trunc(Number(n)) : 0), 0);
   const recentEvidence = team.evidence
     .slice(-SUMMARY_RECENT_EVIDENCE)
     .reverse()
@@ -572,7 +758,10 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
       owner: entry.owner || '',
       title: entry.title || '',
       preview: makePreview(evidencePreviewSource(entry), PREVIEW_MAX).preview,
-      verification: cloneVerification(entry.verification),
+      verification: {
+        ...cloneVerification(entry.verification),
+        verifyVersion: getVerifyVersion(entry),
+      },
       ts: Number(entry.ts || 0),
     }));
 

@@ -7,7 +7,7 @@ import { createCodexLocator } from './codex-transcript.mjs';
 import { createDshLocator, dshAdapter, readZstdText } from './dsh.mjs';
 import { parseJsonLines, parseJsonLinesWithOffsets, readTailSlice, readTailSliceWithMeta } from './jsonl.mjs';
 import { procCwd, procStartMs } from './procs.mjs';
-import { oneLine } from './util.mjs';
+import { log, oneLine } from './util.mjs';
 export { readClaudeMeta };
 
 // Each adapter turns one transcript line (parsed JSON) into zero or more events:
@@ -37,8 +37,39 @@ function parseArgs(raw) {
   }
 }
 
+const CLAUDE_INTERNAL_TAG_RE = /^<(?:local-command-|command-name|command-message|command-args|command-stdout|command-stderr|system-reminder|task-notification|teammate-message|bash-input|bash-stdout|bash-stderr|user-prompt-submit-hook)/i;
+const CLAUDE_APP_WRAPPER_RE = /^<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE)\b/i;
+
+function extractClaudeUserText(rawContent) {
+  let raw = '';
+  if (typeof rawContent === 'string') {
+    raw = rawContent;
+  } else if (Array.isArray(rawContent)) {
+    const textParts = [];
+    for (const b of rawContent) {
+      if (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string') {
+        textParts.push(b.text);
+      }
+    }
+    raw = textParts.join('\n');
+  } else {
+    return '';
+  }
+  const pasted = [];
+  let text = raw.replace(/<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g, (_, inner) => {
+    pasted.push(inner.trim());
+    return ' ';
+  }).trim();
+  if (!text) text = pasted.join('\n').trim();
+  if (!text) return '';
+  if (CLAUDE_INTERNAL_TAG_RE.test(text)) return '';
+  if (text.startsWith('<') && !CLAUDE_APP_WRAPPER_RE.test(text)) return '';
+  return text;
+}
+
 export const adapters = {
   claude(d) {
+    if (!d || typeof d !== 'object') return [];
     if (d.isSidechain) return [];
     if (d.type === 'assistant') {
       const out = [];
@@ -62,31 +93,48 @@ export const adapters = {
           });
         }
       }
-      for (const b of d.message?.content || []) {
-        if (b.type === 'thinking' && b.thinking?.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
-        else if (b.type === 'text' && b.text?.trim()) out.push({ type: 'text', text: b.text.trim() });
-        else if (b.type === 'tool_use') out.push({ type: 'tool', name: b.name, summary: toolSummary(b.input) });
+      const content = Array.isArray(d.message?.content) ? d.message.content : [];
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
+        else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.push({ type: 'text', text: b.text.trim() });
+        else if (b.type === 'tool_use') {
+          const ev = { type: 'tool', name: b.name, summary: toolSummary(b.input) };
+          if (typeof b.id === 'string' && b.id) ev.id = b.id;
+          out.push(ev);
+        }
       }
       return out;
     }
-    if (d.type === 'user' && !d.isMeta && typeof d.message?.content === 'string') {
-      // A multi-line paste is wrapped in <pasted_content>. The prompt is what was typed around it,
-      // or the paste itself when nothing was typed.
-      const pasted = [];
-      let text = d.message.content.replace(/<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g, (_, inner) => {
-        pasted.push(inner.trim());
-        return ' ';
-      }).trim();
-      if (!text) text = pasted.join('\n');
-      // Slash-command echoes and injected notices are wrapped in tags; a typed prompt is not.
-      return text && !text.startsWith('<') ? [{ type: 'user', text }] : [];
+    if (d.type === 'user' && !d.isMeta) {
+      const content = d.message?.content;
+      const results = [];
+      if (Array.isArray(content)) {
+        for (const b of content) {
+          if (b && typeof b === 'object' && b.type === 'tool_result') {
+            const hasId = typeof b.tool_use_id === 'string' && b.tool_use_id.length > 0;
+            const hasErrFlag = typeof b.is_error === 'boolean';
+            if (hasId || hasErrFlag) {
+              results.push({
+                type: 'tool_result',
+                toolUseId: hasId ? b.tool_use_id : '',
+                isError: b.is_error === true,
+              });
+            }
+          }
+        }
+      }
+      const text = extractClaudeUserText(content);
+      if (text) return [{ type: 'user', text }, ...results];
+      return results;
     }
     if (d.type === 'system' && d.subtype === 'turn_duration') return [{ type: 'turn_end', durationMs: d.durationMs }];
     return [];
   },
 
   codex(d) {
-    const p = d.payload || {};
+    if (!d || typeof d !== 'object') return [];
+    const p = d.payload && typeof d.payload === 'object' ? d.payload : {};
     if (d.type === 'turn_context') {
       const model = String(p.model || '').trim();
       const effort = String(p.effort || p.reasoning_effort || p.collaboration_mode?.settings?.reasoning_effort || '').trim().toLowerCase();
@@ -112,7 +160,12 @@ export const adapters = {
         return text ? [{ type: 'thinking', text }] : [];
       }
       if (p.type === 'message' && p.role === 'assistant') {
-        const text = (p.content || []).filter((c) => c.type === 'output_text').map((c) => c.text).join('').trim();
+        const content = Array.isArray(p.content) ? p.content : [];
+        const text = content
+          .filter((c) => c && typeof c === 'object' && c.type === 'output_text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('')
+          .trim();
         return text ? [{ type: 'text', text }] : [];
       }
       if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call') {
@@ -151,10 +204,15 @@ export const adapters = {
       if (p.type === 'agent_reasoning' && typeof p.text === 'string' && p.text.trim()) {
         return [{ type: 'thinking', text: p.text.trim() }];
       }
-      if (p.type === 'user_message' && p.message?.trim()) return [{ type: 'user', text: p.message.trim() }];
+      if (p.type === 'user_message' && typeof p.message === 'string' && p.message.trim()) return [{ type: 'user', text: p.message.trim() }];
       // Paginated-history Codex writes UserMessage items instead of user_message events.
       if (p.type === 'item_completed' && p.item?.type === 'UserMessage') {
-        const text = (p.item.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n').trim();
+        const content = Array.isArray(p.item.content) ? p.item.content : [];
+        const text = content
+          .filter((c) => c && typeof c === 'object' && c.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('\n')
+          .trim();
         return text ? [{ type: 'user', text }] : [];
       }
     }
@@ -162,20 +220,25 @@ export const adapters = {
   },
 
   pi(d) {
+    if (!d || typeof d !== 'object') return [];
     if (d.type !== 'message') return [];
-    const m = d.message || {};
+    const m = d.message && typeof d.message === 'object' ? d.message : {};
     if (m.role === 'assistant') {
       const out = [];
-      for (const b of m.content || []) {
-        if (b.type === 'thinking' && b.thinking?.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
-        else if (b.type === 'text' && b.text?.trim()) out.push({ type: 'text', text: b.text.trim() });
+      const content = Array.isArray(m.content) ? m.content : [];
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) out.push({ type: 'thinking', text: b.thinking.trim() });
+        else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.push({ type: 'text', text: b.text.trim() });
         else if (b.type === 'toolCall') out.push({ type: 'tool', name: b.name, summary: toolSummary(b.arguments) });
       }
       if (m.stopReason && m.stopReason !== 'toolUse') out.push({ type: 'turn_end' });
       return out;
     }
     if (m.role === 'user') {
-      const text = (Array.isArray(m.content) ? m.content.filter((b) => b.type === 'text').map((b) => b.text).join('') : String(m.content || '')).trim();
+      const text = (Array.isArray(m.content)
+        ? m.content.filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('')
+        : String(m.content || '')).trim();
       return text ? [{ type: 'user', text }] : [];
     }
     return [];
@@ -194,11 +257,21 @@ function extractEventId(raw) {
 }
 
 const adaptEntries = (entries, adapter) => entries.flatMap(({ raw, byteOffset = null }) => {
-  const events = adapter(raw) || [];
-  if (!events.length) return events;
-  const rawTs = raw && typeof raw === 'object'
-    ? (raw.ts ?? raw.timestamp ?? raw.created_at ?? raw.createdAt ?? raw.updatedAt ?? raw.time ?? null)
-    : null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  let rawEvents;
+  try {
+    rawEvents = adapter(raw);
+  } catch (err) {
+    log('warn', 'transcript.adapter_error', {
+      byteOffset,
+      type: typeof raw.type === 'string' ? raw.type : '',
+      message: err?.message || String(err),
+    });
+    return [];
+  }
+  const events = Array.isArray(rawEvents) ? rawEvents : [];
+  if (!events.length) return [];
+  const rawTs = raw.ts ?? raw.timestamp ?? raw.created_at ?? raw.createdAt ?? raw.updatedAt ?? raw.time ?? null;
   const eventId = extractEventId(raw);
   return events.map((ev) => {
     if (!ev || typeof ev !== 'object') return ev;
@@ -299,8 +372,10 @@ export function lastExchange(file, adapter, maxBytes = 768 * 1024) {
   const result = {};
   for (const ev of adaptLines(text, adapter)) {
     if (ev.type === 'text') result.text = ev.text;
-    else if (ev.type === 'user') result.prompt = ev.text;
-    else if (ev.type === 'model') {
+    else if (ev.type === 'user') {
+      result.prompt = ev.text;
+      result.text = '';
+    } else if (ev.type === 'model') {
       if (ev.model) result.model = ev.model;
       if (ev.effort) result.effort = ev.effort;
     }
@@ -359,10 +434,12 @@ export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
     }
     return current;
   };
+  const toolsById = new Map();
   for (const ev of events) {
     const ts = eventTs(ev);
     if (ev.type === 'user') {
       if (current) current.done = true;
+      toolsById.clear();
       current = { prompt: ev.text, texts: [], thoughts: [], tools: [], done: false, eventId: null, byteOffset: null };
       touchTurnMeta(current, ev, ts);
       turns.push(current);
@@ -376,9 +453,13 @@ export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
       t.toolCount = (Number(t.toolCount) || 0) + 1;
       const tool = { name: ev.name || 'tool', summary: ev.summary || '' };
       if (ts != null) tool.ts = ts;
+      if (typeof ev.id === 'string' && ev.id) toolsById.set(ev.id, tool);
       t.tools.push(tool);
       if (t.tools.length > 20) t.tools.shift();
       touchTurnMeta(t, ev, ts);
+    } else if (ev.type === 'tool_result') {
+      const target = (ev.toolUseId && toolsById.get(ev.toolUseId)) || null;
+      if (target) target.isError = Boolean(ev.isError);
     } else if (ev.type === 'text') {
       const t = ensure();
       t.texts.push(ev.text);

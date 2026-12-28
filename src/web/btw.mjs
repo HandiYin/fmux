@@ -224,10 +224,11 @@ export async function buildBranchLaunch(parent, cfg, { prompt = '', agyHome = de
 }
 
 export class BtwBranchManager {
-  constructor({ router, cfg, getTurnCount, agyHome = defaultAgyHome() }) {
+  constructor({ router, cfg, getTurnCount, getForkAnchor = null, agyHome = defaultAgyHome() }) {
     this.router = router;
     this.cfg = cfg;
     this.getTurnCount = getTurnCount || (() => 0);
+    this.getForkAnchor = typeof getForkAnchor === 'function' ? getForkAnchor : null;
     this.agyHome = agyHome;
     this.memMap = new Map();
     this.inflight = new Map();
@@ -363,6 +364,7 @@ export class BtwBranchManager {
         ? cleanCustom
         : makeBranchTmuxName(cleanCustom || parent.tmuxSession || parent.name, taken);
       const baseTurnCount = this.getTurnCount(parent);
+      const forkAnchor = this.getForkAnchor ? (this.getForkAnchor(parent) || {}) : {};
       const parentConvId = extractParentConvId(parent);
       const launch = await buildBranchLaunch(parent, this.cfg, { prompt, agyHome: this.agyHome, model, effort });
       let branch = null;
@@ -394,6 +396,9 @@ export class BtwBranchManager {
         forked: launch.forked,
         branchConvId: launch.branchConvId || '',
         baseTurnCount: launch.copiesOldTranscript ? baseTurnCount : 0,
+        baseEventId: launch.copiesOldTranscript ? (forkAnchor.eventId || '') : '',
+        baseByteOffset: launch.copiesOldTranscript && Number.isFinite(forkAnchor.byteOffset) ? forkAnchor.byteOffset : null,
+        baseAbsTurnCount: launch.copiesOldTranscript && Number.isFinite(forkAnchor.absTurnCount) ? forkAnchor.absTurnCount : null,
         createdAt: Date.now(),
       };
       const map = this.readMap();

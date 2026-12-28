@@ -1838,9 +1838,29 @@ function classifyChatPrompt(rawPrompt, { isReviewer = false } = {}) {
   return { kind: 'user', cleanPrompt: clean || raw, tags, foldWholeTurn: false, foldPromptOnly: false };
 }
 
+function hasTurnReplyText(t) {
+  return Boolean(t?.texts?.some((x) => String(x || '').trim()));
+}
+
+function resolveTurnFold(info, turn) {
+  const foldableSys = info.kind === 'team_event'
+    || info.kind === 'watchdog'
+    || info.kind === 'peer'
+    || info.kind === 'council_sync'
+    || info.kind === 'protocol';
+  if (foldableSys && info.foldWholeTurn && hasTurnReplyText(turn)) {
+    return { foldWholeTurn: false, foldPromptOnly: true };
+  }
+  return { foldWholeTurn: Boolean(info.foldWholeTurn), foldPromptOnly: Boolean(info.foldPromptOnly) };
+}
+
 function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTurns = 0) {
   const isReviewer = Boolean(s?.team?.isReviewer);
-  const info = classifyChatPrompt(t.prompt, { isReviewer });
+  const rawInfo = classifyChatPrompt(t.prompt, { isReviewer });
+  const fold = resolveTurnFold(rawInfo, t);
+  const info = (fold.foldWholeTurn !== rawInfo.foldWholeTurn || fold.foldPromptOnly !== rawInfo.foldPromptOnly)
+    ? { ...rawInfo, ...fold }
+    : rawInfo;
   const absIdx = omittedTurns + i;
   const sysKey = `${s.key}:${absIdx}:${String(t.prompt || '').slice(0, 32)}`;
   const chunks = [];
@@ -2232,14 +2252,9 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
       const tSig = JSON.stringify([
         omittedTurns + i,
         t.prompt || '',
-        t.thoughts?.length || 0,
-        t.thoughts?.at(-1)?.length || 0,
-        t.tools?.length || 0,
-        t.tools?.at(-1)?.name || '',
-        t.tools?.at(-1)?.summary || '',
-        t.texts?.length || 0,
-        t.texts?.at(-1)?.length || 0,
-        t.texts?.at(-1)?.slice(-32) || '',
+        t.thoughts || [],
+        (t.tools || []).map((tl) => [tl?.name || '', tl?.summary || '']),
+        t.texts || [],
         Boolean(t.done),
         isLast ? (isTurnActive ? 2 : 1) : 0,
         isLast && Boolean(pend),
@@ -2336,7 +2351,9 @@ function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
     window.PRTSVoice?.seedSpokenTurns(s.key, turns);
   } else {
     const lastTurn = turns.at(-1);
-    const lastSilent = lastTurn ? classifyChatPrompt(lastTurn.prompt, { isReviewer: Boolean(s?.team?.isReviewer) }).foldWholeTurn : false;
+    const lastSilent = lastTurn
+      ? resolveTurnFold(classifyChatPrompt(lastTurn.prompt, { isReviewer: Boolean(s?.team?.isReviewer) }), lastTurn).foldWholeTurn
+      : false;
     if (lastSilent) window.PRTSVoice?.seedSpokenTurns(s.key, turns);
     else window.PRTSVoice?.maybeAutoSpeak(s.key, turns);
   }
@@ -2620,6 +2637,39 @@ async function openModelDialog(forceRefresh = false) {
 
 let wsFetchCtrl = null;
 let prefetchTimer = null;
+const sessionReqSeq = new Map(); // session.key -> monotonic request generation shared by prefetch & foreground
+const wsTargetRev = new Map(); // session.key -> latest transcriptRev seen while a load is in flight
+const wsCatchupRetries = new Map(); // session.key -> coalesced retry count
+
+function nextSessionReqGen(key) {
+  const next = (sessionReqSeq.get(key) || 0) + 1;
+  sessionReqSeq.set(key, next);
+  return next;
+}
+
+function applyTurnsSnapshot(cache, res, baseRev, reqGen, key) {
+  if (reqGen !== sessionReqSeq.get(key)) return false;
+  if (res.unchanged) {
+    // Unchanged is valid ONLY when local cache rev still matches the baseline sent in this request.
+    return Boolean(baseRev && cache.rev === baseRev);
+  }
+  if (Array.isArray(res.turns)) {
+    const next = {
+      turns: res.turns,
+      omittedTurns: Number(res.omittedTurns || 0),
+      truncatedByBytes: Boolean(res.truncatedByBytes),
+      transcriptPath: String(res.transcriptPath || ''),
+      rev: res.rev !== undefined ? res.rev : (cache.rev || ''),
+    };
+    cache.turns = next.turns;
+    cache.omittedTurns = next.omittedTurns;
+    cache.truncatedByBytes = next.truncatedByBytes;
+    cache.transcriptPath = next.transcriptPath;
+    cache.rev = next.rev;
+    return true;
+  }
+  return false;
+}
 let prefetchRunning = false;
 
 function scheduleSessionPrefetch() {
@@ -2640,15 +2690,13 @@ function scheduleSessionPrefetch() {
       for (const s of candidates) {
         if (state.mode !== 'sessions' || s.key === state.selectedKey) break;
         const c = getSessionCache(s.key);
-        const sinceQ = c.rev ? `?since=${encodeURIComponent(c.rev)}` : '';
+        const baseRev = c.turns && c.rev ? c.rev : '';
+        const reqGen = nextSessionReqGen(s.key);
+        const sinceQ = baseRev ? `?since=${encodeURIComponent(baseRev)}` : '';
         try {
           const res = await api(`/api/session/${encodeURIComponent(s.key)}/turns${sinceQ}`);
-          if (!res.unchanged && Array.isArray(res.turns)) {
-            c.turns = res.turns;
-            c.omittedTurns = Number(res.omittedTurns || 0);
-            c.truncatedByBytes = Boolean(res.truncatedByBytes);
-          }
-          if (res.rev) c.rev = res.rev;
+          if (state.mode !== 'sessions' || s.key === state.selectedKey) break;
+          applyTurnsSnapshot(c, res, baseRev, reqGen, s.key);
         } catch {
           // ignore transient background prefetch failures
         }
@@ -2771,7 +2819,10 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
   if (s.status !== 'blocked') cache.dialog = null;
   else if (s.dialog) cache.dialog = s.dialog;
 
-  if (isLoadingSame && wsFetchCtrl && !forceFetch) return;
+  if (isLoadingSame && wsFetchCtrl && !forceFetch) {
+    if (s.transcriptRev) wsTargetRev.set(s.key, s.transcriptRev);
+    return;
+  }
 
   if (isSwitchingView) {
     resetHighlightQueue();
@@ -2790,12 +2841,13 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
     }
   }
 
-  // Skip redundant /turns HTTP fetch if transcriptRev is unchanged, turns are cached, and session is not blocked/entering!
+  // Skip redundant /turns HTTP fetch if transcriptRev is unchanged, turns are cached, SSE is connected, and session is not blocked/entering!
   const hasEntering = getEffectiveQueue(s).some((x) => x.state === 'injected');
   if (
     tabAtStart === 'chat'
     && !forceFetch
     && !isSwitchingView
+    && state.sseConnected
     && cache.turns
     && s.status !== 'blocked'
     && !hasEntering
@@ -2818,12 +2870,17 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
 
   const keyEnc = encodeURIComponent(s.key);
   const seq = ++wsRenderSeq;
+  if (s.transcriptRev) wsTargetRev.set(s.key, s.transcriptRev);
   state.lastWsFetchAt = Date.now();
   try {
     if (tabAtStart === 'chat') {
-      const sinceQ = cache.turns && cache.rev ? `?since=${encodeURIComponent(cache.rev)}` : '';
+      const baseRev = (!forceFetch && cache.turns && cache.rev) ? cache.rev : '';
+      const reqGen = nextSessionReqGen(s.key);
+      const turnsQuery = forceFetch
+        ? '?force=1'
+        : (baseRev ? `?since=${encodeURIComponent(baseRev)}` : '');
       const [turnsRes, screenData] = await Promise.all([
-        api(`/api/session/${keyEnc}/turns${sinceQ}`, fetchOpts),
+        api(`/api/session/${keyEnc}/turns${turnsQuery}`, fetchOpts),
         s.status === 'blocked' ? api(`/api/session/${keyEnc}/screen?lines=40`, fetchOpts) : Promise.resolve(null),
       ]);
       if (seq !== wsRenderSeq || state.tab !== 'chat' || state.selectedKey !== keyAtStart) return;
@@ -2836,17 +2893,27 @@ async function renderWorkspace({ forceScroll = false, forceFetch = false } = {})
         live.health = turnsRes.health;
         projectWs?.syncSessionProjectControls(live);
       }
-      if (!turnsRes.unchanged && Array.isArray(turnsRes.turns)) {
-        cache.turns = turnsRes.turns;
-        cache.omittedTurns = Number(turnsRes.omittedTurns || 0);
-        cache.truncatedByBytes = Boolean(turnsRes.truncatedByBytes);
-        cache.transcriptPath = String(turnsRes.transcriptPath || '');
-      }
-      if (turnsRes.rev !== undefined) cache.rev = turnsRes.rev;
+      applyTurnsSnapshot(cache, turnsRes, baseRev, reqGen, keyAtStart);
       cache.dialog = screenData?.dialog || (live.status === 'blocked' ? (live.dialog || null) : null);
       renderSessions();
       paintChat(live, cache.turns || [], cache.dialog, { forceScroll });
       scheduleSessionPrefetch();
+      const targetRev = wsTargetRev.get(keyAtStart) || live.transcriptRev || '';
+      if (targetRev && cache.rev !== targetRev) {
+        const retries = (wsCatchupRetries.get(keyAtStart) || 0) + 1;
+        if (retries <= 2) {
+          wsCatchupRetries.set(keyAtStart, retries);
+          setTimeout(() => {
+            if (state.selectedKey === keyAtStart && state.tab === 'chat') {
+              renderWorkspace({ forceFetch: true });
+            }
+          }, 50);
+        } else {
+          wsCatchupRetries.delete(keyAtStart);
+        }
+      } else {
+        wsCatchupRetries.delete(keyAtStart);
+      }
     } else if (tabAtStart === 'tasks') {
       const validSel = state.selectedTaskId && (s.tasks || []).some((t) => t.id === state.selectedTaskId && t.status === 'running');
       const q = validSel ? `&taskId=${encodeURIComponent(state.selectedTaskId)}` : '';
@@ -4862,8 +4929,16 @@ function openOutlinePopover(anchorEl) {
     const isReviewer = Boolean(s?.team?.isReviewer);
     const omitted = Number(getSessionCache(s.key)?.omittedTurns || 0);
     listEl.innerHTML = turns.map((t, i) => {
-      const info = classifyChatPrompt(t.prompt, { isReviewer });
-      const rawDisp = info.foldWholeTurn ? `[${info.badge}] ${info.summary}` : (info.cleanPrompt || '(无用户输入)');
+      const rawInfo = classifyChatPrompt(t.prompt, { isReviewer });
+      const info = { ...rawInfo, ...resolveTurnFold(rawInfo, t) };
+      const isSysPromptOnly = info.foldPromptOnly && (
+        info.kind === 'team_event'
+        || info.kind === 'watchdog'
+        || info.kind === 'peer'
+        || info.kind === 'council_sync'
+        || info.kind === 'protocol'
+      );
+      const rawDisp = (info.foldWholeTurn || isSysPromptOnly) ? `[${info.badge}] ${info.summary}` : (info.cleanPrompt || '(无用户输入)');
       const prompt = String(rawDisp).replace(/\s+/g, ' ').trim();
       const reply = String((t.texts || []).at(-1) || '').replace(/[#*`>\n]+/g, ' ').trim();
       return `<button type="button" class="ol-item${info.foldWholeTurn ? ' is-sys' : ''}" data-turn-idx="${i}">`
@@ -5566,10 +5641,41 @@ function setBtwOpen(open) {
   }
 }
 
+function computeBtwInheritedCut(br, turns, cacheMeta = {}) {
+  if (!Array.isArray(turns) || !turns.length) return 0;
+  const omittedTurns = Math.max(0, Number(cacheMeta.omittedTurns || 0));
+  const baseEventId = String(br?.btwBaseEventId || '').trim();
+  if (baseEventId) {
+    const idx = turns.findIndex((t) => t && t.eventId === baseEventId);
+    if (idx >= 0) return idx + 1;
+  }
+  const baseByteOffset = Number(br?.btwBaseByteOffset);
+  if (br?.btwBaseByteOffset !== null && br?.btwBaseByteOffset !== undefined && Number.isFinite(baseByteOffset) && baseByteOffset >= 0) {
+    let lastInherited = -1;
+    for (let i = 0; i < turns.length; i++) {
+      const off = turns[i]?.byteOffset;
+      if (typeof off === 'number' && Number.isFinite(off) && off <= baseByteOffset) {
+        lastInherited = i;
+      }
+    }
+    if (lastInherited >= 0) return lastInherited + 1;
+  }
+  if (!cacheMeta.truncatedByBytes && br?.btwBaseAbsTurnCount !== null && br?.btwBaseAbsTurnCount !== undefined && Number.isFinite(Number(br.btwBaseAbsTurnCount))) {
+    return Math.max(0, Math.min(turns.length, Number(br.btwBaseAbsTurnCount) - omittedTurns));
+  }
+  const baseTurnCount = Math.max(0, Number(br?.btwBaseTurnCount || 0));
+  if (baseTurnCount <= 0) return 0;
+  // When the parent transcript window already omitted earlier turns (>=80 turns), deduct omittedTurns
+  // so newly appended branch replies are never misclassified as inherited parent history.
+  if (cacheMeta.truncatedByBytes) return 0;
+  return Math.max(0, Math.min(turns.length, baseTurnCount - omittedTurns));
+}
+
 function paintBtwTurns(parent, br, turns, dialog, { forceScroll = false } = {}) {
   const list = $('btwList');
   if (!list) return;
-  const baseCut = Math.max(0, Number(br.btwBaseTurnCount || 0));
+  const cache = getBtwCache(br.key);
+  const baseCut = computeBtwInheritedCut(br, turns, cache);
   const inherited = baseCut > 0 ? turns.slice(0, Math.min(baseCut, turns.length)) : [];
   const branchTurns = baseCut > 0 ? turns.slice(Math.min(baseCut, turns.length)) : turns;
   const pending = state.btw.pendingPrompt.get(parent.key);
@@ -5579,12 +5685,17 @@ function paintBtwTurns(parent, br, turns, dialog, { forceScroll = false } = {}) 
 
   const sig = JSON.stringify([
     'chat', br.key, br.status, br.model || '', inherited.length,
-    branchTurns.map((t) => [t.prompt, t.thoughts?.length || 0, t.tools?.length || 0, t.tools?.at(-1)?.summary || '', t.texts?.length || 0, t.texts?.at(-1)?.length || 0, Boolean(t.done)]),
+    branchTurns.map((t) => [
+      t.prompt || '',
+      t.thoughts || [],
+      (t.tools || []).map((tl) => [tl?.name || '', tl?.summary || '']),
+      t.texts || [],
+      Boolean(t.done),
+    ]),
     showPending ? pending.text : '',
     brQueue.map((x) => x.text),
     dialog ? JSON.stringify(dialog) : '',
   ]);
-  const cache = getBtwCache(br.key);
   if (cache.sig === sig && list.dataset.view === `btw:${br.key}`) return;
   cache.sig = sig;
   const switched = list.dataset.view !== `btw:${br.key}`;
@@ -5717,7 +5828,7 @@ async function renderBtwPane({ forceScroll = false, forceFetch = false, syncOnly
 
   const seq = ++btwFetchSeq;
   try {
-    const sinceQ = cache.turns && cache.rev ? `?since=${encodeURIComponent(cache.rev)}` : '';
+    const sinceQ = (!forceFetch && cache.turns && cache.rev) ? `?since=${encodeURIComponent(cache.rev)}` : (forceFetch ? '?force=1' : '');
     const [turnsRes, screenRes] = await Promise.all([
       api(`/api/session/${encodeURIComponent(br.key)}/turns${sinceQ}`),
       br.status === 'blocked' ? api(`/api/session/${encodeURIComponent(br.key)}/screen?lines=40`) : Promise.resolve(null),
@@ -5725,6 +5836,9 @@ async function renderBtwPane({ forceScroll = false, forceFetch = false, syncOnly
     if (seq !== btwFetchSeq || state.selectedKey !== s.key || !state.btw.open || state.btw.view !== 'chat') return;
     if (!turnsRes.unchanged && Array.isArray(turnsRes.turns)) {
       cache.turns = turnsRes.turns;
+      cache.omittedTurns = Number(turnsRes.omittedTurns || 0);
+      cache.truncatedByBytes = Boolean(turnsRes.truncatedByBytes);
+      cache.transcriptPath = String(turnsRes.transcriptPath || '');
       const pend = state.btw.pendingPrompt.get(s.key);
       if (pend) {
         const lastTurn = turnsRes.turns[turnsRes.turns.length - 1];

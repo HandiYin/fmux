@@ -674,6 +674,9 @@ export class TeamCoordinator extends EventEmitter {
     this.peerDegradeTimers = new Map(); // `${projectId}:${councilId}` -> timer for offline peer grace expiry
     this.startupModelSyncTimer = null;
     this.watchdogTimer = null;
+    this._loadCorrupt = false;
+    this._loadError = '';
+    this._inFlightDispatches = new Set();
     this.watchdogNotified = new Map(); // `${projectId}:${sig}` -> ts
     this.watchdogRepeatCounts = new Map(); // `${projectId}:${sig}` -> emit count (capped at MAX_WATCHDOG_REPEATS)
     const cfgSyncDelay = router?.cfg?.web?.teamModelSyncDelayMs;
@@ -1290,9 +1293,25 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   load() {
-    if (!this.file || !fs.existsSync(this.file)) return;
+    if (!this.file) return;
+    let raw = '';
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        this._loadCorrupt = false;
+        this._loadError = '';
+        return;
+      }
+      this._loadCorrupt = true;
+      this._loadError = err?.message || String(err);
+      log('error', 'team.load_corrupt', { file: this.file, message: this._loadError });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      this._loadCorrupt = false;
+      this._loadError = '';
       this.manualModelOverrides.clear();
       this.data.manualModelOverrides = Array.isArray(parsed?.manualModelOverrides)
         ? [...new Set(parsed.manualModelOverrides.filter(Boolean).map(String))]
@@ -1383,7 +1402,9 @@ export class TeamCoordinator extends EventEmitter {
       }
       this.data.manualModelOverrides = [...this.manualModelOverrides];
     } catch (err) {
-      log('warn', 'team.load', { message: err.message });
+      this._loadCorrupt = true;
+      this._loadError = err?.message || String(err);
+      log('error', 'team.load_parse_corrupt', { file: this.file, message: this._loadError });
     }
   }
 
@@ -1421,6 +1442,10 @@ export class TeamCoordinator extends EventEmitter {
   }
 
   save() {
+    if (this._loadCorrupt) {
+      log('warn', 'team.save_blocked_corrupt_load', { file: this.file, error: this._loadError });
+      return;
+    }
     this._rev = (this._rev || 0) + 1;
     if (!this.file) return;
     this.compactTeamData();
@@ -2002,13 +2027,13 @@ export class TeamCoordinator extends EventEmitter {
         const prev = hadOwn ? session.__fmuxDeliveryGuard : undefined;
         session.__fmuxDeliveryGuard = guard;
         try {
-          return this.deliverToSession(session, text);
+          return this.deliverToSession(session, text, opts);
         } finally {
           if (hadOwn) session.__fmuxDeliveryGuard = prev;
           else delete session.__fmuxDeliveryGuard;
         }
       }
-      return this.deliverToSession(session, text);
+      return this.deliverToSession(session, text, opts);
     }
     if (guard) {
       const check = await guard.verify?.(session);
@@ -2578,22 +2603,44 @@ export class TeamCoordinator extends EventEmitter {
       let touched = false;
       for (const c of team.councils) {
         if (!this.isCouncilStale(c, now, staleMs, team)) continue;
-        c.status = 'closed';
-        c.decision = 'expired';
-        c.decidedBy = 'system';
-        c.decidedAt = now;
-        c.updatedAt = now;
-        c.decisionNote = '商议长期无进展且 Reviewer 已离线，系统自动归档结束';
-        this.clearCouncilNudgeTimers(c.id, projectId);
-        if (team.activeProposition && (team.activeProposition.planCouncilId === c.id || team.activeProposition.acceptCouncilId === c.id)) {
-          team.activeProposition = null;
+        const linkedToProp = Boolean(team.activeProposition && (team.activeProposition.planCouncilId === c.id || team.activeProposition.acceptCouncilId === c.id));
+        const isHardGated = Boolean(
+          linkedToProp
+          || c.gateProject
+          || c.propositionId
+          || (Array.isArray(c.taskIds) && c.taskIds.length > 0),
+        );
+        if (isHardGated) {
+          // P1 #33: Hard/gated council timeout escalates for re-review or manual decision; keep proposition & gate locked.
+          c.status = 'escalated';
+          c.decision = 'expired';
+          c.waitingOn = 'user';
+          c.decidedBy = 'system';
+          c.decidedAt = now;
+          c.updatedAt = now;
+          c.decisionNote = '硬性商议长期无进展或 Reviewer 离线，已升级等待重新评审或人工裁定（保留命题与门控锁定）';
+          this.clearCouncilNudgeTimers(c.id, projectId);
+          this.pushFeed(team, {
+            type: 'council',
+            from: 'system',
+            to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || 'Supervisor',
+            text: `过期硬性商议 ${c.id} 已升级等待重新评审/人工裁定（保留门控锁定）（${oneLine(c.topic || '', 80)}）`,
+          });
+        } else {
+          c.status = 'closed';
+          c.decision = 'expired';
+          c.decidedBy = 'system';
+          c.decidedAt = now;
+          c.updatedAt = now;
+          c.decisionNote = '商议长期无进展且 Reviewer 已离线，系统自动归档结束';
+          this.clearCouncilNudgeTimers(c.id, projectId);
+          this.pushFeed(team, {
+            type: 'council',
+            from: 'system',
+            to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || 'Supervisor',
+            text: `自动归档过期商议 ${c.id}（${oneLine(c.topic || '', 80)}）`,
+          });
         }
-        this.pushFeed(team, {
-          type: 'council',
-          from: 'system',
-          to: this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false })?.name || 'Supervisor',
-          text: `自动归档过期商议 ${c.id}（${oneLine(c.topic || '', 80)}）`,
-        });
         touched = true;
         closedCount += 1;
       }
@@ -2774,6 +2821,8 @@ export class TeamCoordinator extends EventEmitter {
           continue;
         }
         if (member.spawnedBy !== 'supervisor' || member.retired) continue;
+        // P1 #39: Never auto-retire any reviewer participating in an open council (e.g. waiting on Lead rework).
+        if (this.isReviewerInOpenCouncil(team, sid, member.name)) continue;
         const closedReviewer = member.isReviewer && !this.isReviewerInOpenCouncil(team, sid, member.name);
         if (member.retirePending || closedReviewer) {
           const liveChk = this.findVerifiedLiveForMember(team, sid, member, { projectId });
@@ -2844,12 +2893,12 @@ export class TeamCoordinator extends EventEmitter {
     }
   }
 
-  isLiveEligibleForStaleAutoRetire(live) {
+  isLiveEligibleForStaleAutoRetire(live, { queuedOnly = false } = {}) {
     if (!live) return false;
     if (live.status !== 'idle') return false;
     if (Number(live.clients || 0) !== 0) return false;
     if (runningTasks(live).length > 0 || Number(live.runningTasks || 0) > 0 || Number(live.footerTaskCount || 0) > 0) return false;
-    if (this.hasPendingQueue?.(live)) return false;
+    if (this.hasPendingQueue?.(live, { queuedOnly })) return false;
     return true;
   }
 
@@ -2909,6 +2958,11 @@ export class TeamCoordinator extends EventEmitter {
     const member = team.members?.[sid];
     // Strict rule: ONLY auto-retire Lead-spawned temporary workers; user-created sessions are ALWAYS preserved!
     if (!member || member.spawnedBy !== 'supervisor' || member.retired || member.humanTakeover) return false;
+    // P1 #39: Never schedule auto-retire for a reviewer participating in an open council.
+    if (this.isReviewerInOpenCouncil(team, sid, member.name)) {
+      this.cancelAutoRetire(projectId, sid);
+      return false;
+    }
     const ignoreStaleMs = (allowStaleTasks && this.defaultStaleTaskRetireMs > 0) ? this.defaultStaleTaskRetireMs : 0;
     if (this.hasOpenTasksForMember(team, sid, member.name, { now: Date.now(), ignoreStaleMs })) {
       this.cancelAutoRetire(projectId, sid);
@@ -2986,10 +3040,14 @@ export class TeamCoordinator extends EventEmitter {
       throw new TeamError(409, `会话「${member.name}」正由人类接管，已保留不回收。`);
     }
     const ignoreStaleMs = (allowStaleTasks && this.defaultStaleTaskRetireMs > 0) ? this.defaultStaleTaskRetireMs : 0;
+    if (auto && this.isReviewerInOpenCouncil(team, sid, member.name)) {
+      return { ok: false, skipped: 'in_open_council', worker: member.name };
+    }
     if (auto && this.hasOpenTasksForMember(team, sid, member.name, { now: Date.now(), ignoreStaleMs })) {
       return { ok: false, skipped: 'has_open_tasks', worker: member.name };
     }
-    if (auto && live && !this.isLiveEligibleForStaleAutoRetire(live)) {
+    const isClosedReviewer = Boolean(member.isReviewer && !this.isReviewerInOpenCouncil(team, sid, member.name));
+    if (auto && live && !this.isLiveEligibleForStaleAutoRetire(live, { queuedOnly: isClosedReviewer })) {
       return { ok: false, skipped: 'not_eligible', worker: member.name };
     }
     if (auto && allowStaleTasks) {
@@ -3354,7 +3412,7 @@ export class TeamCoordinator extends EventEmitter {
     return task;
   }
 
-  validateTaskDependencies(team, taskId, deps = []) {
+  validateTaskDependencies(team, taskId, deps = [], { requireExisting = false } = {}) {
     const selfId = String(taskId || '').trim().toUpperCase();
     const clean = [...new Set((Array.isArray(deps) ? deps : []).map((x) => String(x || '').trim().toUpperCase()).filter(Boolean))];
     if (selfId && clean.includes(selfId)) {
@@ -3362,6 +3420,12 @@ export class TeamCoordinator extends EventEmitter {
     }
     if (!selfId || !clean.length) return clean;
     const byId = new Map((team?.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
+    if (requireExisting) {
+      const missing = clean.filter((depId) => !byId.has(depId));
+      if (missing.length) {
+        throw new TeamError(400, `任务 ${selfId} 引用了不存在的依赖任务: ${missing.join(', ')}。`);
+      }
+    }
     const visited = new Set();
     const stack = [...clean];
     while (stack.length) {
@@ -3512,50 +3576,72 @@ export class TeamCoordinator extends EventEmitter {
     const id = String(taskId || '').trim().toUpperCase();
     const task = team.tasks.find((t) => t.id.toUpperCase() === id);
     if (!task) throw new TeamError(404, `找不到任务: ${taskId}`);
+    const touchesAssigneeOrStatus = patch.assigneeId !== undefined
+      || patch.assigneeName !== undefined
+      || patch.assignee !== undefined
+      || patch.status !== undefined
+      || Boolean(patch.resetRounds);
+    if (
+      touchesAssigneeOrStatus
+      && this.pendingTaskDeliveries instanceof Map
+      && this.pendingTaskDeliveries.has(`${project.id}:${task.id}`)
+    ) {
+      throw new TeamError(409, `任务 ${task.id} 正在派发投递中，请稍候再改派或修改状态。`);
+    }
     const prevStatus = task.status;
+
+    // P1 #25: Validate ALL fields and dependency graph on a staged copy before mutating memory!
+    const staged = { ...task, artifacts: Array.isArray(task.artifacts) ? [...task.artifacts] : [] };
     if (patch.title !== undefined) {
       const next = String(patch.title || '').trim();
       if (!next) throw new TeamError(400, '任务标题不能为空。');
-      task.title = next.slice(0, 120);
+      staged.title = next.slice(0, 120);
     }
-    if (patch.description !== undefined) task.description = String(patch.description || '').trim().slice(0, 4000);
+    if (patch.description !== undefined) staged.description = String(patch.description || '').trim().slice(0, 4000);
     if (patch.status !== undefined) {
       const st = String(patch.status || '').trim().toLowerCase();
       if (!VALID_TASK_STATUS.has(st)) throw new TeamError(400, `无效的任务状态: ${patch.status}`);
-      task.status = st;
+      staged.status = st;
     }
-    if (patch.summary !== undefined) task.summary = String(patch.summary || '').trim().slice(0, 1500);
-    if (patch.deliverable !== undefined) task.deliverable = String(patch.deliverable || '').trim().slice(0, 160);
-    if (patch.evidence !== undefined) task.evidence = String(patch.evidence || '').trim().slice(0, 600);
+    if (patch.summary !== undefined) staged.summary = String(patch.summary || '').trim().slice(0, 1500);
+    if (patch.deliverable !== undefined) staged.deliverable = String(patch.deliverable || '').trim().slice(0, 160);
+    if (patch.evidence !== undefined) staged.evidence = String(patch.evidence || '').trim().slice(0, 600);
     if (Array.isArray(patch.artifacts)) {
       const nextArts = patch.artifacts.map((x) => String(x).trim().slice(0, 260)).filter(Boolean);
-      task.artifacts = [...new Set([...(task.artifacts || []), ...nextArts])].slice(-12);
+      staged.artifacts = [...new Set([...(staged.artifacts || []), ...nextArts])].slice(-12);
     }
     if (patch.assignee !== undefined) {
       if (!patch.assignee) {
-        task.assigneeId = '';
-        task.assigneeName = '';
+        staged.assigneeId = '';
+        staged.assigneeName = '';
       } else {
         const ass = this.resolveMemberEndpoint(project, team, patch.assignee);
-        task.assigneeId = ass.id;
-        task.assigneeName = ass.name;
+        staged.assigneeId = ass.id;
+        staged.assigneeName = ass.name;
       }
     }
     if (patch.deliverTo !== undefined) {
       if (!patch.deliverTo) {
-        task.deliverToId = '';
-        task.deliverTo = '';
+        staged.deliverToId = '';
+        staged.deliverTo = '';
       } else {
         const dst = this.resolveMemberEndpoint(project, team, patch.deliverTo);
-        task.deliverToId = dst.id;
-        task.deliverTo = dst.name;
+        staged.deliverToId = dst.id;
+        staged.deliverTo = dst.name;
       }
     }
     if (Array.isArray(patch.dependsOn)) {
-      task.dependsOn = this.validateTaskDependencies(team, task.id, patch.dependsOn);
+      staged.dependsOn = this.validateTaskDependencies(team, task.id, patch.dependsOn, { requireExisting: true });
     }
-    if (patch.resetRounds) task.rounds = 0;
-    task.updatedAt = Date.now();
+    if (patch.resetRounds) staged.rounds = 0;
+    staged.mutationVersion = (Number(task.mutationVersion) || 0) + 1;
+    if (touchesAssigneeOrStatus) {
+      staged.dispatchRevision = (Number(task.dispatchRevision) || 0) + 1;
+    }
+    staged.updatedAt = Date.now();
+
+    // All validations passed -> commit staged fields atomically to memory.
+    Object.assign(task, staged);
     this.pushFeed(team, {
       type: 'board',
       from: actor,
@@ -3577,8 +3663,10 @@ export class TeamCoordinator extends EventEmitter {
     }
     let unblocked = [];
     if (patch?.status !== undefined && task.status === 'done') {
+      const isManualClose = actor === 'supervisor' || actor === 'user';
       this._autoVerifyEvidenceForProject(team, [task.id], {
         verifiedBy: 'supervisor',
+        ...(isManualClose ? { verificationSource: 'manual' } : {}),
         note: `主管已将任务 ${task.id} 标记为 done`,
       });
       if (prevStatus !== 'done') {
@@ -3953,14 +4041,41 @@ export class TeamCoordinator extends EventEmitter {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     const cleanDid = String(dispatchId || '').trim();
+    if (!(this.inflightDispatchPromises instanceof Map)) this.inflightDispatchPromises = new Map();
+    const didKey = cleanDid ? `${project.id}:${cleanDid}` : '';
     if (cleanDid) {
-      const existingByDid = (team.tasks || []).find((t) => t && t.dispatchId === cleanDid);
+      // Check real in-flight promise FIRST so concurrent retries share the real outcome (never fake success on failure).
+      const inflight = this.inflightDispatchPromises.get(didKey);
+      if (inflight) {
+        const res = await inflight;
+        return {
+          ok: true,
+          idempotent: true,
+          task: res?.task || null,
+          worker: res?.worker || res?.task?.assigneeName || workerRef,
+          team: this.snapshotProject(project.id),
+        };
+      }
+      const existingByDid = (team.tasks || []).find((t) => t && (t.dispatchId === cleanDid || t.pendingDispatchId === cleanDid));
       if (existingByDid) {
         this.markDispatchConsumedInMemory(team, cleanDid);
         this.changed(project.id);
         return { ok: true, idempotent: true, task: existingByDid, worker: existingByDid.assigneeName || workerRef, team: this.snapshotProject(project.id) };
       }
+      const bodyPromise = this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
+      this.inflightDispatchPromises.set(didKey, bodyPromise);
+      try {
+        return await bodyPromise;
+      } finally {
+        if (this.inflightDispatchPromises.get(didKey) === bodyPromise) {
+          this.inflightDispatchPromises.delete(didKey);
+        }
+      }
     }
+    return this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
+  }
+
+  async _assignTaskBody({ project, team, workerRef, taskId = '', title = '', instruction = '', cleanDid = '', force = false, actor = '' }) {
     if (!team.autoDispatch && !force) {
       throw new TeamError(409, '该项目当前处于「暂停自动调度」状态，请先恢复或使用 --force 派发。');
     }
@@ -3998,6 +4113,10 @@ export class TeamCoordinator extends EventEmitter {
 
     const cleanTaskId = String(taskId || '').trim().toUpperCase();
     let task = cleanTaskId ? team.tasks.find((t) => t.id.toUpperCase() === cleanTaskId) : null;
+    // P0 #05: Explicit non-existent taskId MUST throw 404 before modifying any state!
+    if (cleanTaskId && !task) {
+      throw new TeamError(404, `找不到任务: ${taskId}`);
+    }
     const blockingProp = this.findBlockingProposition(team);
     if (blockingProp && !force) {
       throw new TeamError(
@@ -4045,6 +4164,11 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
 
+    if (!(this.pendingTaskDeliveries instanceof Map)) this.pendingTaskDeliveries = new Map();
+    if (task && this.pendingTaskDeliveries.has(`${project.id}:${task.id}`)) {
+      throw new TeamError(409, `任务 ${task.id} 正在派发投递中，禁止并发重入。`);
+    }
+
     const memberExistedBefore = Boolean(team.members?.[targetSid]);
     const prevMemberSnapshot = memberExistedBefore
       ? JSON.parse(JSON.stringify(team.members[targetSid]))
@@ -4060,39 +4184,68 @@ export class TeamCoordinator extends EventEmitter {
 
     let createdNewTask = false;
     let prevTaskSnapshot = null;
+    let wroteDescription = false;
+    let writtenDescription = '';
+    const prevAssigneeId = task?.assigneeId || '';
+    let oldMember = null;
+    let prevOldMemberSnapshot = null;
+    const effectiveDispatchId = cleanDid || `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     if (task) {
       prevTaskSnapshot = {
         description: task.description,
         assigneeId: task.assigneeId,
         assigneeName: task.assigneeName,
+        dispatchId: task.dispatchId || '',
+        pendingDispatchId: task.pendingDispatchId || '',
         status: task.status,
         rounds: task.rounds,
         updatedAt: task.updatedAt,
       };
-      if (cleanInstr) task.description = cleanInstr;
+      if (cleanInstr) {
+        task.description = cleanInstr;
+        wroteDescription = true;
+        writtenDescription = cleanInstr;
+      }
       task.assigneeId = targetSid;
       task.assigneeName = targetName;
-      task.status = 'in_progress';
+      // Separate active dispatchId from queued/pendingDispatchId; never overwrite task.dispatchId before delivery succeeds.
+      task.pendingDispatchId = effectiveDispatchId;
+      // Do NOT mark task in_progress before deliver() finishes (prevents omitted-taskId late done reports from stealing it).
     } else {
       task = this.createTaskInternal(team, {
         title: String(title || oneLine(cleanInstr, 56) || `Task for ${targetName}`).trim(),
         description: cleanInstr,
-        status: 'in_progress',
+        status: 'todo',
         assigneeId: targetSid,
         assigneeName: targetName,
-        dispatchId: cleanDid,
+        dispatchId: '',
       });
-      if (cleanDid) this.markDispatchConsumedInMemory(team, cleanDid);
+      task.pendingDispatchId = effectiveDispatchId;
       createdNewTask = true;
+    }
+
+    if (prevAssigneeId && prevAssigneeId !== targetSid && team.members?.[prevAssigneeId]) {
+      oldMember = team.members[prevAssigneeId];
+      prevOldMemberSnapshot = JSON.parse(JSON.stringify(oldMember));
+      if (oldMember.activeTaskId === task.id) {
+        oldMember.activeTaskId = '';
+        oldMember.activeDispatchId = '';
+      }
+      if (oldMember.lastAssignedTaskId === task.id) {
+        oldMember.lastAssignedTaskId = '';
+      }
+      if (Array.isArray(oldMember.queuedTaskIds)) {
+        oldMember.queuedTaskIds = oldMember.queuedTaskIds.filter((qid) => qid !== task.id);
+      }
     }
 
     const pendingDeps = this.getPendingDependencies(team, task);
 
     task.rounds = (task.rounds || 0) + 1;
+    const writtenRounds = task.rounds;
     task.updatedAt = Date.now();
     const propRef = team.activeProposition || null;
-    const hadPropTaskIdsArray = Boolean(propRef && Array.isArray(propRef.taskIds));
-    const prevPropTaskIds = hadPropTaskIdsArray ? [...propRef.taskIds] : null;
+    const hadTaskInProp = Boolean(propRef && Array.isArray(propRef.taskIds) && propRef.taskIds.includes(task.id));
     this.trackPropositionTask(team, task.id);
 
     const supLive = team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId) : null;
@@ -4110,27 +4263,76 @@ export class TeamCoordinator extends EventEmitter {
       reworkHint,
     });
 
+    const pendingKey = `${project.id}:${task.id}`;
+    const expectedDispatchRevision = Number(task.dispatchRevision || 0);
+    this.pendingTaskDeliveries.set(pendingKey, effectiveDispatchId);
+
     const rollbackAssignment = () => {
+      // Only roll back if this dispatch still owns pendingTaskDeliveries, dispatchId/pendingDispatchId, and dispatchRevision.
+      const ownsPending = this.pendingTaskDeliveries.get(pendingKey) === effectiveDispatchId
+        && Number(task.dispatchRevision || 0) === expectedDispatchRevision
+        && (task.pendingDispatchId === effectiveDispatchId || (!task.pendingDispatchId && task.dispatchId === effectiveDispatchId));
+      if (!ownsPending) return;
       if (task) {
         if (createdNewTask) {
           const idx = team.tasks.indexOf(task);
           if (idx >= 0) team.tasks.splice(idx, 1);
         } else if (prevTaskSnapshot) {
-          Object.assign(task, prevTaskSnapshot);
+          // Restore ONLY dispatch-owned fields so concurrent non-conflicting edits (e.g. title/description) survive!
+          if (wroteDescription && task.description === writtenDescription) {
+            task.description = prevTaskSnapshot.description;
+          }
+          task.assigneeId = prevTaskSnapshot.assigneeId;
+          task.assigneeName = prevTaskSnapshot.assigneeName;
+          task.dispatchId = prevTaskSnapshot.dispatchId;
+          task.pendingDispatchId = prevTaskSnapshot.pendingDispatchId;
+          task.status = prevTaskSnapshot.status;
+          if (task.rounds === writtenRounds) {
+            task.rounds = prevTaskSnapshot.rounds;
+          }
+          task.updatedAt = prevTaskSnapshot.updatedAt;
         }
       }
-      if (propRef && team.activeProposition === propRef) {
-        if (prevPropTaskIds) propRef.taskIds = prevPropTaskIds;
-        else if (!hadPropTaskIdsArray) delete propRef.taskIds;
+      if (propRef && team.activeProposition === propRef && !hadTaskInProp && Array.isArray(propRef.taskIds)) {
+        // Surgically remove ONLY this task.id so concurrent tasks added to the proposition are preserved!
+        propRef.taskIds = propRef.taskIds.filter((id) => id !== task.id);
       }
-      if (member) {
-        if (memberExistedBefore && prevMemberSnapshot) {
-          for (const key of Object.keys(member)) delete member[key];
-          Object.assign(member, prevMemberSnapshot);
-        } else if (!memberExistedBefore) {
+      const liveOldMember = prevAssigneeId ? (team.members?.[prevAssigneeId] || oldMember) : null;
+      if (liveOldMember && prevOldMemberSnapshot) {
+        if (!liveOldMember.activeTaskId && prevOldMemberSnapshot.activeTaskId === task.id) {
+          liveOldMember.activeTaskId = prevOldMemberSnapshot.activeTaskId;
+          liveOldMember.activeDispatchId = prevOldMemberSnapshot.activeDispatchId || '';
+        }
+        if (!liveOldMember.lastAssignedTaskId && prevOldMemberSnapshot.lastAssignedTaskId === task.id) {
+          liveOldMember.lastAssignedTaskId = prevOldMemberSnapshot.lastAssignedTaskId;
+        }
+        if (Array.isArray(prevOldMemberSnapshot.queuedTaskIds) && prevOldMemberSnapshot.queuedTaskIds.includes(task.id)) {
+          if (!Array.isArray(liveOldMember.queuedTaskIds)) liveOldMember.queuedTaskIds = [];
+          if (!liveOldMember.queuedTaskIds.includes(task.id)) liveOldMember.queuedTaskIds.push(task.id);
+        }
+      }
+      const liveMember = team.members?.[targetSid] || member;
+      if (liveMember) {
+        if (liveMember.activeTaskId === task.id && liveMember.activeDispatchId === effectiveDispatchId) {
+          liveMember.activeTaskId = prevMemberSnapshot?.activeTaskId || '';
+          liveMember.activeDispatchId = prevMemberSnapshot?.activeDispatchId || '';
+        }
+        if (Array.isArray(liveMember.queuedTaskIds) && !prevMemberSnapshot?.queuedTaskIds?.includes(task.id)) {
+          liveMember.queuedTaskIds = liveMember.queuedTaskIds.filter((qid) => qid !== task.id);
+        }
+        if (liveMember.lastAssignedTaskId === task.id) {
+          liveMember.lastAssignedTaskId = prevMemberSnapshot?.lastAssignedTaskId || '';
+          liveMember.lastDispatchedAt = prevMemberSnapshot?.lastDispatchedAt || 0;
+        }
+        const hasOtherActive = Boolean(liveMember.activeTaskId && liveMember.activeTaskId !== task.id);
+        const hasOtherQueued = Array.isArray(liveMember.queuedTaskIds) && liveMember.queuedTaskIds.some((qid) => qid !== task.id);
+        const hasOtherTasks = team.tasks.some((t) => t && t.id !== task.id && t.assigneeId === targetSid);
+        if (!memberExistedBefore && !hasOtherActive && !hasOtherQueued && !hasOtherTasks) {
           delete team.members[targetSid];
         }
       }
+      // Persist rolled-back state immediately so an interleaved save() never resurrects a failed task after reload.
+      this.changed(project.id);
     };
 
     let delivery;
@@ -4139,22 +4341,90 @@ export class TeamCoordinator extends EventEmitter {
     try {
       if (worker) {
         await this.ensureWorkerAgyModel(project.id, worker, { waitAfterMs: 420 }).catch(() => {});
-        delivery = await this.deliver(worker, envelope);
+        const dispatchMeta = {
+          projectId: project.id,
+          expectedProjectId: project.id,
+          expectedSid: targetSid,
+          taskId: task.id,
+          dispatchId: effectiveDispatchId,
+        };
+        const dispatchGuard = {
+          kind: 'task_dispatch',
+          projectId: project.id,
+          expectedSid: targetSid,
+          taskId: task.id,
+          dispatchId: effectiveDispatchId,
+          ...(force ? { allowHumanTakeover: true } : {}),
+        };
+        delivery = await this.deliver(worker, envelope, { meta: dispatchMeta, guard: dispatchGuard });
+        if (team.members?.[targetSid]) member = team.members[targetSid];
         if (delivery?.ok === false && delivery?.reason === 'shell_session') {
           throw new TeamError(409, `目标 Worker「${worker.name}」当前是空白 shell 会话（Agent 已退出），拒绝派发任务；请先重启为 Agent 会话后重试。`);
         }
-        member.lastAssignedTaskId = task.id;
-        member.lastDispatchedAt = Date.now();
+        if (delivery?.ok === false || delivery?.dropped) {
+          throw new TeamError(409, `任务 ${task.id} 投递被护栏拒绝（${delivery?.reason || 'dropped'}），已回滚本次派单。`);
+        }
+        const stillOwned = this.pendingTaskDeliveries.get(pendingKey) === effectiveDispatchId
+          && Number(task.dispatchRevision || 0) === expectedDispatchRevision
+          && (task.pendingDispatchId === effectiveDispatchId || (!task.pendingDispatchId && task.dispatchId === effectiveDispatchId));
+        if (!stillOwned) {
+          throw new TeamError(409, `任务 ${task.id} 派单状态已变更，中止陈旧派单提交。`);
+        }
+        if (cleanDid) this.markDispatchConsumedInMemory(team, cleanDid);
+        if (delivery?.queued) {
+          // Keep pendingDispatchId = effectiveDispatchId and leave task.dispatchId untouched (active D1 stays D1, new task stays '').
+          task.pendingDispatchId = effectiveDispatchId;
+          if (!Array.isArray(member.queuedTaskIds)) member.queuedTaskIds = [];
+          if (!member.queuedTaskIds.includes(task.id)) member.queuedTaskIds.push(task.id);
+          if (task.id === member.activeTaskId) {
+            // Rework dispatched for the active task: keep status and incremented rounds so maxAutoRounds still trips.
+            task.updatedAt = Date.now();
+          } else {
+            // P0 #04: Queued task B MUST NOT overwrite currently active task A or mark B in_progress!
+            task.status = 'todo';
+            task.updatedAt = Date.now();
+          }
+        } else {
+          task.pendingDispatchId = '';
+          task.dispatchId = effectiveDispatchId;
+          task.status = 'in_progress';
+          task.updatedAt = Date.now();
+          member.activeTaskId = task.id;
+          member.activeDispatchId = effectiveDispatchId;
+          member.lastAssignedTaskId = task.id;
+          member.lastDispatchedAt = Date.now();
+          if (Array.isArray(member.queuedTaskIds)) {
+            member.queuedTaskIds = member.queuedTaskIds.filter((qid) => qid !== task.id);
+          }
+        }
       } else {
         const rev = await this.reviveWorker(project.id, retiredTarget.id, { prompt: envelope, task, actor: supervisorName, force });
+        if (team.members?.[targetSid]) member = team.members[targetSid];
+        const stillOwnedRev = this.pendingTaskDeliveries.get(pendingKey) === effectiveDispatchId
+          && Number(task.dispatchRevision || 0) === expectedDispatchRevision
+          && (task.pendingDispatchId === effectiveDispatchId || (!task.pendingDispatchId && task.dispatchId === effectiveDispatchId));
+        if (!stillOwnedRev) {
+          throw new TeamError(409, `任务 ${task.id} 派单状态已变更，中止陈旧派单提交。`);
+        }
+        if (cleanDid) this.markDispatchConsumedInMemory(team, cleanDid);
         worker = rev.session;
         revived = true;
         resumedHistory = Boolean(rev.resumedHistory);
+        task.pendingDispatchId = '';
+        task.dispatchId = effectiveDispatchId;
+        task.status = 'in_progress';
+        task.updatedAt = Date.now();
+        member.activeTaskId = task.id;
+        member.activeDispatchId = effectiveDispatchId;
         delivery = { ok: true, queued: false, injected: true, revived: true, resumedHistory };
       }
     } catch (err) {
       rollbackAssignment();
       throw err;
+    } finally {
+      if (this.pendingTaskDeliveries.get(pendingKey) === effectiveDispatchId) {
+        this.pendingTaskDeliveries.delete(pendingKey);
+      }
     }
 
     this.pushFeed(team, {
@@ -4170,6 +4440,40 @@ export class TeamCoordinator extends EventEmitter {
     return { ok: true, projectId: project.id, task, worker: worker.name, delivery, revived, resumedHistory, pendingDeps };
   }
 
+  onQueuedTaskDelivered(session, taskId, dispatchId = '') {
+    if (!session || !taskId) return false;
+    const found = this.resolveTeamForSession(session);
+    if (!found) return false;
+    const { projectId, team, sid } = found;
+    const member = team.members?.[sid];
+    if (!member) return false;
+    const task = team.tasks.find((t) => t.id === taskId);
+    if (!task) return false;
+    // Validate ALL ownership & dispatch invariants BEFORE mutating queuedTaskIds or any field!
+    if (task.status === 'done' || task.status === 'cancelled') return false;
+    if (task.assigneeId !== sid) return false;
+    const cleanDid = String(dispatchId || '').trim();
+    if (task.pendingDispatchId) {
+      if (cleanDid !== task.pendingDispatchId) return false;
+    } else if (cleanDid && task.dispatchId && cleanDid !== task.dispatchId) {
+      return false;
+    }
+    if (Array.isArray(member.queuedTaskIds)) {
+      member.queuedTaskIds = member.queuedTaskIds.filter((qid) => qid !== task.id);
+    }
+    const promotedDid = cleanDid || task.pendingDispatchId || task.dispatchId || '';
+    task.pendingDispatchId = '';
+    task.dispatchId = promotedDid;
+    task.status = 'in_progress';
+    task.updatedAt = Date.now();
+    member.activeTaskId = task.id;
+    member.activeDispatchId = promotedDid;
+    member.lastAssignedTaskId = task.id;
+    member.lastDispatchedAt = Date.now();
+    this.changed(projectId);
+    return true;
+  }
+
   async reportProgress({ projectId = '', workerRef = '', taskId = '', status = 'done', summary = '', artifacts = [], evidence = '', cwd = '' } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef, cwd });
     const { team } = this.ensureTeam(project.id);
@@ -4183,9 +4487,14 @@ export class TeamCoordinator extends EventEmitter {
     }
     if (worker) this.assertSessionInProject(project.id, worker, '上报任务进度');
 
+    const cleanTaskId = String(taskId || '').trim();
     let task = null;
-    if (taskId) {
-      task = team.tasks.find((t) => t.id.toUpperCase() === String(taskId).trim().toUpperCase()) || null;
+    if (cleanTaskId) {
+      task = team.tasks.find((t) => t.id.toUpperCase() === cleanTaskId.toUpperCase()) || null;
+      // P0 #05: Explicit non-existent taskId MUST throw 404 BEFORE mutating any state (never fall back to lastAssignedTaskId)!
+      if (!task) {
+        throw new TeamError(404, `找不到任务: ${cleanTaskId}`);
+      }
     }
     // Fallback: when `FMUX_SESSION` / `TMUX_PANE` wasn't passed in worker env, resolve worker via task.assigneeId
     // so `member.lastReportedAt` / `lastReportedTurnStartedAt` are properly recorded (preventing duplicate `turn_end` wakeups!).
@@ -4197,15 +4506,54 @@ export class TeamCoordinator extends EventEmitter {
     const sid = worker ? sessionProjectIdentity(worker) : (task?.assigneeId || '');
     const member = worker ? this.ensureMemberRecord(team, worker) : (sid ? (team.members[sid] || null) : null);
 
-    if (!task && member?.lastAssignedTaskId) {
-      const lastTask = team.tasks.find((t) => t.id === member.lastAssignedTaskId) || null;
-      if (lastTask && lastTask.status !== 'done' && lastTask.status !== 'cancelled') task = lastTask;
+    // When taskId is omitted, match ONLY the member's real active task assigned to THIS session
+    // (never a queued-only todo task, never a task with pending rework dispatch, never a task awaiting deliver()).
+    const queuedSet = new Set(Array.isArray(member?.queuedTaskIds) ? member.queuedTaskIds : []);
+    const isPendingDelivery = (tid) => Boolean(this.pendingTaskDeliveries instanceof Map && this.pendingTaskDeliveries.has(`${project.id}:${tid}`));
+    if (cleanTaskId && task) {
+      if (task.assigneeId && sid && task.assigneeId !== sid) {
+        throw new TeamError(409, `任务 ${task.id} 负责人已变更，拒绝旧负责人上报。`);
+      }
+      if (task.pendingDispatchId || isPendingDelivery(task.id) || queuedSet.has(task.id)) {
+        throw new TeamError(409, `任务 ${task.id} 存在尚未投递的派单/返工，拒绝提前结案。`);
+      }
+      if (member?.activeDispatchId && task.dispatchId && member.activeDispatchId !== task.dispatchId) {
+        throw new TeamError(409, `任务 ${task.id} 活动派单不匹配，拒绝陈旧派单上报。`);
+      }
+    }
+    let rejectedTaskId = '';
+    if (!task && member?.activeTaskId) {
+      const actTask = team.tasks.find((t) => t.id === member.activeTaskId) || null;
+      const didOk = !member.activeDispatchId || !actTask?.dispatchId || member.activeDispatchId === actTask.dispatchId;
+      const hasPendingRework = Boolean(actTask?.pendingDispatchId);
+      if (
+        actTask
+        && actTask.assigneeId === sid
+        && didOk
+        && !hasPendingRework
+        && (actTask.status === 'in_progress' || actTask.status === 'blocked')
+        && !queuedSet.has(actTask.id)
+        && !isPendingDelivery(actTask.id)
+      ) {
+        task = actTask;
+      } else if (actTask && (hasPendingRework || !didOk)) {
+        rejectedTaskId = actTask.id;
+      }
     }
     if (!task && sid) {
-      task = [...team.tasks].reverse().find((t) => t.assigneeId === sid && t.status !== 'done' && t.status !== 'cancelled') || null;
-    }
-    if (!task && member?.lastAssignedTaskId) {
-      task = team.tasks.find((t) => t.id === member.lastAssignedTaskId) || null;
+      const activeOpen = team.tasks.filter((t) => {
+        if (t.assigneeId !== sid) return false;
+        if (rejectedTaskId && t.id === rejectedTaskId) return false;
+        if (t.pendingDispatchId) return false;
+        if (t.status !== 'in_progress' && t.status !== 'blocked') return false;
+        if (queuedSet.has(t.id)) return false;
+        if (isPendingDelivery(t.id)) return false;
+        if (member?.activeDispatchId && t.dispatchId && member.activeDispatchId !== t.dispatchId) return false;
+        return true;
+      });
+      if (activeOpen.length === 1) {
+        task = activeOpen[0];
+      }
     }
 
     const normStatus = VALID_TASK_STATUS.has(String(status || '').toLowerCase())
@@ -4241,8 +4589,9 @@ export class TeamCoordinator extends EventEmitter {
       text: `[${normStatus.toUpperCase()}] ${oneLine(cleanSummary, 160)}${task?.artifacts?.length ? ` · 产出 ${task.artifacts.length} 项` : ''}`,
       sessionKey: worker?.key || '',
     });
+    let admitted = null;
     try {
-      const evidenceEntry = admitEvidence(team, {
+      admitted = admitEvidence(team, {
         taskId: task?.id || String(taskId || '').trim(),
         owner: fromName,
         title: task?.title || '',
@@ -4259,18 +4608,29 @@ export class TeamCoordinator extends EventEmitter {
       postBroadcast(team, {
         from: fromName,
         kind: 'report',
-        refId: evidenceEntry.id,
+        refId: admitted.id,
         text: `[${normStatus.toUpperCase()}] @${fromName}${task?.id ? ` ${task.id}` : ''}${task?.title ? ` ${task.title}` : ''}: ${oneLine(cleanSummary, 180)}${task?.artifacts?.length ? ` · 产出 ${task.artifacts.length} 项` : ''}`,
       });
     } catch (err) {
       log('warn', 'team.report_swarm', { projectId: project.id, message: err.message });
     }
 
-    if (task && task.status === 'done') {
+    if (task && task.status === 'done' && admitted?.id) {
       this._autoVerifyEvidenceForProject(team, [task.id], {
-        verifiedBy: 'supervisor',
-        note: `任务 ${task.id} 已上报完成，自动核验未核验证据`,
+        verifiedBy: 'auto_report',
+        evidenceIds: [admitted.id],
+        verificationSource: 'auto_report',
+        note: `任务 ${task.id} 已上报完成，自动核验本次交付证据`,
       });
+    }
+    if (member && task && (task.status === 'done' || task.status === 'cancelled' || task.status === 'review')) {
+      if (member.activeTaskId === task.id) {
+        member.activeTaskId = '';
+        member.activeDispatchId = '';
+      }
+      if (Array.isArray(member.queuedTaskIds)) {
+        member.queuedTaskIds = member.queuedTaskIds.filter((qid) => qid !== task.id);
+      }
     }
 
     let unblocked = [];
@@ -5274,7 +5634,7 @@ export class TeamCoordinator extends EventEmitter {
         this._autoVerifyEvidenceForProject(
           team,
           acceptTaskIds,
-          { verifiedBy: 'reviewer', note: `独立验收商议 ${council.id} 通过` },
+          { verifiedBy: 'reviewer', verificationSource: 'council_accept', note: `独立验收商议 ${council.id} 通过` },
         );
       }
       this.pushFeed(team, {
@@ -5868,52 +6228,104 @@ export class TeamCoordinator extends EventEmitter {
     });
   }
 
+  _snapshotEvidenceState(team) {
+    const cloneVal = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+    return {
+      hasEvidence: Object.prototype.hasOwnProperty.call(team, 'evidence'),
+      evidence: cloneVal(team.evidence),
+      hasEvidenceUse: Object.prototype.hasOwnProperty.call(team, 'evidenceUse'),
+      evidenceUse: cloneVal(team.evidenceUse),
+      hasEvidenceUsage: Object.prototype.hasOwnProperty.call(team, 'evidenceUsage'),
+      evidenceUsage: cloneVal(team.evidenceUsage),
+      hasEvidenceUnfolded: Object.prototype.hasOwnProperty.call(team, 'evidenceUnfolded'),
+      evidenceUnfolded: cloneVal(team.evidenceUnfolded),
+      hasEvidenceCiteCounts: Object.prototype.hasOwnProperty.call(team, 'evidenceCiteCounts'),
+      evidenceCiteCounts: cloneVal(team.evidenceCiteCounts),
+      hasEvidenceSeq: Object.prototype.hasOwnProperty.call(team, 'evidenceSeq'),
+      evidenceSeq: team.evidenceSeq,
+    };
+  }
+
+  _restoreEvidenceState(team, snap) {
+    if (!team || !snap) return;
+    if (snap.hasEvidence) team.evidence = snap.evidence; else delete team.evidence;
+    if (snap.hasEvidenceUse) team.evidenceUse = snap.evidenceUse; else delete team.evidenceUse;
+    if (snap.hasEvidenceUsage) team.evidenceUsage = snap.evidenceUsage; else delete team.evidenceUsage;
+    if (snap.hasEvidenceUnfolded) team.evidenceUnfolded = snap.evidenceUnfolded; else delete team.evidenceUnfolded;
+    if (snap.hasEvidenceCiteCounts) team.evidenceCiteCounts = snap.evidenceCiteCounts; else delete team.evidenceCiteCounts;
+    if (snap.hasEvidenceSeq) team.evidenceSeq = snap.evidenceSeq; else delete team.evidenceSeq;
+  }
+
   queryEvidence(projectId, opts = {}) {
     const { team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
+    let out;
     try {
-      const out = queryEvidence(team, opts || {});
-      this.save();
-      return out;
+      out = queryEvidence(team, opts || {});
     } catch (err) {
       throw swarmInputError(err);
     }
+    if (out?.dirty !== false) {
+      this.save();
+    }
+    return out;
   }
 
   admitEvidence(projectId, opts = {}) {
     const { team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
+    const snap = this._snapshotEvidenceState(team);
+    let out;
     try {
-      const out = admitEvidence(team, opts || {});
-      this.save();
-      return out;
+      out = admitEvidence(team, opts || {});
     } catch (err) {
       throw swarmInputError(err);
     }
+    try {
+      this.save();
+    } catch (err) {
+      this._restoreEvidenceState(team, snap);
+      throw new TeamError(500, `保存证据失败: ${err?.message || String(err)}`);
+    }
+    return out;
   }
 
   citeEvidence(projectId, opts = {}) {
     const { team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
+    const snap = this._snapshotEvidenceState(team);
+    let out;
     try {
-      const out = citeEvidence(team, opts || {});
-      this.save();
-      return out;
+      out = citeEvidence(team, opts || {});
     } catch (err) {
       throw swarmInputError(err);
     }
+    try {
+      this.save();
+    } catch (err) {
+      this._restoreEvidenceState(team, snap);
+      throw new TeamError(500, `保存证据引用失败: ${err?.message || String(err)}`);
+    }
+    return out;
   }
 
   verifyEvidence(projectId, opts = {}) {
     const { team } = this.ensureTeam(projectId);
     ensureSwarmContainers(team);
+    const snap = this._snapshotEvidenceState(team);
+    let out;
     try {
-      const out = verifyEvidence(team, opts || {});
-      this.save();
-      return out;
+      out = verifyEvidence(team, opts || {});
     } catch (err) {
       throw swarmInputError(err);
     }
+    try {
+      this.save();
+    } catch (err) {
+      this._restoreEvidenceState(team, snap);
+      throw new TeamError(500, `保存证据核验失败: ${err?.message || String(err)}`);
+    }
+    return out;
   }
 
   _acceptanceDoneTaskIds(team, council) {
@@ -6579,7 +6991,7 @@ export class TeamCoordinator extends EventEmitter {
           : null;
         const stallTurns = this._swarmTurnsForSession(liveNow, opts);
         try {
-          const stall = ctrl.checkStall(sessionKey, stallTurns, { now, paneInstanceId: expected.paneInstanceId });
+          const stall = ctrl.checkStall(sessionKey, stallTurns, { now, paneInstanceId: expected.paneInstanceId, currentTurnOnly: true });
           const afterStallSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
           if (afterStallSession !== beforeStallSession) stateChanged = true;
           if (stall) {
@@ -6662,7 +7074,7 @@ export class TeamCoordinator extends EventEmitter {
       const turns = this._swarmTurnsForSession(session, opts);
       try {
         if (checkStallsOnly) {
-          const stall = ctrl.checkStall(sessionKey, turns, { now, paneInstanceId: expected.paneInstanceId });
+          const stall = ctrl.checkStall(sessionKey, turns, { now, paneInstanceId: expected.paneInstanceId, currentTurnOnly: true });
           const afterSession = JSON.stringify(ctrl.sessions?.[sessionKey] ?? null);
           if (afterSession !== beforeSession) stateChanged = true;
           if (stall) {
@@ -6688,8 +7100,10 @@ export class TeamCoordinator extends EventEmitter {
           now,
           dryCommit: true,
           paneInstanceId: expected.paneInstanceId,
-          // Non-working session: keep judge-based downshift/upshift, but never persist a stall alert.
+          // Non-working session: keep judge-based downshift/upshift, but never persist a stall alert or trigger stall actions.
           persistStall: false,
+          sessionStatus: liveStatusNow,
+          currentTurnOnly: true,
           canProceed: () => {
             try {
               if (!ctrlEnabled()) return false;
@@ -7232,7 +7646,7 @@ export class TeamCoordinator extends EventEmitter {
       || (session.footerTaskCount || 0) > 0;
     const prop = team.activeProposition;
     if (turnStartedAt > 0 && prop.startedAt && turnStartedAt < prop.startedAt - 2000) return;
-    const text = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
+    const text = cleanText(extractTurnText(turn, ''), 12500);
     if (!text) return;
 
     // Phase 1: Lead finished drafting implementation plan for a council-engaged proposition -> auto-open Plan Council.
@@ -7332,7 +7746,7 @@ export class TeamCoordinator extends EventEmitter {
         || (session.footerTaskCount || 0) > 0;
       const mc = manualMember.pendingManualCouncil;
       const turnStartedAt = Number(turn?.startedAt || 0);
-      const replyText = cleanText(extractTurnText(turn, session.lastText || ''), 12500);
+      const replyText = cleanText(extractTurnText(turn, ''), 12500);
       if (
         replyText
         && (!turnStartedAt || !mc.startedAt || turnStartedAt >= mc.startedAt - 2000)
@@ -7377,8 +7791,9 @@ export class TeamCoordinator extends EventEmitter {
         && !staleTurn
         && !this.hasPendingQueue?.(session, { queuedOnly: true })
       ) {
+        // P0 #06: Extract verdict from FULL untruncated reply BEFORE truncating display summary to 2400 chars!
+        const parsedVerdict = rawReply ? parseVerdictFromText(rawReply) : '';
         const replyText = cleanText(rawReply, 2400);
-        const parsedVerdict = replyText ? parseVerdictFromText(replyText) : '';
         if (parsedVerdict) {
           Promise.resolve(this.submitCouncilVerdict(projectId, activeCouncil.id, {
             verdict: parsedVerdict,
@@ -7437,7 +7852,7 @@ export class TeamCoordinator extends EventEmitter {
       // Even if a freshly handed-off worker hasn't been registered in team.members yet,
       // wake Supervisor if it finishes a turn in PENDING/ASKING/AUTH so Lead can unblock it.
       if (team.autoDispatch && session.status !== 'background' && runningTasks(session).length === 0 && (session.footerTaskCount || 0) === 0) {
-        const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
+        const rawSnippet = cleanText(extractTurnText(turn, ''), 700);
         const replyAttn = rawSnippet ? classifyReplyAttention(rawSnippet) : null;
         if (replyAttn) {
           const attnSummary = oneLine(replyAttn.summary || rawSnippet, 140);
@@ -7469,10 +7884,14 @@ export class TeamCoordinator extends EventEmitter {
 
     if (!team.autoDispatch) return;
 
+    // P0 #04: Prefer explicitly activeTaskId over lastAssignedTaskId; never bind a queued-only 'todo' task as active!
+    const queuedSet = new Set(Array.isArray(member.queuedTaskIds) ? member.queuedTaskIds : []);
+    const activeTaskIdObj = member.activeTaskId ? team.tasks.find((t) => t.id === member.activeTaskId) : null;
     const lastTaskObj = member.lastAssignedTaskId ? team.tasks.find((t) => t.id === member.lastAssignedTaskId) : null;
-    const activeTask = (lastTaskObj && lastTaskObj.status !== 'done' && lastTaskObj.status !== 'cancelled' ? lastTaskObj : null)
+    const activeTask = (activeTaskIdObj && activeTaskIdObj.status !== 'done' && activeTaskIdObj.status !== 'cancelled' ? activeTaskIdObj : null)
+      || (lastTaskObj && lastTaskObj.status !== 'done' && lastTaskObj.status !== 'cancelled' && !(queuedSet.has(lastTaskObj.id) && lastTaskObj.status === 'todo') ? lastTaskObj : null)
       || [...team.tasks].reverse().find((t) => t.assigneeId === sid && (t.status === 'in_progress' || t.status === 'blocked'))
-      || lastTaskObj
+      || ((lastTaskObj && !queuedSet.has(lastTaskObj.id)) ? lastTaskObj : null)
       || null;
 
     // If a Lead-spawned temporary worker's task was already closed and it has no remaining open tasks, schedule cleanup.
@@ -7494,7 +7913,7 @@ export class TeamCoordinator extends EventEmitter {
     if (session.status === 'background' || runningTasks(session).length > 0 || (session.footerTaskCount || 0) > 0) return;
 
     // Guard against empty/intermediate turns with no text and no tool calls (prevents false premature Lead wakeups).
-    const rawSnippet = cleanText(extractTurnText(turn, session.lastText || ''), 700);
+    const rawSnippet = cleanText(extractTurnText(turn, ''), 700);
     const hadTools = Array.isArray(turn?.tools) ? turn.tools.length > 0 : Number(turn?.tools || 0) > 0;
 
     // Even when a worker has no active board task, if its reply leaves it in PENDING/ASKING/AUTH waiting for confirmation,
@@ -7532,6 +7951,10 @@ export class TeamCoordinator extends EventEmitter {
     activeTask.status = 'review';
     activeTask.summary = snippet;
     activeTask.updatedAt = Date.now();
+    if (member.activeTaskId === activeTask.id) {
+      member.activeTaskId = '';
+      member.activeDispatchId = '';
+    }
     member.lastSummary = cleanText(snippet, 420);
     member.lastReportedAt = Date.now();
     member.lastReportedTurnStartedAt = turnStartedAt;
@@ -7760,37 +8183,55 @@ export class TeamCoordinator extends EventEmitter {
         snapshot: this.buildWaitSnapshot(project.id),
       });
     }
-    const existing = this.wakeupBuffers.get(project.id);
-    if (existing && existing.events.length) {
-      const events = [...existing.events];
-      if (!isNonSupervisorWorker) {
-        clearTimeout(existing.timer);
-        this.wakeupBuffers.delete(project.id);
-      }
-      return Promise.resolve({
-        ok: true,
-        projectId: project.id,
-        projectName: project.name,
-        timeout: false,
-        outOfBand: true,
-        lastSeq: events.at(-1)?.seq || lastSeq,
-        events,
-        snapshot: this.buildWaitSnapshot(project.id),
-      });
-    }
+    // P1 #29: Merge buffered events and recent history (seq > sinceNum), deduplicate by seq, sort ascending,
+    // and advance lastSeq ONLY to the last continuously delivered event (never jump over direct-delivered events!).
     const sinceNum = Number(since) || 0;
-    if (sinceNum > 0) {
-      const missed = (this.recentEvents.get(project.id) || []).filter((e) => e.seq > sinceNum);
-      if (missed.length) {
+    const existing = this.wakeupBuffers.get(project.id);
+    const bufferedEvents = existing?.events?.length ? [...existing.events] : [];
+    const missedEvents = sinceNum > 0
+      ? (this.recentEvents.get(project.id) || []).filter((e) => e && Number(e.seq) > sinceNum)
+      : [];
+    if (bufferedEvents.length || missedEvents.length) {
+      const bySeq = new Map();
+      const unsequenced = [];
+      for (const ev of [...missedEvents, ...bufferedEvents]) {
+        if (!ev) continue;
+        const s = Number(ev.seq);
+        if (Number.isFinite(s) && s > 0) {
+          if (sinceNum <= 0 || s > sinceNum) {
+            if (!bySeq.has(s)) bySeq.set(s, ev);
+          }
+        } else {
+          unsequenced.push(ev);
+        }
+      }
+      const merged = [...[...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, ev]) => ev), ...unsequenced];
+      if (merged.length) {
+        if (existing && !isNonSupervisorWorker) {
+          clearTimeout(existing.timer);
+          this.wakeupBuffers.delete(project.id);
+        }
+        let contiguousSeq = sinceNum;
+        for (const ev of merged) {
+          const s = Number(ev.seq);
+          if (!Number.isFinite(s) || s <= 0) continue;
+          if (sinceNum > 0) {
+            if (s === contiguousSeq + 1) contiguousSeq = s;
+            else if (s > contiguousSeq + 1) break;
+          } else {
+            contiguousSeq = Math.max(contiguousSeq, s);
+          }
+        }
+        const outSeq = sinceNum > 0 ? contiguousSeq : (merged.at(-1)?.seq || lastSeq);
         return Promise.resolve({
           ok: true,
           projectId: project.id,
           projectName: project.name,
           timeout: false,
           outOfBand: true,
-          replayed: true,
-          lastSeq: missed.at(-1)?.seq || lastSeq,
-          events: missed,
+          ...(missedEvents.length && !bufferedEvents.length ? { replayed: true } : {}),
+          lastSeq: outSeq,
+          events: merged,
           snapshot: this.buildWaitSnapshot(project.id),
         });
       }
@@ -7818,7 +8259,7 @@ export class TeamCoordinator extends EventEmitter {
           projectName: project.name,
           timeout: true,
           outOfBand: true,
-          lastSeq: this.eventSeq.get(project.id) || 0,
+          lastSeq: sinceNum > 0 ? sinceNum : (this.eventSeq.get(project.id) || 0),
           events: [],
           snapshot: this.buildWaitSnapshot(project.id),
         });
@@ -8780,36 +9221,43 @@ export class TeamCoordinator extends EventEmitter {
     let mutated = false;
     for (const pd of team.pendingDispatches) {
       if (!pd || pd.status === 'sent') continue;
-      // Consumer-side dedup check: if already delivered OR an actual task with this dispatchId already exists, mark sent without re-delivering!
-      const alreadyDelivered = this.hasDeliveredDispatch(projectId, pd.id);
-      const taskAlreadyCreated = (team.tasks || []).some((t) => t && t.dispatchId === pd.id);
-      if (alreadyDelivered || taskAlreadyCreated) {
-        pd.status = 'sent';
-        pd.sentAt = pd.sentAt || Date.now();
-        this.markDispatchConsumedInMemory(team, pd.id);
-        mutated = true;
-        continue;
-      }
-      const target = (pd.targetSid ? this.findLiveSessionByIdOrRef(pd.targetSid, { allowFuzzy: false, projectId }) : null)
-        || (team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId }) : null);
-      if (!target) continue;
-      const res = await this.deliverSupervisorNotice(projectId, target, {
-        kind: pd.kind || 'autorun_dispatch',
-        workerName: 'autorun',
-        taskId: pd.councilId || pd.id,
-        councilId: pd.councilId || '',
-        dispatchId: pd.id,
-        summary: pd.summary || oneLine(pd.text, 200),
-        fallbackText: pd.text,
-      }).catch(() => ({ ok: false }));
-      if (res && res.ok) {
-        flushed += 1;
-        if (!skipMarkSentForTest && !res.deferredForHandoff) {
+      const inflightKey = `${projectId}:${pd.id}`;
+      if (this._inFlightDispatches.has(inflightKey)) continue;
+      this._inFlightDispatches.add(inflightKey);
+      try {
+        // Consumer-side dedup check: if already delivered OR an actual task with this dispatchId already exists, mark sent without re-delivering!
+        const alreadyDelivered = this.hasDeliveredDispatch(projectId, pd.id);
+        const taskAlreadyCreated = (team.tasks || []).some((t) => t && t.dispatchId === pd.id);
+        if (alreadyDelivered || taskAlreadyCreated) {
           pd.status = 'sent';
-          pd.sentAt = Date.now();
+          pd.sentAt = pd.sentAt || Date.now();
           this.markDispatchConsumedInMemory(team, pd.id);
           mutated = true;
+          continue;
         }
+        const target = (pd.targetSid ? this.findLiveSessionByIdOrRef(pd.targetSid, { allowFuzzy: false, projectId }) : null)
+          || (team.supervisorId ? this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false, projectId }) : null);
+        if (!target) continue;
+        const res = await this.deliverSupervisorNotice(projectId, target, {
+          kind: pd.kind || 'autorun_dispatch',
+          workerName: 'autorun',
+          taskId: pd.councilId || pd.id,
+          councilId: pd.councilId || '',
+          dispatchId: pd.id,
+          summary: pd.summary || oneLine(pd.text, 200),
+          fallbackText: pd.text,
+        }).catch(() => ({ ok: false }));
+        if (res && res.ok) {
+          flushed += 1;
+          if (!skipMarkSentForTest && !res.deferredForHandoff) {
+            pd.status = 'sent';
+            pd.sentAt = Date.now();
+            this.markDispatchConsumedInMemory(team, pd.id);
+            mutated = true;
+          }
+        }
+      } finally {
+        this._inFlightDispatches.delete(inflightKey);
       }
     }
     if (mutated) this.save();

@@ -254,3 +254,89 @@ test('Store drops unknown legacy keys when loading and flushing state', () => {
   assert.equal(saved.obsoleteLegacy, undefined);
   assert.equal(saved.chatId, 'oc_1');
 });
+
+test('P0 #01 & P1 #11: same-batch two turns emit turn A end before B starts without closing B or leaking A text', () => {
+  const registry = new Registry({
+    tmux: fakeTmux([]),
+    probe: { snapshot: () => ({ procs: new Map(), children: new Map() }), findAgent: () => null, readClaudeMeta: () => null, locateTranscript: () => null },
+  });
+  const s = { key: '%1', name: 'worker', kind: 'codex', status: 'idle', tasks: new Map(), turn: null, lastText: '', lastPrompt: '' };
+  const ended = [];
+  registry.on('turn_end', (_sess, turn) => ended.push(turn));
+
+  const sawEnd = registry.applyTranscriptEvents(s, [
+    { type: 'user', text: 'Task A' },
+    { type: 'text', text: 'Answer A' },
+    { type: 'turn_end' },
+    { type: 'user', text: 'Task B' },
+    { type: 'tool', name: 'shell', summary: 'npm test' },
+  ]);
+
+  assert.equal(sawEnd, false, 'batch ending inside active turn B must not report sawTurnEnd=true');
+  assert.equal(ended.length, 1, 'turn A must be emitted exactly once');
+  assert.equal(ended[0].prompt, 'Task A');
+  assert.deepEqual(ended[0].texts, ['Answer A']);
+  assert.equal(ended[0].finalText, 'Answer A');
+
+  assert.ok(s.turn && !s.turn.ended, 'turn B must stay active');
+  assert.equal(s.turn.prompt, 'Task B');
+  assert.deepEqual(s.turn.texts, [], 'turn B must not inherit Answer A');
+  assert.equal(s.turn.tools, 1);
+
+  const sawEnd2 = registry.applyTranscriptEvents(s, [{ type: 'turn_end' }]);
+  assert.equal(sawEnd2, true);
+  registry.endTurn(s);
+  assert.equal(ended.length, 2);
+  assert.equal(ended[1].prompt, 'Task B');
+  assert.deepEqual(ended[1].texts, [], 'tool-only turn B must not carry Answer A');
+  assert.equal(ended[1].finalText, '');
+});
+
+test('P1 #16: safeEmit isolates sync throw and async reject across turn_end and status listeners', async () => {
+  const registry = new Registry({
+    tmux: fakeTmux([]),
+    probe: { snapshot: () => ({ procs: new Map(), children: new Map() }), findAgent: () => null, readClaudeMeta: () => null, locateTranscript: () => null },
+  });
+  const calls = [];
+  registry.on('turn_end', () => {
+    calls.push('sync-throw');
+    throw new Error('sync disk failure');
+  });
+  registry.on('turn_end', async () => {
+    calls.push('async-reject');
+    throw new Error('async failure');
+  });
+  registry.on('turn_end', () => {
+    calls.push('downstream-ok');
+  });
+
+  const s = { key: '%1', name: 'w', kind: 'codex', status: 'working', tasks: new Map(), turn: { texts: ['hi'], toolCalls: [], tools: 0, inProgress: true, ended: false } };
+  registry.endTurn(s);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(calls, ['sync-throw', 'async-reject', 'downstream-ok']);
+});
+
+test('C-11 #3: same-batch empty turn A followed by text turn B leaves turn A texts and finalText empty', () => {
+  const registry = new Registry({
+    tmux: fakeTmux([]),
+    probe: { snapshot: () => ({ procs: new Map(), children: new Map() }), findAgent: () => null, readClaudeMeta: () => null, locateTranscript: () => null },
+  });
+  const ended = [];
+  registry.on('turn_end', (_, turn) => ended.push(turn));
+  const s = { key: '%2', name: 'w2', kind: 'claude', status: 'working', tasks: new Map(), turn: null, lastText: 'old' };
+
+  registry.applyTranscriptEvents(s, [
+    { type: 'user', text: 'Prompt A' },
+    { type: 'turn_end' },
+    { type: 'user', text: 'Prompt B' },
+    { type: 'text', text: 'Answer B' },
+  ]);
+
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].prompt, 'Prompt A');
+  assert.deepEqual(ended[0].texts, []);
+  assert.equal(ended[0].finalText, '');
+  assert.equal(s.lastText, 'Answer B');
+  assert.equal(s.turn.prompt, 'Prompt B');
+  assert.deepEqual(s.turn.texts, ['Answer B']);
+});

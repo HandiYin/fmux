@@ -378,7 +378,11 @@ export function computeObjectiveProgressSig({
   activeGpuJobIds = [],
 } = {}) {
   const doneVerified = (Array.isArray(team?.tasks) ? team.tasks : [])
-    .filter((t) => t && t.status === 'done' && (t.artifact || t.evidence))
+    .filter((t) => t && t.status === 'done' && (
+      t.artifact
+      || (Array.isArray(t.artifacts) && t.artifacts.some((a) => String(a || '').trim().length > 0))
+      || t.evidence
+    ))
     .map((t) => t.id)
     .sort()
     .join(',');

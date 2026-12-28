@@ -46,7 +46,7 @@ test('parseCodexStatusBar parses real Codex TUI footers and rejects prose false 
     },
   ];
   for (const tc of cases) {
-    assert.deepEqual(parseCodexStatusBar(tc.screen), tc.expect);
+    assert.deepEqual(parseCodexStatusBar(tc.screen), { ...tc.expect, backgroundCount: 0 });
   }
 
   // Counterexamples: prose, bullets, command output, non-path tilde, or plain words must return null.

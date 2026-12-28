@@ -139,11 +139,11 @@ function sendJson(res, status, data, req = null) {
   res.end(body);
 }
 
-function readTranscriptRev(file) {
+function readTranscriptRev(file, bindingGen = 0) {
   if (!file) return '';
   try {
-    const st = fs.statSync(file);
-    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    const st = fs.statSync(file, { bigint: true });
+    return `${bindingGen}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
   } catch {
     return '';
   }
@@ -322,17 +322,29 @@ export function startWebServer({
   let actualHttpsPort = 0;
   let tlsInfo = null;
 
-  // Metadata-keyed (size + mtimeMs, zero hashing) transcript turns cache so tab switches are <1ms.
+  // Metadata-keyed (bindingGen:dev:ino:size:mtimeNs, zero hashing) transcript turns cache so tab switches are <1ms.
   const MAX_TRANSCRIPT_TAIL_BYTES = 12 * 1024 * 1024;
   const MAX_DISPLAY_TURNS = 80;
+  const bindingMeta = new Map(); // session.key -> { file, gen }
+  function sessionTranscriptRev(session) {
+    if (!session?.transcript) return '';
+    const key = session.key || session.transcript;
+    const prev = bindingMeta.get(key);
+    if (!prev || prev.file !== session.transcript) {
+      const gen = (prev?.gen || 0) + 1;
+      bindingMeta.set(key, { file: session.transcript, gen });
+      return readTranscriptRev(session.transcript, gen);
+    }
+    return readTranscriptRev(session.transcript, prev.gen);
+  }
   const turnsCache = new Map(); // file -> { rev, turns, omittedTurns, truncatedByBytes }
-  function getCachedTurns(session) {
+  function getCachedTurns(session, { force = false } = {}) {
     if (!session?.transcript || !adapters[session.kind]) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false, transcriptPath: '' };
     const file = session.transcript;
-    const rev = readTranscriptRev(file);
+    const rev = sessionTranscriptRev(session);
     if (!rev) return { rev: '', turns: [], omittedTurns: 0, truncatedByBytes: false, transcriptPath: file };
     const hit = turnsCache.get(file);
-    if (hit && hit.rev === rev) return hit;
+    if (!force && hit && hit.rev === rev) return hit;
     const { turns: parsed, truncatedByBytes } = lastTurnsWithMeta(file, adapters[session.kind], MAX_TRANSCRIPT_TAIL_BYTES);
     const sliced = parsed.slice(-MAX_DISPLAY_TURNS);
     const omittedTurns = Math.max(0, parsed.length - sliced.length);
@@ -392,6 +404,15 @@ export function startWebServer({
     router,
     cfg,
     getTurnCount: (s) => getCachedTurns(s).turns.length,
+    getForkAnchor: (s) => {
+      const entry = getCachedTurns(s);
+      const lastTurn = entry.turns.at(-1) || null;
+      return {
+        eventId: lastTurn?.eventId || '',
+        byteOffset: typeof lastTurn?.byteOffset === 'number' && Number.isFinite(lastTurn.byteOffset) ? lastTurn.byteOffset : null,
+        absTurnCount: entry.truncatedByBytes ? null : (Number(entry.omittedTurns || 0) + entry.turns.length),
+      };
+    },
     agyHome: webCfg.agyHome || undefined,
   });
   const projectStore = customProjectStore || router.projectStore || createProjectStore(cfg.stateDir);
@@ -406,9 +427,14 @@ export function startWebServer({
     ...(typeof webCfg.teamWakeupDebounceMs === 'number' ? { wakeupDebounceMs: webCfg.teamWakeupDebounceMs } : {}),
   });
   router.team ??= teamCoordinator;
-  teamCoordinator.setDeliverer((s, txt) => queueMgr.enqueueOrSend(s, txt));
+  teamCoordinator.setDeliverer((s, txt, opts) => queueMgr.enqueueOrSend(s, txt, opts));
   teamCoordinator.setQueueChecker((s, { queuedOnly = false } = {}) => queueMgr.serialize(s).some((x) => !queuedOnly || x.state === 'queued'));
   queueMgr.setBeforeInject((s, item) => teamCoordinator.onHumanMessage(s, item.text, { council: Boolean(item.council) }));
+  queueMgr.setOnItemInjected((s, item) => {
+    if (item?.meta?.taskId) {
+      teamCoordinator.onQueuedTaskDelivered(s, item.meta.taskId, item.meta.dispatchId || '');
+    }
+  });
   if (ownedTeam) teamCoordinator.wire();
 
   const snapshot = async ({ fullTeams = false } = {}) => {
@@ -487,12 +513,15 @@ export function startWebServer({
         btwParentName: branchRec?.parentName || '',
         btwForked: Boolean(branchRec?.forked ?? childRec?.forked),
         btwBaseTurnCount: Number(branchRec?.baseTurnCount || 0),
+        btwBaseEventId: String(branchRec?.baseEventId || ''),
+        btwBaseByteOffset: typeof branchRec?.baseByteOffset === 'number' && Number.isFinite(branchRec.baseByteOffset) ? branchRec.baseByteOffset : null,
+        btwBaseAbsTurnCount: typeof branchRec?.baseAbsTurnCount === 'number' && Number.isFinite(branchRec.baseAbsTurnCount) ? branchRec.baseAbsTurnCount : null,
         btwBranchKey: childRec?.branchKey || '',
         btwBranchStatus: childRec?.branch?.status || '',
         btwBranchName: childRec?.branch?.name || '',
         unitId: isHidden ? 0 : ++visIdx,
         dialog: live.dialog || null,
-        transcriptRev: readTranscriptRev(live.transcript),
+        transcriptRev: sessionTranscriptRev(live),
         pendingQueue,
         queuePaused,
       };
@@ -2042,14 +2071,22 @@ export function startWebServer({
             const authOpenId = String(authUser.openId || '').trim();
             verifiedBy = authName || authOpenId || 'operator';
           }
-          const out = teamCoordinator.verifyEvidence(projId, {
-            id: itemId,
-            verdict,
-            note: body.note || '',
-            verifiedBy,
-          });
-          broadcast({ immediate: true });
-          sendJson(res, 200, { ok: true, entry: out });
+          try {
+            const out = teamCoordinator.verifyEvidence(projId, {
+              id: itemId,
+              verdict,
+              note: body.note || '',
+              verifiedBy,
+              ...(body.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion } : {}),
+            });
+            broadcast({ immediate: true });
+            sendJson(res, 200, { ok: true, entry: out });
+          } catch (err) {
+            const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 500;
+            sendJson(res, status, { error: err?.message || String(err) });
+          }
           return;
         }
         if (sub === 'broadcast' && req.method === 'POST') {
@@ -2233,16 +2270,17 @@ export function startWebServer({
         if (!session) return sendJson(res, 404, { error: `session not found: ${key}` });
 
         if (req.method === 'GET' && action === 'turns') {
-          const since = url.searchParams.get('since') || '';
+          const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+          const since = force ? '' : (url.searchParams.get('since') || '');
           const pendingQueue = queueMgr.serialize(session);
           const queuePaused = queueMgr.isPaused(session);
-          const rev = readTranscriptRev(session.transcript);
-          if (since && rev && since === rev) {
+          const rev = sessionTranscriptRev(session);
+          if (!force && since && rev && since === rev) {
             const cached = session.transcript ? turnsCache.get(session.transcript) : null;
             sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, unchanged: true, health: computeSessionHealth(session, cached), pendingQueue, queuePaused }, req);
             return;
           }
-          const entry = getCachedTurns(session);
+          const entry = getCachedTurns(session, { force });
           const { turns, omittedTurns, truncatedByBytes } = entry;
           sendJson(res, 200, { key: session.key, name: session.name, kind: session.kind, rev, transcriptPath: session.transcript || '', turns, omittedTurns, truncatedByBytes, health: computeSessionHealth(session, entry), pendingQueue, queuePaused }, req);
           return;

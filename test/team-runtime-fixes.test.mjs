@@ -514,10 +514,14 @@ test('T-70 P1-3: updateTask/reportProgress verify late evidence on already-done 
     evidence: 'late proof3',
   });
   rec = h.team.getTeam(h.project.id);
-  assert.equal(rec.evidence.find((e) => e.id === e2.id).verification.status, 'verified');
+  assert.equal(rec.evidence.find((e) => e.id === e2.id).verification.status, 'unverified', 'reportProgress(done) must not auto-verify unrelated previously admitted manual evidence');
   const taskEvidence = rec.evidence.filter((e) => e.taskId === task.id);
   assert.ok(taskEvidence.length >= 3);
-  assert.equal(taskEvidence.every((e) => e.verification.status === 'verified'), true);
+  const reportEntry = taskEvidence.find((e) => e.evidenceText === 'late proof3');
+  assert.ok(reportEntry, 'reportProgress(done) must admit the new report evidence');
+  assert.equal(reportEntry.verification.status, 'verified');
+  assert.equal(reportEntry.verification.verificationSource, 'auto_report');
+  assert.equal(reportEntry.verification.verifiedBy, 'auto_report');
 
   // Acceptance Council whose task scope has NO done task must verify nothing at all
   // (previously the empty filter fell back to all activeProposition tasks, verifying cancelled/unrelated ones).

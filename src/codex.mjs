@@ -55,6 +55,41 @@ function isCodexChromeLine(line) {
   return false;
 }
 
+const CODEX_BG_TERMINAL_RE = /\b(\d+)\s+background\s+terminals?\s+running\b/i;
+
+// Parse Codex TUI bottom background terminal count, e.g.:
+//   "  1 background terminal running · /ps to view · /stop to close"
+//   "  2 background terminals running · /ps to view · /stop to close"
+// Scans only the bottom ~12 non-empty lines and ignores prose mentions.
+export function parseCodexBackgroundCount(screen) {
+  const clean = String(screen || '').replace(ANSI_RE, '').replace(/\r/g, '\n');
+  const lines = clean.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-12);
+  if (!lines.length) return 0;
+
+  let promptIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*›(?:\s|$)/.test(lines[i])) {
+      promptIdx = i;
+      break;
+    }
+  }
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    const m = trimmed.match(CODEX_BG_TERMINAL_RE);
+    if (!m) continue;
+    const hasPsHint = /\/ps\b/i.test(trimmed);
+    const isStandalone = /^\d+\s+background\s+terminals?\s+running(?:\s*·\s*[^\n]*)?$/i.test(trimmed);
+    const nearPrompt = promptIdx >= 0 && Math.abs(i - promptIdx) <= 2;
+    const nearChrome = (i > 0 && isCodexChromeLine(lines[i - 1]))
+      || (i + 1 < lines.length && isCodexChromeLine(lines[i + 1]));
+    if ((hasPsHint && !/^[>"'`]/.test(trimmed)) || (isStandalone && (nearPrompt || nearChrome))) {
+      return Number(m[1]) || 0;
+    }
+  }
+  return 0;
+}
+
 // Parse Codex TUI bottom status bar, e.g.:
 //   "  gpt-6.2-astra xhigh · ~"
 //   "  gpt-6.2-astra medium · 100% left · ~/fmux"
@@ -65,6 +100,8 @@ export function parseCodexStatusBar(screen) {
   const clean = String(screen || '').replace(ANSI_RE, '').replace(/\r/g, '\n');
   const lines = clean.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-8);
   if (!lines.length) return null;
+
+  const backgroundCount = parseCodexBackgroundCount(screen);
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const rawLine = lines[i];
@@ -113,6 +150,7 @@ export function parseCodexStatusBar(screen) {
       effort,
       display: formatCodexModelDisplay(family, effort),
       fast,
+      backgroundCount,
     };
   }
   return null;

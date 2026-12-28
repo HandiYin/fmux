@@ -142,28 +142,36 @@ function bigramDice(a, b) {
   return (2 * inter) / (totalA + totalB);
 }
 
-// Match an injected prompt against a transcript USER_INPUT segment, tolerating
-// 1-2 character paste/IME/punctuation differences (e.g. 77 chars sent vs 76 recorded).
-function matchPromptInSegment(needleFull, segText, fromIdx) {
-  const slice = fromIdx > 0 ? segText.slice(fromIdx) : segText;
-  if (!slice || !needleFull) return -1;
+const KNOWN_WRAPPER_RE = /<(?:USER_REQUEST|PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE)\b[^>]*>[\s\S]*?<\/(?:USER_REQUEST|PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE)>/gi;
 
-  const exactNeedle = needleFull.slice(0, 64);
-  const exactHit = slice.indexOf(exactNeedle);
-  if (exactHit >= 0) return fromIdx + exactHit + exactNeedle.length;
+function unwrapKnownContext(segText) {
+  const s = String(segText || '').trim();
+  if (!s) return '';
+  const stripped = normPrompt(s.replace(/<(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE)\b[^>]*>[\s\S]*?<\/(?:PROJECT_CONTEXT|TEAM_SUPERVISOR_PROTOCOL|DUAL_LEADER_REVIEWER_PROTOCOL|AUTO_COUNCIL_GATE)>/gi, ' ')
+    .replace(/<\/?USER_REQUEST\b[^>]*>/gi, ' '));
+  return stripped || normPrompt(s);
+}
 
-  if (needleFull.length >= 20) {
-    const head = needleFull.slice(0, 16);
-    const tail = needleFull.slice(-16);
-    const headHit = slice.indexOf(head);
-    if (headHit >= 0) return fromIdx + headHit + Math.min(needleFull.length, slice.length - headHit);
-    const tailHit = slice.indexOf(tail);
-    if (tailHit >= 0) return fromIdx + tailHit + tail.length;
-    if (fromIdx === 0 && bigramDice(needleFull.slice(0, 120), slice.slice(0, 160)) >= 0.72) {
-      return segText.length;
-    }
+// Strictly match an injected prompt against a transcript USER_INPUT segment (1-to-1 accounting).
+// Requires exact normalized equality (allowing known system context wrappers to be stripped).
+// Never performs substring or prefix/suffix fuzzy matching.
+function matchPromptInSegment(needleFull, segText, _fromIdx = 0) {
+  if (!segText || !needleFull) return -1;
+  const normNeedle = normPrompt(needleFull);
+  if (!normNeedle) return -1;
+
+  const candidates = [normPrompt(segText)];
+  const unwrapped = unwrapKnownContext(segText);
+  if (unwrapped && unwrapped !== candidates[0]) candidates.push(unwrapped);
+
+  for (const cand of candidates) {
+    if (cand && cand === normNeedle) return cand.length;
   }
   return -1;
+}
+
+function makeSegKey(transcriptPath, seg) {
+  return `${transcriptPath || ''}:${seg.startOffset ?? 0}:${seg.endOffset ?? 0}:${seg.seq ?? 0}`;
 }
 
 function readUserSegmentsSince(file, kind, minOffset) {
@@ -172,7 +180,7 @@ function readUserSegmentsSince(file, kind, minOffset) {
   if (file.endsWith('.zstd')) {
     try {
       const turns = lastTurns(file, adapter, 512 * 1024);
-      return turns.map((t, idx) => ({ endOffset: idx + 1, normText: normPrompt(t.prompt || '') })).filter((s) => s.normText);
+      return turns.map((t, idx) => ({ startOffset: idx, endOffset: idx + 1, seq: 0, normText: normPrompt(t.prompt || '') })).filter((s) => s.normText);
     } catch {
       return [];
     }
@@ -201,15 +209,17 @@ function readUserSegmentsSince(file, kind, minOffset) {
       const nl = slice.indexOf(10, pos);
       if (nl < 0) break; // ignore incomplete trailing line
       const lineStr = slice.subarray(pos, nl).toString('utf8');
+      const startOffset = start + pos;
       const endOffset = start + nl + 1;
       pos = nl + 1;
       if (!lineStr.trim()) continue;
       let parsed;
       try { parsed = JSON.parse(lineStr); } catch { continue; }
       const evs = adapter(parsed) || [];
+      let seq = 0;
       for (const ev of evs) {
         if (ev.type === 'user' && ev.text) {
-          segs.push({ endOffset, normText: normPrompt(ev.text) });
+          segs.push({ startOffset, endOffset, seq: seq++, normText: normPrompt(ev.text) });
         }
       }
     }
@@ -229,12 +239,25 @@ function currentTranscriptMarker(session) {
   return safeFileSize(session.transcript);
 }
 
+function sanitizeMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+  const out = {};
+  for (const k of ['projectId', 'expectedProjectId', 'expectedSid', 'taskId', 'dispatchId', 'kind']) {
+    if (meta[k] !== undefined && meta[k] !== null && String(meta[k]).trim() !== '') {
+      out[k] = String(meta[k]).trim();
+    }
+  }
+  if (meta.allowHumanTakeover === true) out.allowHumanTakeover = true;
+  return Object.keys(out).length ? out : null;
+}
+
 function sanitizeGuard(guard) {
   if (!guard || typeof guard !== 'object') return null;
   const out = {};
-  for (const k of ['projectId', 'sid', 'sessionKey', 'paneInstanceId']) {
-    if (guard[k] !== undefined && guard[k] !== null && String(guard[k]).trim() !== '') out[k] = String(guard[k]);
+  for (const k of ['projectId', 'expectedProjectId', 'sid', 'expectedSid', 'sessionKey', 'paneInstanceId', 'taskId', 'dispatchId', 'kind']) {
+    if (guard[k] !== undefined && guard[k] !== null && String(guard[k]).trim() !== '') out[k] = String(guard[k]).trim();
   }
+  if (guard.allowHumanTakeover === true) out.allowHumanTakeover = true;
   return Object.keys(out).length ? out : null;
 }
 
@@ -280,11 +303,16 @@ export class SessionQueueManager {
     this.flushTimers = new Map(); // sessionKey -> timer
     this.injectLocks = new Map(); // sessionKey -> Promise tail for per-session serialized inject()
     this.beforeInject = null; // optional (session, item) => { augmentedText?, takeover?, proposition? } | null
+    this.onItemInjected = null; // optional (session, item) => void
     this.load();
   }
 
   setBeforeInject(fn) {
     this.beforeInject = typeof fn === 'function' ? fn : null;
+  }
+
+  setOnItemInjected(fn) {
+    this.onItemInjected = typeof fn === 'function' ? fn : null;
   }
 
   load() {
@@ -310,6 +338,7 @@ export class SessionQueueManager {
             retries: 0,
             enterRetries: 0,
             ...(x.guard && typeof x.guard === 'object' ? { guard: sanitizeGuard(x.guard) } : {}),
+            ...(sanitizeMeta(x.meta) ? { meta: sanitizeMeta(x.meta) } : {}),
           }));
         const relaunchGuard = sanitizeRelaunchGuard(entry.relaunchGuard);
         if (cleanItems.length || relaunchGuard) {
@@ -348,6 +377,7 @@ export class SessionQueueManager {
               createdAt: x.createdAt,
               failedNote: x.failedNote || '',
               ...(x.guard && sanitizeGuard(x.guard) ? { guard: sanitizeGuard(x.guard) } : {}),
+              ...(sanitizeMeta(x.meta) ? { meta: sanitizeMeta(x.meta) } : {}),
             })),
             ...(relaunchGuard ? { relaunchGuard } : {}),
           };
@@ -385,9 +415,20 @@ export class SessionQueueManager {
   get(key) {
     let q = this.queues.get(key);
     if (!q) {
-      q = { items: [], paused: false, flushing: false, nextSeq: 1, relaunchGuard: null };
+      q = {
+        items: [],
+        paused: false,
+        flushing: false,
+        nextSeq: 1,
+        opSeq: 0,
+        relaunchGuard: null,
+        consumedSegs: new Set(),
+        consumedTranscriptPath: '',
+        consumedMaxOffset: 0,
+      };
       this.queues.set(key, q);
     }
+    if (!(q.consumedSegs instanceof Set)) q.consumedSegs = new Set();
     return q;
   }
 
@@ -499,6 +540,7 @@ export class SessionQueueManager {
     this.clearFlushTimer(key);
     const q = this.queues.get(key);
     if (!q) return;
+    q.opSeq = (q.opSeq || 0) + 1;
     let changed = false;
     for (const item of q.items) {
       if (item.state === 'injected' && !item.stoppedByUser) {
@@ -520,18 +562,36 @@ export class SessionQueueManager {
     return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
   }
 
+  _syncConsumedState(q, boundPath, curSize) {
+    if (!(q.consumedSegs instanceof Set)) q.consumedSegs = new Set();
+    if (q.consumedTranscriptPath !== boundPath || curSize < (q.consumedMaxOffset || 0)) {
+      q.consumedSegs.clear();
+      q.consumedTranscriptPath = boundPath;
+      q.consumedMaxOffset = 0;
+    }
+  }
+
   hasMatchingUserSegment(session, item) {
     if (!session?.transcript || !adapters[session.kind]) return false;
+    if (item.transcriptPath && item.transcriptPath !== session.transcript) return false;
     const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
     if (!candidates.length) return true;
     const base = item.baseSize || 0;
-    const segs = readUserSegmentsSince(session.transcript, session.kind, base);
-    return segs.some((seg) => seg.endOffset > base && candidates.some((needle) => matchPromptInSegment(needle, seg.normText, 0) >= 0));
+    const boundPath = session.transcript;
+    const curSize = currentTranscriptMarker(session);
+    const q = this.queues.get(session.key) || null;
+    if (q) this._syncConsumedState(q, boundPath, curSize);
+    const segs = readUserSegmentsSince(boundPath, session.kind, base);
+    return segs.some((seg) => {
+      if (seg.endOffset <= base) return false;
+      if (q && q.consumedSegs.has(makeSegKey(boundPath, seg))) return false;
+      return candidates.some((needle) => matchPromptInSegment(needle, seg.normText, 0) >= 0);
+    });
   }
 
   // Called when the agent finishes a turn: clear injected items ONLY if a matching USER_INPUT
-  // segment genuinely entered the transcript (or slash command / shell). NEVER silently delete
-  // a real user message merely because assistant/tool/system bytes grew `curSize > baseSize`!
+  // segment genuinely entered the transcript (1-to-1 per segment) or explicit slash command / shell.
+  // NEVER silently delete a real user message merely because bytes grew or another message arrived.
   onTurnEnd(session) {
     if (!session) return false;
     this.hydrateSession(session);
@@ -539,25 +599,18 @@ export class SessionQueueManager {
     if (!q || !q.items.length) return false;
     const now = Date.now();
     const hasTranscript = Boolean(session.kind !== 'shell' && session.transcript && adapters[session.kind]);
-    const before = q.items.length;
+    const confirmed = this.reconcile(session);
     const unverifiedIds = [];
-    q.items = q.items.filter((x) => {
-      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 600) return true;
-      if (!hasTranscript || isSlashCommand(x.text) || this.hasMatchingUserSegment(session, x)) {
-        return false; // genuinely confirmed in transcript
-      }
-      // Still unconfirmed at turn_end: keep and verify immediately so it's recovered if dropped!
+    for (const x of q.items) {
+      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 600) continue;
+      if (!hasTranscript || isSlashCommand(x.text)) continue;
       x.injectedWhileBusy = false;
       unverifiedIds.push(x.id);
-      return true;
-    });
+    }
     for (const id of unverifiedIds) {
       this.scheduleVerify(session.key, id, Math.min(350, this.verifyDelayMs), { phase: 'full' });
     }
-    if (q.items.length === before) return false;
-    if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
-    this.save();
-    return true;
+    return confirmed;
   }
 
   reconcile(session) {
@@ -570,68 +623,62 @@ export class SessionQueueManager {
 
     const removeIds = new Set();
     const now = Date.now();
-    if (session.kind === 'shell' || !session.transcript || !adapters[session.kind]) {
+    if (session.kind === 'shell') {
       for (const item of injected) {
         if (now - (item.injectedAt || item.createdAt) >= 1200) removeIds.add(item.id);
       }
-    } else {
+    } else if (session.transcript && adapters[session.kind]) {
+      const boundPath = session.transcript;
       const curSize = currentTranscriptMarker(session);
+      const validInjected = [];
       for (const item of injected) {
+        // Keep unconfirmed items safe across transcript switches/rebinds; never match old offsets against a new file.
+        if (item.transcriptPath && item.transcriptPath !== boundPath) continue;
         if (curSize < (item.baseSize || 0)) item.baseSize = 0;
+        validInjected.push(item);
       }
-      const minBase = Math.min(...injected.map((x) => x.baseSize || 0));
-      const segs = readUserSegmentsSince(session.transcript, session.kind, minBase);
-      const matchedItems = [];
-      const segCursor = new Map();
-      if (segs.length) {
-        for (const item of injected) {
-          const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
-          if (!candidates.length) { removeIds.add(item.id); continue; }
-          for (let si = 0; si < segs.length; si++) {
-            const seg = segs[si];
-            if (seg.endOffset <= (item.baseSize || 0)) continue;
-            const fromIdx = segCursor.get(si) || 0;
-            let nextCursor = -1;
-            for (const needle of candidates) {
-              nextCursor = matchPromptInSegment(needle, seg.normText, fromIdx);
-              if (nextCursor >= 0) break;
-            }
-            if (nextCursor >= 0) {
-              segCursor.set(si, nextCursor);
-              removeIds.add(item.id);
-              matchedItems.push(item);
-              break;
+      if (validInjected.length) {
+        this._syncConsumedState(q, boundPath, curSize);
+        const minBase = Math.min(...validInjected.map((x) => x.baseSize || 0));
+        const segs = readUserSegmentsSince(boundPath, session.kind, minBase);
+        if (segs.length) {
+          for (const item of validInjected) {
+            const candidates = [...new Set([item._deliveredText, item.text].filter(Boolean).map((t) => normPrompt(t)).filter(Boolean))];
+            if (!candidates.length) { removeIds.add(item.id); continue; }
+            for (let si = 0; si < segs.length; si++) {
+              const seg = segs[si];
+              const key = makeSegKey(boundPath, seg);
+              // Strictly 1-to-1 across the lifetime of this transcript segment (even across multiple reconcile() calls).
+              if (q.consumedSegs.has(key)) continue;
+              if (seg.endOffset <= (item.baseSize || 0)) continue;
+              let matched = false;
+              for (const needle of candidates) {
+                if (matchPromptInSegment(needle, seg.normText, 0) >= 0) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (matched) {
+                q.consumedSegs.add(key);
+                if (q.consumedSegs.size > 500) {
+                  const oldest = q.consumedSegs.values().next().value;
+                  if (oldest !== undefined) q.consumedSegs.delete(oldest);
+                }
+                q.consumedMaxOffset = Math.max(q.consumedMaxOffset || 0, seg.endOffset || 0);
+                removeIds.add(item.id);
+                break;
+              }
             }
           }
         }
       }
 
-      // FIFO progression: if a distinct later injected message already entered the transcript,
-      // any earlier injected message with different text was already processed/superseded.
-      for (const later of matchedItems) {
-        const laterNorm = normPrompt(later.text);
-        const laterAt = later.injectedAt || later.createdAt || 0;
-        for (const earlier of injected) {
-          if (removeIds.has(earlier.id)) continue;
-          const earlierAt = earlier.injectedAt || earlier.createdAt || 0;
-          if (earlierAt < laterAt && (normPrompt(earlier.text) !== laterNorm || laterAt - earlierAt >= 2000)) {
-            removeIds.add(earlier.id);
-          }
-        }
-      }
-
-      // Fallback eviction ONLY for slash commands (which write no USER_INPUT) or when a genuinely
-      // new USER_INPUT segment appeared (e.g. rewritten prompt) — NEVER evict solely on non-user
-      // assistant/tool/system transcript byte growth!
+      // Only slash commands (which write no USER_INPUT line) may age out on idle.
       const isIdle = session.status !== 'working' && session.status !== 'blocked';
       for (const item of injected) {
         if (removeIds.has(item.id)) continue;
         const age = now - (item.injectedAt || item.createdAt || now);
-        const slash = isSlashCommand(item.text);
-        const hasNewUserSeg = segs.some((seg, si) => !segCursor.has(si) && seg.endOffset > (item.baseSize || 0));
-        if (isIdle && age >= 8000 && slash) {
-          removeIds.add(item.id);
-        } else if (hasNewUserSeg && age >= 4000 && !injected.some((o) => o.id !== item.id && normPrompt(o.text) === normPrompt(item.text))) {
+        if (isIdle && age >= 8000 && isSlashCommand(item.text)) {
           removeIds.add(item.id);
         }
       }
@@ -644,10 +691,10 @@ export class SessionQueueManager {
     return true;
   }
 
+  // Strictly read-only snapshot for dashboard/API serialization: never mutates or deletes pending items.
   serialize(session) {
     if (!session) return [];
     this.hydrateSession(session);
-    this.reconcile(session);
     const q = this.queues.get(session.key);
     if (!q || !q.items.length) return [];
     return q.items.map((x, idx) => ({
@@ -830,7 +877,7 @@ export class SessionQueueManager {
   _hasDeliveryGuard(item) {
     const guard = item?.guard && (typeof item.guard === 'function' || typeof item.guard === 'object') ? item.guard : null;
     const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
-    return Boolean(guard || meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid);
+    return Boolean(guard || meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid || meta.taskId);
   }
 
   _resolveLiveSession(sessionKey) {
@@ -861,7 +908,7 @@ export class SessionQueueManager {
   async checkDeliveryGuard(session, item) {
     const guard = item?.guard && (typeof item.guard === 'function' || typeof item.guard === 'object') ? item.guard : null;
     const meta = item?.meta && typeof item.meta === 'object' ? item.meta : {};
-    const hasMetaGuard = Boolean(meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid);
+    const hasMetaGuard = Boolean(meta.expectedProjectId || meta.expectedPaneInstanceId || meta.expectedSid || meta.taskId);
     if (!guard && !hasMetaGuard) return { ok: true };
     // Guarded deliveries must always resolve a fresh online session from the registry.
     // Never fall back to a stale cached session object when the key is missing/offline.
@@ -890,7 +937,7 @@ export class SessionQueueManager {
         return { ok: true };
       }
       const projectId = String(
-        (guard && (guard.projectId || guard.expectedProjectId)) || meta.expectedProjectId || '',
+        (guard && (guard.projectId || guard.expectedProjectId)) || meta.projectId || meta.expectedProjectId || '',
       ).trim();
       const expectedPane = String(
         (guard && (guard.paneInstanceId || guard.expectedPaneInstanceId)) || meta.expectedPaneInstanceId || '',
@@ -898,6 +945,13 @@ export class SessionQueueManager {
       const expectedSid = String(
         (guard && (guard.sid || guard.expectedSid)) || meta.expectedSid || '',
       ).trim();
+      const taskId = String(
+        (guard && guard.taskId) || meta.taskId || '',
+      ).trim();
+      const dispatchId = String(
+        (guard && guard.dispatchId) || meta.dispatchId || '',
+      ).trim();
+      const allowHumanTakeover = Boolean(guard?.allowHumanTakeover === true || meta?.allowHumanTakeover === true);
       if (expectedSid && sessionProjectIdentity(live) !== expectedSid) return { ok: false, reason: 'session_changed' };
       const teamApi = this.router?.team;
       if (projectId) {
@@ -912,8 +966,21 @@ export class SessionQueueManager {
         if (team.supervisorId && sidNow === team.supervisorId) return { ok: false, reason: 'supervisor' };
         const member = team.members?.[sidNow] || null;
         if (member?.retired) return { ok: false, reason: 'retired' };
-        if (member?.humanTakeover) return { ok: false, reason: 'human_takeover' };
+        if (member?.humanTakeover && !allowHumanTakeover) return { ok: false, reason: 'human_takeover' };
         if (member?.isReviewer || member?.isReviewerName) return { ok: false, reason: 'reviewer' };
+        if (taskId) {
+          const task = (Array.isArray(team.tasks) ? team.tasks : []).find((t) => t && t.id === taskId) || null;
+          if (!task || task.status === 'done' || task.status === 'cancelled') {
+            return { ok: false, reason: 'task_closed_or_missing' };
+          }
+          if (task.assigneeId !== sidNow) {
+            return { ok: false, reason: 'task_reassigned' };
+          }
+          const activeDispatch = String(task.pendingDispatchId || task.dispatchId || '').trim();
+          if (dispatchId && activeDispatch && dispatchId !== activeDispatch) {
+            return { ok: false, reason: 'stale_dispatch' };
+          }
+        }
       }
       if (expectedPane && fallbackPaneInstanceId(live) !== expectedPane) return { ok: false, reason: 'pane_changed' };
       return { ok: true };
@@ -935,8 +1002,17 @@ export class SessionQueueManager {
     this.broadcast();
   }
 
-  async inject(session, item) {
+  async inject(session, item, { expectedOpSeq = null } = {}) {
     if (this.isRelaunching?.(session?.key) || this.isRelaunchGuardBlocking(session?.key, session)) return false;
+    const q = this.get(session.key);
+    const startOpSeq = expectedOpSeq !== null ? expectedOpSeq : (q.opSeq || 0);
+    const stillValid = () => (
+      (q.opSeq || 0) === startOpSeq
+      && !q.paused
+      && !item.stoppedByUser
+      && q.items.includes(item)
+    );
+    if (!stillValid()) return false;
     if (this._hasDeliveryGuard(item)) {
       const guardRes = await this.checkDeliveryGuard(session, item);
       if (!guardRes.ok) {
@@ -944,6 +1020,7 @@ export class SessionQueueManager {
         return false;
       }
     }
+    if (!stillValid()) return false;
     // Live pre-injection guard: never paste a message into a freshly-appeared confirmation/ask dialog.
     if (session.kind !== 'shell' && this.router.tmux?.capture) {
       try {
@@ -956,12 +1033,14 @@ export class SessionQueueManager {
         }
       } catch {}
     }
+    // Re-check opSeq, membership, and paused state AFTER async tmux capture!
+    if (!stillValid()) return false;
     if (session.status === 'blocked') return false;
     const baseSize = currentTranscriptMarker(session);
+    const transcriptPath = session.transcript || '';
     const prevState = item.state;
     item.state = 'injecting';
     item.failedNote = '';
-    session.stoppedAt = 0;
     let deliverText = item._deliveredText || item.text;
     if (!item._hookApplied && item.humanOrigin && this.beforeInject) {
       try {
@@ -980,6 +1059,10 @@ export class SessionQueueManager {
         this.dropGuardedItem(session, item, guardRes.reason);
         return false;
       }
+    }
+    if (!stillValid()) {
+      if (q.items.includes(item)) item.state = prevState;
+      return false;
     }
     if (this.beforeDeliver) {
       try {
@@ -1000,26 +1083,35 @@ export class SessionQueueManager {
         return false;
       }
     }
-    if (this.isRelaunching?.(session?.key) || this.isRelaunchGuardBlocking(session?.key, session)) {
-      item.state = prevState;
+    if (!stillValid() || this.isRelaunching?.(session?.key) || this.isRelaunchGuardBlocking(session?.key, session)) {
+      if (q.items.includes(item)) item.state = prevState;
       return false;
     }
+    session.stoppedAt = 0;
     let sent = false;
     try {
       sent = await this.router.deliver(session, deliverText);
     } catch (err) {
-      item.state = prevState;
+      if (q.items.includes(item)) item.state = prevState;
       throw err;
     }
     if (!sent) {
-      item.state = prevState;
+      if (q.items.includes(item)) item.state = prevState;
       return false;
     }
     item.state = 'injected';
     item.injectedAt = Date.now();
     item.baseSize = baseSize;
+    item.transcriptPath = transcriptPath;
     item.busyChecks = 0;
     this.save();
+    if (this.onItemInjected) {
+      try {
+        this.onItemInjected(session, item);
+      } catch (err) {
+        log('warn', 'web.queue_on_injected', { session: session.name, message: err.message });
+      }
+    }
     if (session.kind !== 'shell') {
       session.sentAt = Date.now();
       this.router.registry.commit?.(session, 'working');
@@ -1114,12 +1206,12 @@ export class SessionQueueManager {
     });
   }
 
-  async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false, deliveryGuard = null, meta = null } = {}) {
+  async enqueueOrSend(session, text, { immediate = false, council = false, humanOrigin = false, deliveryGuard = null, guard: guardOpt = null, meta = null } = {}) {
     this.hydrateSession(session);
     this.reconcile(session);
     const q = this.get(session.key);
-    q.paused = false;
-    const guard = deliveryGuard || session?.__fmuxDeliveryGuard || null;
+    // Automatic/non-explicit incoming messages must NEVER clear a user STOP pause.
+    const guard = deliveryGuard || guardOpt || session?.__fmuxDeliveryGuard || null;
     const item = {
       id: `q-${Date.now().toString(36)}-${q.nextSeq++}`,
       text,
@@ -1129,6 +1221,7 @@ export class SessionQueueManager {
       createdAt: Date.now(),
       injectedAt: 0,
       baseSize: 0,
+      transcriptPath: session.transcript || '',
       injectedWhileBusy: false,
       ...(guard ? { guard } : {}),
       ...(meta && typeof meta === 'object' ? { meta } : {}),
@@ -1145,11 +1238,12 @@ export class SessionQueueManager {
           injected: false,
           item: null,
           pendingQueue: this.serialize(session),
-          queuePaused: false,
+          queuePaused: Boolean(q.paused),
         };
       }
     }
     const hasQueuedAhead = q.flushing
+      || q.paused
       || q.items.some((x) => x.state === 'queued' || x.state === 'injecting')
       || (session.kind !== 'shell' && q.items.some((x) => x.state === 'injected' && Date.now() - x.injectedAt < 2500));
     const busyOrBlocked = session.status === 'working' || session.status === 'blocked';
@@ -1164,9 +1258,17 @@ export class SessionQueueManager {
       }
       this.save();
       this.broadcast();
-      if (!busyOrBlocked) this.scheduleDeferredFlush(session.key, 800);
+      if (!busyOrBlocked && !q.paused) this.scheduleDeferredFlush(session.key, 800);
       const pendingQueue = this.serialize(session);
-      return { ok: true, queued: true, injected: false, item: pendingQueue.find((x) => x.id === item.id) || item, pendingQueue, queuePaused: false };
+      return { ok: true, queued: true, injected: false, item: pendingQueue.find((x) => x.id === item.id) || item, pendingQueue, queuePaused: Boolean(q.paused) };
+    }
+
+    if (immediate && q.paused && !humanOrigin) {
+      q.items.push(item);
+      this.save();
+      this.broadcast();
+      const pendingQueue = this.serialize(session);
+      return { ok: true, queued: true, injected: false, item: pendingQueue.find((x) => x.id === item.id) || item, pendingQueue, queuePaused: true };
     }
 
     item.injectedWhileBusy = Boolean(immediate && session.status === 'working');
@@ -1199,7 +1301,7 @@ export class SessionQueueManager {
         reason: item.dropReason || 'guard_rejected',
         item: null,
         pendingQueue,
-        queuePaused: false,
+        queuePaused: Boolean(q.paused),
       };
     }
     const hook = item._hookResult || null;
@@ -1210,7 +1312,7 @@ export class SessionQueueManager {
       blocked: !sent && session.status === 'blocked',
       item: pendingQueue.find((x) => x.id === item.id) || item,
       pendingQueue,
-      queuePaused: false,
+      queuePaused: Boolean(q.paused),
       ...(hook?.takeover ? { humanTakeover: true } : {}),
       ...(hook?.proposition ? { proposition: hook.proposition } : {}),
     };
@@ -1222,6 +1324,7 @@ export class SessionQueueManager {
     this.reconcile(session);
 
     if (action === 'remove') {
+      q.opSeq = (q.opSeq || 0) + 1;
       const idx = q.items.findIndex((x) => x.id === id);
       const removed = idx >= 0 ? q.items.splice(idx, 1)[0] : null;
       if (!q.items.some((x) => x.state === 'queued')
@@ -1252,6 +1355,8 @@ export class SessionQueueManager {
       if (session.status === 'blocked') {
         return { status: 409, body: { error: '当前会话正在等待终端确认，请先响应确认框后再注入' } };
       }
+      q.opSeq = (q.opSeq || 0) + 1;
+      const flushSeq = q.opSeq;
       q.paused = false;
       let blockedErr = false;
       let droppedResult = null;
@@ -1260,7 +1365,7 @@ export class SessionQueueManager {
           blockedErr = true;
           return;
         }
-        if (q.paused) return;
+        if (q.paused || (q.opSeq || 0) !== flushSeq) return;
         const target = id
           ? q.items.find((x) => x.id === id && x.state === 'queued')
           : q.items.find((x) => x.state === 'queued');
@@ -1271,7 +1376,7 @@ export class SessionQueueManager {
         target.injectedWhileBusy = session.status === 'working';
         q.flushing = true;
         try {
-          const injected = await this.inject(session, target);
+          const injected = await this.inject(session, target, { expectedOpSeq: flushSeq });
           if (!injected && target.state === 'dropped') {
             droppedResult = { reason: target.dropReason || 'guard_rejected' };
           }
@@ -1299,6 +1404,7 @@ export class SessionQueueManager {
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: this.isPaused(session) } };
     }
     if (action === 'resume') {
+      q.opSeq = (q.opSeq || 0) + 1;
       q.paused = false;
       for (const item of q.items) {
         if (item.state === 'queued') {
@@ -1313,6 +1419,7 @@ export class SessionQueueManager {
       return { status: 200, body: { ok: true, pendingQueue: this.serialize(session), queuePaused: false } };
     }
     if (action === 'clear') {
+      q.opSeq = (q.opSeq || 0) + 1;
       q.items = all ? [] : q.items.filter((x) => x.state !== 'queued');
       q.paused = false;
       this.save();

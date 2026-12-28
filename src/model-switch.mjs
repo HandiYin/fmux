@@ -71,16 +71,38 @@ function isProgressToolName(name) {
   return PROGRESS_TOOL_NAMES.has(tail);
 }
 
+function toolCallOutcome(tl) {
+  if (!tl || typeof tl !== 'object') return 'unknown';
+  if (tl.isError === true || tl.is_error === true || tl.failed === true || tl.ok === false) return 'failed';
+  const exitRaw = tl.exitCode ?? tl.exit_code;
+  if (exitRaw !== undefined && exitRaw !== null && exitRaw !== '') {
+    const code = Number(exitRaw);
+    if (Number.isFinite(code)) return code === 0 ? 'success' : 'failed';
+  }
+  const statusRaw = String(tl.status ?? tl.outcome ?? '').trim().toLowerCase();
+  if (statusRaw) {
+    if (statusRaw === 'error' || statusRaw === 'failed' || statusRaw === 'fail' || statusRaw === 'failure') return 'failed';
+    if (statusRaw === 'ok' || statusRaw === 'success' || statusRaw === 'succeeded' || statusRaw === 'completed' || statusRaw === 'done') return 'success';
+  }
+  if (tl.isError === false || tl.is_error === false || tl.failed === false || tl.ok === true) return 'success';
+  // Check explicit result/output payload only when no status field was provided; NEVER scan tool input (args/command/summary).
+  if (tl.output !== undefined || tl.result !== undefined) {
+    const outputText = String(tl.output ?? tl.result ?? '');
+    if (outputText) {
+      if (BENIGN_ZERO_RE.test(outputText)) return 'success';
+      if (FAILURE_RE.test(outputText)) return 'failed';
+      return 'success';
+    }
+  }
+  return 'unknown';
+}
+
 function isFailedToolCall(tl) {
-  if (!tl || typeof tl !== 'object') return false;
-  if (tl.isError === true || tl.is_error === true || tl.failed === true) return true;
-  const summary = String(tl.summary ?? tl.output ?? '');
-  if (BENIGN_ZERO_RE.test(summary)) return false;
-  return FAILURE_RE.test(summary);
+  return toolCallOutcome(tl) === 'failed';
 }
 
 function isProgressCall(call) {
-  if (call.failed) return false;
+  if (call.outcome !== 'success') return false;
   if (isProgressToolName(call.name)) return true;
   const combined = `${call.name || ''} ${call.summary || ''}`;
   if (/\bgit\s+commit\b/i.test(combined)) return true;
@@ -134,11 +156,22 @@ function declaredToolCount(item) {
 }
 
 // Flatten both fmux transcript turns and flat tool-event arrays into normalized calls.
-function collectCalls(input, { fallbackTs = null } = {}) {
+function collectCalls(input, options = {}) {
+  const { fallbackTs = null, currentTurnOnly = false } = options;
   const calls = [];
   const turnTimestamps = [];
   const turnStats = [];
-  const arr = Array.isArray(input) ? input : [];
+  const rawTurns = Array.isArray(input) ? input : [];
+  const arr = (currentTurnOnly && rawTurns.length > 0 && rawTurns.some(isTurnLike))
+    ? (() => {
+      const last = rawTurns[rawTurns.length - 1];
+      if (!last || typeof last !== 'object') return [];
+      const isFinished = last.completed === true || last.done === true || last.finished === true
+        || last.status === 'completed' || last.status === 'done' || last.status === 'idle'
+        || Boolean(last.endedAt || last.completedAt || last.finishedAt);
+      return isFinished ? [] : [last];
+    })()
+    : rawTurns;
   const fallback = fallbackTs != null && Number.isFinite(Number(fallbackTs)) ? Number(fallbackTs) : null;
   let totalCalls = 0;
   let omittedCalls = 0;
@@ -157,12 +190,14 @@ function collectCalls(input, { fallbackTs = null } = {}) {
         if (!tl || typeof tl !== 'object') continue;
         const name = tl.name ?? tl.tool ?? tl.toolName ?? '';
         const summary = tl.summary ?? tl.output ?? tl.args ?? tl.command ?? '';
+        const outcome = toolCallOutcome(tl);
         const call = {
           name: normalizeName(name),
           rawName: String(name || ''),
           summary: normalizeSummary(summary),
           key: callKey(name, summary),
-          failed: isFailedToolCall(tl),
+          outcome,
+          failed: outcome === 'failed',
           ts: tsOf(tl) ?? turnTs,
           turnIndex,
         };
@@ -190,12 +225,14 @@ function collectCalls(input, { fallbackTs = null } = {}) {
     } else if (typeof item.name === 'string' || item.type === 'tool' || item.tool) {
       const name = item.name ?? item.tool ?? item.toolName ?? '';
       const summary = item.summary ?? item.output ?? item.args ?? item.command ?? '';
+      const outcome = toolCallOutcome(item);
       const call = {
         name: normalizeName(name),
         rawName: String(name || ''),
         summary: normalizeSummary(summary),
         key: callKey(name, summary),
-        failed: isFailedToolCall(item),
+        outcome,
+        failed: outcome === 'failed',
         ts: tsOf(item) ?? fallback,
         turnIndex: -1,
       };
@@ -222,6 +259,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
 
   const { calls, turnTimestamps, turnStats, totalCalls } = collectCalls(turns, {
     fallbackTs: options.fallbackTs != null ? options.fallbackTs : null,
+    currentTurnOnly: Boolean(options.currentTurnOnly),
   });
 
   // A later successful execution of the same command or any newer valid progress call
@@ -230,7 +268,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   const lastSuccessByIdx = new Map();
   for (let i = 0; i < calls.length; i += 1) {
     if (calls[i].progress) latestProgressIdx = i;
-    if (!calls[i].failed) lastSuccessByIdx.set(calls[i].key, i);
+    if (!calls[i].failed && calls[i].outcome === 'success') lastSuccessByIdx.set(calls[i].key, i);
   }
   for (let i = 0; i < calls.length; i += 1) {
     const call = calls[i];
@@ -249,6 +287,7 @@ export function detectTrajectoryStall(turns = [], options = {}) {
   let repeatedFailureKey = '';
   for (const call of calls) {
     if (call.recoveredFailure) continue;
+    if (call.outcome === 'unknown') continue;
     if (!call.failed) {
       streaks.clear();
       continue;
@@ -1461,10 +1500,10 @@ export class ModelSwitchController {
     }
   }
 
-  checkStall(sessionKey, turns = [], { now = Date.now(), paneInstanceId = '', persist = true } = {}) {
+  checkStall(sessionKey, turns = [], { now = Date.now(), paneInstanceId = '', persist = true, currentTurnOnly = false } = {}) {
     const session = this._session(sessionKey, paneInstanceId);
     if (!session.fallbackStartAt) session.fallbackStartAt = now;
-    const result = detectTrajectoryStall(turns, { now, fallbackTs: session.fallbackStartAt });
+    const result = detectTrajectoryStall(turns, { now, fallbackTs: session.fallbackStartAt, currentTurnOnly });
     if (!result) {
       session.lastStall = null;
       return result;
@@ -1648,6 +1687,8 @@ export class ModelSwitchController {
     paneInstanceId = '',
     canProceed = null,
     persistStall = true,
+    sessionStatus = '',
+    currentTurnOnly = false,
   } = {}) {
     const key = String(sessionKey || 'default');
     const allowProceed = () => proceedAllowed(canProceed);
@@ -1661,7 +1702,10 @@ export class ModelSwitchController {
       ...extra,
     });
     if (!allowProceed()) return abortedResult();
-    const stall = this.checkStall(key, turns, { now, paneInstanceId, persist: persistStall });
+    const isWorking = sessionStatus ? sessionStatus === 'working' : Boolean(persistStall);
+    const stall = isWorking
+      ? this.checkStall(key, turns, { now, paneInstanceId, persist: persistStall, currentTurnOnly })
+      : null;
     const session = this._session(key, paneInstanceId);
     const finish = (result, commit) => {
       if (dryCommit) {
@@ -1674,6 +1718,16 @@ export class ModelSwitchController {
 
     if (stall) {
       if (this.enabled && session.switchedDown && this.mode === 'bidirectional') {
+        if (now < session.cooldownUntil) {
+          return {
+            action: 'none',
+            target: null,
+            reason: '冷却期内暂不自动回切',
+            phase: 'cooldown',
+            signal: stall.signal,
+            handbackNote: null,
+          };
+        }
         const target = resolveSwitchTarget(kind, model, effort, 'upshift', {
           model: session.originalModel,
           effort: session.originalEffort,

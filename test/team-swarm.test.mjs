@@ -27,13 +27,24 @@ function claudeToolLine(name, input, id = 'toolu') {
   })}\n`;
 }
 
+function claudeToolResultLine(toolUseId, content = '', isError = false) {
+  return `${JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content, is_error: isError }] },
+  })}\n`;
+}
+
 function stallTranscript() {
   return [
     claudeUserLine('修复测试失败'),
     claudeToolLine('Bash', { description: 'pytest failed exit code 1' }, 't1'),
+    claudeToolResultLine('t1', 'pytest failed exit code 1', true),
     claudeToolLine('Bash', { description: 'pytest failed exit code 1' }, 't2'),
+    claudeToolResultLine('t2', 'pytest failed exit code 1', true),
     claudeToolLine('Bash', { description: 'pytest failed exit code 1' }, 't3'),
+    claudeToolResultLine('t3', 'pytest failed exit code 1', true),
     claudeToolLine('Bash', { description: 'pytest failed exit code 1' }, 't4'),
+    claudeToolResultLine('t4', 'pytest failed exit code 1', true),
   ].join('');
 }
 
@@ -149,9 +160,10 @@ test('swarm: reportProgress auto-admits evidence and broadcasts to teammate inbo
   assert.deepEqual(ev.artifacts, ['/tmp/swarm-artifact.txt']);
   assert.equal(ev.evidenceText, 'node --test test/team-swarm.test.mjs PASS');
   assert.equal(ev.outcome, 'done');
-  // T-70 P1-3: reporting a task done through reportProgress auto-verifies its unverified evidence.
+  // T-70 P1-3 / P1 #41: reporting a task done through reportProgress auto-verifies its newly admitted evidence as auto_report.
   assert.equal(ev.verification.status, 'verified');
-  assert.equal(ev.verification.verifiedBy, 'supervisor');
+  assert.equal(ev.verification.verifiedBy, 'auto_report');
+  assert.equal(ev.verification.verificationSource, 'auto_report');
   assert.equal(ev.verification.provenance, 'controller_authenticated_task_report');
 
   assert.equal(team.inbox.length, 1);
@@ -427,13 +439,14 @@ test('swarm HTTP end-to-end: swarm summary, evidence lifecycle, broadcast/inbox,
   assert.ok(coordinator.getTeam(ctx.pid).swarmEvents.some((e) => e.kind === 'model_switch'));
 
   fs.writeFileSync(ctx.sessions['swarm-w2'].transcript, stallTranscript());
+  ctrl._session('%12').cooldownUntil = 0;
   ctrl.fetchImpl = async () => ({
     ok: true,
     status: 200,
     json: async () => ({
       choices: [{
         message: {
-          content: '已完成：常规改动\n当前状态：测试失败\n未解决：测试未过\n未核验项：需复跑测试',
+          content: JSON.stringify({ handback: true, phase: 'stall', reason: '测试持续失败，需切回强模型' }),
         },
       }],
     }),
