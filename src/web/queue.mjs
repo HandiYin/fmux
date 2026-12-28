@@ -174,6 +174,90 @@ function makeSegKey(transcriptPath, seg) {
   return `${transcriptPath || ''}:${seg.startOffset ?? 0}:${seg.endOffset ?? 0}:${seg.seq ?? 0}`;
 }
 
+function segKeyEndOffset(key) {
+  if (typeof key !== 'string') return 0;
+  const parts = key.split(':');
+  if (parts.length < 3) return 0;
+  const val = Number(parts[parts.length - 2]);
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+function serializeConsumedByFile(consumedByFile, persistableItems = []) {
+  if (!(consumedByFile instanceof Map) || !consumedByFile.size) return null;
+  const minBaseByPath = new Map();
+  for (const x of persistableItems) {
+    if (!x || x.state !== 'injected' || !x.transcriptPath) continue;
+    const p = String(x.transcriptPath);
+    const b = Math.max(0, Number(x.baseSize) || 0);
+    if (!minBaseByPath.has(p) || b < minBaseByPath.get(p)) {
+      minBaseByPath.set(p, b);
+    }
+  }
+  const out = {};
+  for (const [filePath, bucket] of consumedByFile) {
+    if (!filePath || !bucket) continue;
+    const segArr = bucket.segs instanceof Set ? [...bucket.segs] : (Array.isArray(bucket.segs) ? bucket.segs : []);
+    const valid = segArr.filter((k) => typeof k === 'string' && k);
+    let kept;
+    if (minBaseByPath.has(filePath)) {
+      const minBase = minBaseByPath.get(filePath);
+      // Keep ALL consumed keys whose endOffset > minBase (never evict a key still reachable by a pending injected item!).
+      kept = valid.filter((k) => {
+        const end = segKeyEndOffset(k);
+        return end === 0 || end > minBase;
+      });
+    } else {
+      kept = valid.slice(-64);
+    }
+    const maxOffset = Math.max(0, Number(bucket.maxOffset) || 0);
+    if (kept.length || maxOffset > 0) {
+      out[filePath] = { segs: kept, maxOffset };
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function parseConsumedByFile(entry) {
+  const map = new Map();
+  if (!entry || typeof entry !== 'object') return map;
+  if (entry.consumedByFile && typeof entry.consumedByFile === 'object') {
+    for (const [filePath, bucket] of Object.entries(entry.consumedByFile)) {
+      if (!filePath || !bucket || typeof bucket !== 'object') continue;
+      const segs = Array.isArray(bucket.segs)
+        ? new Set(bucket.segs.filter((k) => typeof k === 'string' && k))
+        : new Set();
+      const maxOffset = Math.max(0, Number(bucket.maxOffset) || 0);
+      if (segs.size || maxOffset > 0) {
+        map.set(filePath, { segs, maxOffset });
+      }
+    }
+  }
+  // Backwards compatibility: load legacy flat consumedSegs / consumedTranscriptPath / consumedMaxOffset
+  const legacyPath = typeof entry.consumedTranscriptPath === 'string' ? entry.consumedTranscriptPath : '';
+  const legacyMax = Math.max(0, Number(entry.consumedMaxOffset) || 0);
+  if (Array.isArray(entry.consumedSegs) && entry.consumedSegs.length) {
+    for (const k of entry.consumedSegs) {
+      if (typeof k !== 'string' || !k) continue;
+      let targetPath = legacyPath;
+      if (!targetPath) {
+        const m = k.match(/^(.*):\d+:\d+:\d+$/);
+        targetPath = m ? m[1] : '';
+      }
+      if (!targetPath) continue;
+      let bucket = map.get(targetPath);
+      if (!bucket) {
+        bucket = { segs: new Set(), maxOffset: 0 };
+        map.set(targetPath, bucket);
+      }
+      bucket.segs.add(k);
+      bucket.maxOffset = Math.max(bucket.maxOffset, segKeyEndOffset(k), legacyMax);
+    }
+  } else if (legacyPath && legacyMax > 0 && !map.has(legacyPath)) {
+    map.set(legacyPath, { segs: new Set(), maxOffset: legacyMax });
+  }
+  return map;
+}
+
 function readUserSegmentsSince(file, kind, minOffset) {
   const adapter = adapters[kind];
   if (!file || !adapter) return [];
@@ -325,26 +409,35 @@ export class SessionQueueManager {
         const rawItems = Array.isArray(entry.items) ? entry.items : [];
         const cleanItems = rawItems
           .filter((x) => x && typeof x.text === 'string' && x.text.trim())
-          .map((x, idx) => ({
-            id: String(x.id || `q-restored-${idx + 1}`),
-            text: x.text,
-            council: Boolean(x.council),
-            humanOrigin: Boolean(x.humanOrigin),
-            state: 'queued',
-            createdAt: Number(x.createdAt) || Date.now(),
-            injectedAt: 0,
-            baseSize: 0,
-            failedNote: String(x.failedNote || ''),
-            retries: 0,
-            enterRetries: 0,
-            ...(x.guard && typeof x.guard === 'object' ? { guard: sanitizeGuard(x.guard) } : {}),
-            ...(sanitizeMeta(x.meta) ? { meta: sanitizeMeta(x.meta) } : {}),
-          }));
+          .map((x, idx) => {
+            const isInjected = x.state === 'injected';
+            return {
+              id: String(x.id || `q-restored-${idx + 1}`),
+              text: x.text,
+              council: Boolean(x.council),
+              humanOrigin: Boolean(x.humanOrigin),
+              state: isInjected ? 'injected' : 'queued',
+              createdAt: Number(x.createdAt) || Date.now(),
+              injectedAt: isInjected ? (Number(x.injectedAt) || 0) : 0,
+              baseSize: isInjected ? (Number(x.baseSize) || 0) : 0,
+              transcriptPath: isInjected ? String(x.transcriptPath || '') : '',
+              ...(isInjected && typeof x._deliveredText === 'string' && x._deliveredText ? { _deliveredText: x._deliveredText } : {}),
+              ...(isInjected && x.stoppedByUser ? { stoppedByUser: true } : {}),
+              ...(isInjected ? { restoredFromDisk: true, recoveredUnverified: true } : {}),
+              failedNote: String(x.failedNote || ''),
+              retries: 0,
+              enterRetries: 0,
+              ...(x.guard && typeof x.guard === 'object' ? { guard: sanitizeGuard(x.guard) } : {}),
+              ...(sanitizeMeta(x.meta) ? { meta: sanitizeMeta(x.meta) } : {}),
+            };
+          });
         const relaunchGuard = sanitizeRelaunchGuard(entry.relaunchGuard);
+        const consumedByFile = parseConsumedByFile(entry);
         if (cleanItems.length || relaunchGuard) {
           this.restoredById.set(sid, {
             items: cleanItems,
             paused: Boolean(entry.paused),
+            ...(consumedByFile.size ? { consumedByFile } : {}),
             ...(relaunchGuard ? { relaunchGuard } : {}),
           });
         }
@@ -359,21 +452,39 @@ export class SessionQueueManager {
     try {
       const out = {};
       for (const [sid, entry] of this.restoredById) {
-        if (entry?.items?.length || entry?.relaunchGuard) out[sid] = entry;
+        if (entry?.items?.length || entry?.relaunchGuard) {
+          const consumedByFile = serializeConsumedByFile(entry.consumedByFile, entry.items || []);
+          const { consumedByFile: _rawConsumed, ...rest } = entry;
+          out[sid] = {
+            ...rest,
+            ...(consumedByFile ? { consumedByFile } : {}),
+          };
+        }
       }
       for (const [key, q] of this.queues) {
         const s = this.router?.registry?.sessions?.get?.(key);
         const sid = s ? sessionProjectIdentity(s) : key;
-        const persistable = (q.items || []).filter((x) => x.state === 'queued');
+        const persistable = (q.items || []).filter((x) => x.state === 'queued' || x.state === 'injected');
         const relaunchGuard = sanitizeRelaunchGuard(q.relaunchGuard);
         if (persistable.length || relaunchGuard) {
+          const consumedByFile = serializeConsumedByFile(q.consumedByFile, persistable);
           out[sid] = {
             paused: Boolean(q.paused),
+            ...(consumedByFile ? { consumedByFile } : {}),
             items: persistable.map((x) => ({
               id: x.id,
               text: x.text,
               ...(x.council ? { council: true } : {}),
               ...(x.humanOrigin ? { humanOrigin: true } : {}),
+              ...(x.state === 'injected' ? {
+                state: 'injected',
+                injectedAt: Number(x.injectedAt) || 0,
+                baseSize: Number(x.baseSize) || 0,
+                transcriptPath: String(x.transcriptPath || ''),
+                ...(typeof x._deliveredText === 'string' && x._deliveredText ? { _deliveredText: x._deliveredText } : {}),
+                ...(x.stoppedByUser ? { stoppedByUser: true } : {}),
+                ...(x.recoveredUnverified ? { recoveredUnverified: true } : {}),
+              } : {}),
               createdAt: x.createdAt,
               failedNote: x.failedNote || '',
               ...(x.guard && sanitizeGuard(x.guard) ? { guard: sanitizeGuard(x.guard) } : {}),
@@ -402,13 +513,36 @@ export class SessionQueueManager {
     this.restoredById.delete(sid);
     this.restoredById.delete(session.key);
     const q = this.get(session.key);
+    let hasRestoredInjected = false;
     if (!q.items.length && saved.items?.length) {
       q.items.push(...saved.items);
       q.paused = Boolean(saved.paused);
       q.nextSeq = Math.max(q.nextSeq, q.items.length + 1);
+      hasRestoredInjected = saved.items.some((x) => x.state === 'injected' && x.restoredFromDisk);
+      if (saved.consumedByFile instanceof Map && saved.consumedByFile.size) {
+        q.consumedByFile = new Map(
+          [...saved.consumedByFile.entries()].map(([p, b]) => [p, { segs: new Set(b.segs), maxOffset: b.maxOffset }]),
+        );
+      }
     }
     if (!q.relaunchGuard && saved.relaunchGuard) {
       q.relaunchGuard = sanitizeRelaunchGuard(saved.relaunchGuard);
+    }
+    if (hasRestoredInjected) {
+      this.reconcile(session);
+      let stillUnconfirmed = false;
+      for (const item of q.items) {
+        if (item.state === 'injected' && item.restoredFromDisk) {
+          delete item.restoredFromDisk;
+          item.recoveredUnverified = true;
+          stillUnconfirmed = true;
+          if (!item.failedNote) item.failedNote = '重启后待核对送达状态，已暂停自动重试';
+        }
+      }
+      if (stillUnconfirmed) {
+        q.paused = true;
+      }
+      this.save();
     }
   }
 
@@ -422,13 +556,11 @@ export class SessionQueueManager {
         nextSeq: 1,
         opSeq: 0,
         relaunchGuard: null,
-        consumedSegs: new Set(),
-        consumedTranscriptPath: '',
-        consumedMaxOffset: 0,
+        consumedByFile: new Map(),
       };
       this.queues.set(key, q);
     }
-    if (!(q.consumedSegs instanceof Set)) q.consumedSegs = new Set();
+    if (!(q.consumedByFile instanceof Map)) q.consumedByFile = new Map();
     return q;
   }
 
@@ -447,6 +579,11 @@ export class SessionQueueManager {
         qRest.items.push(...saved.items);
         qRest.paused = Boolean(saved.paused);
         qRest.nextSeq = Math.max(qRest.nextSeq, qRest.items.length + 1);
+        if (saved.consumedByFile instanceof Map && saved.consumedByFile.size) {
+          qRest.consumedByFile = new Map(
+            [...saved.consumedByFile.entries()].map(([p, b]) => [p, { segs: new Set(b.segs), maxOffset: b.maxOffset }]),
+          );
+        }
       }
       if (!qRest.relaunchGuard && saved?.relaunchGuard) {
         qRest.relaunchGuard = sanitizeRelaunchGuard(saved.relaunchGuard);
@@ -559,16 +696,27 @@ export class SessionQueueManager {
     if (!session) return false;
     this.hydrateSession(session);
     const q = this.queues.get(session.key);
-    return Boolean(q?.paused && q.items.some((x) => x.state === 'queued'));
+    if (!q) return false;
+    return Boolean(
+      (q.paused && q.items.some((x) => x.state === 'queued' || (x.state === 'injected' && x.recoveredUnverified)))
+      || q.items.some((x) => x.state === 'injected' && x.recoveredUnverified),
+    );
   }
 
   _syncConsumedState(q, boundPath, curSize) {
-    if (!(q.consumedSegs instanceof Set)) q.consumedSegs = new Set();
-    if (q.consumedTranscriptPath !== boundPath || curSize < (q.consumedMaxOffset || 0)) {
-      q.consumedSegs.clear();
-      q.consumedTranscriptPath = boundPath;
-      q.consumedMaxOffset = 0;
+    if (!(q.consumedByFile instanceof Map)) q.consumedByFile = new Map();
+    let bucket = q.consumedByFile.get(boundPath);
+    if (!bucket) {
+      bucket = { segs: new Set(), maxOffset: 0 };
+      q.consumedByFile.set(boundPath, bucket);
     }
+    if (!(bucket.segs instanceof Set)) bucket.segs = new Set();
+    // Only reset THIS file's bucket if this file was truncated; never clear other files' buckets (A -> B -> A safe!).
+    if (curSize < (bucket.maxOffset || 0)) {
+      bucket.segs.clear();
+      bucket.maxOffset = 0;
+    }
+    return bucket;
   }
 
   hasMatchingUserSegment(session, item) {
@@ -580,11 +728,11 @@ export class SessionQueueManager {
     const boundPath = session.transcript;
     const curSize = currentTranscriptMarker(session);
     const q = this.queues.get(session.key) || null;
-    if (q) this._syncConsumedState(q, boundPath, curSize);
+    const bucket = q ? this._syncConsumedState(q, boundPath, curSize) : null;
     const segs = readUserSegmentsSince(boundPath, session.kind, base);
     return segs.some((seg) => {
       if (seg.endOffset <= base) return false;
-      if (q && q.consumedSegs.has(makeSegKey(boundPath, seg))) return false;
+      if (bucket && bucket.segs.has(makeSegKey(boundPath, seg))) return false;
       return candidates.some((needle) => matchPromptInSegment(needle, seg.normText, 0) >= 0);
     });
   }
@@ -602,7 +750,7 @@ export class SessionQueueManager {
     const confirmed = this.reconcile(session);
     const unverifiedIds = [];
     for (const x of q.items) {
-      if (x.state !== 'injected' || now - (x.injectedAt || x.createdAt) < 600) continue;
+      if (x.state !== 'injected' || x.recoveredUnverified || now - (x.injectedAt || x.createdAt) < 600) continue;
       if (!hasTranscript || isSlashCommand(x.text)) continue;
       x.injectedWhileBusy = false;
       unverifiedIds.push(x.id);
@@ -638,7 +786,7 @@ export class SessionQueueManager {
         validInjected.push(item);
       }
       if (validInjected.length) {
-        this._syncConsumedState(q, boundPath, curSize);
+        const bucket = this._syncConsumedState(q, boundPath, curSize);
         const minBase = Math.min(...validInjected.map((x) => x.baseSize || 0));
         const segs = readUserSegmentsSince(boundPath, session.kind, minBase);
         if (segs.length) {
@@ -648,8 +796,8 @@ export class SessionQueueManager {
             for (let si = 0; si < segs.length; si++) {
               const seg = segs[si];
               const key = makeSegKey(boundPath, seg);
-              // Strictly 1-to-1 across the lifetime of this transcript segment (even across multiple reconcile() calls).
-              if (q.consumedSegs.has(key)) continue;
+              // Strictly 1-to-1 across the lifetime of this transcript segment (even across >200 later messages, A->B->A rebinds, and restarts).
+              if (bucket.segs.has(key)) continue;
               if (seg.endOffset <= (item.baseSize || 0)) continue;
               let matched = false;
               for (const needle of candidates) {
@@ -659,12 +807,8 @@ export class SessionQueueManager {
                 }
               }
               if (matched) {
-                q.consumedSegs.add(key);
-                if (q.consumedSegs.size > 500) {
-                  const oldest = q.consumedSegs.values().next().value;
-                  if (oldest !== undefined) q.consumedSegs.delete(oldest);
-                }
-                q.consumedMaxOffset = Math.max(q.consumedMaxOffset || 0, seg.endOffset || 0);
+                bucket.segs.add(key);
+                bucket.maxOffset = Math.max(bucket.maxOffset || 0, seg.endOffset || 0);
                 removeIds.add(item.id);
                 break;
               }
@@ -686,7 +830,9 @@ export class SessionQueueManager {
 
     if (!removeIds.size) return false;
     q.items = q.items.filter((x) => !removeIds.has(x.id));
-    if (!q.items.some((x) => x.state === 'queued')) q.paused = false;
+    if (!q.items.some((x) => x.state === 'queued' || (x.state === 'injected' && x.recoveredUnverified))) {
+      q.paused = false;
+    }
     this.save();
     return true;
   }
@@ -708,6 +854,7 @@ export class SessionQueueManager {
       injectedAt: x.injectedAt || 0,
       failedNote: x.failedNote || '',
       retries: x.retries || 0,
+      ...(x.recoveredUnverified ? { recoveredUnverified: true } : {}),
     }));
   }
 
@@ -748,6 +895,7 @@ export class SessionQueueManager {
     this.reconcile(session);
     const item = q.items.find((x) => x.id === itemId && x.state === 'injected');
     if (!item) return;
+    if (item.recoveredUnverified) return;
     if (q.paused || item.stoppedByUser || (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500)) return;
     if (session.kind === 'shell' || !session.transcript || !adapters[session.kind] || isSlashCommand(item.text)) return;
 
@@ -769,7 +917,7 @@ export class SessionQueueManager {
       return;
     }
     // Re-check queue/stop/removal guards AFTER async capture so STOP/clear racing with capture never fires Enter/retry!
-    if (q.flushing || q.paused || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
+    if (q.flushing || q.paused || item.recoveredUnverified || item.stoppedByUser || !q.items.includes(item) || item.state !== 'injected') return;
     if (session.stoppedAt && session.stoppedAt >= (item.injectedAt || 0) - 500) return;
     if (findDialog(screen)) return;
 
@@ -1327,8 +1475,8 @@ export class SessionQueueManager {
       q.opSeq = (q.opSeq || 0) + 1;
       const idx = q.items.findIndex((x) => x.id === id);
       const removed = idx >= 0 ? q.items.splice(idx, 1)[0] : null;
-      if (!q.items.some((x) => x.state === 'queued')
-        || (removed?.humanOrigin && !q.items.some((x) => x.state === 'queued' && x.humanOrigin))) {
+      if (!q.items.some((x) => x.state === 'queued' || (x.state === 'injected' && x.recoveredUnverified))
+        || (removed?.humanOrigin && !q.items.some((x) => (x.state === 'queued' && x.humanOrigin) || (x.state === 'injected' && x.recoveredUnverified)))) {
         q.paused = false;
       }
       this.save();

@@ -2249,10 +2249,17 @@ export class TeamCoordinator extends EventEmitter {
   } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const origin = spawnedBy === 'user' ? 'user' : 'supervisor';
+    const cleanPrompt = String(prompt || '').trim();
     const cleanTaskId = String(taskId || '').trim().toUpperCase();
     let task = cleanTaskId
       ? team.tasks.find((t) => t.id.toUpperCase() === cleanTaskId) || null
       : null;
+    const isDispatching = Boolean(task || cleanPrompt);
+    // P1 #28: Reuse assignTask-equivalent preconditions when spawning a worker WITH a task or instruction.
+    // Pure session creation (no taskId & no prompt) stays unaffected.
+    if (isDispatching && origin === 'supervisor' && !force && !team.autoDispatch) {
+      throw new TeamError(409, '该项目当前处于「暂停自动调度」状态，请先恢复或使用 --force 拉起带任务执行者。');
+    }
     const blockingProp = this.findBlockingProposition(team);
     if (blockingProp && origin === 'supervisor' && !force) {
       throw new TeamError(
@@ -2275,6 +2282,29 @@ export class TeamCoordinator extends EventEmitter {
           `任务 ${task.id} 存在未完成前置依赖 (${pendingDeps.join(', ')})，暂不可派发（上游完成后会自动解锁，或加 --force 强制执行）。`,
         );
       }
+      if ((task.rounds || 0) >= team.maxAutoRounds) {
+        if (team.autorun?.state === 'running') {
+          task.status = 'blocked';
+          task.summary = `自动返工达上限 (${team.maxAutoRounds} 轮)，AUTORUN 自动标记阻塞并记入 LEDGER，请换思路或拆解替代方案`;
+          task.updatedAt = Date.now();
+          this.addLedgerEntry(project.id, { kind: 'dead_end', text: `任务 ${task.id} (${task.title}) 连续返工 ${team.maxAutoRounds} 轮未收敛，已停止同路线重试`, actor: 'autorun' });
+          this.changed(project.id);
+          throw new TeamError(429, `任务 ${task.id} 已达自动返工上限 (${team.maxAutoRounds} 轮)，在 AUTORUN 下已标记 blocked 并写入 LEDGER(dead_end)，请切换新思路创建替代任务。`);
+        }
+        const esc = {
+          id: uid('esc'),
+          ts: Date.now(),
+          from: 'Supervisor',
+          taskId: task.id,
+          question: `任务 ${task.id} (${task.title}) 已达到自动返工上限 (${team.maxAutoRounds} 轮)，已触发防死循环熔断，请人类介入确认下一步。`,
+          resolved: false,
+        };
+        team.escalations.push(esc);
+        if (team.escalations.length > MAX_ESCALATIONS) team.escalations.splice(0, team.escalations.length - MAX_ESCALATIONS);
+        this.pushFeed(team, { type: 'ask_user', from: 'system', taskId: task.id, text: esc.question });
+        this.changed(project.id);
+        throw new TeamError(429, `${esc.question}（如需继续请由人类重置轮次或加 --force）`);
+      }
     }
 
     let targetCwd = String(cwd || project.rootCwd || '~').trim() || '~';
@@ -2294,7 +2324,6 @@ export class TeamCoordinator extends EventEmitter {
       targetCwd = worktree.path;
     }
 
-    const cleanPrompt = String(prompt || '').trim();
     let createdNewTask = false;
     if (!task && (taskTitle || cleanPrompt)) {
       task = this.createTaskInternal(team, {
@@ -2392,6 +2421,8 @@ export class TeamCoordinator extends EventEmitter {
       cwd: live.cwd || targetCwd,
       worktree: worktree?.branch || '',
       worktreePath: worktree?.path || '',
+      worktreeRepoRoot: worktree?.worktreeRepoRoot || '',
+      worktreeBaseDir: worktree?.worktreeBaseDir || '',
       spawnSessionKey: live.key || '',
       spawnPaneInstanceId: extractSessionPaneInstanceId(live),
       spawnTmuxSession: live.tmuxSession || '',
@@ -2406,6 +2437,8 @@ export class TeamCoordinator extends EventEmitter {
     if (task) {
       task.assigneeId = sid;
       task.assigneeName = live.name;
+      task.assigneeOfflineSince = 0;
+      task.assigneeOfflineRound = 0;
       if (cleanPrompt) {
         task.status = 'in_progress';
         task.rounds = (task.rounds || 0) + 1;
@@ -2508,18 +2541,39 @@ export class TeamCoordinator extends EventEmitter {
   async flushDeferredHandoffEvents(projectId, targetSession) {
     const team = this.data.teams[projectId];
     if (!team || !Array.isArray(team.deferredHandoffEvents) || !team.deferredHandoffEvents.length || !targetSession) {
-      return { replayed: 0 };
+      return { ok: true, replayed: 0, remaining: 0, failed: 0 };
     }
     const items = [...team.deferredHandoffEvents];
-    const lines = [`[HANDOFF REPLAYED EVENTS (${items.length})]`];
+    const confirmedRefs = new Set();
+    const confirmedSeqs = new Set();
+    let replayed = 0;
+    let failed = 0;
     for (const ev of items) {
       const idTag = ev.dispatchId ? ` [DISPATCH_ID: ${ev.dispatchId}]` : '';
-      lines.push(`- (#${ev.seq || '?'}) [${ev.kind || 'event'}] ${ev.workerName || ''} ${ev.taskId || ''}${idTag}: ${oneLine(ev.summary || ev.fallbackText || '', 260)}`);
+      const msg = `[HANDOFF REPLAYED EVENT]\n- (#${ev.seq || '?'}) [${ev.kind || 'event'}] ${ev.workerName || ''} ${ev.taskId || ''}${idTag}: ${oneLine(ev.summary || ev.fallbackText || '', 260)}`;
+      try {
+        const res = await this.deliver(targetSession, msg);
+        const ok = !(res === false || (res && typeof res === 'object' && res.ok === false));
+        if (ok) {
+          replayed += 1;
+          confirmedRefs.add(ev);
+          if (ev.seq !== undefined && ev.seq !== null) confirmedSeqs.add(ev.seq);
+        } else {
+          failed += 1;
+        }
+      } catch {
+        failed += 1;
+      }
     }
-    await this.deliver(targetSession, lines.join('\n'));
-    team.deferredHandoffEvents = [];
-    this.save();
-    return { replayed: items.length };
+    if (replayed > 0) {
+      team.deferredHandoffEvents = team.deferredHandoffEvents.filter((ev) => (
+        !confirmedRefs.has(ev)
+        && !(ev.seq !== undefined && ev.seq !== null && confirmedSeqs.has(ev.seq))
+      ));
+      this.save();
+    }
+    const remaining = team.deferredHandoffEvents.length;
+    return { ok: remaining === 0 && failed === 0, replayed, remaining, failed };
   }
 
   onSessionIdle(session) {
@@ -2602,7 +2656,9 @@ export class TeamCoordinator extends EventEmitter {
       if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
       let touched = false;
       for (const c of team.councils) {
+        if (!c || this.councilLocks?.has(`${projectId}:${c.id}`) || this.councilInflight?.has(c.id)) continue;
         if (!this.isCouncilStale(c, now, staleMs, team)) continue;
+        this._bumpCouncilVersion(c);
         const linkedToProp = Boolean(team.activeProposition && (team.activeProposition.planCouncilId === c.id || team.activeProposition.acceptCouncilId === c.id));
         const isHardGated = Boolean(
           linkedToProp
@@ -2649,6 +2705,50 @@ export class TeamCoordinator extends EventEmitter {
     return closedCount;
   }
 
+  async sweepStaleCouncilsLocked({ now = Date.now(), staleMs = this.defaultStaleCouncilMs } = {}) {
+    let closedCount = 0;
+    for (const [projectId, team] of Object.entries(this.data.teams || {})) {
+      if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
+      for (const c of [...team.councils]) {
+        if (!c || !this.isCouncilStale(c, now, staleMs, team)) continue;
+        const closed = await this.withCouncilLock(`${projectId}:${c.id}`, async () => {
+          const curTeam = this.data.teams[projectId];
+          const curC = curTeam?.councils?.find((x) => x.id === c.id);
+          if (!curC || !this.isCouncilStale(curC, now, staleMs, curTeam)) return false;
+          this._bumpCouncilVersion(curC);
+          const linkedToProp = Boolean(curTeam.activeProposition && (curTeam.activeProposition.planCouncilId === curC.id || curTeam.activeProposition.acceptCouncilId === curC.id));
+          const isHardGated = Boolean(
+            linkedToProp
+            || curC.gateProject
+            || curC.propositionId
+            || (Array.isArray(curC.taskIds) && curC.taskIds.length > 0),
+          );
+          if (isHardGated) {
+            curC.status = 'escalated';
+            curC.decision = 'expired';
+            curC.waitingOn = 'user';
+            curC.decidedBy = 'system';
+            curC.decidedAt = now;
+            curC.updatedAt = now;
+            curC.decisionNote = '硬性商议长期无进展或 Reviewer 离线，已升级等待重新评审或人工裁定（保留命题与门控锁定）';
+          } else {
+            curC.status = 'closed';
+            curC.decision = 'expired';
+            curC.decidedBy = 'system';
+            curC.decidedAt = now;
+            curC.updatedAt = now;
+            curC.decisionNote = '商议长期无进展且 Reviewer 已离线，系统自动归档结束';
+          }
+          this.clearCouncilNudgeTimers(curC.id, projectId);
+          this.changed(projectId);
+          return true;
+        });
+        if (closed) closedCount += 1;
+      }
+    }
+    return closedCount;
+  }
+
   isReviewerLive(r) {
     if (!r) return false;
     const live = (r.id && this.findLiveSessionByIdOrRef(r.id, { allowFuzzy: false }))
@@ -2662,12 +2762,19 @@ export class TeamCoordinator extends EventEmitter {
       if (!team || !Array.isArray(team.councils) || !team.councils.length) continue;
       for (const c of [...team.councils]) {
         if (!c || c.status !== 'open' || c.waitingOn !== 'reviewer' || c.lastVerdictRound === c.round) continue;
+        if (c.preparing === true) continue;
+        const outerReviewers = this.councilReviewerList(c);
+        const outerExpected = Math.max(1, Number(c.expectedReviewerCount || outerReviewers.length || 1));
+        if (outerReviewers.length < outerExpected || outerReviewers.some((r) => r && r.ready === false)) continue;
         const settled = await this.withCouncilLock(`${projectId}:${c.id}`, async () => {
           const curTeam = this.data.teams[projectId];
           const curC = curTeam?.councils?.find((x) => x.id === c.id);
           if (!curC || curC.status !== 'open' || curC.waitingOn !== 'reviewer' || curC.lastVerdictRound === curC.round) return false;
+          if (curC.preparing === true) return false;
           const reviewers = this.councilReviewerList(curC);
+          const expectedCount = Math.max(1, Number(curC.expectedReviewerCount || reviewers.length || 1));
           if (reviewers.length <= 1) return false;
+          if (reviewers.length < expectedCount || reviewers.some((r) => r && r.ready === false)) return false;
           const voted = reviewers.filter((r) => r.lastVerdictRound === curC.round);
           const pending = reviewers.filter((r) => r.lastVerdictRound !== curC.round);
           if (!voted.length || !pending.length) return false;
@@ -3101,14 +3208,18 @@ export class TeamCoordinator extends EventEmitter {
     member.retirePendingReason = '';
 
     // Best-effort non-destructive cleanup of clean & merged git worktree created for this temporary worker.
-    if (member.spawnedBy === 'supervisor' && member.worktreePath && project.rootCwd) {
+    if (member.spawnedBy === 'supervisor' && member.worktreePath && (member.worktreeRepoRoot || project.rootCwd)) {
       const wtPath = member.worktreePath;
       const wtBranch = member.worktree || '';
+      const wtRepoRoot = member.worktreeRepoRoot || project.rootCwd;
+      const wtBaseDir = member.worktreeBaseDir || undefined;
       try {
-        const res = await removeCleanMergedWorktree(project.rootCwd, wtPath, wtBranch);
+        const res = await removeCleanMergedWorktree(wtRepoRoot, wtPath, wtBranch, { worktreeBaseDir: wtBaseDir });
         if (res?.removed) {
           member.worktreePath = '';
           member.worktree = '';
+          member.worktreeRepoRoot = '';
+          member.worktreeBaseDir = '';
         } else {
           log('info', 'team.retire_worktree_kept', {
             projectId: project.id,
@@ -3443,9 +3554,13 @@ export class TeamCoordinator extends EventEmitter {
     return clean;
   }
 
-  getPendingDependencies(team, task) {
+  _buildTaskIndex(team) {
+    return new Map((team?.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
+  }
+
+  getPendingDependencies(team, task, taskById = null) {
     if (!team || !task || !Array.isArray(task.dependsOn) || !task.dependsOn.length) return [];
-    const byId = new Map((team.tasks || []).map((t) => [String(t.id || '').toUpperCase(), t]));
+    const byId = taskById instanceof Map ? taskById : this._buildTaskIndex(team);
     return task.dependsOn.filter((depId) => {
       const dep = byId.get(String(depId || '').toUpperCase());
       return !dep || dep.status !== 'done';
@@ -3455,12 +3570,13 @@ export class TeamCoordinator extends EventEmitter {
   checkUnblockedDownstreamTasks(projectId, team, completedTaskId) {
     const cid = String(completedTaskId || '').trim().toUpperCase();
     if (!cid || !team) return [];
+    const taskById = this._buildTaskIndex(team);
     const newlyReady = [];
     for (const dt of team.tasks || []) {
       if (dt.status !== 'todo') continue;
       const deps = (dt.dependsOn || []).map((d) => String(d).toUpperCase());
       if (!deps.includes(cid)) continue;
-      if (this.getPendingDependencies(team, dt).length > 0) continue;
+      if (this.getPendingDependencies(team, dt, taskById).length > 0) continue;
       if (this.findBlockingCouncil(team, dt.id)) continue;
       dt.unblockedAt = Date.now();
       newlyReady.push(dt);
@@ -5219,6 +5335,32 @@ export class TeamCoordinator extends EventEmitter {
     return { session: liveRev, sid: revSid, reused: false };
   }
 
+  _pruneCouncils(team, maxResolved = MAX_COUNCILS) {
+    if (!team || !Array.isArray(team.councils)) return;
+    const isUnresolved = (c) => Boolean(c && (c.status === 'open' || c.status === 'escalated'));
+    let resolvedCount = 0;
+    for (const c of team.councils) {
+      if (!isUnresolved(c)) resolvedCount += 1;
+    }
+    let toDrop = Math.max(0, resolvedCount - maxResolved);
+    if (toDrop <= 0) return;
+    // P1 #34: Only trim resolved history; ALL unresolved (open / escalated) councils are preserved permanently.
+    team.councils = team.councils.filter((c) => {
+      if (isUnresolved(c)) return true;
+      if (toDrop > 0) {
+        toDrop -= 1;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  _bumpCouncilVersion(council) {
+    if (!council) return 0;
+    council.version = (Number(council.version) || 0) + 1;
+    return council.version;
+  }
+
   async openCouncil(projectId, {
     topic = '',
     brief = '',
@@ -5227,6 +5369,7 @@ export class TeamCoordinator extends EventEmitter {
     hardGate = true,
     phase = '',
     propositionId = '',
+    triggerSource = '',
     model = '',
     maxRounds = null,
     actor = 'Supervisor',
@@ -5254,6 +5397,10 @@ export class TeamCoordinator extends EventEmitter {
       propositionId
       || ((normPhase === 'plan' || (normPhase === 'accept' && isSupCaller)) ? (team.activeProposition?.id || '') : ''),
     ).trim();
+    const linkedProp = (team.activeProposition && propRefId && team.activeProposition.id === propRefId)
+      ? team.activeProposition
+      : ((normPhase === 'plan' || normPhase === 'accept') ? team.activeProposition : null);
+    const resolvedTriggerSource = String(triggerSource || linkedProp?.triggerReason || '').trim();
     const now = Date.now();
     // Reserve council seq BEFORE awaiting router.api.new() to prevent concurrent duplicate IDs/names!
     const id = `C-${String(team.nextCouncilSeq++).padStart(2, '0')}`;
@@ -5266,8 +5413,10 @@ export class TeamCoordinator extends EventEmitter {
 
     const council = {
       id,
+      version: 1,
       phase: normPhase,
       propositionId: propRefId,
+      triggerSource: resolvedTriggerSource,
       leadId: effectiveLeadId,
       leadName,
       topic: cleanTopic.slice(0, 140),
@@ -5280,9 +5429,12 @@ export class TeamCoordinator extends EventEmitter {
       round: 1,
       status: 'open',
       waitingOn: 'reviewer',
+      preparing: true,
       reviewerId: '',
       reviewerKey: '',
       reviewerName: '',
+      expectedReviewerCount: 0,
+      reviewers: [],
       turns: [{
         round: 1,
         role: 'lead',
@@ -5354,26 +5506,118 @@ export class TeamCoordinator extends EventEmitter {
     const revName = this.uniqueReviewerName(project, id);
     const codexRevName = useCodexReviewer ? this.uniqueReviewerName(project, `${id}-cx`) : '';
 
-    const primaryTask = this.acquireReviewerSession(project, team, {
-      councilId: id,
+    // P1 #35: Pre-register ALL expected reviewer placeholder slots BEFORE spawning any session,
+    // so a fast vote on one seat while the peer is still preparing NEVER settles prematurely.
+    const primaryDispatchedAt = Date.now();
+    const codexDispatchedAt = primaryDispatchedAt;
+    const specs = [{
+      slotIndex: 0,
+      kind: 'primary',
       priorReviewerId: priorPrimary?.id || '',
       agent: primaryAgent,
       model: primaryModel,
       effort: primaryEffort,
       revName,
-      revPrompt,
-      leadName,
-    });
-    const codexTask = useCodexReviewer
-      ? this.acquireReviewerSession(project, team, {
-        councilId: id,
+      dispatchedAt: primaryDispatchedAt,
+      seedId: priorPrimary?.id || '',
+      seedKey: priorPrimary?.key || '',
+      seedName: priorPrimary?.name || revName,
+    }];
+    if (useCodexReviewer) {
+      specs.push({
+        slotIndex: 1,
+        kind: 'codex',
         priorReviewerId: priorCodex?.id || '',
         agent: 'codex',
         model: codexModel,
         effort: DEFAULT_CODEX_REVIEWER_EFFORT,
         revName: codexRevName,
+        dispatchedAt: codexDispatchedAt,
+        seedId: priorCodex?.id || '',
+        seedKey: priorCodex?.key || '',
+        seedName: priorCodex?.name || codexRevName,
+      });
+    }
+    council.expectedReviewerCount = specs.length;
+    council.reviewers = specs.map((spec) => ({
+      slotIndex: spec.slotIndex,
+      id: spec.seedId,
+      key: spec.seedKey,
+      name: spec.seedName,
+      agent: spec.agent,
+      model: spec.model,
+      reused: false,
+      ready: false,
+      dispatchedAt: 0,
+      roundVerdict: '',
+      roundSummary: '',
+      lastVerdictRound: 0,
+    }));
+
+    team.councils.push(council);
+    this._pruneCouncils(team);
+    this.changed(project.id);
+
+    const updateSlotInPlace = (spec, out) => {
+      if (!out?.session) return;
+      if (!Array.isArray(council.reviewers)) council.reviewers = [];
+      let idx = council.reviewers.findIndex((r) => r && r.slotIndex === spec.slotIndex);
+      if (idx < 0) idx = council.reviewers.findIndex((r) => r && r.id && r.id === out.sid);
+      const prev = idx >= 0 ? council.reviewers[idx] : {};
+      // Preserve any vote that arrived during preparing on this slot!
+      const updated = {
+        ...prev,
+        slotIndex: spec.slotIndex,
+        id: out.sid,
+        key: out.session.key,
+        name: out.session.name,
+        agent: out.session.kind || spec.agent,
+        model: spec.model,
+        reused: Boolean(out.reused),
+        ready: true,
+        dispatchedAt: spec.dispatchedAt,
+        roundVerdict: prev.roundVerdict || '',
+        roundSummary: prev.roundSummary || '',
+        lastVerdictRound: prev.lastVerdictRound || 0,
+      };
+      if (idx >= 0) council.reviewers[idx] = updated;
+      else council.reviewers.push(updated);
+      if (!council.reviewerId) {
+        council.reviewerId = out.sid;
+        council.reviewerKey = out.session.key;
+        council.reviewerName = out.session.name;
+      }
+      this.save();
+    };
+
+    const primarySpec = specs[0];
+    const codexSpec = specs[1] || null;
+    const primaryTask = this.acquireReviewerSession(project, team, {
+      councilId: id,
+      priorReviewerId: primarySpec.priorReviewerId,
+      agent: primarySpec.agent,
+      model: primarySpec.model,
+      effort: primarySpec.effort,
+      revName: primarySpec.revName,
+      revPrompt,
+      leadName,
+    }).then((out) => {
+      updateSlotInPlace(primarySpec, out);
+      return out;
+    });
+    const codexTask = codexSpec
+      ? this.acquireReviewerSession(project, team, {
+        councilId: id,
+        priorReviewerId: codexSpec.priorReviewerId,
+        agent: codexSpec.agent,
+        model: codexSpec.model,
+        effort: codexSpec.effort,
+        revName: codexSpec.revName,
         revPrompt,
         leadName,
+      }).then((out) => {
+        updateSlotInPlace(codexSpec, out);
+        return out;
       }).catch((err) => {
         log('warn', 'team.codex_reviewer_spawn_failed', { projectId: project.id, councilId: id, message: err.message });
         return null;
@@ -5390,6 +5634,33 @@ export class TeamCoordinator extends EventEmitter {
           delete team.members[codexVal.sid];
         }
       }
+      const errMsg = String(primaryRes.reason?.message || primaryRes.reason || 'unknown error');
+      await this.withCouncilLock(`${project.id}:${council.id}`, async () => {
+        const curTeam = this.data.teams[project.id] || team;
+        const curCouncil = this.findCouncil(curTeam, council.id);
+        if (!curCouncil) return;
+        curCouncil.preparing = false;
+        const anyVote = Boolean(curCouncil.lastVerdictRound) || (curCouncil.reviewers || []).some((r) => r && r.lastVerdictRound > 0);
+        if (!anyVote) {
+          const idx = curTeam.councils.indexOf(curCouncil);
+          if (idx >= 0) curTeam.councils.splice(idx, 1);
+          this.changed(project.id);
+          return;
+        }
+        curCouncil.status = 'escalated';
+        curCouncil.waitingOn = '';
+        curCouncil.decidedBy = 'system';
+        curCouncil.decisionNote = `主席 Reviewer 启动失败（${errMsg}），已保留筹备期早票并转为升级待处理`;
+        curCouncil.updatedAt = Date.now();
+        this.pushFeed(curTeam, {
+          type: 'council',
+          from: 'system',
+          to: leadName,
+          taskId: curCouncil.taskIds?.[0] || '',
+          text: `[ESCALATED] 商议 ${curCouncil.id} 主席 Reviewer 启动失败（${oneLine(errMsg, 120)}），已退出筹备态并升级人工处理`,
+        });
+        this.changed(project.id);
+      });
       throw primaryRes.reason;
     }
     const primaryOut = primaryRes.value;
@@ -5397,37 +5668,21 @@ export class TeamCoordinator extends EventEmitter {
     const liveRev = primaryOut.session;
     const revSid = primaryOut.sid;
 
+    updateSlotInPlace(primarySpec, primaryOut);
+    if (codexSpec && codexOut?.session) {
+      updateSlotInPlace(codexSpec, codexOut);
+    } else if (codexSpec) {
+      // Optional secondary reviewer failed to spawn: drop unready placeholder with no vote.
+      council.reviewers = (council.reviewers || []).filter((r) => r && (r.slotIndex !== codexSpec.slotIndex || r.ready || r.lastVerdictRound > 0));
+    }
+    council.expectedReviewerCount = council.reviewers.length;
     council.reviewerId = revSid;
     council.reviewerKey = liveRev.key;
     council.reviewerName = liveRev.name;
     council.reusedReviewer = Boolean(primaryOut.reused || codexOut?.reused);
-    council.reviewers = [{
-      id: revSid,
-      key: liveRev.key,
-      name: liveRev.name,
-      agent: liveRev.kind || primaryAgent,
-      model: primaryModel,
-      reused: Boolean(primaryOut.reused),
-      roundVerdict: '',
-      roundSummary: '',
-      lastVerdictRound: 0,
-    }];
-    if (codexOut?.session) {
-      council.reviewers.push({
-        id: codexOut.sid,
-        key: codexOut.session.key,
-        name: codexOut.session.name,
-        agent: 'codex',
-        model: codexModel,
-        reused: Boolean(codexOut.reused),
-        roundVerdict: '',
-        roundSummary: '',
-        lastVerdictRound: 0,
-      });
-    }
-    council.roundDispatchedAt = Date.now();
-    team.councils.push(council);
-    if (team.councils.length > MAX_COUNCILS) team.councils.splice(0, team.councils.length - MAX_COUNCILS);
+    council.preparing = false;
+    council.roundDispatchedAt = Math.min(primaryDispatchedAt, council.roundDispatchedAt || primaryDispatchedAt);
+    this._pruneCouncils(team);
     if (team.activeProposition && (council.phase === 'plan' || isSupCaller) && (!propRefId || propRefId === team.activeProposition.id)) {
       if (council.phase === 'plan' && team.activeProposition.stage === 'planning') {
         team.activeProposition.planCouncilId = council.id;
@@ -5449,6 +5704,29 @@ export class TeamCoordinator extends EventEmitter {
       sessionKey: liveRev.key,
     });
     this.changed(project.id);
+
+    // If all expected reviewers already submitted their Round 1 vote during preparing, settle ONCE under lock!
+    await this.withCouncilLock(`${project.id}:${council.id}`, async () => {
+      const curTeam = this.data.teams[project.id] || team;
+      const curCouncil = this.findCouncil(curTeam, council.id);
+      if (!curCouncil || curCouncil.status !== 'open' || curCouncil.waitingOn !== 'reviewer') return;
+      if (curCouncil.lastVerdictRound === curCouncil.round) return;
+      const curReviewers = this.councilReviewerList(curCouncil);
+      const expectedCount = Math.max(curReviewers.length, Number(curCouncil.expectedReviewerCount || 0));
+      const allVoted = expectedCount > 0
+        && curReviewers.length >= expectedCount
+        && curReviewers.every((r) => r && r.ready !== false && r.lastVerdictRound === curCouncil.round);
+      if (!allVoted) return;
+      const lastVoter = curReviewers.at(-1);
+      await this._settleCouncilRoundLocked(project, curTeam, curCouncil, {
+        verdict: lastVoter?.roundVerdict || 'approve',
+        summary: lastVoter?.roundSummary || '',
+        voterName: lastVoter?.name || curCouncil.reviewerName || 'Reviewer',
+        now: Date.now(),
+        isImmediateHardEscalate: false,
+      });
+    });
+
     return {
       ok: true,
       projectId: project.id,
@@ -5486,6 +5764,10 @@ export class TeamCoordinator extends EventEmitter {
     const cleanSum = cleanText(summary || '(未附带详细说明)', 2400);
     const now = Date.now();
     const reviewers = this.councilReviewerList(council);
+    const expectedCount = Math.max(reviewers.length, Number(council.expectedReviewerCount || 0));
+    const readyCount = reviewers.filter((r) => r && r.ready !== false).length;
+    const isPreparing = Boolean(council.preparing);
+    const isMultiReviewer = expectedCount > 1 || reviewers.length > 1;
     const matchSlot = (refStr) => {
       const cleanRef = String(refStr || '').trim();
       if (!cleanRef) return null;
@@ -5493,22 +5775,24 @@ export class TeamCoordinator extends EventEmitter {
       const sid = sess ? sessionProjectIdentity(sess) : '';
       const name = sess?.name || cleanRef;
       return reviewers.find((r) => (
-        (sid && r.id === sid)
-        || (r.id === cleanRef || r.key === cleanRef || r.name === cleanRef)
-        || (name && (r.name === name || r.key === name || r.id === name))
+        (sid && r.id && r.id === sid)
+        || (r.id && r.id === cleanRef)
+        || (r.key && r.key === cleanRef)
+        || (r.name && r.name === cleanRef)
+        || (name && ((r.name && r.name === name) || (r.key && r.key === name) || (r.id && r.id === name)))
       )) || null;
     };
     const normFrom = String(fromRef || '').trim();
     const normActor = String(actor || '').trim();
     let revEntry = (normFrom ? matchSlot(normFrom) : null) || (normActor ? matchSlot(normActor) : null);
     if (!revEntry && !offlinePeerDegrade) {
-      if (reviewers.length > 1) {
+      if (isMultiReviewer) {
         throw new TeamError(400, `双审商议 ${council.id} 无法识别提交裁决的 Reviewer 身份 (${normFrom || normActor || 'unknown'})，请携带 --from <Reviewer会话名> 或从对应 Reviewer 会话内执行。`);
       }
-      revEntry = reviewers.find((r) => r.lastVerdictRound !== council.round) || reviewers[0] || null;
+      revEntry = reviewers[0] || null;
     }
-    if (revEntry && revEntry.lastVerdictRound === council.round && reviewers.length > 1) {
-      throw new TeamError(409, `Reviewer ${revEntry.name} 已提交第 ${council.round} 轮裁决，请等待另一位 Reviewer 完成或由主 Leader 回应。`);
+    if (revEntry && revEntry.lastVerdictRound === council.round) {
+      throw new TeamError(409, `Reviewer ${revEntry.name || 'Reviewer'} 已提交第 ${council.round} 轮裁决，请勿重复提交或覆写早票。`);
     }
 
     const voterName = revEntry?.name || council.reviewerName || normActor || normFrom || 'Reviewer';
@@ -5546,57 +5830,72 @@ export class TeamCoordinator extends EventEmitter {
     }
     council.updatedAt = now;
 
-    // Dual-reviewer consensus: unless escalating immediately (or explicit [HARD_BLOCK] during AUTORUN),
-    // wait until all live reviewers have voted for this round.
+    // Dual-reviewer consensus & preparing guard: unless escalating immediately (or explicit [HARD_BLOCK] during AUTORUN),
+    // never settle while preparing, while readyCount < expectedReviewerCount, or while any expected slot has not voted.
     const isAutorunActive = team.autorun?.state === 'running';
     const isImmediateHardEscalate = v === 'escalate' && (!isAutorunActive || /\[HARD_BLOCK\]|--hard-block\b/i.test(cleanSum));
-    if (reviewers.length > 1 && !isImmediateHardEscalate && !offlinePeerDegrade) {
-      const pendingPeers = reviewers.filter((r) => r.lastVerdictRound !== council.round);
-      if (pendingPeers.length > 0) {
-        const allPendingOffline = pendingPeers.every((r) => !this.isReviewerLive(r));
-        const dispatchedAt = Number(council.roundDispatchedAt || council.createdAt || 0);
-        const graceMs = this.defaultOfflinePeerGraceMs;
-        const elapsed = dispatchedAt > 0 ? Math.max(0, now - dispatchedAt) : graceMs;
-        if (allPendingOffline && elapsed >= graceMs) {
-          for (const r of pendingPeers) {
-            r.roundVerdict = 'abstain_offline';
-            r.roundSummary = '并行二审会话已离线退出，自动降级按存活主审裁决结算';
-            r.lastVerdictRound = council.round;
-          }
-        } else {
-          if (allPendingOffline) {
-            const peerTimerKey = `${project.id}:${council.id}`;
-            const prevTimer = this.peerDegradeTimers.get(peerTimerKey);
-            if (prevTimer) clearTimeout(prevTimer);
-            const waitMs = Math.max(1000, graceMs - elapsed + 250);
-            const pt = setTimeout(() => {
-              this.peerDegradeTimers.delete(peerTimerKey);
-              this.sweepOfflineCouncilPeers().catch((err) => log('warn', 'team.offline_peer_timer', { projectId: project.id, councilId: council.id, message: err.message }));
-            }, waitMs);
-            pt.unref?.();
-            this.peerDegradeTimers.set(peerTimerKey, pt);
-          }
-          const votedCnt = reviewers.length - pendingPeers.length;
-          this.pushFeed(team, {
-            type: 'council',
-            from: voterName,
-            to: pendingPeers.map((r) => r.name).join(', '),
-            taskId: council.taskIds[0] || '',
-            text: `[${votedCnt}/${reviewers.length} ${v.toUpperCase()} R${council.round}/${council.maxRounds}] ${voterName} 已提交裁决，等待 ${pendingPeers.map((r) => r.name).join(', ')}`,
-          });
-          this.changed(project.id);
-          return {
-            ok: true,
-            projectId: project.id,
-            council,
-            status: council.status,
-            waitingForPeers: pendingPeers.map((r) => r.name),
-            team: this.snapshotProject(project.id),
-          };
+    const pendingPeers = reviewers.filter((r) => r.lastVerdictRound !== council.round);
+    const mustWaitPreparing = isPreparing || readyCount < expectedCount;
+    if (!isImmediateHardEscalate && !offlinePeerDegrade && (mustWaitPreparing || (isMultiReviewer && pendingPeers.length > 0))) {
+      const canOfflineDegrade = !mustWaitPreparing && pendingPeers.length > 0 && pendingPeers.every((r) => !this.isReviewerLive(r));
+      const dispatchedAt = Number(council.roundDispatchedAt || council.createdAt || 0);
+      const graceMs = this.defaultOfflinePeerGraceMs;
+      const elapsed = dispatchedAt > 0 ? Math.max(0, now - dispatchedAt) : graceMs;
+      if (canOfflineDegrade && elapsed >= graceMs) {
+        for (const r of pendingPeers) {
+          r.roundVerdict = 'abstain_offline';
+          r.roundSummary = '并行二审会话已离线退出，自动降级按存活主审裁决结算';
+          r.lastVerdictRound = council.round;
         }
+      } else {
+        if (canOfflineDegrade) {
+          const peerTimerKey = `${project.id}:${council.id}`;
+          const prevTimer = this.peerDegradeTimers.get(peerTimerKey);
+          if (prevTimer) clearTimeout(prevTimer);
+          const waitMs = Math.max(1000, graceMs - elapsed + 250);
+          const pt = setTimeout(() => {
+            this.peerDegradeTimers.delete(peerTimerKey);
+            this.sweepOfflineCouncilPeers().catch((err) => log('warn', 'team.offline_peer_timer', { projectId: project.id, councilId: council.id, message: err.message }));
+          }, waitMs);
+          pt.unref?.();
+          this.peerDegradeTimers.set(peerTimerKey, pt);
+        }
+        const totalExpected = Math.max(reviewers.length, expectedCount);
+        const votedCnt = reviewers.filter((r) => r.lastVerdictRound === council.round).length;
+        const waitingNames = pendingPeers.map((r) => r.name || `slot-${r.slotIndex ?? '?'}`);
+        council.status = 'open';
+        council.waitingOn = 'reviewer';
+        this.pushFeed(team, {
+          type: 'council',
+          from: voterName,
+          to: waitingNames.join(', '),
+          taskId: council.taskIds[0] || '',
+          text: `[${votedCnt}/${totalExpected} ${v.toUpperCase()} R${council.round}/${council.maxRounds}] ${voterName} 已提交裁决，等待 ${waitingNames.join(', ') || '其余席位准备完成'}`,
+        });
+        this.changed(project.id);
+        return {
+          ok: true,
+          projectId: project.id,
+          council,
+          status: council.status,
+          waitingForPeers: waitingNames,
+          preparing: isPreparing,
+          team: this.snapshotProject(project.id),
+        };
       }
     }
 
+    return this._settleCouncilRoundLocked(project, team, council, {
+      verdict: v,
+      summary: cleanSum,
+      voterName,
+      now,
+      isImmediateHardEscalate,
+    });
+  }
+
+  async _settleCouncilRoundLocked(project, team, council, { verdict: v, summary: cleanSum, voterName, now = Date.now(), isImmediateHardEscalate = false } = {}) {
+    const reviewers = this.councilReviewerList(council);
     // All reviewers for this round have voted (or offline peer degraded / immediate hard escalate) -> compute final round verdict & merged summary!
     const activeReviewers = reviewers.filter((r) => r.roundVerdict !== 'abstain_offline');
     const anyReviewerEscalated = v === 'escalate' || activeReviewers.some((r) => r.roundVerdict === 'escalate');
@@ -5788,8 +6087,10 @@ export class TeamCoordinator extends EventEmitter {
       const priorTurnsSnapshot = (council.turns || []).slice(0, prevTurnsLen);
 
       // Transition round state BEFORE delivering prompts so a fast reviewer verdict never hits a stale waitingOn/round (409).
-      // Roll back atomically if ALL attempted deliveries fail.
+      // Roll back atomically if ALL attempted deliveries fail AND council version has not moved (P1 #36).
       const dispatchAt = Date.now();
+      const prevVersion = Number(council.version) || 0;
+      const dispatchVersion = this._bumpCouncilVersion(council);
       council.round = nextRound;
       council.waitingOn = 'reviewer';
       council.roundDispatchedAt = dispatchAt;
@@ -5798,6 +6099,7 @@ export class TeamCoordinator extends EventEmitter {
         for (const r of reviewers) {
           r.roundVerdict = '';
           r.roundSummary = '';
+          r.dispatchedAt = dispatchAt;
         }
         council.turns.push({ round: nextRound, role: 'lead', actor: leadName, verdict: 'respond', content: cleanResp, ts: dispatchAt });
       }
@@ -5852,16 +6154,20 @@ export class TeamCoordinator extends EventEmitter {
         const succeeded = attempted.filter((res) => res.status === 'fulfilled');
         const failed = attempted.filter((res) => res.status === 'rejected');
         if (attempted.length > 0 && succeeded.length === 0) {
-          // Full rollback when every attempted delivery failed
-          council.round = prevRound;
-          council.waitingOn = prevWaitingOn;
-          council.roundDispatchedAt = prevDispatchedAt;
-          council.updatedAt = prevUpdatedAt;
-          council.turns.length = prevTurnsLen;
-          reviewers.forEach((r, i) => {
-            r.roundVerdict = prevSlotStates[i].roundVerdict;
-            r.roundSummary = prevSlotStates[i].roundSummary;
-          });
+          // P1 #36: Only rollback if council is still open at the exact version we transitioned to!
+          // Never overwrite a terminal state set concurrently by decideCouncil / sweepStaleCouncils.
+          if (council.status === 'open' && (Number(council.version) || 0) === dispatchVersion && council.round === nextRound) {
+            council.version = prevVersion;
+            council.round = prevRound;
+            council.waitingOn = prevWaitingOn;
+            council.roundDispatchedAt = prevDispatchedAt;
+            council.updatedAt = prevUpdatedAt;
+            council.turns.length = prevTurnsLen;
+            reviewers.forEach((r, i) => {
+              r.roundVerdict = prevSlotStates[i].roundVerdict;
+              r.roundSummary = prevSlotStates[i].roundSummary;
+            });
+          }
           throw failed[0].reason;
         }
         if (failed.length > 0) {
@@ -5895,89 +6201,95 @@ export class TeamCoordinator extends EventEmitter {
 
   async decideCouncil(projectId, councilId, { decision = 'approve', note = '', actor = 'user' } = {}) {
     const { project, team } = this.ensureTeam(projectId);
-    const council = this.findCouncil(team, councilId);
-    if (!council) throw new TeamError(404, `找不到商议议题: ${councilId}`);
-    if (council.status !== 'open' && council.status !== 'escalated') {
-      throw new TeamError(409, `商议 ${council.id} 已处于终态 (${council.status.toUpperCase()})，不可重复拍板。`);
-    }
-    const dec = String(decision || '').trim().toLowerCase();
-    if (!['approve', 'reject', 'escalate'].includes(dec)) {
-      throw new TeamError(400, `无效的拍板动作: ${decision}（可选 approve / reject / escalate）`);
-    }
-    const cleanNote = String(note || '').trim().slice(0, 1200);
-    const now = Date.now();
-    council.status = dec === 'approve' ? 'approved' : dec === 'reject' ? 'rejected' : 'escalated';
-    council.waitingOn = '';
-    council.decidedBy = actor || 'user';
-    council.decisionNote = cleanNote || (dec === 'approve' ? '人类直接批准放行' : dec === 'reject' ? '人类驳回方案' : '升级待拍板');
-    council.updatedAt = now;
-    this.syncPropositionFromCouncil(team, council);
-    const decideIsAccept = council.phase === 'accept'
-      || Boolean(team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
-    if (dec === 'approve' && decideIsAccept) {
-      const acceptTaskIds = this._acceptanceDoneTaskIds(team, council);
-      this._autoVerifyEvidenceForProject(
-        team,
-        acceptTaskIds,
-        { verifiedBy: 'reviewer', note: `验收商议 ${council.id} 经人类批准通过` },
-      );
-    }
-    council.turns.push({
-      round: council.round,
-      role: 'user',
-      actor: actor || 'user',
-      verdict: dec,
-      content: council.decisionNote,
-      ts: now,
-    });
+    const initialCouncil = this.findCouncil(team, councilId);
+    if (!initialCouncil) throw new TeamError(404, `找不到商议议题: ${councilId}`);
+    return this.withCouncilLock(`${project.id}:${initialCouncil.id}`, async () => {
+      const curTeam = this.data.teams[project.id] || team;
+      const council = this.findCouncil(curTeam, initialCouncil.id);
+      if (!council) throw new TeamError(404, `找不到商议议题: ${councilId}`);
+      if (council.status !== 'open' && council.status !== 'escalated') {
+        throw new TeamError(409, `商议 ${council.id} 已处于终态 (${council.status.toUpperCase()})，不可重复拍板。`);
+      }
+      const dec = String(decision || '').trim().toLowerCase();
+      if (!['approve', 'reject', 'escalate'].includes(dec)) {
+        throw new TeamError(400, `无效的拍板动作: ${decision}（可选 approve / reject / escalate）`);
+      }
+      const cleanNote = String(note || '').trim().slice(0, 1200);
+      const now = Date.now();
+      this._bumpCouncilVersion(council);
+      council.status = dec === 'approve' ? 'approved' : dec === 'reject' ? 'rejected' : 'escalated';
+      council.waitingOn = '';
+      council.decidedBy = actor || 'user';
+      council.decisionNote = cleanNote || (dec === 'approve' ? '人类直接批准放行' : dec === 'reject' ? '人类驳回方案' : '升级待拍板');
+      council.updatedAt = now;
+      this.syncPropositionFromCouncil(curTeam, council);
+      const decideIsAccept = council.phase === 'accept'
+        || Boolean(curTeam.activeProposition?.acceptCouncilId && curTeam.activeProposition.acceptCouncilId === council.id);
+      if (dec === 'approve' && decideIsAccept) {
+        const acceptTaskIds = this._acceptanceDoneTaskIds(curTeam, council);
+        this._autoVerifyEvidenceForProject(
+          curTeam,
+          acceptTaskIds,
+          { verifiedBy: 'reviewer', note: `验收商议 ${council.id} 经人类批准通过` },
+        );
+      }
+      council.turns.push({
+        round: council.round,
+        role: 'user',
+        actor: actor || 'user',
+        verdict: dec,
+        content: council.decisionNote,
+        ts: now,
+      });
 
-    if (dec === 'escalate' && !council.escalationId) {
-      const escRes = await this.askUser({
-        projectId: project.id,
-        from: `${council.id} ${actor || 'user'}`,
+      if (dec === 'escalate' && !council.escalationId) {
+        const escRes = await this.askUser({
+          projectId: project.id,
+          from: `${council.id} ${actor || 'user'}`,
+          taskId: council.taskIds[0] || '',
+          question: `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 标记为升级待拍板：${council.decisionNote}`,
+        });
+        council.escalationId = escRes.escalation?.id || '';
+      } else if (council.escalationId && (dec === 'approve' || dec === 'reject')) {
+        const esc = (curTeam.escalations || []).find((e) => e.id === council.escalationId);
+        if (esc && !esc.resolved) { esc.resolved = true; esc.resolvedAt = now; }
+      }
+
+      const supLive = this.resolveCouncilLead(curTeam, council);
+      this.clearCouncilNudgeTimers(council.id, project.id);
+      this.pushFeed(curTeam, {
+        type: 'council',
+        from: actor || 'user',
+        to: supLive?.name || council.leadName || curTeam.supervisorId || 'Supervisor',
         taskId: council.taskIds[0] || '',
-        question: `双 Leader 商议 ${council.id}「${council.topic}」(R${council.round}/${council.maxRounds}) 标记为升级待拍板：${council.decisionNote}`,
+        text: `[HUMAN ${dec.toUpperCase()}] 商议 ${council.id}「${council.topic}」: ${oneLine(council.decisionNote, 130)}`,
+        sessionKey: supLive?.key || '',
       });
-      council.escalationId = escRes.escalation?.id || '';
-    } else if (council.escalationId && (dec === 'approve' || dec === 'reject')) {
-      const esc = (team.escalations || []).find((e) => e.id === council.escalationId);
-      if (esc && !esc.resolved) { esc.resolved = true; esc.resolvedAt = now; }
-    }
+      this.changed(project.id);
+      this.scheduleReviewerRetire(project.id, council, `人类已拍板 (${dec})`);
 
-    const supLive = this.resolveCouncilLead(team, council);
-    this.clearCouncilNudgeTimers(council.id, project.id);
-    this.pushFeed(team, {
-      type: 'council',
-      from: actor || 'user',
-      to: supLive?.name || council.leadName || team.supervisorId || 'Supervisor',
-      taskId: council.taskIds[0] || '',
-      text: `[HUMAN ${dec.toUpperCase()}] 商议 ${council.id}「${council.topic}」: ${oneLine(council.decisionNote, 130)}`,
-      sessionKey: supLive?.key || '',
+      if (supLive && (dec === 'approve' || dec === 'reject')) {
+        const isAccept = council.phase === 'accept';
+        const msg = dec === 'approve'
+          ? (isAccept
+            ? `[COUNCIL HUMAN ACCEPTED ${council.id}] 人类已直接批准验收「${council.topic}」${cleanNote ? `\n人类批注: ${cleanNote}` : ''}\n本命题已验收闭环。`
+            : `[COUNCIL HUMAN APPROVED ${council.id}] 人类已直接批准议题「${council.topic}」${cleanNote ? `\n人类批注: ${cleanNote}` : ''}\n门控已解除，请立即按批准方案并行派发执行。`)
+          : (isAccept
+            ? `[COUNCIL HUMAN REJECTED ACCEPTANCE ${council.id}] 人类驳回了验收「${council.topic}」${cleanNote ? `\n驳回理由: ${cleanNote}` : ''}\n请针对问题组织返工修复并重新提交验收。`
+            : `[COUNCIL HUMAN REJECTED ${council.id}] 人类已驳回议题「${council.topic}」${cleanNote ? `\n驳回理由: ${cleanNote}` : ''}\n请停止该方案并按人类要求重新规划。`);
+        await this.deliverSupervisorNotice(project.id, supLive, {
+          kind: dec === 'approve' ? 'council_human_approved' : 'council_human_rejected',
+          workerName: actor || 'user',
+          taskId: council.id,
+          status: dec,
+          summary: council.decisionNote,
+          councilId: council.id,
+          phase: council.phase || 'general',
+          fallbackText: msg,
+        });
+      }
+      return { ok: true, projectId: project.id, council, team: this.snapshotProject(project.id) };
     });
-    this.changed(project.id);
-    this.scheduleReviewerRetire(project.id, council, `人类已拍板 (${dec})`);
-
-    if (supLive && (dec === 'approve' || dec === 'reject')) {
-      const isAccept = council.phase === 'accept';
-      const msg = dec === 'approve'
-        ? (isAccept
-          ? `[COUNCIL HUMAN ACCEPTED ${council.id}] 人类已直接批准验收「${council.topic}」${cleanNote ? `\n人类批注: ${cleanNote}` : ''}\n本命题已验收闭环。`
-          : `[COUNCIL HUMAN APPROVED ${council.id}] 人类已直接批准议题「${council.topic}」${cleanNote ? `\n人类批注: ${cleanNote}` : ''}\n门控已解除，请立即按批准方案并行派发执行。`)
-        : (isAccept
-          ? `[COUNCIL HUMAN REJECTED ACCEPTANCE ${council.id}] 人类驳回了验收「${council.topic}」${cleanNote ? `\n驳回理由: ${cleanNote}` : ''}\n请针对问题组织返工修复并重新提交验收。`
-          : `[COUNCIL HUMAN REJECTED ${council.id}] 人类已驳回议题「${council.topic}」${cleanNote ? `\n驳回理由: ${cleanNote}` : ''}\n请停止该方案并按人类要求重新规划。`);
-      await this.deliverSupervisorNotice(project.id, supLive, {
-        kind: dec === 'approve' ? 'council_human_approved' : 'council_human_rejected',
-        workerName: actor || 'user',
-        taskId: council.id,
-        status: dec,
-        summary: council.decisionNote,
-        councilId: council.id,
-        phase: council.phase || 'general',
-        fallbackText: msg,
-      });
-    }
-    return { ok: true, projectId: project.id, council, team: this.snapshotProject(project.id) };
   }
 
   // ---- Peer-to-Peer Mailbox (Worker-to-Worker Clarification without Bloating Lead Context) ----
@@ -6850,13 +7162,71 @@ export class TeamCoordinator extends EventEmitter {
       const afterSend = verifyLive();
       if (!afterSend.ok) return await fail(afterSend.reason, sentCount);
       targetLive = afterSend.live;
-      targetLive.model = target.label || target.model || targetLive.model;
-      if (target.effort) targetLive.effort = target.effort;
-      if (session && session !== targetLive) {
-        session.model = targetLive.model;
-        if (target.effort) session.effort = target.effort;
+      // P1 #48: Do NOT blindly overwrite model/effort immediately after sendText!
+      // Verify against fresh status bar / model event via pollOnce before confirming switch.
+      const matchTarget = (sess) => {
+        if (!sess) return { modelOk: false, effortOk: false };
+        const norm = (v) => String(v || '').trim().toLowerCase();
+        const curModel = norm(sess.model);
+        const curEffort = norm(sess.effort);
+        const wantModel = norm(target.model);
+        const wantLabel = norm(target.label);
+        const wantEffort = norm(target.effort);
+        const modelOk = !wantModel || (curModel && (curModel === wantModel || (wantLabel && curModel === wantLabel) || curModel.includes(wantModel)));
+        const effortOk = !wantEffort || (curEffort && curEffort === wantEffort);
+        return { modelOk, effortOk };
+      };
+      const pollTimeoutMs = Number.isFinite(Number(opts.confirmTimeoutMs)) ? Number(opts.confirmTimeoutMs) : 0;
+      const pollFn = typeof this.router?.registry?.pollOnce === 'function' ? () => this.router.registry.pollOnce() : null;
+      if (pollFn) {
+        try { await pollFn(); } catch {}
       }
-      return { switched: true, commands, sentCommands: commands.slice() };
+      let checkLive = this._resolveModelSwitchLive({ sessionKey: expectedKey, sid: expectedSid }) || targetLive;
+      let match = matchTarget(checkLive);
+      if (!(match.modelOk && match.effortOk) && pollTimeoutMs > 0) {
+        const deadline = Date.now() + pollTimeoutMs;
+        while (!(match.modelOk && match.effortOk) && Date.now() < deadline) {
+          await sleep(Math.min(100, Math.max(10, deadline - Date.now())));
+          if (pollFn) {
+            try { await pollFn(); } catch {}
+          }
+          checkLive = this._resolveModelSwitchLive({ sessionKey: expectedKey, sid: expectedSid }) || checkLive;
+          match = matchTarget(checkLive);
+        }
+      }
+      if (match.modelOk && match.effortOk) {
+        if (controller?.sessions?.[expectedKey]) {
+          delete controller.sessions[expectedKey].pendingModelSwitch;
+        }
+        return { switched: true, confirmed: true, commands, sentCommands: commands.slice() };
+      }
+      const partialConfirmed = Boolean(
+        (target.model && match.modelOk && target.effort && !match.effortOk)
+        || (target.model && !match.modelOk && target.effort && match.effortOk),
+      );
+      if (controller && expectedKey) {
+        if (!controller.sessions) controller.sessions = {};
+        if (!controller.sessions[expectedKey]) controller.sessions[expectedKey] = {};
+        const prevPending = controller.sessions[expectedKey].pendingModelSwitch;
+        const attempts = (prevPending?.command === commands[0] ? (prevPending.attempts || 0) : 0) + 1;
+        controller.sessions[expectedKey].pendingModelSwitch = {
+          command: commands[0],
+          commands: commands.slice(),
+          target: { model: target.model || '', label: target.label || '', effort: target.effort || '' },
+          sentAt: Date.now(),
+          attempts,
+          status: partialConfirmed ? 'partial_unconfirmed' : 'unconfirmed',
+        };
+      }
+      return {
+        switched: false,
+        confirmed: false,
+        pending: true,
+        partial: partialConfirmed,
+        reason: partialConfirmed ? 'partial_unconfirmed' : 'unconfirmed',
+        commands,
+        sentCommands: commands.slice(),
+      };
     } catch (err) {
       return await fail('error', sentCount, { error: err?.message || String(err) });
     }
@@ -7300,6 +7670,36 @@ export class TeamCoordinator extends EventEmitter {
       const hasActiveCouncil = Array.isArray(team?.councils)
         && team.councils.some((c) => c && (c.status === 'open' || c.status === 'escalated'));
       if (!team || (!team.supervisorId && !hasActiveCouncil)) continue;
+      // P1 #40: Independently track offline start time per in_progress task; clear on reconnect or status change.
+      let offlineMetaChanged = false;
+      for (const t of team.tasks || []) {
+        if (!t) continue;
+        if (t.status !== 'in_progress') {
+          if (t.assigneeOfflineSince) {
+            t.assigneeOfflineSince = 0;
+            t.assigneeOfflineRound = 0;
+            offlineMetaChanged = true;
+          }
+          continue;
+        }
+        const liveWorker = (t.assigneeId && liveAll.find((s) => s && sessionProjectIdentity(s) === t.assigneeId))
+          || (t.assigneeName && liveAll.find((s) => s && String(s.name || '').toLowerCase() === String(t.assigneeName).toLowerCase()))
+          || null;
+        if (liveWorker) {
+          if (t.assigneeOfflineSince) {
+            t.assigneeOfflineSince = 0;
+            t.assigneeOfflineRound = 0;
+            offlineMetaChanged = true;
+          }
+        } else if (t.assigneeId || t.assigneeName) {
+          if (!t.assigneeOfflineSince || t.assigneeOfflineRound !== (t.rounds || 0)) {
+            t.assigneeOfflineSince = now;
+            t.assigneeOfflineRound = t.rounds || 0;
+            offlineMetaChanged = true;
+          }
+        }
+      }
+      if (offlineMetaChanged) this.changed(projectId);
       const alerts = evaluateTeamStalls({
         team,
         liveSessions: liveAll,
@@ -7782,7 +8182,8 @@ export class TeamCoordinator extends EventEmitter {
     if (activeCouncil) {
       const revSlot = this.councilReviewerList(activeCouncil).find((r) => r.id === sid);
       const turnStartedAt = Number(turn?.startedAt || 0);
-      const staleTurn = (turnStartedAt > 0 && activeCouncil.roundDispatchedAt && turnStartedAt < activeCouncil.roundDispatchedAt - 2000)
+      const slotDispatchedAt = Number(revSlot?.dispatchedAt || activeCouncil.roundDispatchedAt || 0);
+      const staleTurn = (turnStartedAt > 0 && slotDispatchedAt > 0 && turnStartedAt < slotDispatchedAt - 2000)
         || (turnStartedAt > 0 && activeCouncil.lastVerdictAt && turnStartedAt <= activeCouncil.lastVerdictAt);
       const rawReply = extractTurnText(turn, '');
       const slotAlreadyVoted = revSlot ? revSlot.lastVerdictRound === activeCouncil.round : activeCouncil.lastVerdictRound === activeCouncil.round;
@@ -8135,9 +8536,10 @@ export class TeamCoordinator extends EventEmitter {
     }
     let buf = this.wakeupBuffers.get(projectId);
     if (!buf) {
-      buf = { events: [], timer: null };
+      buf = { batchId: uid('wb'), attempts: 0, events: [], timer: null };
       this.wakeupBuffers.set(projectId, buf);
     }
+    if (!buf.batchId) buf.batchId = uid('wb');
     buf.events.push(enriched);
     if (buf.timer) clearTimeout(buf.timer);
 
@@ -8284,17 +8686,36 @@ export class TeamCoordinator extends EventEmitter {
 
   async flushSupervisorWakeup(projectId) {
     const buf = this.wakeupBuffers.get(projectId);
-    if (!buf) return;
+    if (!buf) return { ok: false, skipped: true };
     clearTimeout(buf.timer);
-    this.wakeupBuffers.delete(projectId);
-    const events = buf.events;
-    if (!events.length) return;
+    buf.timer = null;
+    if (!buf.batchId) buf.batchId = uid('wb');
+    const batchId = buf.batchId;
+    const events = [...buf.events];
+    if (!events.length) {
+      this.wakeupBuffers.delete(projectId);
+      return { ok: true, count: 0 };
+    }
 
     const team = this.data.teams[projectId];
     const project = this.projectStore?.get?.(projectId);
-    if (!team || !project || !team.autoDispatch || !team.supervisorId) return;
+    if (!team || !project || !team.autoDispatch || !team.supervisorId) return { ok: false, skipped: true };
+
+    const scheduleRetry = (reason) => {
+      const curBuf = this.wakeupBuffers.get(projectId);
+      if (!curBuf) return;
+      curBuf.attempts = (curBuf.attempts || 0) + 1;
+      const delayMs = Math.min(60000, 1000 * (2 ** Math.min(curBuf.attempts, 6)));
+      if (curBuf.timer) clearTimeout(curBuf.timer);
+      curBuf.timer = setTimeout(() => {
+        this.flushSupervisorWakeup(projectId).catch((err) => log('warn', 'team.wakeup_retry', { projectId, batchId, message: err?.message || String(err) }));
+      }, delayMs);
+      curBuf.timer.unref?.();
+      log('warn', 'team.wakeup_retry_scheduled', { projectId, batchId, attempt: curBuf.attempts, delayMs, reason });
+    };
 
     // Prefer silent out-of-band delivery if Supervisor has an active `fmuxctl team wait` subscriber!
+    // P1 #30: Observer-only waiters do NOT confirm Supervisor receipt and MUST NOT clear the batch!
     const waiters = this.eventWaiters.get(projectId);
     const activeWaiters = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
     if (activeWaiters.length > 0) {
@@ -8310,22 +8731,27 @@ export class TeamCoordinator extends EventEmitter {
           projectName: project.name,
           timeout: false,
           outOfBand: true,
+          batchId,
           lastSeq,
           events,
           snapshot,
         });
       }
-      if (supervisorNotified) return;
+      if (supervisorNotified) {
+        this.wakeupBuffers.delete(projectId);
+        return { ok: true, batchId, via: 'waiter', count: events.length };
+      }
     }
 
     const sup = this.findLiveSessionByIdOrRef(team.supervisorId, { allowFuzzy: false });
     if (!sup) {
-      log('warn', 'team.wakeup_offline', { projectId, supervisorId: team.supervisorId });
-      return;
+      log('warn', 'team.wakeup_offline', { projectId, batchId, supervisorId: team.supervisorId });
+      scheduleRetry('supervisor_offline');
+      return { ok: false, batchId, reason: 'supervisor_offline' };
     }
 
     const lines = [
-      `[TEAM EVENT | Project: ${project.name} | ${events.length} 条新动态]`,
+      `[TEAM EVENT | Project: ${project.name} | Batch: ${batchId} | ${events.length} 条新动态]`,
     ];
     for (const ev of events) {
       const tag = ev.kind === 'blocked'
@@ -8348,7 +8774,34 @@ export class TeamCoordinator extends EventEmitter {
     }
     const driftAdvice = this.consumeSupervisorDriftAdvice(projectId);
     if (driftAdvice) lines.push(driftAdvice);
-    await this.deliver(sup, lines.join('\n'));
+    let delivered = false;
+    try {
+      const res = await this.deliver(sup, lines.join('\n'));
+      delivered = !(res === false || (res && typeof res === 'object' && res.ok === false));
+    } catch (err) {
+      log('warn', 'team.wakeup_deliver_error', { projectId, batchId, message: err?.message || String(err) });
+      scheduleRetry('deliver_error');
+      return { ok: false, batchId, reason: 'deliver_error' };
+    }
+    if (!delivered) {
+      scheduleRetry('deliver_failed');
+      return { ok: false, batchId, reason: 'deliver_failed' };
+    }
+    // Remove only the delivered events; keep any new events appended while delivery was in-flight.
+    const curBuf = this.wakeupBuffers.get(projectId);
+    if (curBuf) {
+      const sentSet = new Set(events);
+      const sentSeqs = new Set(events.map((e) => e?.seq).filter((s) => s !== undefined && s !== null));
+      curBuf.events = curBuf.events.filter((e) => !sentSet.has(e) && !(e?.seq !== undefined && e?.seq !== null && sentSeqs.has(e.seq)));
+      if (!curBuf.events.length) {
+        if (curBuf.timer) clearTimeout(curBuf.timer);
+        this.wakeupBuffers.delete(projectId);
+      } else {
+        curBuf.batchId = uid('wb');
+        curBuf.attempts = 0;
+      }
+    }
+    return { ok: true, batchId, via: 'deliver', count: events.length };
   }
 
   // ---- Snapshots for WebMUX & CLI ----
@@ -8480,7 +8933,7 @@ export class TeamCoordinator extends EventEmitter {
     return out.sort((a, b) => (b.retiredAt || 0) - (a.retiredAt || 0));
   }
 
-  buildDeliveryGraph(projectId, { team, members = [], retiredMembers = [] } = {}) {
+  buildDeliveryGraph(projectId, { team, members = [], retiredMembers = [], taskById: sharedTaskById = null } = {}) {
     const tasks = Array.isArray(team?.tasks) ? team.tasks : [];
     const nodeMap = new Map();
     const nameToId = new Map();
@@ -8587,7 +9040,7 @@ export class TeamCoordinator extends EventEmitter {
     };
 
     const isTaskOpen = (t) => t && t.status !== 'done' && t.status !== 'cancelled';
-    const taskById = new Map(tasks.map((t) => [String(t.id || '').toUpperCase(), t]));
+    const taskById = sharedTaskById instanceof Map ? sharedTaskById : this._buildTaskIndex(team);
     const downstreamByDep = new Map();
     for (const t of tasks) {
       if (t.status === 'cancelled') continue;
@@ -8836,7 +9289,8 @@ export class TeamCoordinator extends EventEmitter {
         swarm: this.getSwarmSummary(projectId, liveOpt ? { liveSessions: liveOpt } : {}),
       };
     }
-    const graph = this.buildDeliveryGraph(projectId, { team, members, retiredMembers });
+    const taskById = this._buildTaskIndex(team);
+    const graph = this.buildDeliveryGraph(projectId, { team, members, retiredMembers, taskById });
     const taskCounts = { total: team.tasks.length, todo: 0, inProgress: 0, review: 0, blocked: 0, done: 0 };
     const enrichedTasks = team.tasks.map((t) => {
       if (t.status === 'todo') taskCounts.todo += 1;
@@ -8845,7 +9299,7 @@ export class TeamCoordinator extends EventEmitter {
       else if (t.status === 'blocked') taskCounts.blocked += 1;
       else if (t.status === 'done') taskCounts.done += 1;
       const blocking = this.findBlockingCouncil(team, t.id);
-      const pendingDeps = this.getPendingDependencies(team, t);
+      const pendingDeps = this.getPendingDependencies(team, t, taskById);
       const isClosed = t.status === 'done' || t.status === 'cancelled';
       return {
         ...t,
@@ -8865,9 +9319,18 @@ export class TeamCoordinator extends EventEmitter {
       else if (c?.status === 'escalated') escalatedCouncilCount += 1;
     }
     const pendingEscalations = team.escalations.filter((e) => !e.resolved);
-    const compactCouncils = [...(team.councils || [])].slice(-15).reverse().map((c) => {
-      if (!c || c.status === 'open' || c.status === 'escalated') return c;
-      return {
+    // P1 #34: ALWAYS include ALL unresolved (open / escalated) councils in full; cap only resolved history to recent 15.
+    const allCouncils = Array.isArray(team.councils) ? team.councils : [];
+    const unresolvedCouncils = [];
+    const resolvedCouncils = [];
+    for (const c of allCouncils) {
+      if (!c) continue;
+      if (c.status === 'open' || c.status === 'escalated') unresolvedCouncils.push(c);
+      else resolvedCouncils.push(c);
+    }
+    const compactCouncils = [
+      ...[...unresolvedCouncils].reverse(),
+      ...[...resolvedCouncils].slice(-15).reverse().map((c) => ({
         ...c,
         brief: typeof c.brief === 'string' && c.brief.length > 320 ? `${c.brief.slice(0, 310)}…` : c.brief,
         turns: Array.isArray(c.turns)
@@ -8879,8 +9342,8 @@ export class TeamCoordinator extends EventEmitter {
             return out;
           })
           : [],
-      };
-    });
+      })),
+    ];
     return {
       projectId,
       projectName: project?.name || '',
@@ -9066,7 +9529,14 @@ export class TeamCoordinator extends EventEmitter {
       return { ok: true, projectId: project.id, council, status: council.status, idempotent: true, team: this.snapshotProject(project.id) };
     }
 
-    const cls = classifyCouncilEscalation({ council, summary, reviewerHardBlock });
+    // P1 #37: Check council's solidified triggerSource AND linked activeProposition.triggerReason.
+    const linkedProp = (team.activeProposition && (
+      (council.propositionId && team.activeProposition.id === council.propositionId)
+      || team.activeProposition.planCouncilId === council.id
+      || team.activeProposition.acceptCouncilId === council.id
+    )) ? team.activeProposition : null;
+    const isCommitPr = /commit|pr/i.test(String(council.triggerSource || council.triggerReason || linkedProp?.triggerReason || ''));
+    const cls = classifyCouncilEscalation({ council, summary, reviewerHardBlock, isCommitPr });
     const isAccept = council.phase === 'accept' || (team.activeProposition?.acceptCouncilId && team.activeProposition.acceptCouncilId === council.id);
 
     // 1) Hard block (or empty/unexplained reason — Fail-Closed!) -> escalate to human AND atomically halt AUTORUN.
@@ -9421,12 +9891,16 @@ export class TeamCoordinator extends EventEmitter {
           throw new TeamError(400, '指标模式（指定了 --metric-name）必须同时提供数值型 --target。');
         }
         const metricSwitched = cleanMetric !== autorun.metricName || nextDir !== autorun.metricDirection;
+        const targetChanged = nextTarget !== autorun.targetValue;
         autorun.mode = 'metric';
         autorun.metricName = cleanMetric;
         autorun.metricDirection = nextDir;
         autorun.targetValue = nextTarget;
         if (minDelta !== undefined && minDelta !== null && minDelta !== '') {
           autorun.minDelta = Math.max(0, Number(minDelta) || 0.001);
+        }
+        if (metricSwitched || targetChanged) {
+          autorun.goalVersion = (Number(autorun.goalVersion) || 1) + 1;
         }
         if (metricSwitched) {
           autorun.bestVerifiedValue = null;
@@ -9582,6 +10056,9 @@ export class TeamCoordinator extends EventEmitter {
     const waveEntry = {
       waveId: cleanWaveId,
       at: now,
+      metricName: autorun.metricName || '',
+      metricDirection: autorun.metricDirection || 'min',
+      goalVersion: Number(autorun.goalVersion) || 1,
       evidenceRealPath: evCheck.realPath,
       evidenceRel: evCheck.relativePath,
       evalRecordId,
@@ -9636,6 +10113,20 @@ export class TeamCoordinator extends EventEmitter {
         } else if (waveId) {
           const w = autorun.waves.find((x) => x.waveId === String(waveId).trim());
           if (!w || w.verifiedValue === null) throw new TeamError(400, `找不到已核验波次 ${waveId}`);
+          // P1 #49: Refuse stale-metric waves after metricName, metricDirection, or goalVersion changed.
+          const curGoalVer = Number(autorun.goalVersion) || 1;
+          const waveGoalVer = Number(w.goalVersion) || 1;
+          if (
+            (w.metricName && w.metricName !== autorun.metricName)
+            || (w.metricDirection && w.metricDirection !== autorun.metricDirection)
+            || waveGoalVer !== curGoalVer
+            || (!w.metricName && curGoalVer > 1)
+          ) {
+            throw new TeamError(
+              400,
+              `波次 ${waveId} 的指标口径 (${w.metricName || 'legacy'}/${w.metricDirection || '-'} v${waveGoalVer}) 与当前目标 (${autorun.metricName}/${autorun.metricDirection} v${curGoalVer}) 不一致，拒绝用旧口径波次证明新目标达标。`,
+            );
+          }
           verifiedVal = w.verifiedValue;
         } else {
           throw new TeamError(400, '指标模式下宣称 converged 必须提供项目内评测产物 (--evidence) 或引用已核验 --wave-id。');

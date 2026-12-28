@@ -1002,29 +1002,65 @@ export class HandoffCoordinator {
       if (projectId) this.lockedProjectIds.delete(projectId);
 
       if (projectId && liveNew && !state.eventsReplayed) {
+        let replayOk = true;
         if (typeof this.teamCoordinator?.flushDeferredHandoffEvents === 'function') {
-          await this.teamCoordinator.flushDeferredHandoffEvents(projectId, liveNew).catch(() => {});
+          try {
+            const replayRes = await this.teamCoordinator.flushDeferredHandoffEvents(projectId, liveNew);
+            if (replayRes && (replayRes.ok === false || (Number(replayRes.remaining) || 0) > 0 || (Number(replayRes.failed) || 0) > 0)) {
+              replayOk = false;
+            }
+          } catch (err) {
+            replayOk = false;
+            log('warn', 'handoff.replay_events_failed', { id: state.id, projectId, message: err?.message || String(err) });
+          }
         }
-        state.eventsReplayed = true;
-        this.persistState(state);
+        if (replayOk) {
+          state.eventsReplayed = true;
+          this.persistState(state);
+        } else {
+          state.stage = 'replaying_events';
+          state.lastError = 'deferred_events_replay_pending';
+          this.persistState(state);
+          return;
+        }
       }
 
       if (liveNew && !state.activationSent) {
         const activationId = `ho_act:${state.id}`;
         const team = projectId ? this.teamCoordinator?.getTeam?.(projectId) : null;
         const alreadySent = Boolean(team && typeof this.teamCoordinator?.hasDeliveredDispatch === 'function' && this.teamCoordinator.hasDeliveredDispatch(projectId, activationId));
-        if (!alreadySent && typeof this.router?.deliver === 'function') {
+        if (!alreadySent) {
+          if (typeof this.router?.deliver !== 'function') {
+            state.stage = 'replaying_events';
+            state.lastError = 'activation_deliverer_missing';
+            this.persistState(state);
+            return;
+          }
           const isAutorun = team?.autorun?.state === 'running';
           const delegateNote = state.isSupervisorHandoff ? `\n${DELEGATE_FIRST_REMINDER}` : '';
           const activationMsg = isAutorun
             ? `[DISPATCH_ID: ${activationId}]\n[AUTORUN HANDOFF COMPLETE ${state.id}] 切权已完成且旧主管 \`${state.oldName}\` 已释放。当前项目处于 AUTORUN 模式（目标：${team.autorun.goal || '持续收敛'}，波次 ${team.autorun.waveCount}/${team.autorun.maxWaves}）。请立即基于权威快照继续推进下一波，不要停在 idle！${delegateNote}`
             : `[DISPATCH_ID: ${activationId}]\n[HANDOFF COMPLETE ${state.id}] 原子切权已完成且旧主管 \`${state.oldName}\` 已释放。你现在是项目唯一正式主管，请立即推进待办任务或响应用户。${delegateNote}`;
-          await this.router.deliver(liveNew, activationMsg).catch(() => {});
+          let deliverOk = false;
+          try {
+            const delivRes = await this.router.deliver(liveNew, activationMsg);
+            deliverOk = !(delivRes === false || (delivRes && typeof delivRes === 'object' && delivRes.ok === false));
+          } catch (err) {
+            deliverOk = false;
+            log('warn', 'handoff.activation_failed', { id: state.id, projectId, activationId, message: err?.message || String(err) });
+          }
+          if (!deliverOk) {
+            state.stage = 'replaying_events';
+            state.lastError = 'activation_delivery_failed';
+            this.persistState(state);
+            return;
+          }
           if (projectId && typeof this.teamCoordinator?.markDeliveredDispatch === 'function') {
             this.teamCoordinator.markDeliveredDispatch(projectId, activationId);
           }
         }
         state.activationSent = true;
+        state.lastError = '';
         this.persistState(state);
       }
 

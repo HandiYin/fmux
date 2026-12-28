@@ -367,15 +367,17 @@ export function turnCard({ session, state, texts, tools, lastTool, startedAt, en
 
 // A session nobody follows finished a turn: the reply, and a box to answer without switching.
 export function finishedCard({ session, turn, replied }) {
-  const text = turn.texts[turn.texts.length - 1] || session.lastText || '';
+  const texts = Array.isArray(turn?.texts) ? turn.texts : [];
+  const text = texts[texts.length - 1] || '';
+  const emptyNote = turn?.tools > 0 ? `本轮仅执行了 ${turn.tools} 次工具调用，没有文字回复。` : missingReply(session);
   return card({
     title: session.name,
     subtitle: `用时 ${fmtDuration((turn.endedAt - turn.startedAt) / 1000)}${turn.tools ? ` · 工具调用 ${turn.tools} 次` : ''}`,
     tags: [tag('已结束'), tag(KIND_LABEL[session.kind])],
-    summary: `${session.name} 已结束：${oneLine(text, 50)}`,
+    summary: `${session.name} 已结束：${oneLine(text || (turn?.tools > 0 ? `仅工具调用 ${turn.tools} 次` : '无文字回复'), 50)}`,
     icon: ICON.done,
     elements: [
-      text ? md(truncate(text, 2200, '\n\n…（已截断）')) : note(missingReply(session)),
+      text ? md(truncate(text, 2200, '\n\n…（已截断）')) : note(emptyNote),
       replied ? note(`已回复：${plainPreview(replied, 90)}`) : null,
       replyForm(session, `回复 ${session.name}`),
       row([attachButton(session), ...(!text ? [terminalButton(session)] : [])]),

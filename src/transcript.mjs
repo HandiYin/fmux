@@ -195,7 +195,9 @@ export const adapters = {
       if (p.type === 'task_complete') {
         const errMsg = typeof p.error === 'string' ? p.error.trim() : String(p.error?.message || '').trim();
         const turnEnd = { type: 'turn_end', durationMs: Number(p.duration_ms) || undefined };
-        return errMsg ? [{ type: 'text', text: `⚠️ Codex Error: ${errMsg}` }, turnEnd] : [turnEnd];
+        if (errMsg) return [{ type: 'text', text: `⚠️ Codex Error: ${errMsg}` }, turnEnd];
+        const lastMsg = typeof p.last_agent_message === 'string' ? p.last_agent_message.trim() : '';
+        return lastMsg ? [{ type: 'text', text: lastMsg, fallback: true }, turnEnd] : [turnEnd];
       }
       if (p.type === 'error') {
         const errMsg = typeof p.message === 'string' ? p.message.trim() : String(p.error?.message || p.error || '').trim();
@@ -302,28 +304,42 @@ export class Tail {
     this.adapter = adapter;
     this.isZstd = String(file || '').endsWith('.zstd');
     this.partial = '';
+    this.partialBuf = Buffer.alloc(0);
+    this.readOffset = 0;
+    this.deliveredOffset = 0;
     this.offset = 0;
     this.lineCount = 0;
     if (fromStart) return;
     if (this.isZstd) {
       try {
         this.offset = fs.statSync(file).size;
+        this.readOffset = this.offset;
+        this.deliveredOffset = this.offset;
         const text = readZstdText(file);
         this.lineCount = text ? text.split('\n').filter(Boolean).length : 0;
       } catch {
         this.offset = 0;
+        this.readOffset = 0;
+        this.deliveredOffset = 0;
         this.lineCount = 0;
       }
       return;
     }
     if (Number.isFinite(offset) && offset >= 0) {
       this.offset = offset;
+      this.readOffset = offset;
+      this.deliveredOffset = offset;
       return;
     }
     try {
-      this.offset = fs.statSync(file).size;
+      const size = fs.statSync(file).size;
+      this.offset = size;
+      this.readOffset = size;
+      this.deliveredOffset = size;
     } catch {
       this.offset = 0;
+      this.readOffset = 0;
+      this.deliveredOffset = 0;
     }
   }
 
@@ -343,22 +359,40 @@ export class Tail {
       const fresh = lines.slice(this.lineCount);
       this.lineCount = lines.length;
       this.offset = size;
+      this.readOffset = size;
+      this.deliveredOffset = size;
       return fresh.length ? adaptLines(fresh.join('\n'), this.adapter) : [];
     }
-    if (size < this.offset) {
+    if (size < this.readOffset) {
+      this.readOffset = 0;
+      this.deliveredOffset = 0;
       this.offset = 0;
       this.partial = '';
+      this.partialBuf = Buffer.alloc(0);
     }
-    if (size === this.offset) return [];
+    if (size === this.readOffset) return [];
     const fd = fs.openSync(this.file, 'r');
     try {
-      const buf = Buffer.alloc(size - this.offset);
-      fs.readSync(fd, buf, 0, buf.length, this.offset);
-      this.offset = size;
-      const text = this.partial + buf.toString('utf8');
-      const cut = text.lastIndexOf('\n');
-      this.partial = cut < 0 ? text : text.slice(cut + 1);
-      return cut < 0 ? [] : adaptLines(text.slice(0, cut), this.adapter);
+      const toRead = size - this.readOffset;
+      const buf = Buffer.alloc(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, this.readOffset);
+      if (bytesRead <= 0) return [];
+      this.readOffset += bytesRead;
+      const chunk = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+      const combined = this.partialBuf.length ? Buffer.concat([this.partialBuf, chunk]) : chunk;
+      const cut = combined.lastIndexOf(0x0a);
+      if (cut < 0) {
+        this.partialBuf = Buffer.from(combined);
+        this.partial = this.partialBuf.toString('utf8');
+        return [];
+      }
+      const completeBuf = combined.subarray(0, cut);
+      const remainder = combined.subarray(cut + 1);
+      this.partialBuf = remainder.length ? Buffer.from(remainder) : Buffer.alloc(0);
+      this.partial = this.partialBuf.toString('utf8');
+      this.deliveredOffset = this.readOffset - this.partialBuf.length;
+      this.offset = this.deliveredOffset;
+      return adaptLines(completeBuf.toString('utf8'), this.adapter);
     } finally {
       fs.closeSync(fd);
     }
@@ -371,8 +405,10 @@ export function lastExchange(file, adapter, maxBytes = 768 * 1024) {
   if (text === null) return {};
   const result = {};
   for (const ev of adaptLines(text, adapter)) {
-    if (ev.type === 'text') result.text = ev.text;
-    else if (ev.type === 'user') {
+    if (ev.type === 'text') {
+      if (ev.fallback && result.text) continue;
+      result.text = ev.text;
+    } else if (ev.type === 'user') {
       result.prompt = ev.text;
       result.text = '';
     } else if (ev.type === 'model') {
@@ -394,9 +430,11 @@ export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
     if (full === null) return { turns: [], truncatedByBytes: false, fileSize: 0 };
     try { fileSize = fs.statSync(file).size; } catch {}
     truncatedByBytes = full.length > maxBytes;
-    const slice = truncatedByBytes ? full.slice(-maxBytes) : full;
+    const startIdx = truncatedByBytes ? full.length - maxBytes : 0;
+    const prevIsLf = startIdx > 0 && full.charCodeAt(startIdx - 1) === 10;
+    const slice = truncatedByBytes ? full.slice(startIdx) : full;
     const nlIdx = slice.indexOf('\n');
-    const bodyText = truncatedByBytes ? (nlIdx >= 0 ? slice.slice(nlIdx + 1) : '') : slice;
+    const bodyText = (truncatedByBytes && !prevIsLf) ? (nlIdx >= 0 ? slice.slice(nlIdx + 1) : '') : slice;
     events = adaptEntries(parseJsonLines(bodyText).map((raw) => ({ raw, byteOffset: null })), adapter);
   } else {
     const meta = readTailSliceWithMeta(file, maxBytes);
@@ -462,6 +500,10 @@ export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
       if (target) target.isError = Boolean(ev.isError);
     } else if (ev.type === 'text') {
       const t = ensure();
+      if (ev.fallback && t.texts.length > 0) {
+        touchTurnMeta(t, ev, ts);
+        continue;
+      }
       t.texts.push(ev.text);
       touchTurnMeta(t, ev, ts);
     } else if (ev.type === 'turn_end' && current) {
@@ -538,6 +580,18 @@ async function piTranscript(pid, hint) {
   } catch {
     return null;
   }
+}
+
+export async function locateTranscriptDetail(kind, pid, meta, hint = {}) {
+  if (kind === 'codex') {
+    if (typeof codexTranscript.resolve === 'function') {
+      return codexTranscript.resolve(pid, hint);
+    }
+    const file = await codexTranscript(pid, hint);
+    return { file, reason: file ? 'matched' : 'title_unmatched', lockId: null };
+  }
+  const file = await locateTranscript(kind, pid, meta, hint);
+  return { file, reason: file ? 'matched' : 'unmatched', lockId: null };
 }
 
 export async function locateTranscript(kind, pid, meta, hint = {}) {

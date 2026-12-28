@@ -1928,23 +1928,27 @@ function looksLikeCommitOrPr(rawText) {
   const txt = String(rawText || '').trim();
   if (!txt || txt.startsWith('/') || /\[no-council\]|#quick\b/i.test(txt)) return false;
   const scrubbed = txt.replace(/\b(?:pr[\s_-]?(?:curve|auc|ap|metric|score|plot)|precision[\s/-]*recall)\b|pr\s*曲线/gi, ' ');
-  if (/(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i.test(scrubbed)) {
-    return false;
-  }
+  const negationRe = /(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去|创建|发起|提个?|开个?|打个?)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i;
   const readonlyRe = /(?:看一下|看下|看看|查一下|查下|查看|列出|对比|解释|分析|回顾|审阅|review|inspect|check|show|list|explain|read|git\s+log|git\s+show|git\s+diff)\s*(?:最近|刚才|上一个|这个|这些|下|一下|一下最近)?[^，。,\n]{0,24}\b(?:commit|commits|pr)\b/i;
-  const explicitAction = /\b(?:git\s+commit|commit\s+(?:this|these|the|all|changes?|files?|code|it|now|and|to|with)|(?:please|plz|help(?:\s+me)?|ready\s+to|go\s+ahead\s+and|let'?s|now|then|and)\s+commit|create\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|open\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|submit\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|merge\s+(?:the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)|gh\s+pr\s+(?:create|merge|submit|ready)|pull\s+request|merge\s+request)\b/i.test(scrubbed)
-    || /^(?:(?:please|plz|帮我|请|现在|直接|顺便|先|再|去)\s*)*(?:git\s+)?(?:commit|pr)\b/i.test(scrubbed)
-    || /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交变更|提交(?:一下)?(?:代码|改动|更改|修改|变更|commit|pr)|帮我提交(?:代码|改动|更改|修改|变更|commit|pr|到)|做个提交|顺便提交(?:代码|改动|更改|修改|一下)?|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|commit\s*并|并\s*commit|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|提交\s*pr|提审\s*pr|合入\s*pr|提\s*pull\s*request)/i.test(scrubbed);
-  if (!explicitAction) {
-    if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(scrubbed)) {
-      return !readonlyRe.test(scrubbed);
+  const actionEnRe = /\b(?:git\s+commit|commit\s+(?:this|these|the|all|changes?|files?|code|it|now|and|to|with)|(?:please|plz|help(?:\s+me)?|ready\s+to|go\s+ahead\s+and|let'?s|now|then|and)\s+commit|create\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|open\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|submit\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|merge\s+(?:the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)|gh\s+pr\s+(?:create|merge|submit|ready)|pull\s+request|merge\s+request)\b/i;
+  const bareEnRe = /^(?:(?:please|plz|帮我|请|现在|直接|顺便|先|再|去)\s*)*(?:git\s+)?(?:commit|pr)\b/i;
+  const zhRe = /(?:提交代码|代码提交|提交改动|提交更改|提交修改|提交变更|提交(?:一下)?(?:代码|改动|更改|修改|变更|commit|pr)|帮我提交(?:代码|改动|更改|修改|变更|commit|pr|到)|做个提交|顺便提交(?:代码|改动|更改|修改|一下)?|提交到(?:远端|仓库|github|gitlab|main|master|origin|分支)|提交并推送|推送并提交|commit\s*并|并\s*commit|提个?\s*pr|提一个\s*pr|开个?\s*pr|发个?\s*pr|创建\s*pr|合并\s*pr|提交\s*pr|提审\s*pr|合入\s*pr|提\s*pull\s*request)/i;
+  const clauses = scrubbed.split(/[，,。.;；!！?\n]+|\s*(?:但是?|不过|却|而要|而是|然后|再)\s*/).map((s) => s.trim()).filter(Boolean);
+  for (const clause of (clauses.length ? clauses : [scrubbed])) {
+    if (negationRe.test(clause)) continue;
+    const hasExplicitAction = actionEnRe.test(clause) || bareEnRe.test(clause) || zhRe.test(clause);
+    if (!hasExplicitAction) {
+      if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请|要)\s*commit)/i.test(clause)) {
+        if (!readonlyRe.test(clause)) return true;
+      }
+      continue;
     }
-    return false;
+    if (readonlyRe.test(clause) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(clause)) {
+      continue;
+    }
+    return true;
   }
-  if (readonlyRe.test(scrubbed) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(scrubbed)) {
-    return false;
-  }
-  return true;
+  return false;
 }
 
 function canUseCouncilButton(s) {
@@ -2190,12 +2194,27 @@ $('queueResumeBtn').onclick = () => { const s = selectedSession(); if (s) queueA
 $('queueFlushBtn').onclick = () => { const s = selectedSession(); if (s) queueAction(s.key, { action: 'flush' }); };
 $('queueClearBtn').onclick = () => { const s = selectedSession(); if (s) queueAction(s.key, { action: 'clear' }); };
 
+function latestTurnMarker(turns) {
+  const list = Array.isArray(turns) ? turns : [];
+  const last = list.length ? list[list.length - 1] : null;
+  return {
+    len: list.length,
+    anchor: last ? String(last.eventId || last.startedAt || last.ts || last.byteOffset || '') : '',
+  };
+}
+
 function paintChat(s, turns, dialog, { forceScroll = false } = {}) {
   const panel = $('panel');
   $('hlBar').style.display = 'flex';
   state.lastTurnCount.set(s.key, turns.length);
-  const stoppedTurnLen = state.stoppedKeys.get(s.key);
-  if (stoppedTurnLen !== undefined && turns.length > stoppedTurnLen) state.stoppedKeys.delete(s.key);
+  const stoppedMeta = state.stoppedKeys.get(s.key);
+  if (stoppedMeta !== undefined) {
+    const prevLen = typeof stoppedMeta === 'number' ? stoppedMeta : stoppedMeta.len;
+    const prevAnchor = typeof stoppedMeta === 'number' ? '' : (stoppedMeta.anchor || '');
+    const curMarker = latestTurnMarker(turns);
+    const advancedByAnchor = Boolean(curMarker.anchor && curMarker.anchor !== prevAnchor);
+    if (turns.length > prevLen || advancedByAnchor) state.stoppedKeys.delete(s.key);
+  }
   const enteringItems = getEffectiveQueue(s).filter((x) => x.state === 'injected');
   const pend = enteringItems.length ? enteringItems : null;
   if (state.stopNotice && Date.now() - state.stopNotice.at > 4000) state.stopNotice = null;
@@ -3590,7 +3609,8 @@ async function stopSession() {
   const s = selectedSession();
   if (!s) return;
   if (state.pendingSend?.key === s.key) state.pendingSend = null;
-  state.stoppedKeys.set(s.key, state.lastTurnCount.get(s.key) ?? 0);
+  const curMarker = latestTurnMarker(getSessionCache(s.key)?.turns || []);
+  state.stoppedKeys.set(s.key, { len: state.lastTurnCount.get(s.key) ?? curMarker.len, anchor: curMarker.anchor });
   s.stoppedAt = Date.now();
   if (s.status === 'working') s.status = s.runningTasks > 0 ? 'background' : 'idle';
   state.stopNotice = { key: s.key, at: Date.now(), keyHint: s.kind === 'shell' ? 'Ctrl+C' : 'ESC' };

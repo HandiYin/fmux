@@ -768,12 +768,23 @@ test('model switch Claude two-step command sending and per-project concurrency l
   const ctrl = coordinator.getModelSwitchController(ctx.pid, team);
   ctrl.fetchImpl = async () => handoffFetch()();
 
-  // Step 1: actual tmux send emits each Claude command with delay.
+  // Step 1: actual tmux send emits each Claude command with delay; simulate CLI updating live status bar.
+  const origSendText = ctx.h.tmux.sendText;
+  ctx.h.tmux.sendText = async (key, text, opts) => {
+    const res = await origSendText.call(ctx.h.tmux, key, text, opts);
+    const live = ctx.sessions['ms-step'];
+    if (key === '%45' && live) {
+      if (text === '/model sonnet') live.model = 'sonnet';
+      if (text === '/effort medium') live.effort = 'medium';
+    }
+    return res;
+  };
   const sentBefore = ctx.h.tmux.sent.length;
   const stepOut = await coordinator.evaluateModelSwitch(ctx.pid, {
     turnsProvider: (s) => (s.name === 'ms-step' ? simpleTurns(2, 'step') : []),
     liveSessions: [ctx.sessions['ms-step']],
   });
+  ctx.h.tmux.sendText = origSendText;
   const stepAction = stepOut.actions.find((a) => a.sessionName === 'ms-step');
   assert.ok(stepAction);
   assert.equal(stepAction.switched, true);

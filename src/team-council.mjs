@@ -28,7 +28,7 @@ const SYSTEM_PREFIX_RE = /^(?:\[(?:TEAM|COUNCIL|WATCHDOG|AUTO_COUNCIL|SYSTEM|RES
 const TRIVIAL_ACK_RE = /^(?:好|好的|行|可以|收到|明白|了解|知道了|ok|okay|yes|no|y|n|嗯|哦|继续|暂停|停止|停一下|谢谢|感谢|thanks|thx|hi|hello|hey|ping|在吗|状态|进度|进展|看看进度|汇报进度|汇报一下|现状|现在怎么样|当前状态|查一下状态|什么情况|status|ls)[？?！!。.,，\s]*$/i;
 const ACTION_VERB_RE = /(?:实现|开发|重构|修复|修一下|修理|修改|新增|添加|加上|接入|跑|运行|训练|实验|消融|评测|测试|部署|优化|改进|改成|改一下|做|写|建|搭建|升级|迁移|清理|合并|验收|排查|定位|解决|设计|规划|梳理|对比|分析|implement|build|fix|refactor|train|eval|deploy|add|create|design|migrate|optimize|debug|verify)/i;
 const PURE_QUESTION_RE = /(?:吗|么|怎么样|是什么|为什么|多少|哪个|哪里|几个|有没有|是否|啥情况|在哪|what|why|how|which|where)\s*[？?]*$/i;
-const COMMIT_PR_NEGATION_RE = /(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i;
+const COMMIT_PR_NEGATION_RE = /(?:不要|别|先别|不用|不必|暂不|暂缓|勿|禁止|don['’]?t|do\s+not|never|avoid|without|skip|no)\s*(?:执行|做|进行|去|创建|新建|发起|打开|开个?|提个?|发个?|提交|合并|推送|合入|create|open|submit|merge|push)?\s*(?:一个|这个|该|a|the|this)?\s*(?:git\s+)?(?:commit|commits|committing|pr|pull\s+request|merge\s+request|提交|合并)/i;
 const COMMIT_PR_ML_METRIC_RE = /\b(?:pr[\s_-]?(?:curve|auc|ap|metric|score|plot)|precision[\s/-]*recall)\b|pr\s*曲线/i;
 const COMMIT_PR_ACTION_EN_RE = /\b(?:git\s+commit|commit\s+(?:this|these|the|all|changes?|files?|code|it|now|and|to|with)|(?:please|plz|help(?:\s+me)?|ready\s+to|go\s+ahead\s+and|let'?s|now|then|and)\s+commit|create\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|open\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|submit\s+(?:a\s+)?(?:pr|pull\s+request|merge\s+request)|merge\s+(?:the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)|gh\s+pr\s+(?:create|merge|submit|ready)|pull\s+request|merge\s+request)\b/i;
 const COMMIT_PR_BARE_EN_RE = /^(?:(?:please|plz|帮我|请|现在|直接|顺便|先|再|去)\s*)*(?:git\s+)?(?:commit|pr)\b/i;
@@ -42,18 +42,34 @@ export function isCommitOrPrRequest(rawText) {
   if (text.startsWith('/') || SYSTEM_PREFIX_RE.test(text)) return false;
   // Strip ML precision-recall mentions so "画 PR 曲线" / "PR-AUC" never triggers code PR council
   const scrubbed = text.replace(COMMIT_PR_ML_METRIC_RE, ' ');
-  const clauses = scrubbed.split(/[，,。.;；!！?\n]+/).map((s) => s.trim()).filter(Boolean);
-  for (const clause of (clauses.length ? clauses : [scrubbed])) {
+  // Split on punctuation and contrastive conjunctions so local negation only suppresses its own sub-clause
+  // e.g. "请先不要合并但要提交代码" -> ["请先不要合并", "要提交代码"] => true
+  // e.g. "先运行测试然后 commit" -> positive mid-sentence commit => true
+  const rawClauses = scrubbed.split(/[，,。.;；!！?\n]+/).map((s) => s.trim()).filter(Boolean);
+  const clauses = [];
+  for (const rc of (rawClauses.length ? rawClauses : [scrubbed])) {
+    const subParts = rc
+      .split(/(?:但是?|不过|然而|却|而是|而要|\bbut\b|\bhowever\b|\binstead\b|\byet\b)/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (subParts.length > 1) clauses.push(...subParts);
+    else clauses.push(rc);
+  }
+  const hasMidClauseCommitOrPr = (clause) => (
+    /(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请|然后|再|并|接着|随后|完后|之后|完)\s*(?:git\s+)?commit\b)/i.test(clause)
+    || /(?:(?:然后|再|并|接着|随后|完后|之后|要|去|帮我|请)\s*(?:提交(?:一下)?(?:代码|改动|更改|修改|变更|commit|pr)|提个?\s*pr|开个?\s*pr|创建\s*pr|发个?\s*pr|合并\s*pr|发起\s*pr))/i.test(clause)
+    || /\b(?:then|and|after(?:wards)?|now|please|to)\s+(?:git\s+)?commit\b/i.test(clause)
+    || /\b(?:then|and|after(?:wards)?|now|please|to)\s+(?:create|open|submit|merge)\s+(?:a\s+|the\s+|this\s+)?(?:pr|pull\s+request|merge\s+request)\b/i.test(clause)
+  );
+  for (const clause of clauses) {
     if (COMMIT_PR_NEGATION_RE.test(clause)) continue;
-    const hasExplicitAction = COMMIT_PR_ACTION_EN_RE.test(clause) || COMMIT_PR_BARE_EN_RE.test(clause) || COMMIT_PR_ZH_RE.test(clause);
-    if (!hasExplicitAction) {
-      // Also catch Chinese/mixed write phrases like "把修改 commit 一下" / "打个 commit" / "commit 一下"
-      if (/(?:commit\s*(?:一下|上去|掉|吧)|(?:打个|做个|来个|执行|跑一下|帮忙|帮我|请)\s*commit)/i.test(clause)) {
-        if (!COMMIT_PR_READONLY_RE.test(clause)) return true;
-      }
-      continue;
-    }
-    if (COMMIT_PR_READONLY_RE.test(clause) && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit)/i.test(clause)) {
+    const isReadonly = COMMIT_PR_READONLY_RE.test(clause) || /^\s*(?:git\s+(?:log|show|diff|status|blame)|gh\s+pr\s+(?:list|view|diff|status|checks))\b/i.test(clause);
+    const hasExplicitAction = COMMIT_PR_ACTION_EN_RE.test(clause)
+      || COMMIT_PR_BARE_EN_RE.test(clause)
+      || COMMIT_PR_ZH_RE.test(clause)
+      || hasMidClauseCommitOrPr(clause);
+    if (!hasExplicitAction) continue;
+    if (isReadonly && !/(?:create|open|merge|submit|push|创建|发起|合并|推送|提个|开个|提交代码|提交改动|git\s+commit|然后\s*commit|再\s*commit|并\s*commit)/i.test(clause)) {
       continue;
     }
     return true;

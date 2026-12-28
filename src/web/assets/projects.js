@@ -4804,6 +4804,52 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
       </div>`;
     };
 
+    const createBoardDispatchId = () => {
+      try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+          return `bd-${crypto.randomUUID()}`;
+        }
+      } catch {}
+      return `bd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    };
+
+    const fetchBoardJson = async (path, opts = {}) => {
+      const nextOpts = { ...opts };
+      const method = String(nextOpts.method || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        nextOpts.headers = { 'X-Fmux-Request': '1', ...(nextOpts.headers || {}) };
+      }
+      const res = await fetch(path, nextOpts);
+      if (res.status === 401) {
+        location.reload();
+        const authErr = new Error('unauthorized');
+        authErr.status = 401;
+        throw authErr;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    };
+
+    const findDispatchInTeam = (teamSnap, tid, dispatchId) => {
+      if (!teamSnap || !dispatchId) return null;
+      const delivered = Array.isArray(teamSnap.deliveredDispatchIds) && teamSnap.deliveredDispatchIds.includes(dispatchId);
+      const taskHit = (Array.isArray(teamSnap.tasks) ? teamSnap.tasks : []).find((x) => (
+        x && (x.dispatchId === dispatchId || x.pendingDispatchId === dispatchId)
+      )) || null;
+      if (taskHit) return { confirmed: true, task: taskHit, delivered };
+      if (delivered) {
+        const byId = (Array.isArray(teamSnap.tasks) ? teamSnap.tasks : []).find((x) => x && x.id === tid) || null;
+        return { confirmed: true, task: byId, delivered: true };
+      }
+      return null;
+    };
+
     const bindTaskListEvents = (container) => {
       container.querySelectorAll('[data-tjump]').forEach((btn) => {
         btn.onclick = (e) => { e.stopPropagation(); selectSessionKey(btn.dataset.tjump); };
@@ -4812,7 +4858,11 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
         btn.onclick = async () => {
           const tid = btn.dataset.tid;
           const act = btn.dataset.tact;
-          const taskObj = tasks.find((x) => x.id === tid);
+          const liveTeam = (state.teams || {})[projId] || team;
+          const liveTasks = Array.isArray(liveTeam?.tasks) ? liveTeam.tasks : tasks;
+          const liveWorkers = (Array.isArray(liveTeam?.members) ? liveTeam.members : [])
+            .filter((m) => !m.isSupervisor && !m.isReviewer && !m.retired);
+          const taskObj = liveTasks.find((x) => x && x.id === tid);
           try {
             if (act === 'done' || act === 'reopen') {
               const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, {
@@ -4825,26 +4875,61 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               const r = await api(`/api/projects/${encodeURIComponent(projId)}/team/tasks/${encodeURIComponent(tid)}`, { method: 'DELETE' });
               if (r.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
             } else if (act === 'dispatch') {
-              const defName = taskObj?.assigneeName || workers[0]?.name || '';
+              const defName = taskObj?.assigneeName || liveWorkers[0]?.name || workers[0]?.name || '';
               const target = prompt(`派发任务 ${tid}「${taskObj?.title || ''}」给哪个 Worker？（输入会话名）`, defName);
               if (!target || !target.trim()) return;
-              const instr = prompt('补充执行要求（留空则按任务描述执行）：', taskObj?.description || taskObj?.title || '');
+              const origDesc = String(taskObj?.description || '').trim();
+              const instr = prompt('补充执行要求（留空或保持不变则按最新任务描述派发）：', origDesc);
               if (instr === null) return;
-              const payload = { workerRef: target.trim(), taskId: tid, instruction: instr.trim() || taskObj?.title || '', force: false };
+              const trimmedInstr = instr.trim();
+              const dispatchId = createBoardDispatchId();
+              const payload = {
+                workerRef: target.trim(),
+                taskId: tid,
+                dispatchId,
+                force: false,
+              };
+              // Only send instruction when the user explicitly modified it to a non-empty value.
+              if (trimmedInstr && trimmedInstr !== origDesc) {
+                payload.instruction = trimmedInstr;
+              }
+              const assignUrl = `/api/projects/${encodeURIComponent(projId)}/team/assign`;
+              const postAssign = (bodyObj) => fetchBoardJson(assignUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(bodyObj),
+              });
               let r;
               try {
-                r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(payload),
-                });
+                r = await postAssign(payload);
               } catch (gateErr) {
-                if (!confirm(`${gateErr.message}\n\n确认强制覆盖门控/保护锁并立即派发吗？`)) return;
-                r = await api(`/api/projects/${encodeURIComponent(projId)}/team/assign`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ ...payload, force: true }),
-                });
+                const status = Number(gateErr?.status || 0);
+                // Explicit business conflict (e.g. 409 paused auto-dispatch / human takeover / gate / shell)
+                if (status === 409) {
+                  if (!confirm(`${gateErr.message}\n\n确认强制覆盖门控/保护锁并立即派发吗？`)) return;
+                  r = await postAssign({ ...payload, force: true });
+                } else if (!status || status >= 500 || status === 408) {
+                  // Unknown outcome (network / timeout / 5xx): query current team/dispatch state first.
+                  let queriedTeam = null;
+                  try {
+                    const q = await fetchBoardJson(`/api/projects/${encodeURIComponent(projId)}/team`);
+                    queriedTeam = q?.team || null;
+                  } catch {}
+                  if (queriedTeam) {
+                    state.teams = { ...(state.teams || {}), [projId]: queriedTeam };
+                    renderProjectHub();
+                    const hit = findDispatchInTeam(queriedTeam, tid, dispatchId);
+                    if (hit?.confirmed) {
+                      alert(`派发请求 ${dispatchId} 已在服务端确认接收，无需重复派发。`);
+                      return;
+                    }
+                  }
+                  const retrySame = confirm(`派发结果未知（${gateErr.message}）。\n\n未检测到该派单号已在服务端落地。是否使用同一派单号（${dispatchId}）做幂等重试？（不会强制覆盖门控）`);
+                  if (!retrySame) return;
+                  r = await postAssign({ ...payload, force: false });
+                } else {
+                  throw gateErr;
+                }
               }
               if (r?.team) { state.teams = { ...(state.teams || {}), [projId]: r.team }; renderProjectHub(); }
             }
@@ -4855,7 +4940,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const openWrap = $('projTeamTasks');
     if (openWrap) {
-      const oSig = JSON.stringify([projId, selNode?.id || '', openTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.rounds, t.summary, t.deliverable, t.deliverTargets, t.depStates, t.blockingCouncilId, t.readyToDispatch, t.artifacts, t.evidence])]);
+      const oSig = JSON.stringify([projId, selNode?.id || '', openTasks.map((t) => [t.id, t.status, t.title, t.description, t.assigneeName, t.rounds, t.summary, t.deliverable, t.deliverTargets, t.depStates, t.blockingCouncilId, t.readyToDispatch, t.artifacts, t.evidence])]);
       if (openWrap.dataset.sig !== oSig) {
         openWrap.dataset.sig = oSig;
         openWrap.innerHTML = openTasks.length
@@ -4867,7 +4952,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const doneWrap = $('projTeamTasksDone');
     if (doneWrap) {
-      const dSig = JSON.stringify([projId, selNode?.id || '', doneTasks.map((t) => [t.id, t.status, t.title, t.assigneeName, t.summary, t.deliverTargets, t.artifacts, t.evidence])]);
+      const dSig = JSON.stringify([projId, selNode?.id || '', doneTasks.map((t) => [t.id, t.status, t.title, t.description, t.assigneeName, t.summary, t.deliverTargets, t.artifacts, t.evidence])]);
       if (doneWrap.dataset.sig !== dSig) {
         doneWrap.dataset.sig = dSig;
         doneWrap.innerHTML = doneTasks.length
@@ -5025,19 +5110,25 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
 
     const councilWrap = $('projTeamCouncils');
     if (councilWrap) {
-      const cSig = JSON.stringify([projId, team.activeProposition?.id || '', team.activeProposition?.stage || '', councils.map((c) => [c.id, c.phase, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel, resolveLiveRevKey(c), c.taskIds, c.gateProject, c.turns?.length || 0, c.turns?.at(-1)?.ts || 0, c.decisionNote])]);
+      const RESOLVED_COUNCIL_HISTORY_LIMIT = 15;
+      const unresolvedCouncils = councils.filter((c) => c.status === 'open' || c.status === 'escalated');
+      const resolvedCouncils = councils.filter((c) => c.status !== 'open' && c.status !== 'escalated');
+      const visibleResolvedCouncils = resolvedCouncils.slice(0, RESOLVED_COUNCIL_HISTORY_LIMIT);
+      const displayCouncils = [...unresolvedCouncils, ...visibleResolvedCouncils];
+      const omittedResolvedCount = Math.max(0, resolvedCouncils.length - visibleResolvedCouncils.length);
+      const cSig = JSON.stringify([projId, team.activeProposition?.id || '', team.activeProposition?.stage || '', omittedResolvedCount, displayCouncils.map((c) => [c.id, c.phase, c.status, c.round, c.maxRounds, c.waitingOn, c.topic, c.reviewerModel, resolveLiveRevKey(c), c.taskIds, c.gateProject, c.turns?.length || 0, c.turns?.at(-1)?.ts || 0, c.decisionNote])]);
       if (councilWrap.dataset.sig !== cSig) {
         councilWrap.dataset.sig = cSig;
         const propStageLbl = { planning: '方案制定中（待评审）', plan_council: '实现方案商议中', executing: '方案已审定 · 执行中', accept_council: '最终验收商议中', accepted: '已验收闭环', rejected: '方案已驳回' };
         const propBar = team.activeProposition
           ? `<div class="council-banner-row"><div class="cbr-main"><span class="u-chip st-council">命题 ${esc(team.activeProposition.id)}</span><strong>${esc(propStageLbl[team.activeProposition.stage] || team.activeProposition.stage)}</strong><span class="cbr-meta">${esc(String(team.activeProposition.prompt || '').slice(0, 90))}</span></div></div>`
           : '';
-        if (!councils.length) {
+        if (!displayCouncils.length) {
           councilWrap.innerHTML = `${propBar}<div class="team-empty">暂无双 Leader 商议记录 · 在主管聊天框点「◎ COUNCIL」触发，或涉及 commit / PR 时自动触发</div>`;
         } else {
           const cStCls = (st) => (st === 'approved' ? 'st-working' : st === 'escalated' ? 'st-blocked' : st === 'rejected' ? 'st-error' : 'st-council');
           const cStLbl = { open: '商议中', approved: '已通过', escalated: '待人类拍板', rejected: '已驳回' };
-          councilWrap.innerHTML = propBar + councils.map((c) => {
+          councilWrap.innerHTML = propBar + displayCouncils.map((c) => {
             const isOpen = c.status === 'open' || c.status === 'escalated';
             const liveRevKey = resolveLiveRevKey(c);
             const phaseChip = c.phase === 'accept' ? '<span class="u-chip st-council">验收评审</span>' : (c.phase === 'plan' ? '<span class="u-chip st-background">实现评审</span>' : '');
@@ -5074,7 +5165,7 @@ window.initProjectWorkspace = function initProjectWorkspace(ctx) {
               <div class="council-topic">${esc(c.topic)}</div>
               <div class="council-turns">${turnsHtml}</div>
             </div>`;
-          }).join('');
+          }).join('') + (omittedResolvedCount > 0 ? `<div class="team-empty">已展示全部 ${unresolvedCouncils.length} 条未决议题及最近 ${visibleResolvedCouncils.length} 条已终结历史（其余 ${omittedResolvedCount} 条历史记录已折叠）</div>` : '');
           councilWrap.querySelectorAll('[data-cjump]').forEach((b) => { b.onclick = () => selectSessionKey(b.dataset.cjump); });
           councilWrap.querySelectorAll('[data-cdec]').forEach((b) => {
             b.onclick = async () => {

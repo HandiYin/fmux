@@ -47,10 +47,13 @@ export function conversationId(session) {
 
 // The router sees durable conversation handles. Only this layer addresses tmux panes.
 export class ManagedRegistry extends Registry {
-  constructor({ cfg, store, tmux = realTmux, probe, now = Date.now, wait = sleep } = {}) {
+  constructor({ cfg, store, tmux = realTmux, probe, now = Date.now, wait = sleep, minHoldMs = undefined } = {}) {
     super({ tmux, intervalMs: cfg.poll.intervalMs, ...cfg.tmux });
     Object.assign(this, { cfg, store, rawTmux: tmux, now, wait });
-    this.liveRegistry = new Registry({ tmux, intervalMs: this.intervalMs, ...cfg.tmux, probe, store });
+    const resolvedMinHoldMs = minHoldMs !== undefined
+      ? minHoldMs
+      : (Number.isFinite(cfg?.poll?.minHoldMs) ? cfg.poll.minHoldMs : 1500);
+    this.liveRegistry = new Registry({ tmux, intervalMs: this.intervalMs, minHoldMs: resolvedMinHoldMs, now, ...cfg.tmux, probe, store });
     this.records = new Map(Object.entries(store.get('managedSessions') || {}));
     this.rawKeys = new Map();
     this.operations = new Map();

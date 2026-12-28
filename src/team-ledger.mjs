@@ -6,32 +6,61 @@ export const DEFAULT_WATCHDOG_INTERVAL_MS = 60000;
 export const DEFAULT_STALL_IDLE_MS = 5 * 60 * 1000;
 export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 
-export function buildUpstreamArtifactsBlock(task, allTasks = []) {
+export function buildUpstreamArtifactsBlock(task, allTasks = [], { maxChars = 2400 } = {}) {
   const deps = Array.isArray(task?.dependsOn) ? task.dependsOn : [];
   if (!deps.length) return '';
-  const byId = new Map(allTasks.map((t) => [String(t.id || '').toUpperCase(), t]));
-  const rows = [];
+  const byId = allTasks instanceof Map
+    ? allTasks
+    : new Map(allTasks.map((t) => [String(t.id || '').toUpperCase(), t]));
+  const indexLines = [];
+  const detailLines = [];
   for (const depId of deps) {
     const dep = byId.get(String(depId || '').toUpperCase());
     if (!dep) continue;
-    const parts = [`- **${dep.id}** [${String(dep.status || '').toUpperCase()}]${dep.assigneeName ? ` (@${dep.assigneeName})` : ''}: ${dep.title}`];
+    const who = dep.assigneeName ? ` (@${dep.assigneeName})` : '';
+    const status = String(dep.status || '').toUpperCase();
+    indexLines.push(`- **${dep.id}** [${status}]${who}: ${oneLine(dep.title || '', 80)} | 查询: \`fmuxctl team board list\``);
+    detailLines.push(`- **${dep.id}** [${status}]${who}: ${dep.title}`);
     if (dep.deliverable && dep.deliverable !== dep.title) {
-      parts.push(`  - 交付物: ${dep.deliverable}`);
+      detailLines.push(`  - 交付物: ${dep.deliverable}`);
     }
     if (Array.isArray(dep.artifacts) && dep.artifacts.length) {
-      parts.push(`  - 产出路径/Artifact: ${dep.artifacts.join(' , ')}`);
+      for (const art of dep.artifacts) {
+        detailLines.push(`  - 产出路径/Artifact: ${String(art)}`);
+      }
     }
     if (dep.evidence) {
-      parts.push(`  - 验证证据: ${oneLine(dep.evidence, 220)}`);
+      detailLines.push(`  - 验证证据: ${oneLine(dep.evidence, 220)}`);
     }
     if (dep.summary) {
-      parts.push(`  - 交付摘要: ${oneLine(dep.summary, 320)}`);
+      detailLines.push(`  - 交付摘要: ${oneLine(dep.summary, 320)}`);
     }
-    rows.push(parts.join('\n'));
   }
-  if (!rows.length) return '';
-  const body = ['### 上游前置交付物（自动直传 · 无需重复向主管打听）', ...rows].join('\n');
-  return body.length > 2400 ? `${body.slice(0, 2360)}\n…（其余上游摘要已截断，完整路径见上方）` : body;
+  if (!indexLines.length) return '';
+  const header = '### 上游前置交付物（自动直传 · 无需重复向主管打听）';
+  const full = [header, ...detailLines].join('\n');
+  if (full.length <= maxChars) return full;
+
+  // P2 #57: Never cut mid-line/mid-path! Always show every upstream task ID + query entry first,
+  // then pack complete detail lines whole, and clearly report the exact count of omitted lines.
+  const indexHeader = [header, ...indexLines, '', '#### 完整交付详情（按整行裁剪，不截断路径）'];
+  const kept = [...indexHeader];
+  let currentLen = kept.join('\n').length;
+  let omitted = 0;
+  const reserveFooter = 64;
+  for (const line of detailLines) {
+    const extra = 1 + line.length;
+    if (omitted === 0 && currentLen + extra + reserveFooter <= maxChars) {
+      kept.push(line);
+      currentLen += extra;
+    } else {
+      omitted += 1;
+    }
+  }
+  if (omitted > 0) {
+    kept.push(`…（已省略 ${omitted} 行上游详情，请按任务号运行 \`fmuxctl team board list\` 查询完整路径）`);
+  }
+  return kept.join('\n');
 }
 
 export function renderLedgerSummary(ledger = [], { maxItems = 12 } = {}) {
@@ -89,6 +118,7 @@ export function evaluateTeamStalls({
   resolveIdentity,
   now = Date.now(),
   stallIdleMs = DEFAULT_STALL_IDLE_MS,
+  offlineGraceMs = stallIdleMs,
 }) {
   if (!team) return [];
   const hasOpenCouncils = Array.isArray(team.councils)
@@ -209,7 +239,7 @@ export function evaluateTeamStalls({
 
   if (!autoDispatch) return alerts;
 
-  // 2) Stalled in_progress task where assigned worker is idle > stallIdleMs
+  // 2) Stalled in_progress task where assigned worker is idle > stallIdleMs OR offline > offlineGraceMs (P1 #40)
   for (const t of team.tasks || []) {
     if (t.status !== 'in_progress') continue;
     const worker = (t.assigneeId && bySid.get(t.assigneeId)) || (t.assigneeName && byName.get(String(t.assigneeName).toLowerCase())) || null;
@@ -217,7 +247,22 @@ export function evaluateTeamStalls({
       anyWorkerActivelyWorking = true;
       continue;
     }
-    if (!worker) continue;
+    if (!worker) {
+      const offlineSince = Number(t.assigneeOfflineSince || 0);
+      if (offlineSince > 0 && now - offlineSince >= offlineGraceMs) {
+        const mins = Math.max(1, Math.round((now - offlineSince) / 60000));
+        const nameLabel = t.assigneeName || t.assigneeId || 'unknown';
+        alerts.push({
+          sig: `worker-offline:${t.id}:${t.rounds || 0}`,
+          target: 'supervisor',
+          kind: 'stall_worker_offline',
+          taskId: t.id,
+          workerName: nameLabel,
+          summary: `任务 ${t.id}「${oneLine(t.title, 48)}」状态为 IN_PROGRESS，但执行者 @${nameLabel} 已失联约 ${mins} 分钟；请核实是否需重新派单或恢复会话。`,
+        });
+      }
+      continue;
+    }
     const member = team.members?.[t.assigneeId] || team.members?.[resolveIdentity(worker)];
     if (member?.humanTakeover) continue;
     const quietSince = Math.max(Number(t.updatedAt || 0), Number(member?.lastDispatchedAt || 0), Number(worker.statusSince || 0));

@@ -5,6 +5,27 @@ const EVIDENCE_CAP = 200;
 const EVIDENCE_USE_CAP = 500;
 const INBOX_CAP = 120;
 const SWARM_EVENTS_CAP = 150;
+export const EVIDENCE_BODY_BYTE_CAP = 16 * 1024 * 1024; // 16 MiB default body budget per team
+
+const projectEvidenceRevs = new Map();
+
+export function getProjectEvidenceRev(projectId) {
+  const pid = cleanId(projectId);
+  if (!pid) return 0;
+  return projectEvidenceRevs.get(pid) || 0;
+}
+
+export function bumpProjectEvidenceRev(projectId) {
+  const pid = cleanId(projectId);
+  if (!pid) return 0;
+  const next = (projectEvidenceRevs.get(pid) || 0) + 1;
+  projectEvidenceRevs.set(pid, next);
+  return next;
+}
+
+export function resetProjectEvidenceRevs() {
+  projectEvidenceRevs.clear();
+}
 
 const BROADCAST_TEXT_MAX = 600;
 const PREVIEW_MAX = 300;
@@ -176,6 +197,85 @@ function normalizeCiteCounts(team) {
   team.evidenceCiteCounts = out;
 }
 
+export function getEvidenceRevision(team) {
+  const n = Number(team?.evidenceRev);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+
+export function bumpEvidenceRevision(team) {
+  requireTeam(team);
+  const next = getEvidenceRevision(team) + 1;
+  team.evidenceRev = next;
+  return next;
+}
+
+export function evidenceBodyByteLength(entry) {
+  if (!isObject(entry)) return 0;
+  return Buffer.byteLength(String(entry.summary ?? ''), 'utf8')
+    + Buffer.byteLength(String(entry.evidenceText ?? ''), 'utf8');
+}
+
+export function totalEvidenceBodyBytes(team) {
+  if (!isObject(team) || !Array.isArray(team.evidence)) return 0;
+  let total = 0;
+  for (const entry of team.evidence) {
+    total += evidenceBodyByteLength(entry);
+  }
+  return total;
+}
+
+function resolveEvidenceBodyCap(team, maxBytes) {
+  const explicit = Number(maxBytes);
+  if (Number.isFinite(explicit) && explicit >= 0) return Math.floor(explicit);
+  const configured = Number(team?.evidenceBodyByteCap);
+  if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
+  return EVIDENCE_BODY_BYTE_CAP;
+}
+
+function preserveEntryPreview(entry) {
+  if (typeof entry.preview === 'string' && entry.preview.length > 0) {
+    if (typeof entry.previewTruncated !== 'boolean') entry.previewTruncated = false;
+    return;
+  }
+  const { preview, previewTruncated } = makePreview(
+    String(entry?.summary || entry?.title || entry?.evidenceText || ''),
+    PREVIEW_MAX,
+  );
+  entry.preview = preview;
+  entry.previewTruncated = previewTruncated;
+}
+
+export function enforceEvidenceBodyBudget(team, { maxBytes = undefined, now = Date.now(), projectId = '' } = {}) {
+  requireTeam(team);
+  if (!Array.isArray(team.evidence)) team.evidence = [];
+  const cap = resolveEvidenceBodyCap(team, maxBytes);
+  let totalBytes = totalEvidenceBodyBytes(team);
+  if (totalBytes <= cap) {
+    return { trimmedCount: 0, totalBytes, cap, changed: false };
+  }
+  const ts = normalizeNow(now);
+  let trimmedCount = 0;
+  for (let i = 0; i < team.evidence.length && totalBytes > cap; i += 1) {
+    const entry = team.evidence[i];
+    if (!isObject(entry)) continue;
+    const entryBytes = evidenceBodyByteLength(entry);
+    if (entryBytes <= 0) continue;
+    preserveEntryPreview(entry);
+    entry.bodyOriginalBytes = Math.max(Number(entry.bodyOriginalBytes) || 0, entryBytes);
+    entry.summary = '';
+    entry.evidenceText = '';
+    entry.bodyTrimmed = true;
+    entry.bodyTrimmedAt = ts;
+    totalBytes -= entryBytes;
+    trimmedCount += 1;
+  }
+  if (trimmedCount > 0) {
+    bumpEvidenceRevision(team);
+    if (projectId) bumpProjectEvidenceRev(projectId);
+  }
+  return { trimmedCount, totalBytes, cap, changed: trimmedCount > 0 };
+}
+
 export function ensureSwarmContainers(team) {
   if (!isObject(team)) return team;
   normalizeArrayField(team, 'evidence', EVIDENCE_CAP);
@@ -184,6 +284,7 @@ export function ensureSwarmContainers(team) {
   normalizeArrayField(team, 'swarmEvents', SWARM_EVENTS_CAP);
   normalizeUnfoldedMap(team);
   normalizeCiteCounts(team);
+  team.evidenceRev = getEvidenceRevision(team);
   const cursors = {};
   if (isObject(team.inboxCursors)) {
     for (const [key, value] of Object.entries(team.inboxCursors)) {
@@ -231,7 +332,10 @@ function nextEvidenceSeq(team) {
 }
 
 function evidencePreviewSource(entry) {
-  return String(entry?.summary || entry?.title || entry?.evidenceText || '');
+  if (entry?.bodyTrimmed && typeof entry.preview === 'string' && entry.preview.length > 0) {
+    return entry.preview;
+  }
+  return String(entry?.summary || entry?.title || entry?.evidenceText || entry?.preview || '');
 }
 
 function pushEvidenceUse(team, record) {
@@ -301,6 +405,8 @@ export function admitEvidence(
     branch = '',
     commitRef = '',
     provenance = 'manual_api_submission',
+    maxBodyBytes = undefined,
+    projectId = '',
     now = Date.now(),
   } = {},
 ) {
@@ -368,6 +474,9 @@ export function admitEvidence(
   if (team.evidence.length > EVIDENCE_CAP) {
     team.evidence.splice(0, team.evidence.length - EVIDENCE_CAP);
   }
+  enforceEvidenceBodyBudget(team, { maxBytes: maxBodyBytes, now: ts });
+  bumpEvidenceRevision(team);
+  if (projectId) bumpProjectEvidenceRev(projectId);
   recordSwarmEvent(team, {
     kind: 'evidence_admitted',
     actor: cleanOwner,
@@ -435,7 +544,9 @@ export function queryEvidence(
       });
       dirty = true;
     }
-    const { preview, previewTruncated } = makePreview(evidencePreviewSource(entry), PREVIEW_MAX);
+    const { preview, previewTruncated } = entry.bodyTrimmed && typeof entry.preview === 'string'
+      ? { preview: entry.preview, previewTruncated: Boolean(entry.previewTruncated) }
+      : makePreview(evidencePreviewSource(entry), PREVIEW_MAX);
     const unfoldTaskId = cleanTask || cleanId(entry.taskId);
     const unfoldCommand = unfoldTaskId
       ? `fmuxctl team evidence --id ${entry.id} --task ${unfoldTaskId}`
@@ -447,6 +558,7 @@ export function queryEvidence(
       title: entry.title || '',
       preview,
       previewTruncated,
+      ...(entry.bodyTrimmed ? { bodyTrimmed: true, bodyOriginalBytes: Number(entry.bodyOriginalBytes) || 0 } : {}),
       unfoldHint: `fmuxctl team evidence --id ${entry.id}`,
       unfoldTaskId,
       unfoldCommand,
@@ -495,6 +607,7 @@ export function citeEvidence(team, { actor = '', taskId = '', ids = [], now = Da
       ts,
     });
   }
+  bumpEvidenceRevision(team);
   return { citedIds: [...list] };
 }
 
@@ -539,6 +652,7 @@ export function verifyEvidence(
   entry.verification.verifyNote = String(note ?? '');
   entry.verification.verificationSource = source;
   entry.verifyVersion = nextVersion;
+  bumpEvidenceRevision(team);
   recordSwarmEvent(team, {
     kind: 'evidence_verified',
     actor: entry.verification.verifiedBy,
@@ -618,6 +732,7 @@ export function autoVerifyEvidenceForTasks(
     });
     verifiedIds.push(entry.id);
   }
+  if (verifiedIds.length > 0) bumpEvidenceRevision(team);
   return { ok: true, verifiedIds, count: verifiedIds.length };
 }
 
@@ -741,10 +856,14 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
   const evidenceTotal = team.evidence.length;
   let verifiedCount = 0;
   let rejectedCount = 0;
+  let trimmedCount = 0;
+  let bodyBytes = 0;
   for (const entry of team.evidence) {
     const status = entry?.verification?.status;
     if (status === 'verified') verifiedCount += 1;
     else if (status === 'rejected') rejectedCount += 1;
+    if (entry?.bodyTrimmed) trimmedCount += 1;
+    bodyBytes += evidenceBodyByteLength(entry);
   }
   const unverifiedCount = evidenceTotal - verifiedCount - rejectedCount;
   const citationCount = Object.values(team.evidenceCiteCounts || {})
@@ -904,6 +1023,10 @@ export function buildSwarmSummary(team, { liveSessions = [], modelSwitchSnapshot
       unverified: unverifiedCount,
       rejected: rejectedCount,
       citations: citationCount,
+      bodyBytes,
+      bodyByteCap: resolveEvidenceBodyCap(team, undefined),
+      trimmedCount,
+      rev: getEvidenceRevision(team),
       recent: recentEvidence,
     },
     inbox: {

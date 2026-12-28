@@ -32,7 +32,7 @@ export async function runDaemon({ fake = false, web = false } = {}) {
     : await createFeishu({ appId: cfg.app.id, appSecret, ownerOpenId: cfg.owner.openId, tenant: cfg.app.tenant });
 
   const store = new Store(path.join(cfg.stateDir, fake ? 'state.fake.json' : 'state.json'));
-  const registry = new ManagedRegistry({ cfg, store });
+  const registry = new ManagedRegistry({ cfg, store, minHoldMs: 1500 });
   const concierge = cfg.concierge.enabled
     ? new Concierge({
         bin: cfg.concierge.bin,

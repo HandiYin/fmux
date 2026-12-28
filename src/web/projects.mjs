@@ -277,7 +277,7 @@ export async function createProjectWorktree(rootCwd, rawSlug = '', opts = {}) {
 
   try {
     await git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, timeoutMs);
-    return { path: wtPath, branch };
+    return { path: wtPath, branch, worktreeRepoRoot: top, worktreeBaseDir: wtRoot };
   } catch {
     await pruneWorktrees();
     if (!existedBefore) await cleanupPartial(wtPath);
@@ -288,7 +288,7 @@ export async function createProjectWorktree(rootCwd, rawSlug = '', opts = {}) {
     branch = retry.branch;
     try {
       await git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], top, timeoutMs);
-      return { path: wtPath, branch };
+      return { path: wtPath, branch, worktreeRepoRoot: top, worktreeBaseDir: wtRoot };
     } catch {
       await pruneWorktrees();
       await cleanupPartial(wtPath);
@@ -297,7 +297,7 @@ export async function createProjectWorktree(rootCwd, rawSlug = '', opts = {}) {
       wtPath = detached.path;
       try {
         await git(['worktree', 'add', '--detach', wtPath, 'HEAD'], top, timeoutMs);
-        return { path: wtPath, branch: 'detached' };
+        return { path: wtPath, branch: 'detached', worktreeRepoRoot: top, worktreeBaseDir: wtRoot };
       } catch (err2) {
         throw new ProjectError(500, `创建 Git Worktree 失败：${err2.stderr || err2.message || err2}`);
       }

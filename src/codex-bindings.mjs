@@ -17,12 +17,15 @@ export class CodexBindingStore {
 
   remember(session) {
     if (session.kind !== 'codex' || !this.store || !session.transcript) return;
+    const delivered = Number.isFinite(session.tail?.deliveredOffset)
+      ? session.tail.deliveredOffset
+      : (session.tail?.offset || 0);
     const entry = {
       agentPid: session.agentPid,
       tmuxSession: session.tmuxSession,
       cwd: session.cwd,
       file: session.transcript,
-      offset: session.tail?.offset || 0,
+      offset: delivered,
       at: Date.now(),
     };
     const prior = this.bindings.get(session.key);
@@ -34,7 +37,7 @@ export class CodexBindingStore {
 
   // Output arrives in batches; writing every poll would rewrite state.json every 2 s.
   checkpoint(session) {
-    if (session.kind !== 'codex' || !this.store || !session.transcript || !session.tail) return;
+    if (session.kind !== 'codex' || !this.store || !session.transcript || !session.tail || session.bindingPaused) return;
     const now = Date.now();
     if (now - (session.transcriptSavedAt || 0) < CHECKPOINT_INTERVAL_MS) return;
     session.transcriptSavedAt = now;

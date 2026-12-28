@@ -29,7 +29,7 @@ export const DEFAULT_STALE_LEASE_MS = 30 * 60 * 1000;
 
 const HARD_BLOCK_TAG_RE = /\[HARD_BLOCK\]|--hard-block\b/i;
 const HARD_REDLINE_RE = /(?:删除(?:NAS)?原始数据|rm\s+-rf\s+\/|force\s*push|push\s+--force|合并(?:到)?主干|merge\s+pr\s+to\s+main|集群全挂|所有集群不可用|硬件故障|缺(?:少|失)外部凭证|missing\s+credential|token\s*失效|api\s*key\s*缺失|数据造假|伪造验收|fabricat(?:ed|ing)\s+metric|unauthorized\s+access)/i;
-const COMMIT_PR_DESTRUCTIVE_RE = /(?:安全漏洞|密钥泄露|secret\s+leak|破坏性|data\s+loss|force\s*push|breaking\s+security|越权|注入漏洞|P0)/i;
+const COMMIT_PR_DESTRUCTIVE_RE = /(?:安全漏洞|密钥泄露|secret\s+leak|破坏性|数据丢失|丢失风险|业务数据|data\s+loss|force\s*push|breaking\s+security|越权|注入漏洞|\bP0\b)/i;
 
 export function defaultAutorunState() {
   return {
@@ -37,6 +37,7 @@ export function defaultAutorunState() {
     state: 'off',
     mode: 'engineering',
     goal: '',
+    goalVersion: 1,
     metricName: '',
     metricDirection: 'min',
     targetValue: null,
@@ -78,6 +79,7 @@ export function normalizeAutorunState(raw) {
   out.enabled = out.state === 'running';
   out.mode = out.metricName ? 'metric' : (out.mode === 'metric' ? 'metric' : 'engineering');
   out.metricDirection = (out.metricDirection === 'max' || out.metricDirection === 'higher') ? 'max' : 'min';
+  out.goalVersion = Number.isFinite(Number(out.goalVersion)) && Number(out.goalVersion) >= 1 ? Math.floor(Number(out.goalVersion)) : 1;
   if (!Array.isArray(out.waves)) out.waves = [];
   if (!Array.isArray(out.autonomousDecisions)) out.autonomousDecisions = [];
   return out;
@@ -96,7 +98,9 @@ export function classifyCouncilEscalation({
   // Fail-closed on empty or unexplained escalation reasons!
   if (clean.length < 20) return { kind: 'hard_block', reason: 'empty_or_unexplained_escalation' };
   if (HARD_REDLINE_RE.test(clean)) return { kind: 'hard_block', reason: 'hard_safety_redline_matched' };
-  const commitPrPhase = isCommitPr || council?.phase === 'commit_pr' || /commit|pr/i.test(String(council?.triggerReason || ''));
+  const commitPrPhase = isCommitPr
+    || council?.phase === 'commit_pr'
+    || /commit|pr/i.test(String(council?.triggerSource || council?.triggerReason || ''));
   if (commitPrPhase && COMMIT_PR_DESTRUCTIVE_RE.test(clean)) {
     return { kind: 'hard_block', reason: 'commit_pr_destructive_or_security_p0' };
   }

@@ -26,9 +26,15 @@ export function readTailSliceWithMeta(file, maxBytes) {
   const start = Math.max(0, size - maxBytes);
   const length = size - start;
   let rawBuf = Buffer.alloc(0);
+  let prevByteIsLf = false;
   if (length > 0) {
     const fd = fs.openSync(file, 'r');
     try {
+      if (start > 0) {
+        const prev = Buffer.alloc(1);
+        const pn = fs.readSync(fd, prev, 0, 1, start - 1);
+        prevByteIsLf = pn === 1 && prev[0] === 0x0a;
+      }
       const buf = Buffer.alloc(length);
       const n = fs.readSync(fd, buf, 0, length, start);
       rawBuf = n === buf.length ? buf : buf.subarray(0, n);
@@ -38,7 +44,7 @@ export function readTailSliceWithMeta(file, maxBytes) {
   }
   let bodyBuf = rawBuf;
   let baseByteOffset = start;
-  if (start > 0) {
+  if (start > 0 && !prevByteIsLf) {
     const nlIdx = rawBuf.indexOf(0x0a);
     if (nlIdx < 0) {
       bodyBuf = Buffer.alloc(0);

@@ -113,10 +113,42 @@ function formatSubagentDescription(meta, taskId) {
   return `Subagent ${taskId.slice(0, 8)}`;
 }
 
-function parseGenericTasks(d, pendingSubagents = null) {
+function parseGenericTasks(d, pendingSubagents = null, pendingKills = null) {
   const content = String(d.content || '');
   const ts = Date.parse(d.created_at) || Date.now();
   const events = [];
+  const callId = String(d?.tool_call_id || d?.call_id || '');
+
+  // Check if this GENERIC result corresponds to a pending kill tool call.
+  if (Array.isArray(pendingKills) && pendingKills.length) {
+    let killIdx = -1;
+    if (callId) {
+      killIdx = pendingKills.findIndex((k) => k.callId && k.callId === callId);
+    }
+    if (killIdx < 0 && (d.status === 'ERROR' || d.status === 'FAILED' || d.error || /kill|terminat|stopped/i.test(content))) {
+      killIdx = 0;
+    }
+    if (killIdx >= 0) {
+      const pending = pendingKills.splice(killIdx, 1)[0];
+      const errStr = String(d.error || '');
+      const notRunning = `${errStr}\n${content}`.match(/cannot kill task "([^"]+)":\s*task is not running/i);
+      if (notRunning) {
+        events.push({ type: 'task_end', taskId: notRunning[1], status: 'done', summary: '已结束', endedAt: ts });
+        return events;
+      }
+      const failed = d.status === 'ERROR' || d.status === 'FAILED' || Boolean(errStr.trim());
+      if (failed) {
+        for (const taskId of pending.taskIds) {
+          events.push({ type: 'task_kill_failed', taskId, callId: pending.callId, summary: '终止失败，继续运行', at: ts });
+        }
+        return events;
+      }
+      for (const taskId of pending.taskIds) {
+        events.push({ type: 'task_end', taskId, status: 'killed', summary: '已终止', endedAt: ts });
+      }
+      return events;
+    }
+  }
 
   // Background command, timer/cron schedule, or workflow:
   // Real background launches have status === 'RUNNING' and a clean "<uuid>/task-<N>" line.
@@ -227,7 +259,14 @@ function parseSystemMessage(d) {
     }];
   }
   if (UUID_RE.test(sender)) {
-    return [{ type: 'task_end', taskId: sender, status: 'done', summary: oneLine(body, 100), endedAt: ts }];
+    const stillRunning = /(?:is\s+still\s+running|still\s+running|still\s+working|in\s+progress|progress\s+update|running\s+step|正在运行|仍在执行|仍在运行|进行中|进度更新|尚未完成)/i.test(body);
+    return [{
+      type: stillRunning ? 'task_tick' : 'task_end',
+      taskId: sender,
+      status: stillRunning ? 'running' : 'done',
+      summary: oneLine(body, 100),
+      endedAt: ts,
+    }];
   }
   return [];
 }
@@ -236,11 +275,13 @@ function parseSystemMessage(d) {
 // Each instance maintains its own pending `invoke_subagent` metadata queue so concurrent sessions never cross-talk.
 export function createAgyAdapter() {
   const pendingSubagents = [];
+  const pendingKills = [];
 
   return function adapt(d) {
     if (!d || typeof d !== 'object') return [];
     if (d.type === 'USER_INPUT') {
       pendingSubagents.length = 0;
+      pendingKills.length = 0;
       const text = extractUserRequest(d.content);
       return text ? [{ type: 'user', text }] : [];
     }
@@ -272,24 +313,30 @@ export function createAgyAdapter() {
           pendingSubagents.push(extractInvokeSubagentMeta(tc));
           if (pendingSubagents.length > MAX_PENDING_SUBAGENTS) pendingSubagents.shift();
         }
-        // Detect explicit task kill via manage_task.
+        // Detect explicit task kill via manage_task: mark as `stopping` until tool result confirms.
         if (tc.name === 'manage_task') {
           const action = unwrapArg((tc.args || tc.arguments)?.Action);
           const taskId = unwrapArg((tc.args || tc.arguments)?.TaskId);
           if (action === 'kill' && taskId) {
-            out.push({ type: 'task_end', taskId, status: 'killed', summary: '已终止', endedAt: Date.parse(d.created_at) || Date.now() });
+            const callId = String(tc?.id || tc?.call_id || tc?.tool_call_id || '');
+            const at = Date.parse(d.created_at) || Date.now();
+            pendingKills.push({ callId, taskIds: [taskId], wallAt: at });
+            out.push({ type: 'task_stopping', taskId, callId, summary: '正在终止', at });
           }
         }
-        // Detect explicit subagent kill via manage_subagents.
+        // Detect explicit subagent kill via manage_subagents: mark as `stopping` until tool result confirms.
         if (isManageSubagentsTool(tc.name)) {
           const raw = tc.args || tc.arguments || {};
           const action = unwrapArg(raw.Action);
           const ids = unwrapArg(raw.ConversationIds);
           if (action === 'kill' && Array.isArray(ids)) {
-            const endedAt = Date.parse(d.created_at) || Date.now();
-            for (const id of ids) {
-              if (typeof id === 'string' && id) {
-                out.push({ type: 'task_end', taskId: id, status: 'killed', summary: '已终止', endedAt });
+            const validIds = ids.filter((id) => typeof id === 'string' && id);
+            if (validIds.length) {
+              const callId = String(tc?.id || tc?.call_id || tc?.tool_call_id || '');
+              const at = Date.parse(d.created_at) || Date.now();
+              pendingKills.push({ callId, taskIds: validIds, wallAt: at });
+              for (const id of validIds) {
+                out.push({ type: 'task_stopping', taskId: id, callId, summary: '正在终止', at });
               }
             }
           }
@@ -303,10 +350,13 @@ export function createAgyAdapter() {
       }
       return out;
     }
-    if (d.type === 'GENERIC') return parseGenericTasks(d, pendingSubagents);
+    if (d.type === 'GENERIC') return parseGenericTasks(d, pendingSubagents, pendingKills);
     if (d.type === 'SYSTEM_MESSAGE') {
       const evs = parseSystemMessage(d);
-      if (evs.some((ev) => ev.type === 'tasks_reset')) pendingSubagents.length = 0;
+      if (evs.some((ev) => ev.type === 'tasks_reset')) {
+        pendingSubagents.length = 0;
+        pendingKills.length = 0;
+      }
       return evs;
     }
     return [];

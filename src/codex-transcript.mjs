@@ -118,28 +118,34 @@ export function createCodexLocator({ home = defaultCodexHome(), hostname = os.ho
     return only;
   }
 
-  return async (pid, hint = {}) => {
+  async function resolve(pid, hint = {}) {
     const opened = await files(pid);
     const direct = [...new Set(opened.filter(isRollout))];
-    if (direct.length) return direct.length === 1 ? direct[0] : null;
+    if (direct.length) {
+      return direct.length === 1
+        ? { file: direct[0], reason: 'matched', lockId: null }
+        : { file: null, reason: 'ambiguous_rollout', lockId: null };
+    }
     // A thread-writer lock names the exact thread regardless of /rename, index updates or
     // title decorations. Multiple distinct locks mean ambiguous ownership: fail closed.
     const locks = new Map();
     for (const lock of opened.map(threadLock).filter(Boolean)) {
       if (!locks.has(lock.id)) locks.set(lock.id, lock.file);
     }
-    if (locks.size > 1) return null;
+    if (locks.size > 1) return { file: null, reason: 'ambiguous_lock', lockId: null };
     if (locks.size === 1) {
       const [id, lockFile] = locks.entries().next().value;
       const root = path.dirname(path.dirname(lockFile));
       const file = rollout(root, id);
-      if (!file) return null;
+      if (!file) return { file: null, reason: 'lock_pending', lockId: id };
       const meta = readCodexSessionMeta(file);
-      return typeof meta?.id === 'string' && meta.id.toLowerCase() === id ? file : null;
+      return typeof meta?.id === 'string' && meta.id.toLowerCase() === id
+        ? { file, reason: 'matched', lockId: id }
+        : { file: null, reason: 'lock_pending', lockId: id };
     }
     const title = String(hint.title || '').trim();
     const cwd = (await cwdOf(pid)) || hint.cwd;
-    if (!title || !cwd) return null;
+    if (!title || !cwd) return { file: null, reason: 'title_unmatched', lockId: null };
     // Codex decorates the same title with a spinner while working and a dot on completion.
     // While a dialog waits it prefixes "[ ! ] Action Required | ". Keep the literal form too:
     // a real name starting with a marker must not silently resolve to a different thread.
@@ -154,10 +160,17 @@ export function createCodexLocator({ home = defaultCodexHome(), hostname = os.ho
     const directory = path.basename(cwd.replaceAll('\\', '/'));
     const ids = [...names(root)].filter(([, name]) => titles.has(name)
       || titles.has(`${name} | ${directory}`) || titles.has(`${name} | ${hostname}`));
-    if (ids.length !== 1) return null;
+    if (ids.length > 1) return { file: null, reason: 'ambiguous_title', lockId: null };
+    if (ids.length !== 1) return { file: null, reason: 'title_unmatched', lockId: null };
     const id = ids[0][0];
     const file = rollout(root, id);
     const meta = file && readCodexSessionMeta(file);
-    return meta?.id === id && sameCwd(meta.cwd, cwd) ? file : null;
-  };
+    return meta?.id === id && sameCwd(meta.cwd, cwd)
+      ? { file, reason: 'matched', lockId: id }
+      : { file: null, reason: 'title_unmatched', lockId: null };
+  }
+
+  const locate = async (pid, hint = {}) => (await resolve(pid, hint)).file;
+  locate.resolve = resolve;
+  return locate;
 }

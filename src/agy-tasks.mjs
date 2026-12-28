@@ -76,6 +76,32 @@ export function applyTaskEvent(tasks, ev, { ownerId = '' } = {}) {
     }
     return true;
   }
+  if (ev.type === 'task_stopping') {
+    const existing = tasks.get(ev.taskId);
+    if (existing && existing.status === 'running') {
+      existing.status = 'stopping';
+      existing.stopCallId = ev.callId || '';
+      existing.stopRequestedAt = ev.at || Date.now();
+      if (ev.summary) existing.summary = ev.summary;
+      return true;
+    }
+    return false;
+  }
+  if (ev.type === 'task_kill_failed') {
+    const existing = tasks.get(ev.taskId);
+    if (existing && existing.status === 'stopping') {
+      if (!ev.callId || !existing.stopCallId || existing.stopCallId === ev.callId) {
+        existing.status = 'running';
+        existing.endedAt = null;
+        existing.stopCallId = '';
+        existing.stopRequestedAt = 0;
+        existing.lastTickAt = ev.at || Date.now();
+        if (ev.summary) existing.summary = ev.summary;
+        return true;
+      }
+    }
+    return false;
+  }
   if (ev.type === 'task_end') {
     const existing = tasks.get(ev.taskId);
     if (existing) {
@@ -119,7 +145,7 @@ export function seedTasksFromTranscript(file, adapter, maxBytes = SEED_MAX_BYTES
   for (const row of parseJsonLines(text)) {
     for (const ev of adapter(row)) {
       if (ev.type === 'model' && ev.model) model = ev.model;
-      else if (ev.type === 'task_start' || ev.type === 'task_tick' || ev.type === 'task_end' || ev.type === 'tasks_reset') {
+      else if (ev.type === 'task_start' || ev.type === 'task_tick' || ev.type === 'task_stopping' || ev.type === 'task_kill_failed' || ev.type === 'task_end' || ev.type === 'tasks_reset') {
         applyTaskEvent(tasks, ev, { ownerId });
       }
     }
@@ -130,7 +156,7 @@ export function seedTasksFromTranscript(file, adapter, maxBytes = SEED_MAX_BYTES
 export function runningTasks(session) {
   if (!session?.tasks) return [];
   return [...session.tasks.values()]
-    .filter((t) => t.status === 'running')
+    .filter((t) => t.status === 'running' || t.status === 'stopping')
     .sort((a, b) => b.startedAt - a.startedAt);
 }
 

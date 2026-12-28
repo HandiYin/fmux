@@ -1864,12 +1864,15 @@ export function startWebServer({
         }
         if (sub === 'assign' && req.method === 'POST') {
           const body = await readJsonBody(req, 512 * 1024);
+          const taskId = String(body.taskId || '').trim();
+          const rawInstruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
           const out = await teamCoordinator.assignTask({
             projectId: projId,
             workerRef: body.workerRef || '',
-            taskId: body.taskId || '',
+            taskId,
             title: body.title || '',
-            instruction: body.instruction || '',
+            instruction: taskId && !rawInstruction ? '' : rawInstruction,
+            dispatchId: String(body.dispatchId || '').trim(),
             force: Boolean(body.force),
             actor: body.actor || 'user',
           });
