@@ -564,19 +564,22 @@ export class Registry extends EventEmitter {
         continue;
       }
       if (ev.type === 'task_start' || ev.type === 'task_tick' || ev.type === 'task_stopping' || ev.type === 'task_kill_failed' || ev.type === 'task_end' || ev.type === 'tasks_reset') {
+        const normalizedEv = (ev.taskId || !ev.id)
+          ? ev
+          : { ...ev, taskId: ev.id, ...(ev.label && !ev.description ? { description: ev.label } : {}) };
         const ownerId = s.kind === 'agy' ? convIdFromTranscript(s.transcript) : '';
-        if (applyTaskEvent(s.tasks, ev, { ownerId })) {
-          if (ev.type === 'task_start' && ev.kind === 'subagent') {
-            const task = s.tasks.get(ev.taskId);
+        if (applyTaskEvent(s.tasks, normalizedEv, { ownerId })) {
+          if (normalizedEv.type === 'task_start' && normalizedEv.kind === 'subagent') {
+            const task = s.tasks.get(normalizedEv.taskId);
             if (task) {
-              if (ev.subagentType) task.subagentType = ev.subagentType;
-              if (ev.subagentRole) task.subagentRole = ev.subagentRole;
-              if (ev.subagentModel) task.subagentModel = ev.subagentModel;
-              if (ev.promptPreview) task.promptPreview = ev.promptPreview;
+              if (normalizedEv.subagentType) task.subagentType = normalizedEv.subagentType;
+              if (normalizedEv.subagentRole) task.subagentRole = normalizedEv.subagentRole;
+              if (normalizedEv.subagentModel) task.subagentModel = normalizedEv.subagentModel;
+              if (normalizedEv.promptPreview) task.promptPreview = normalizedEv.promptPreview;
             }
           }
           syncSubagentMetrics(s);
-          this.safeEmit('task_update', s, ev);
+          this.safeEmit('task_update', s, normalizedEv);
         }
         continue;
       }
@@ -668,7 +671,9 @@ export class Registry extends EventEmitter {
     const rawCodexBar = kind === 'codex' ? parseCodexStatusBar(screen) : null;
     const codexBgCount = kind === 'codex' ? parseCodexBackgroundCount(screen) : 0;
     const codexBar = kind === 'codex'
-      ? (rawCodexBar ? { ...rawCodexBar, backgroundCount: codexBgCount } : { backgroundCount: codexBgCount })
+      ? (rawCodexBar
+        ? { ...rawCodexBar, state: rawCodexBar.state ?? null, backgroundCount: codexBgCount }
+        : { state: null, backgroundCount: codexBgCount })
       : null;
     const footer = statusBar?.family
       ? { family: statusBar.family, effort: statusBar.effort, display: statusBar.display }
@@ -677,6 +682,8 @@ export class Registry extends EventEmitter {
     if (dialog) status = 'blocked';
     else if (kind === 'agy' && statusBar?.state === 'working') status = 'working';
     else if (kind === 'agy' && statusBar?.state === 'ready') status = 'idle';
+    else if (kind === 'codex' && codexBar?.state === 'working') status = 'working';
+    else if (kind === 'codex' && codexBar?.state === 'ready') status = 'idle';
     else status = looksWorking(mainScreen) ? 'working' : 'idle';
     return { status, note: '', dialog, footer, statusBar: kind === 'codex' ? codexBar : statusBar, codexBar };
   }

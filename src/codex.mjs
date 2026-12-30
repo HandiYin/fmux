@@ -56,6 +56,104 @@ function isCodexChromeLine(line) {
 }
 
 const CODEX_BG_TERMINAL_RE = /\b(\d+)\s+background\s+terminals?\s+running\b/i;
+const CODEX_INTERRUPT_RE = /\besc\s+to\s+(?:interrupt|cancel)\b/i;
+const CODEX_BRAILLE_SPINNER_RE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+/;
+const CODEX_BULLET_ACTIVITY_RE = /^[•◦]\s+(?:Working|Running|Thinking|Waiting)\s*(?:\(\s*\d+[hms][^)]*\)|…|\.{3})\s*$/i;
+const CODEX_RIGHT_ALIGNED_INTERRUPT_RE = /\S\s{2,}.*\besc\s+to\s+(?:interrupt|cancel)\s*$/i;
+const CODEX_READY_HINT_RE = /(?:\?\s+for\s+shortcuts|←\s+for\s+agents|\bfor\s+agents\b)/i;
+const CODEX_PROSE_PREFIX_RE = /^\s*(?:[-*+]|>|\/\/|#|"|'|`|\|)/;
+
+function attachCodexState(obj, state) {
+  Object.defineProperty(obj, 'state', {
+    value: state,
+    enumerable: false,
+    configurable: true,
+  });
+  return obj;
+}
+
+// Determine authoritative Codex TUI state ('working' | 'ready' | null) from bottom chrome only,
+// ignoring response prose, markdown quotes, and fenced code blocks.
+function detectCodexBarState(allLines, hasModelBar) {
+  const nonEmpty = allLines.map((l) => l.trimEnd()).filter(Boolean);
+  if (!nonEmpty.length) return null;
+
+  // Track fenced code blocks from index 0 across all non-empty lines so a >24-line preceding
+  // code block never flips fence parity and hides the real bottom status bar.
+  const inFence = new Array(nonEmpty.length).fill(false);
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (let i = 0; i < nonEmpty.length; i++) {
+    const t = nonEmpty[i].trim();
+    if (!fenceChar) {
+      const openMatch = t.match(/^(`{3,}|~{3,})/);
+      if (openMatch) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        inFence[i] = true;
+      }
+    } else {
+      inFence[i] = true;
+      const closeRe = new RegExp(`^\\${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(t)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+
+  // Locate the bottom input prompt (`›`) outside code fences.
+  let promptIdx = -1;
+  for (let i = nonEmpty.length - 1; i >= Math.max(0, nonEmpty.length - 10); i--) {
+    if (inFence[i]) continue;
+    if (/^\s*›(?:\s|$)/.test(nonEmpty[i])) {
+      promptIdx = i;
+      break;
+    }
+  }
+
+  const chromeStart = promptIdx >= 0
+    ? Math.max(0, promptIdx - 2)
+    : Math.max(0, nonEmpty.length - 6);
+
+  let hasReadyHint = false;
+  for (let i = nonEmpty.length - 1; i >= chromeStart; i--) {
+    if (inFence[i]) continue;
+    const raw = nonEmpty[i];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // Ignore quoted/prose/list lines when checking for working indicators.
+    const isProse = CODEX_PROSE_PREFIX_RE.test(trimmed);
+    const inFooter = promptIdx < 0 || i >= promptIdx;
+    const isBrailleSpinner = CODEX_BRAILLE_SPINNER_RE.test(trimmed);
+    const isBulletActivity = CODEX_BULLET_ACTIVITY_RE.test(trimmed)
+      || (/^[•◦]\s+/.test(trimmed) && /\([^)]*\besc\s+to\s+(?:interrupt|cancel)\s*\)\s*$/i.test(trimmed));
+    const isSpinnerLine = isBrailleSpinner || isBulletActivity;
+    const isRightAlignedHint = CODEX_RIGHT_ALIGNED_INTERRUPT_RE.test(raw)
+      && (inFooter || (trimmed.includes('·') && /\b(?:gpt|o\d|codex|left|used|agents|shortcuts)\b/i.test(trimmed)));
+
+    if (!isProse && CODEX_INTERRUPT_RE.test(trimmed)) {
+      const isStandaloneInterrupt = inFooter && /^(?:(?:press\s+)?esc\s+to\s+(?:interrupt|cancel)|[·•|]\s*esc\s+to\s+(?:interrupt|cancel))(?:\s*[·•|].*)?$/i.test(trimmed);
+      const isFooterHint = isRightAlignedHint
+        || (inFooter && trimmed.includes('·') && /\b(?:gpt|o\d|codex|left|used|agents|shortcuts)\b/i.test(trimmed));
+      if (isStandaloneInterrupt || isSpinnerLine || isFooterHint) {
+        return 'working';
+      }
+    }
+    if (isSpinnerLine && (promptIdx < 0 || Math.abs(i - promptIdx) <= 2 || i >= nonEmpty.length - 4)) {
+      return 'working';
+    }
+    if (!isProse && CODEX_READY_HINT_RE.test(trimmed)) {
+      hasReadyHint = true;
+    }
+  }
+
+  if (promptIdx >= 0 && (hasModelBar || hasReadyHint)) {
+    return 'ready';
+  }
+  return null;
+}
 
 // Parse Codex TUI bottom background terminal count, e.g.:
 //   "  1 background terminal running · /ps to view · /stop to close"
@@ -98,7 +196,8 @@ export function parseCodexBackgroundCount(screen) {
 //   "  gpt-5.6-luna ultra · ~/fmux · handiplat · main"
 export function parseCodexStatusBar(screen) {
   const clean = String(screen || '').replace(ANSI_RE, '').replace(/\r/g, '\n');
-  const lines = clean.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-8);
+  const allLines = clean.split('\n');
+  const lines = allLines.map((l) => l.trimEnd()).filter(Boolean).slice(-8);
   if (!lines.length) return null;
 
   const backgroundCount = parseCodexBackgroundCount(screen);
@@ -145,13 +244,24 @@ export function parseCodexStatusBar(screen) {
 
     if (!hasPath && !hasPercent && !(fast && nearChrome)) continue;
 
-    return {
+    const state = detectCodexBarState(allLines, true);
+    return attachCodexState({
       family,
       effort,
       display: formatCodexModelDisplay(family, effort),
       fast,
       backgroundCount,
-    };
+    }, state);
+  }
+  const state = detectCodexBarState(allLines, false);
+  if (state !== null) {
+    return attachCodexState({
+      family: '',
+      effort: '',
+      display: '',
+      fast: false,
+      backgroundCount,
+    }, state);
   }
   return null;
 }

@@ -63,6 +63,85 @@ function statusText(s, now = Date.now()) {
 const TONE = { green: 'green', blue: 'blue', orange: 'orange', neutral: 'default' };
 const tone = (session, now) => TONE[light(session, now).color];
 
+// Feishu card 2.0 rejects cards with invalid image keys (200570) and too many markdown tables (11310).
+const FEISHU_IMG_KEY_RE = /^img_[a-zA-Z0-9_-]+$/;
+const MD_IMAGE_RE = /!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+["'][^"']*["'])?\)/g;
+
+function sanitizeFeishuImages(line) {
+  return line.replace(MD_IMAGE_RE, (full, alt, angleSrc, plainSrc) => {
+    const src = (angleSrc ?? plainSrc).trim();
+    if (FEISHU_IMG_KEY_RE.test(src)) return full;
+    if (/^https?:\/\//i.test(src)) return `[${alt || src}](${src})`;
+    return alt ? `${alt}: ${src}` : `🖼️ ${src}`;
+  });
+}
+
+function isTableSeparatorLine(line) {
+  const s = line.trim();
+  if (!s.includes('|') || !/-/.test(s)) return false;
+  const inner = s.replace(/^\|/, '').replace(/\|$/, '');
+  const cells = inner.split('|');
+  return cells.length >= 1 && cells.every((c) => /^\s*:?-{1,}:?\s*$/.test(c));
+}
+
+function isTableHeaderCandidate(line) {
+  const s = line.trim();
+  return Boolean(s) && s.includes('|') && !/^\s*(?:```|~~~)/.test(line);
+}
+
+function fenceOpenInfo(line) {
+  const match = line.match(/^\s*(`{3,}|~{3,})/);
+  return match ? { char: match[1][0], len: match[1].length } : null;
+}
+
+function isFenceClose(line, fence) {
+  const match = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.len);
+}
+
+export function sanitizeFeishuMarkdown(text, { maxTables = 1 } = {}) {
+  const input = text == null ? '' : String(text).replace(/\r\n/g, '\n');
+  if (!input) return '';
+  const limit = Number.isFinite(maxTables) ? Math.max(0, Math.floor(maxTables)) : 1;
+  const lines = input.split('\n');
+  const out = [];
+  let fence = null;
+  let tablesSeen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      out.push(line);
+      if (isFenceClose(line, fence)) fence = null;
+      continue;
+    }
+    const open = fenceOpenInfo(line);
+    if (open) {
+      fence = open;
+      out.push(line);
+      continue;
+    }
+    if (isTableHeaderCandidate(line) && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const tableLines = [sanitizeFeishuImages(line), sanitizeFeishuImages(lines[i + 1])];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes('|') && !fenceOpenInfo(lines[j])) {
+        tableLines.push(sanitizeFeishuImages(lines[j]));
+        j++;
+      }
+      if (tablesSeen < limit) {
+        out.push(...tableLines);
+      } else {
+        out.push('```text', ...tableLines.map((l) => l.replace(/```/g, "'''")), '```');
+      }
+      tablesSeen++;
+      i = j - 1;
+      continue;
+    }
+    out.push(sanitizeFeishuImages(line));
+  }
+  return out.join('\n');
+}
+
 // ---- elements ----
 
 const md = (content) => ({ tag: 'markdown', content });
@@ -166,10 +245,11 @@ function replyForm(session, placeholder, extra = {}) {
 
 // One short card without a header: what is left of a card that no longer matters.
 export function stubCard(text) {
+  const safe = sanitizeFeishuMarkdown(text, { maxTables: 0 });
   return {
     schema: '2.0',
-    config: { update_multi: true, summary: { content: truncate(text, 60) } },
-    body: { elements: [note(truncate(text, 300))] },
+    config: { update_multi: true, summary: { content: truncate(safe, 60) } },
+    body: { elements: [note(truncate(safe, 300))] },
   };
 }
 
@@ -221,7 +301,7 @@ export function sessionCard({ session, attached = false, now = Date.now(), live 
     elements.push(note(`🔵 后台任务运行中（${running.length} 个）：${running.slice(0, 3).map((t) => `${t.shortId} ${plainPreview(t.description, 32)}`).join('；')}`));
   }
   if (session.lastPrompt) elements.push(note(`上一条输入：${plainPreview(session.lastPrompt, 90)}`));
-  if (session.lastText) elements.push(md(truncate(session.lastText, 1200, '\n\n…（已截断）')));
+  if (session.lastText) elements.push(md(sanitizeFeishuMarkdown(truncate(session.lastText, 1200, '\n\n…（已截断）'), { maxTables: 1 })));
   else elements.push(note('这个会话还没有回复。'));
   elements.push(replyForm(session, `发送到 ${session.name}`));
   elements.push(note('此处状态为上次查看时的快照。任务进度和回复在线程中；也可在线程内发消息。'));
@@ -317,11 +397,11 @@ export function terminalCard({ session, screen, attached = false, now = Date.now
 
 function turnBody(texts, done) {
   if (!texts.length) return [note(done ? '这一轮没有文字回复。' : '正在处理…')];
-  if (!done) return [md(truncateHead(texts.join('\n\n'), 3500))];
+  if (!done) return [md(sanitizeFeishuMarkdown(truncateHead(texts.join('\n\n'), 3500), { maxTables: 1 }))];
   const earlier = texts.slice(0, -1);
   return [
-    earlier.length ? fold(`过程（${earlier.length} 段）`, [md(truncateHead(earlier.join('\n\n'), 3000))], { textSize: 'notation' }) : null,
-    md(truncate(texts[texts.length - 1], 7000, '\n\n…（已截断，完整内容在终端）')),
+    earlier.length ? fold(`过程（${earlier.length} 段）`, [md(sanitizeFeishuMarkdown(truncateHead(earlier.join('\n\n'), 3000), { maxTables: 0 }))], { textSize: 'notation' }) : null,
+    md(sanitizeFeishuMarkdown(truncate(texts[texts.length - 1], 7000, '\n\n…（已截断，完整内容在终端）'), { maxTables: 1 })),
   ];
 }
 
@@ -377,7 +457,7 @@ export function finishedCard({ session, turn, replied }) {
     summary: `${session.name} 已结束：${oneLine(text || (turn?.tools > 0 ? `仅工具调用 ${turn.tools} 次` : '无文字回复'), 50)}`,
     icon: ICON.done,
     elements: [
-      text ? md(truncate(text, 2200, '\n\n…（已截断）')) : note(emptyNote),
+      text ? md(sanitizeFeishuMarkdown(truncate(text, 2200, '\n\n…（已截断）'), { maxTables: 1 })) : note(emptyNote),
       replied ? note(`已回复：${plainPreview(replied, 90)}`) : null,
       replyForm(session, `回复 ${session.name}`),
       row([attachButton(session), ...(!text ? [terminalButton(session)] : [])]),
@@ -388,7 +468,7 @@ export function finishedCard({ session, turn, replied }) {
 // A dialog is waiting. The screen excerpt comes first: for a permission prompt it holds the command to approve.
 export function blockedCard({ session, dialog, screen, answered, hint }) {
   const elements = [];
-  if (hint && !answered) elements.push(md(hint));
+  if (hint && !answered) elements.push(md(sanitizeFeishuMarkdown(hint, { maxTables: 0 })));
   elements.push(codeBlock(compactScreen(screen || '', 14, 100) || '（屏幕是空的）'));
   if (answered) {
     elements.push(note(`已处理：${answered}`));
@@ -471,9 +551,9 @@ export function newSessionCard({ error, agents = ['claude', 'codex', 'agy', 'dsh
 export function conciergeCard({ state, text, tools, lastTool, startedAt, endedAt, error, now = Date.now() }) {
   const working = state === 'working';
   const elements = [];
-  if (text) elements.push(md(working ? truncateHead(text, 3500) : truncate(text, 7000, '\n\n…（已截断）')));
+  if (text) elements.push(md(sanitizeFeishuMarkdown(working ? truncateHead(text, 3500) : truncate(text, 7000, '\n\n…（已截断）'), { maxTables: 1 })));
   else elements.push(note(working ? '正在处理…' : '没有文字回复。'));
-  if (error) elements.push(md(`**出错**：${error}`));
+  if (error) elements.push(md(`**出错**：${sanitizeFeishuMarkdown(error, { maxTables: 0 })}`));
   if (working && tools) elements.push(toolNote(tools, lastTool));
   if (working) elements.push(row([btn('停止', { a: 'pi.stop' }, { type: 'danger', icon: ICON.stop })]));
   return card({
@@ -491,7 +571,7 @@ export function infoCard({ title, text, template = 'default', buttons = [] }) {
   return card({
     title,
     template,
-    elements: [md(text), buttons.length ? row(buttons.map((b) => btn(b.label, b.value, { type: b.type, icon: b.icon }))) : null],
+    elements: [md(sanitizeFeishuMarkdown(text, { maxTables: 1 })), buttons.length ? row(buttons.map((b) => btn(b.label, b.value, { type: b.type, icon: b.icon }))) : null],
   });
 }
 

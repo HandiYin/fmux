@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseAgyStatusBar } from '../agy.mjs';
+import { parseCodexStatusBar } from '../codex.mjs';
 import { findDialog, looksWorking } from '../screen.mjs';
 import { adapters, lastTurns } from '../transcript.mjs';
 import { log } from '../util.mjs';
@@ -100,10 +101,13 @@ function promptAlreadyVisibleInPane(screen, text) {
 
 // Detect whether the TUI is actively working or holding user-queued messages internally.
 function isScreenBusyOrQueued(session, screen) {
-  const statusBar = session.kind === 'agy' ? parseAgyStatusBar(screen) : null;
-  if (session.kind === 'agy' && statusBar?.state === 'working') return true;
-  if (session.kind !== 'agy' && looksWorking(screen)) return true;
-  if (session.kind === 'agy' && !statusBar && looksWorking(screen)) return true;
+  const statusBar = session.kind === 'agy'
+    ? parseAgyStatusBar(screen)
+    : (session.kind === 'codex' ? parseCodexStatusBar(screen) : null);
+  const hasAuthoritativeState = (session.kind === 'agy' || session.kind === 'codex')
+    && (statusBar?.state === 'working' || statusBar?.state === 'ready');
+  if (hasAuthoritativeState && statusBar.state === 'working') return true;
+  if (!hasAuthoritativeState && looksWorking(screen)) return true;
   const lines = String(screen || '').split('\n');
   const { startLine } = extractInputBox(screen);
   const tailAbove = lines.slice(Math.max(0, startLine - 10), startLine).join('\n');

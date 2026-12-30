@@ -11,6 +11,101 @@ import { fmtDuration, log, oneLine, sleep } from './util.mjs';
 
 const MEDIA_ONLY = new Set(['image', 'file', 'audio', 'media', 'video', 'sticker']);
 const TICK_MS = 3000;
+const MAX_COMPLETION_RETRIES = 5;
+const PERMANENT_CARD_CODES = new Set([11310, 200570, 200571, 200572, 200621, 200622, 230099]);
+const AUTH_OR_TRANSIENT_CODES = new Set([99991661, 99991663, 99991664, 99991668, 99991400]);
+const MISSING_MESSAGE_CODES = new Set([230002, 230011, 231003]);
+
+function extractFeishuErrorCode(err) {
+  if (!err) return NaN;
+  for (const raw of [err.response?.data?.code, err.data?.code, err.code]) {
+    if (raw === null || raw === undefined) continue;
+    if (typeof raw === 'string' && !raw.trim()) continue;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return NaN;
+}
+
+function extractFeishuErrorText(err) {
+  if (!err) return '';
+  return [err.message, err.response?.data?.msg, err.response?.data?.message, err.data?.msg]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ');
+}
+
+function isAuthOrTransientError(err) {
+  if (!err) return false;
+  const code = extractFeishuErrorCode(err);
+  if (AUTH_OR_TRANSIENT_CODES.has(code)) return true;
+  const msg = extractFeishuErrorText(err);
+  return /\b(?:99991661|99991663|99991664|99991668|99991400)\b/.test(msg)
+    || /token expired|invalid access token|tenant_access_token|unauthorized|forbidden|rate limit|too many requests|timeout/i.test(msg);
+}
+
+function isRawMissingMessage(err) {
+  if (!err) return false;
+  const code = extractFeishuErrorCode(err);
+  if (MISSING_MESSAGE_CODES.has(code)) return true;
+  const msg = extractFeishuErrorText(err);
+  return /\b(?:230002|230011|231003)\b/.test(msg)
+    || /\bmessage\s+(?:has\s+been\s+)?(?:deleted|recalled|withdrawn|not\s+found|does\s+not\s+exist|expired)\b/i.test(msg)
+    || /\b(?:deleted|recalled|withdrawn)\b/i.test(msg)
+    || /message\s+does\s+not\s+exist/i.test(msg);
+}
+
+function isCardSchemaError(err) {
+  if (!err || isAuthOrTransientError(err)) return false;
+  const code = extractFeishuErrorCode(err);
+  if (PERMANENT_CARD_CODES.has(code)) return true;
+  const msg = extractFeishuErrorText(err);
+  if (/\b(?:11310|200570|200571|200572|200621|200622|230099)\b/.test(msg)
+    || /card table number over limit|invalid image key|image key not found|card contains invalid|card schema|invalid card content/i.test(msg)) {
+    return true;
+  }
+  const status = err.status ?? err.statusCode ?? err.response?.status;
+  const isStatus400 = Number(status) === 400
+    || /\b(?:http|status(?:\s+code)?)\s*[:=]?\s*400\b/i.test(msg)
+    || /request failed with status code 400/i.test(msg);
+  return isStatus400 && !isRawMissingMessage(err);
+}
+
+function isMissingMessage(err) {
+  if (!err || isAuthOrTransientError(err) || isCardSchemaError(err)) return false;
+  return isRawMissingMessage(err);
+}
+
+function extractCardText(card) {
+  const parts = [];
+  const walk = (el) => {
+    if (!el || typeof el !== 'object') return;
+    if ((el.tag === 'markdown' || el.tag === 'plain_text') && el.content) parts.push(el.content);
+    if (Array.isArray(el.elements)) el.elements.forEach(walk);
+    if (Array.isArray(el.columns)) el.columns.forEach(walk);
+  };
+  if (Array.isArray(card?.body?.elements)) card.body.elements.forEach(walk);
+  return parts.join('\n\n').trim();
+}
+
+function buildSafeFallbackCard(card) {
+  const title = card?.header?.title?.content || '回复';
+  const raw = extractCardText(card) || '（内容已降级为纯文本显示）';
+  const safeBody = raw.replace(/```/g, "'''").slice(0, 6000);
+  const subtitle = card?.header?.subtitle?.content;
+  const header = { title: { tag: 'plain_text', content: title }, template: 'default' };
+  if (subtitle) header.subtitle = { tag: 'plain_text', content: subtitle };
+  return {
+    schema: '2.0',
+    config: { update_multi: true, summary: { content: `${title}（纯文本）`.slice(0, 60) } },
+    header,
+    body: {
+      elements: [
+        { tag: 'markdown', content: '⚠️ 卡片格式受限，已降级为纯文本显示：' },
+        { tag: 'markdown', content: `\`\`\`text\n${safeBody}\n\`\`\`` },
+      ],
+    },
+  };
+}
 
 // Decides where each chat message and card click goes, and turns session events into cards.
 export class Router {
@@ -340,23 +435,86 @@ export class Router {
     const pending = this.pendingCompletions.get(messageId);
     if (!pending || this.completing.has(messageId)) return;
     this.completing.add(messageId);
+    const isCurrent = () => this.pendingCompletions.get(messageId) === pending;
+    const clearPending = () => {
+      if (!isCurrent()) return;
+      this.pendingCompletions.delete(messageId);
+      this.persistCompletions();
+      this.store.flush();
+    };
+    const downgradePending = (err) => {
+      if (!isCurrent()) return;
+      log('warn', 'turn.completion_downgrade', { messageId, key: pending.key, message: err.message });
+      pending.downgraded = true;
+      pending.card = buildSafeFallbackCard(pending.card);
+      this.persistCompletions();
+      this.store.flush();
+    };
+    const sendReplacement = async () => {
+      try {
+        await this.postCompletionReplacement(pending);
+        if (!isCurrent()) return;
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (isAuthOrTransientError(err) || !isCardSchemaError(err) || pending.downgraded) throw err;
+        downgradePending(err);
+        await this.postCompletionReplacement(pending);
+        if (!isCurrent()) return;
+      }
+    };
     try {
       try {
         await this.feishu.updater.flush(messageId, pending.card, { throwOnError: true });
+        if (!isCurrent()) return;
       } catch (err) {
-        if (!/deleted|recalled|not found|expired|message does not exist/i.test(err.message || '')) throw err;
-        await this.postCompletionReplacement(pending);
+        if (!isCurrent()) return;
+        if (isAuthOrTransientError(err)) {
+          throw err;
+        } else if (isCardSchemaError(err) && !pending.downgraded) {
+          downgradePending(err);
+          try {
+            await this.feishu.updater.flush(messageId, pending.card, { throwOnError: true });
+            if (!isCurrent()) return;
+          } catch (retryErr) {
+            if (!isCurrent()) return;
+            if (!isMissingMessage(retryErr)) throw retryErr;
+            await sendReplacement();
+            if (!isCurrent()) return;
+          }
+        } else if (isMissingMessage(err)) {
+          await sendReplacement();
+          if (!isCurrent()) return;
+        } else {
+          throw err;
+        }
       }
-      if (this.pendingCompletions.get(messageId) === pending) this.pendingCompletions.delete(messageId);
-      this.persistCompletions();
-      this.store.flush();
+      if (!isCurrent()) return;
+      clearPending();
     } catch (err) {
-      pending.attempts++;
+      if (!isCurrent()) return;
+      pending.attempts = (Number(pending.attempts) || 0) + 1;
+      const schemaFailed = isCardSchemaError(err) && pending.downgraded;
+      if (schemaFailed || pending.attempts >= MAX_COMPLETION_RETRIES) {
+        log('warn', 'turn.completion_dropped', {
+          messageId,
+          key: pending.key,
+          attempts: pending.attempts,
+          downgraded: Boolean(pending.downgraded),
+          reason: schemaFailed ? 'schema_error_after_downgrade' : 'max_retries_exceeded',
+          message: err.message,
+        });
+        clearPending();
+        return;
+      }
       pending.retryAt = Date.now() + Math.min(60000, 1000 * 2 ** Math.min(pending.attempts, 6));
       this.persistCompletions();
       throw err;
     } finally {
       this.completing.delete(messageId);
+      const latest = this.pendingCompletions.get(messageId);
+      if (latest && latest !== pending && (!latest.retryAt || latest.retryAt <= Date.now())) {
+        this.deliverCompletion(messageId).catch((err) => log('warn', 'turn.retry', { message: err.message, messageId }));
+      }
     }
   }
 
