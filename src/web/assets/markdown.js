@@ -275,14 +275,14 @@ function renderMarkdown(raw, depth = 0, opts = {}) {
         const rawTex = restoreRaw(tex);
         return stashIn(`<span class="math-inline" data-tex="${esc(rawTex)}" data-display="0">${renderMathTex(rawTex, false)}</span>`, restoreRaw(m));
       })
-      .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, url) => {
+      .replace(/!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (m, alt, angleUrl, bareUrl) => {
         const rawAlt = restoreRaw(alt);
-        const rawUrl = restoreRaw(url);
+        const rawUrl = restoreRaw(angleUrl ?? bareUrl);
         const info = classifyUrl(rawUrl, { cwd, isImage: true, resolveLocalUrl });
         return info ? stashIn(buildImageHtml(rawAlt, info), restoreRaw(m)) : m;
       })
-      .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, url) => {
-        const rawUrl = restoreRaw(url);
+      .replace(/\[([^\]]+)\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (m, label, angleUrl, bareUrl) => {
+        const rawUrl = restoreRaw(angleUrl ?? bareUrl);
         const info = classifyUrl(rawUrl, { cwd, resolveLocalUrl });
         if (!info) return m;
         const inner = esc(label).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');

@@ -682,6 +682,15 @@ export function lastTurnsWithMeta(file, adapter, maxBytes = 2 * 1024 * 1024) {
         touchTurnMeta(t, ev, ts);
         continue;
       }
+      const phase = typeof ev.phase === 'string' && ev.phase ? ev.phase : '';
+      if (phase) {
+        if (!Array.isArray(t.textPhases)) {
+          t.textPhases = t.texts.map(() => '');
+        }
+        t.textPhases.push(phase);
+      } else if (Array.isArray(t.textPhases)) {
+        t.textPhases.push('');
+      }
       t.texts.push(ev.text);
       touchTurnMeta(t, ev, ts);
     } else if (ev.type === 'turn_end' && current) {

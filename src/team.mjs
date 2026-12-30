@@ -645,6 +645,10 @@ export class TeamCoordinator extends EventEmitter {
     this.supervisorWriteHistory = new Map(); // projectId -> Array<{ ts, count }>
     this.data = { version: 1, teams: {}, sessionAutoruns: {}, manualModelOverrides: [] };
     this.wakeupBuffers = new Map(); // projectId -> { timer, events: [] }
+    this.pendingNotices = new Map(); // projectId -> Array<notice>
+    this.supervisorObservations = new Map(); // projectId -> { inspectedWorkers, retiredWorkers, handledTasks, observedCouncils, observedCouncilLsAt }
+    this.idleFlushTimers = new Map(); // projectId -> timer
+    this.flushingIdleProjects = new Set(); // projectId currently inside flushSupervisorPendingOnIdle
     this.eventWaiters = new Map(); // projectId -> Set<{ resolve, timer, cleanup, signal }>
     this.eventSeq = new Map(); // projectId -> monotonic event seq
     this.recentEvents = new Map(); // projectId -> Array<event> (ring buffer for --since)
@@ -749,6 +753,50 @@ export class TeamCoordinator extends EventEmitter {
     if (!clean) return;
     if (active) this.pendingSupervisorNames.add(clean);
     else this.pendingSupervisorNames.delete(clean);
+  }
+
+  isCurrentProjectSupervisor(session, team) {
+    if (!session || !team || !team.supervisorId) return false;
+    const supId = String(team.supervisorId);
+    const sid = sessionProjectIdentity(session);
+    if (sid && sid === supId) return true;
+    if (session.key && String(session.key) === supId) return true;
+    if (session.logicalId && String(session.logicalId) === supId) return true;
+    return false;
+  }
+
+  isActiveSupervisorWaiter(w, team) {
+    if (!w || w.signal?.aborted || w.observerOnly) return false;
+    return Boolean(w.callerSession && this.isCurrentProjectSupervisor(w.callerSession, team));
+  }
+
+  revokeStaleSupervisorWaiters(projectId, team = this.data.teams[projectId]) {
+    const waiters = this.eventWaiters.get(projectId);
+    if (!waiters || !waiters.size) return 0;
+    const project = this.projectStore?.get?.(projectId);
+    const lastSeq = this.eventSeq.get(projectId) || 0;
+    let revoked = 0;
+    for (const w of [...waiters]) {
+      if (w.signal?.aborted) {
+        w.cleanup();
+        continue;
+      }
+      if (!w.observerOnly && !this.isActiveSupervisorWaiter(w, team)) {
+        w.cleanup();
+        w.resolve({
+          ok: true,
+          projectId,
+          projectName: project?.name || '',
+          superseded: true,
+          outOfBand: true,
+          lastSeq,
+          events: [],
+          snapshot: this.buildWaitSnapshot(projectId),
+        });
+        revoked += 1;
+      }
+    }
+    return revoked;
   }
 
   isLeadSession(session, teamHint = null) {
@@ -1566,6 +1614,10 @@ export class TeamCoordinator extends EventEmitter {
   close() {
     for (const buf of this.wakeupBuffers.values()) clearTimeout(buf.timer);
     this.wakeupBuffers.clear();
+    for (const t of this.idleFlushTimers.values()) clearTimeout(t);
+    this.idleFlushTimers.clear();
+    this.pendingNotices.clear();
+    this.supervisorObservations.clear();
     for (const waiters of this.eventWaiters.values()) {
       for (const w of waiters) {
         w.cleanup();
@@ -2097,6 +2149,7 @@ export class TeamCoordinator extends EventEmitter {
     if (!sessionRef) {
       clearOldSupervisorRole('');
       team.supervisorId = '';
+      this.revokeStaleSupervisorWaiters(project.id, team);
       this.pushFeed(team, { type: 'supervisor', from: 'user', text: '已取消项目主管指定' });
       this.changed(project.id);
       return this.snapshotProject(project.id);
@@ -2115,6 +2168,7 @@ export class TeamCoordinator extends EventEmitter {
     const sid = sessionProjectIdentity(session);
     clearOldSupervisorRole(sid);
     team.supervisorId = sid;
+    this.revokeStaleSupervisorWaiters(project.id, team);
     this.manualModelOverrides.delete(sid);
     this.data.manualModelOverrides = [...this.manualModelOverrides];
     this.ensureMemberRecord(team, session, {
@@ -2210,6 +2264,7 @@ export class TeamCoordinator extends EventEmitter {
         team.members[prevSupervisorId].role = 'Worker';
       }
       team.supervisorId = sid;
+      this.revokeStaleSupervisorWaiters(project.id, team);
       this.ensureMemberRecord(team, live, {
         role: 'Supervisor',
         humanTakeover: false,
@@ -2583,19 +2638,26 @@ export class TeamCoordinator extends EventEmitter {
     if (!found) return;
     const { projectId, team, sid } = found;
     if (sid === team.supervisorId) {
-      // If Supervisor events were buffered while Lead was working, flush them cleanly!
+      // Prune anything the Supervisor already inspected/retired/handled/read while busy,
+      // then deliver surviving notices in seq order followed by one batched [TEAM EVENT].
+      this.pruneObservedSupervisorItems(projectId);
       const buf = this.wakeupBuffers.get(projectId);
-      if (buf && buf.events.length) {
+      const notices = this.pendingNotices.get(projectId);
+      if ((buf && buf.events.length) || (notices && notices.length)) {
         const baseDelay = Number.isFinite(Number(team.wakeupDebounceMs)) ? Math.max(0, Number(team.wakeupDebounceMs)) : this.defaultDebounceMs;
         const recentWait = (Date.now() - (this.lastWaitAt.get(projectId) || 0)) < 120_000;
         const graceMs = this.eventWaiters.get(projectId)?.size
           ? Math.min(baseDelay, 50)
           : (recentWait ? Math.max(baseDelay, 1800) : Math.min(baseDelay, 15));
-        if (buf.timer) clearTimeout(buf.timer);
-        buf.timer = setTimeout(() => {
-          this.flushSupervisorWakeup(projectId).catch((err) => log('warn', 'team.wakeup_idle', { projectId, message: err.message }));
+        const prevTimer = this.idleFlushTimers.get(projectId);
+        if (prevTimer) clearTimeout(prevTimer);
+        if (buf?.timer) { clearTimeout(buf.timer); buf.timer = null; }
+        const timer = setTimeout(() => {
+          this.idleFlushTimers.delete(projectId);
+          this.flushSupervisorPendingOnIdle(projectId).catch((err) => log('warn', 'team.wakeup_idle', { projectId, message: err.message }));
         }, graceMs);
-        buf.timer.unref?.();
+        timer.unref?.();
+        this.idleFlushTimers.set(projectId, timer);
       }
       return;
     }
@@ -3099,7 +3161,7 @@ export class TeamCoordinator extends EventEmitter {
     return true;
   }
 
-  async retireWorker(projectId, workerRef, { reason = '', force = false, auto = false, actor = 'Supervisor', allowStaleTasks = false } = {}) {
+  async retireWorker(projectId, workerRef, { reason = '', force = false, auto = false, actor = 'Supervisor', allowStaleTasks = false, callerSession = null } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     // Strict lookup: NEVER fuzzy-match and accidentally kill a sibling session (e.g. s0-w1 -> s0-w10)!
@@ -3248,6 +3310,11 @@ export class TeamCoordinator extends EventEmitter {
       text: `回收临时 Worker ${member.name}（${cleanReason}；${resumable ? `已保存历史 ${member.agent}:${member.conversationId.slice(0, 8)}，后续需要可自动 resume` : '后续需要可重新拉起'}）`,
     });
     this.changed(project.id);
+    if (!auto && callerSession) {
+      const retiredTasks = member.lastAssignedTaskId ? [member.lastAssignedTaskId] : [];
+      const retireObs = { kind: 'retire', workerName: member.name, taskIds: retiredTasks };
+      this.markSupervisorObserved(project.id, callerSession, retireObs);
+    }
     return {
       ok: true,
       projectId: project.id,
@@ -3687,7 +3754,7 @@ export class TeamCoordinator extends EventEmitter {
     return { task, team: this.snapshotProject(project.id) };
   }
 
-  updateTask(projectId, taskId, patch = {}, { actor = 'user' } = {}) {
+  updateTask(projectId, taskId, patch = {}, { actor = 'user', callerSession = null } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const id = String(taskId || '').trim().toUpperCase();
     const task = team.tasks.find((t) => t.id.toUpperCase() === id);
@@ -3790,6 +3857,9 @@ export class TeamCoordinator extends EventEmitter {
       }
     }
     this.changed(project.id);
+    if (callerSession) {
+      this.markSupervisorObserved(project.id, callerSession, { kind: 'task_action', taskId: task.id });
+    }
     if (task.status === 'done' && prevStatus !== 'done') {
       this.notifyProjectContext(project.id, { reason: 'task_done', doneTaskDelta: 1 });
       void this.maybeTriggerAcceptanceCouncil(project.id).catch((err) => log('warn', 'team.auto_accept_update', { projectId: project.id, message: err.message }));
@@ -3797,7 +3867,7 @@ export class TeamCoordinator extends EventEmitter {
     return { task, unblocked: unblocked.map((x) => x.id), team: this.snapshotProject(project.id) };
   }
 
-  deleteTask(projectId, taskId) {
+  deleteTask(projectId, taskId, { callerSession = null } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const id = String(taskId || '').trim().toUpperCase();
     const idx = team.tasks.findIndex((t) => t.id.toUpperCase() === id);
@@ -3814,6 +3884,9 @@ export class TeamCoordinator extends EventEmitter {
     }
     this.pushFeed(team, { type: 'board', from: 'user', taskId: removed.id, text: `删除任务 ${removed.id}: ${removed.title}` });
     this.changed(project.id);
+    if (callerSession) {
+      this.markSupervisorObserved(project.id, callerSession, { kind: 'task_action', taskId: removed.id });
+    }
     return { removed, team: this.snapshotProject(project.id) };
   }
 
@@ -3847,6 +3920,11 @@ export class TeamCoordinator extends EventEmitter {
       if (!enabled) {
         const buf = this.wakeupBuffers.get(project.id);
         if (buf) { clearTimeout(buf.timer); this.wakeupBuffers.delete(project.id); }
+        const idleT = this.idleFlushTimers.get(project.id);
+        if (idleT && !this.pendingNotices.get(project.id)?.length) {
+          clearTimeout(idleT);
+          this.idleFlushTimers.delete(project.id);
+        }
         const waiters = this.eventWaiters.get(project.id);
         if (waiters && waiters.size) {
           const snap = this.buildWaitSnapshot(project.id);
@@ -4153,42 +4231,53 @@ export class TeamCoordinator extends EventEmitter {
 
   // ---- Dispatch / Report / Inspect / Ask-User ----
 
-  async assignTask({ projectId = '', workerRef, taskId = '', title = '', instruction = '', dispatchId = '', force = false, actor = '' } = {}) {
+  async assignTask({ projectId = '', workerRef, taskId = '', title = '', instruction = '', dispatchId = '', force = false, actor = '', callerSession = null } = {}) {
     const project = this.resolveProject({ projectRef: projectId, sessionRef: workerRef });
     const { team } = this.ensureTeam(project.id);
     const cleanDid = String(dispatchId || '').trim();
     if (!(this.inflightDispatchPromises instanceof Map)) this.inflightDispatchPromises = new Map();
     const didKey = cleanDid ? `${project.id}:${cleanDid}` : '';
+    let result;
     if (cleanDid) {
       // Check real in-flight promise FIRST so concurrent retries share the real outcome (never fake success on failure).
       const inflight = this.inflightDispatchPromises.get(didKey);
       if (inflight) {
         const res = await inflight;
-        return {
+        result = {
           ok: true,
           idempotent: true,
           task: res?.task || null,
           worker: res?.worker || res?.task?.assigneeName || workerRef,
           team: this.snapshotProject(project.id),
         };
-      }
-      const existingByDid = (team.tasks || []).find((t) => t && (t.dispatchId === cleanDid || t.pendingDispatchId === cleanDid));
-      if (existingByDid) {
-        this.markDispatchConsumedInMemory(team, cleanDid);
-        this.changed(project.id);
-        return { ok: true, idempotent: true, task: existingByDid, worker: existingByDid.assigneeName || workerRef, team: this.snapshotProject(project.id) };
-      }
-      const bodyPromise = this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
-      this.inflightDispatchPromises.set(didKey, bodyPromise);
-      try {
-        return await bodyPromise;
-      } finally {
-        if (this.inflightDispatchPromises.get(didKey) === bodyPromise) {
-          this.inflightDispatchPromises.delete(didKey);
+      } else {
+        const existingByDid = (team.tasks || []).find((t) => t && (t.dispatchId === cleanDid || t.pendingDispatchId === cleanDid));
+        if (existingByDid) {
+          this.markDispatchConsumedInMemory(team, cleanDid);
+          this.changed(project.id);
+          result = { ok: true, idempotent: true, task: existingByDid, worker: existingByDid.assigneeName || workerRef, team: this.snapshotProject(project.id) };
+        } else {
+          const bodyPromise = this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
+          this.inflightDispatchPromises.set(didKey, bodyPromise);
+          try {
+            result = await bodyPromise;
+          } finally {
+            if (this.inflightDispatchPromises.get(didKey) === bodyPromise) {
+              this.inflightDispatchPromises.delete(didKey);
+            }
+          }
         }
       }
+    } else {
+      result = await this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
     }
-    return this._assignTaskBody({ project, team, workerRef, taskId, title, instruction, cleanDid, force, actor });
+    if (callerSession && result?.ok !== false) {
+      const obsTaskId = result?.task?.id || taskId;
+      if (obsTaskId) {
+        this.markSupervisorObserved(project.id, callerSession, { kind: 'task_action', taskId: obsTaskId });
+      }
+    }
+    return result;
   }
 
   async _assignTaskBody({ project, team, workerRef, taskId = '', title = '', instruction = '', cleanDid = '', force = false, actor = '' }) {
@@ -4783,7 +4872,7 @@ export class TeamCoordinator extends EventEmitter {
     return { ok: true, projectId: project.id, task, status: normStatus, unblocked: unblocked.map((x) => x.id), wakeupScheduled, acceptanceCouncilOpened };
   }
 
-  async inspectWorker({ projectId = '', workerRef, turns = 2, screen = false, lines = 40 } = {}) {
+  async inspectWorker({ projectId = '', workerRef, turns = 2, screen = false, lines = 40, callerSession = null } = {}) {
     let scopedPid = '';
     if (projectId) {
       scopedPid = this.resolveProject({ projectRef: projectId }).id;
@@ -4812,6 +4901,9 @@ export class TeamCoordinator extends EventEmitter {
       screenText = String(cap || '').split('\n').slice(-lines).join('\n');
     }
     const transcriptSummary = readRecentTurnsSummary(worker, Math.max(1, Math.min(6, Number(turns) || 2)));
+    if (callerSession && pid) {
+      this.markSupervisorObserved(pid, callerSession, { kind: 'inspect', workerName: worker.name });
+    }
     return {
       ok: true,
       name: worker.name,
@@ -6010,7 +6102,7 @@ export class TeamCoordinator extends EventEmitter {
     return { ok: true, projectId: project.id, council, status: council.status, team: this.snapshotProject(project.id) };
   }
 
-  async respondCouncil(projectId, councilId, { response = '', escalate = false, actor = 'Supervisor' } = {}) {
+  async respondCouncil(projectId, councilId, { response = '', escalate = false, actor = 'Supervisor', callerSession = null } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const initialCouncil = this.findCouncil(team, councilId);
     if (!initialCouncil) throw new TeamError(404, `找不到商议议题: ${councilId || '(当前无活动议题)'}`);
@@ -6192,6 +6284,10 @@ export class TeamCoordinator extends EventEmitter {
           sessionKey: revLive?.key || council.reviewerKey || '',
         });
         this.changed(project.id);
+        if (callerSession) {
+          const respObs = { kind: 'council_respond', councilId: council.id, ts: now };
+          this.markSupervisorObserved(project.id, callerSession, respObs);
+        }
         return { ok: true, projectId: project.id, council, relaunchedReviewer: isOfflineReviewerRecovery, team: this.snapshotProject(project.id) };
       } finally {
         this.councilInflight.delete(council.id);
@@ -8482,10 +8578,268 @@ export class TeamCoordinator extends EventEmitter {
     };
   }
 
-  async deliverSupervisorNotice(projectId, supLive, { kind, workerName = '', taskId = '', status = '', summary = '', councilId = '', phase = '', dispatchId = '', fallbackText = '' } = {}) {
+  getSupervisorObservations(projectId) {
+    let obs = this.supervisorObservations.get(projectId);
+    if (!obs) {
+      obs = {
+        inspectedWorkers: new Map(), // lowerName -> ts
+        retiredWorkers: new Map(), // lowerName -> ts
+        handledTasks: new Map(), // TASK_ID -> ts
+        observedCouncils: new Map(), // councilId -> { ts, status, round }
+        observedCouncilLsAt: 0,
+      };
+      this.supervisorObservations.set(projectId, obs);
+    }
+    return obs;
+  }
+
+  markSupervisorObserved(projectId, callerSession, action = {}) {
+    if (!projectId || !callerSession || !action?.kind) return false;
+    const team = this.data.teams[projectId];
+    if (!team || !this.isCurrentProjectSupervisor(callerSession, team)) return false;
+    return this._recordObservation(projectId, action);
+  }
+
+  _recordObservation(projectId, action = {}) {
+    if (!projectId || !action?.kind) return false;
+    const team = this.data.teams[projectId];
+    if (!team) return false;
+    const obs = this.getSupervisorObservations(projectId);
+    const now = Number(action.ts) || Date.now();
+    const kind = String(action.kind).trim();
+    if (kind === 'inspect') {
+      const lower = String(action.workerName || '').trim().toLowerCase();
+      if (lower) obs.inspectedWorkers.set(lower, Math.max(obs.inspectedWorkers.get(lower) || 0, now));
+    } else if (kind === 'retire') {
+      const lower = String(action.workerName || '').trim().toLowerCase();
+      if (lower) obs.retiredWorkers.set(lower, Math.max(obs.retiredWorkers.get(lower) || 0, now));
+      for (const tidRaw of Array.isArray(action.taskIds) ? action.taskIds : []) {
+        const tid = String(tidRaw || '').trim().toUpperCase();
+        if (tid) obs.handledTasks.set(tid, Math.max(obs.handledTasks.get(tid) || 0, now));
+      }
+    } else if (kind === 'task_action') {
+      const tid = String(action.taskId || '').trim().toUpperCase();
+      if (tid) obs.handledTasks.set(tid, Math.max(obs.handledTasks.get(tid) || 0, now));
+    } else if (kind === 'council_show') {
+      const council = this.findCouncil(team, action.councilId);
+      if (council) {
+        const prev = obs.observedCouncils.get(council.id);
+        obs.observedCouncils.set(council.id, {
+          ts: Math.max(prev?.ts || 0, now),
+          status: council.status,
+          round: council.round,
+        });
+      }
+    } else if (kind === 'council_ls') {
+      obs.observedCouncilLsAt = Math.max(obs.observedCouncilLsAt || 0, now);
+    } else if (kind === 'council_respond') {
+      const cid = String(action.councilId || '').trim();
+      if (cid) {
+        const list = this.pendingNotices.get(projectId);
+        if (list?.length) {
+          const kept = list.filter((n) => !(n.councilId === cid && String(n.kind || '').toLowerCase() === 'council_revise' && (Number(n.ts) || 0) <= now));
+          if (kept.length) this.pendingNotices.set(projectId, kept);
+          else this.pendingNotices.delete(projectId);
+        }
+      }
+    } else {
+      return false;
+    }
+    this.pruneObservedSupervisorItems(projectId);
+    return true;
+  }
+
+  pruneObservedSupervisorItems(projectId) {
+    const obs = this.supervisorObservations.get(projectId);
+    if (!obs) return { prunedEvents: 0, prunedNotices: 0 };
+    const team = this.data.teams[projectId];
+    let prunedEvents = 0;
+    let prunedNotices = 0;
+
+    const buf = this.wakeupBuffers.get(projectId);
+    if (buf?.events?.length) {
+      const kept = buf.events.filter((ev) => {
+        if (!ev) return false;
+        const lower = String(ev.workerName || '').trim().toLowerCase();
+        const tid = String(ev.taskId || '').trim().toUpperCase();
+        const kind = String(ev.kind || '').trim().toLowerCase();
+        const evTs = Number(ev.ts) || 0;
+        const inspectedAt = lower ? (obs.inspectedWorkers.get(lower) || 0) : 0;
+        if (inspectedAt && evTs <= inspectedAt && (kind === 'report' || kind === 'turn_end' || kind === 'blocked')) {
+          prunedEvents += 1;
+          return false;
+        }
+        const retiredAt = lower ? (obs.retiredWorkers.get(lower) || 0) : 0;
+        if (retiredAt && evTs <= retiredAt && (kind === 'report' || kind === 'turn_end' || kind === 'blocked' || kind === 'unblocked')) {
+          prunedEvents += 1;
+          return false;
+        }
+        const handledAt = tid ? (obs.handledTasks.get(tid) || 0) : 0;
+        if (handledAt && evTs <= handledAt && (kind === 'report' || kind === 'turn_end')) {
+          prunedEvents += 1;
+          return false;
+        }
+        return true;
+      });
+      if (kept.length) {
+        buf.events = kept;
+      } else {
+        if (buf.timer) clearTimeout(buf.timer);
+        this.wakeupBuffers.delete(projectId);
+      }
+    }
+
+    const notices = this.pendingNotices.get(projectId);
+    if (notices?.length) {
+      const kept = notices.filter((n) => {
+        if (!n) return false;
+        const cid = String(n.councilId || '').trim();
+        const nKind = String(n.kind || '').trim().toLowerCase();
+        const nTs = Number(n.ts) || 0;
+        const rec = cid ? obs.observedCouncils.get(cid) : null;
+        if (rec && nTs <= rec.ts) {
+          if (nKind === 'council_approved' || nKind === 'council_accepted') {
+            const recSt = String(rec.status || '').toLowerCase();
+            if (!recSt || recSt === String(n.status || '').toLowerCase() || ['approved', 'accepted', 'rejected', 'cancelled'].includes(recSt)) {
+              prunedNotices += 1;
+              return false;
+            }
+          }
+          if (nKind === 'council_revise') {
+            if (n.round == null || rec.round == null || Number(n.round) <= Number(rec.round)) {
+              prunedNotices += 1;
+              return false;
+            }
+          }
+        }
+        // `council ls` truncates revise rationale, so it may ONLY prune closed approvals, NEVER unread revise!
+        if (obs.observedCouncilLsAt && nTs <= obs.observedCouncilLsAt && (nKind === 'council_approved' || nKind === 'council_accepted')) {
+          const c = cid && team ? this.findCouncil(team, cid) : null;
+          if (c && ['approved', 'accepted', 'rejected', 'cancelled'].includes(String(c.status || '').toLowerCase())) {
+            prunedNotices += 1;
+            return false;
+          }
+        }
+        return true;
+      });
+      if (kept.length) this.pendingNotices.set(projectId, kept);
+      else this.pendingNotices.delete(projectId);
+    }
+
+    return { prunedEvents, prunedNotices };
+  }
+
+  scheduleIdleFlushRetry(projectId, team = this.data.teams[projectId]) {
+    if (!team?.supervisorId) return;
+    if (this.idleFlushTimers.has(projectId)) return;
+    const baseDelay = Number.isFinite(Number(team.wakeupDebounceMs)) ? Math.max(0, Number(team.wakeupDebounceMs)) : this.defaultDebounceMs;
+    const delayMs = Math.max(baseDelay, 15000);
+    const timer = setTimeout(() => {
+      this.idleFlushTimers.delete(projectId);
+      this.flushSupervisorPendingOnIdle(projectId).catch((err) => log('warn', 'team.wakeup_idle_retry', { projectId, message: err.message }));
+    }, delayMs);
+    timer.unref?.();
+    this.idleFlushTimers.set(projectId, timer);
+  }
+
+  async flushSupervisorPendingOnIdle(projectId) {
+    if (this.flushingIdleProjects.has(projectId)) return { ok: false, skipped: true, busy: true };
+    this.flushingIdleProjects.add(projectId);
+    try {
+      let noticesDelivered = 0;
+      while (true) {
+        this.pruneObservedSupervisorItems(projectId);
+        const held = this.pendingNotices.get(projectId);
+        if (!held?.length) break;
+
+        const liveTeam = this.data.teams[projectId];
+        if (!liveTeam || !liveTeam.supervisorId) return { ok: noticesDelivered > 0, skipped: noticesDelivered === 0, noticesDelivered };
+
+        // Out-of-band priority: if an active verified current supervisor waiter is attached, hand off all remaining notices cleanly.
+        const waiters = this.eventWaiters.get(projectId);
+        const activeWaiters = waiters ? [...waiters].filter((w) => !w.signal?.aborted) : [];
+        const supWaiters = activeWaiters.filter((w) => this.isActiveSupervisorWaiter(w, liveTeam));
+        if (supWaiters.length > 0) {
+          const sorted = [...held].sort((a, b) => (Number(a.ev?.seq) || 0) - (Number(b.ev?.seq) || 0));
+          const project = this.projectStore?.get?.(projectId);
+          const events = sorted.map((n) => n.ev).filter(Boolean);
+          const lastSeq = events.at(-1)?.seq || this.eventSeq.get(projectId) || 0;
+          const snapshot = this.buildWaitSnapshot(projectId);
+          this.pendingNotices.delete(projectId);
+          for (const w of activeWaiters) {
+            w.cleanup();
+            w.resolve({
+              ok: true,
+              projectId,
+              projectName: project?.name || '',
+              timeout: false,
+              outOfBand: true,
+              lastSeq,
+              events,
+              snapshot,
+            });
+          }
+          noticesDelivered += sorted.length;
+          break;
+        }
+
+        const liveSup = this.findLiveSessionByIdOrRef(liveTeam.supervisorId, { allowFuzzy: false });
+        if (!liveSup || liveSup.status === 'working' || this.handoffGuard?.(liveSup)) {
+          this.scheduleIdleFlushRetry(projectId, liveTeam);
+          break;
+        }
+
+        // Pop ONLY the lowest-seq item so remaining notices stay in pendingNotices
+        // for live pruning (markSupervisorObserved) or waiter handoff during await this.deliver().
+        const sorted = [...held].sort((a, b) => (Number(a.ev?.seq) || 0) - (Number(b.ev?.seq) || 0));
+        const nextItem = sorted.shift();
+        if (sorted.length) this.pendingNotices.set(projectId, sorted);
+        else this.pendingNotices.delete(projectId);
+
+        const driftAdvice = this.consumeSupervisorDriftAdvice(projectId);
+        const withAdvice = driftAdvice ? `${nextItem.fallbackText}\n${driftAdvice}` : nextItem.fallbackText;
+        const taggedText = (nextItem.dispatchId && !String(withAdvice).includes(`[DISPATCH_ID: ${nextItem.dispatchId}]`))
+          ? `[DISPATCH_ID: ${nextItem.dispatchId}]\n${withAdvice}`
+          : withAdvice;
+
+        let deliveredOk = false;
+        try {
+          const res = await this.deliver(liveSup, taggedText);
+          deliveredOk = !(res === false || (res && typeof res === 'object' && res.ok === false));
+        } catch {
+          deliveredOk = false;
+        }
+        if (!deliveredOk) {
+          const cur = this.pendingNotices.get(projectId) || [];
+          this.pendingNotices.set(projectId, [nextItem, ...cur]);
+          this.scheduleIdleFlushRetry(projectId, this.data.teams[projectId] || liveTeam);
+          break;
+        }
+        noticesDelivered += 1;
+      }
+
+      let wakeRes = null;
+      this.pruneObservedSupervisorItems(projectId);
+      const finalTeam = this.data.teams[projectId];
+      if (finalTeam?.autoDispatch && finalTeam.supervisorId) {
+        const finalSup = this.findLiveSessionByIdOrRef(finalTeam.supervisorId, { allowFuzzy: false });
+        if (finalSup && finalSup.status !== 'working' && !this.handoffGuard?.(finalSup)) {
+          const buf = this.wakeupBuffers.get(projectId);
+          if (buf?.events?.length) {
+            wakeRes = await this.flushSupervisorWakeup(projectId);
+          }
+        }
+      }
+      return { ok: true, noticesDelivered, wakeup: wakeRes };
+    } finally {
+      this.flushingIdleProjects.delete(projectId);
+    }
+  }
+
+  async deliverSupervisorNotice(projectId, supLive, { kind, workerName = '', taskId = '', status = '', summary = '', councilId = '', phase = '', dispatchId = '', fallbackText = '', round } = {}) {
     const project = this.projectStore?.get?.(projectId);
     const team = this.data.teams[projectId] || null;
-    const isTargetSupervisor = !supLive || (Boolean(team?.supervisorId) && this.isLeadSession(supLive, team));
+    const isTargetSupervisor = !supLive || this.isCurrentProjectSupervisor(supLive, team);
     const ev = this.recordSupervisorEvent(projectId, { kind, workerName, taskId, status, summary, councilId, phase, dispatchId });
     // During interactive handoff, buffer Supervisor notices instead of polluting old Leader draft/Q&A or dropping events.
     if (isTargetSupervisor && (this.isProjectHandingOff(projectId) || (supLive && this.handoffGuard?.(supLive)))) {
@@ -8499,7 +8853,7 @@ export class TeamCoordinator extends EventEmitter {
         const snapshot = this.buildWaitSnapshot(project.id);
         let supervisorNotified = false;
         for (const w of active) {
-          if (!w.observerOnly) supervisorNotified = true;
+          if (this.isActiveSupervisorWaiter(w, team)) supervisorNotified = true;
           w.cleanup();
           w.resolve({
             ok: true,
@@ -8514,6 +8868,36 @@ export class TeamCoordinator extends EventEmitter {
         }
         if (supervisorNotified) return { ok: true, outOfBand: true };
       }
+    }
+    const isImmediateHumanNotice = kind === 'council_human_approved'
+      || kind === 'council_human_rejected'
+      || kind === 'autorun_started'
+      || kind === 'autorun_updated'
+      || kind === 'autorun_resumed';
+    if (isTargetSupervisor && supLive && supLive.status === 'working' && fallbackText && !isImmediateHumanNotice) {
+      const council = councilId && team ? this.findCouncil(team, councilId) : null;
+      const evRound = round ?? (council ? council.round : undefined);
+      let list = this.pendingNotices.get(projectId);
+      if (!list) {
+        list = [];
+        this.pendingNotices.set(projectId, list);
+      }
+      if (councilId && kind) {
+        const idx = list.findIndex((n) => n.councilId === councilId && n.kind === kind);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      list.push({
+        ev,
+        fallbackText,
+        dispatchId,
+        councilId,
+        kind,
+        status: status || council?.status || '',
+        round: evRound,
+        ts: ev.ts || Date.now(),
+      });
+      this.scheduleIdleFlushRetry(projectId, team);
+      return { ok: true, heldWhileWorking: true, seq: ev.seq };
     }
     if (supLive && fallbackText) {
       const driftAdvice = isTargetSupervisor ? this.consumeSupervisorDriftAdvice(projectId) : '';
@@ -8562,17 +8946,38 @@ export class TeamCoordinator extends EventEmitter {
   // Out-of-band reactive event subscription (`fmuxctl team wait`):
   // Allows an agent (e.g. agy background run_command) to sleep and wake up natively when team events arrive,
   // with ZERO tmux keystroke injection and ZERO noise in the human chat transcript.
-  waitSupervisorEvents(projectId, { timeoutMs = 1800000, since = 0, sessionRef = '', signal = null } = {}) {
+  waitSupervisorEvents(projectId, { timeoutMs = 1800000, since = 0, sessionRef = '', callerSession, signal = null } = {}) {
     const { project, team } = this.ensureTeam(projectId);
     const lastSeq = this.eventSeq.get(project.id) || 0;
-    // Track supervisor out-of-band lease only when caller isn't clearly a non-supervisor worker
-    const caller = sessionRef ? this.findLiveSessionByIdOrRef(sessionRef, { allowFuzzy: false }) : null;
-    const callerSid = caller ? sessionProjectIdentity(caller) : '';
-    const isNonSupervisorWorker = Boolean(callerSid && team.supervisorId && callerSid !== team.supervisorId);
-    if (!isNonSupervisorWorker) {
+    // Only a verified supervisor session of this project may consume unread events/notices or update lastWaitAt.
+    const hasExplicitCallerSession = callerSession !== undefined;
+    const resolvedCaller = hasExplicitCallerSession
+      ? callerSession
+      : (sessionRef ? this.findLiveSessionByIdOrRef(sessionRef, { allowFuzzy: false }) : null);
+    const isVerifiedSupervisor = Boolean(resolvedCaller && this.isCurrentProjectSupervisor(resolvedCaller, team));
+    const isObserverOnly = !isVerifiedSupervisor;
+    if (isVerifiedSupervisor) {
       this.lastWaitAt.set(project.id, Date.now());
     }
     if (team.autoDispatch === false) {
+      let minUnreadSeq = Infinity;
+      const heldList = this.pendingNotices.get(project.id);
+      if (heldList?.length) {
+        for (const n of heldList) {
+          const s = Number(n?.ev?.seq);
+          if (Number.isFinite(s) && s > 0 && s < minUnreadSeq) minUnreadSeq = s;
+        }
+      }
+      const existingBuf = this.wakeupBuffers.get(project.id);
+      if (existingBuf?.events?.length) {
+        for (const ev of existingBuf.events) {
+          const s = Number(ev?.seq);
+          if (Number.isFinite(s) && s > 0 && s < minUnreadSeq) minUnreadSeq = s;
+        }
+      }
+      const pausedLastSeq = Number.isFinite(minUnreadSeq)
+        ? Math.min(lastSeq, minUnreadSeq - 1)
+        : lastSeq;
       return Promise.resolve({
         ok: true,
         projectId: project.id,
@@ -8580,7 +8985,7 @@ export class TeamCoordinator extends EventEmitter {
         paused: true,
         timeout: false,
         outOfBand: true,
-        lastSeq,
+        lastSeq: pausedLastSeq,
         events: [],
         snapshot: this.buildWaitSnapshot(project.id),
       });
@@ -8588,15 +8993,28 @@ export class TeamCoordinator extends EventEmitter {
     // P1 #29: Merge buffered events and recent history (seq > sinceNum), deduplicate by seq, sort ascending,
     // and advance lastSeq ONLY to the last continuously delivered event (never jump over direct-delivered events!).
     const sinceNum = Number(since) || 0;
+    if (isVerifiedSupervisor && sinceNum > 0) {
+      const heldList = this.pendingNotices.get(project.id);
+      if (heldList?.length) {
+        const kept = heldList.filter((n) => {
+          const s = Number(n.ev?.seq);
+          return !Number.isFinite(s) || s > sinceNum;
+        });
+        if (kept.length) this.pendingNotices.set(project.id, kept);
+        else this.pendingNotices.delete(project.id);
+      }
+    }
     const existing = this.wakeupBuffers.get(project.id);
     const bufferedEvents = existing?.events?.length ? [...existing.events] : [];
+    const heldNotices = isVerifiedSupervisor ? (this.pendingNotices.get(project.id) || []) : [];
+    const noticeEvents = heldNotices.map((n) => n.ev).filter(Boolean);
     const missedEvents = sinceNum > 0
       ? (this.recentEvents.get(project.id) || []).filter((e) => e && Number(e.seq) > sinceNum)
       : [];
-    if (bufferedEvents.length || missedEvents.length) {
+    if (bufferedEvents.length || noticeEvents.length || missedEvents.length) {
       const bySeq = new Map();
       const unsequenced = [];
-      for (const ev of [...missedEvents, ...bufferedEvents]) {
+      for (const ev of [...missedEvents, ...noticeEvents, ...bufferedEvents]) {
         if (!ev) continue;
         const s = Number(ev.seq);
         if (Number.isFinite(s) && s > 0) {
@@ -8609,9 +9027,14 @@ export class TeamCoordinator extends EventEmitter {
       }
       const merged = [...[...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, ev]) => ev), ...unsequenced];
       if (merged.length) {
-        if (existing && !isNonSupervisorWorker) {
-          clearTimeout(existing.timer);
-          this.wakeupBuffers.delete(project.id);
+        if (isVerifiedSupervisor) {
+          if (existing) {
+            clearTimeout(existing.timer);
+            this.wakeupBuffers.delete(project.id);
+          }
+          if (heldNotices.length) {
+            this.pendingNotices.delete(project.id);
+          }
         }
         let contiguousSeq = sinceNum;
         for (const ev of merged) {
@@ -8671,7 +9094,9 @@ export class TeamCoordinator extends EventEmitter {
         resolve,
         timer,
         signal,
-        observerOnly: isNonSupervisorWorker,
+        observerOnly: isObserverOnly,
+        callerSession: isVerifiedSupervisor ? resolvedCaller : null,
+        callerSid: isVerifiedSupervisor ? sessionProjectIdentity(resolvedCaller) : '',
         cleanup: () => {
           clearTimeout(timer);
           if (signal) signal.removeEventListener?.('abort', onAbort);
@@ -8684,7 +9109,7 @@ export class TeamCoordinator extends EventEmitter {
     });
   }
 
-  async flushSupervisorWakeup(projectId) {
+  async flushSupervisorWakeup(projectId, opts = {}) {
     const buf = this.wakeupBuffers.get(projectId);
     if (!buf) return { ok: false, skipped: true };
     clearTimeout(buf.timer);
@@ -8723,7 +9148,7 @@ export class TeamCoordinator extends EventEmitter {
       const lastSeq = events.at(-1)?.seq || this.eventSeq.get(project.id) || 0;
       let supervisorNotified = false;
       for (const w of activeWaiters) {
-        if (!w.observerOnly) supervisorNotified = true;
+        if (this.isActiveSupervisorWaiter(w, team)) supervisorNotified = true;
         w.cleanup();
         w.resolve({
           ok: true,
@@ -8748,6 +9173,20 @@ export class TeamCoordinator extends EventEmitter {
       log('warn', 'team.wakeup_offline', { projectId, batchId, supervisorId: team.supervisorId });
       scheduleRetry('supervisor_offline');
       return { ok: false, batchId, reason: 'supervisor_offline' };
+    }
+
+    if (sup.status === 'working' && !opts.forceWhileWorking) {
+      const curBuf = this.wakeupBuffers.get(projectId);
+      if (curBuf) {
+        const baseDelay = Number.isFinite(Number(team.wakeupDebounceMs)) ? Math.max(0, Number(team.wakeupDebounceMs)) : this.defaultDebounceMs;
+        const recheckMs = Math.max(baseDelay, 15000);
+        if (curBuf.timer) clearTimeout(curBuf.timer);
+        curBuf.timer = setTimeout(() => {
+          this.flushSupervisorWakeup(projectId).catch((err) => log('warn', 'team.wakeup_recheck', { projectId, message: err.message }));
+        }, recheckMs);
+        curBuf.timer.unref?.();
+      }
+      return { ok: true, heldWhileWorking: true, count: events.length };
     }
 
     const lines = [

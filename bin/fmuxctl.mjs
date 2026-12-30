@@ -539,10 +539,23 @@ async function main() {
       if (sub === 'council') {
         const op = args.shift() || 'ls';
         if (op === 'ls' || op === 'status') {
-          const snap = await call('team.status', { project, cwd });
+          const snap = await call('team.status', { project, cwd, view: 'council_ls' });
           if (json) return console.log(JSON.stringify(snap.councils || [], null, 2));
           for (const c of snap.councils || []) {
             console.log(`${c.id} [${String(c.status).toUpperCase().padEnd(9)}] R${c.round}/${c.maxRounds} (${c.reviewerModel}) ${c.topic}`);
+          }
+          return undefined;
+        }
+        if (op === 'show') {
+          const cid = args.shift() || '';
+          if (!cid) throw new Error('usage: fmuxctl team council show <councilId>');
+          const snap = await call('team.status', { project, cwd, view: 'council_show', councilId: cid });
+          const council = (snap.councils || []).find((c) => c.id === cid) || null;
+          if (!council) throw new Error(`找不到商议议题: ${cid}`);
+          if (json) return console.log(JSON.stringify(council, null, 2));
+          console.log(`${council.id} [${String(council.status).toUpperCase()}] R${council.round}/${council.maxRounds} (${council.reviewerModel}) ${council.topic}`);
+          for (const t of council.turns || []) {
+            console.log(`\n[R${t.round} ${t.role}${t.verdict ? `:${t.verdict}` : ''} ${t.actor || ''}]\n${t.content || ''}`);
           }
           return undefined;
         }
@@ -581,7 +594,7 @@ async function main() {
           const note = args.join(' ');
           return printAck(await call('team.council.decide', { project, cwd, sessionRef: envSession, councilId, decision: op, note }));
         }
-        throw new Error('usage: fmuxctl team council ls|open|verdict|respond|escalate|approve|reject');
+        throw new Error('usage: fmuxctl team council ls|show|open|verdict|respond|escalate|approve|reject');
       }
       if (sub === 'ledger') {
         const op = args.shift() || 'ls';

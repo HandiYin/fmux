@@ -1587,6 +1587,18 @@ function wireTurnButtons(root) {
       }
     };
   });
+  root.querySelectorAll('details.commentary-box[data-comkey]').forEach((det) => {
+    det.ontoggle = () => {
+      const k = det.dataset.comkey;
+      if (!k) return;
+      if (det.open) {
+        chatScroll.sticky = false;
+        state.expandedSysTurns.add(k);
+      } else {
+        state.expandedSysTurns.delete(k);
+      }
+    };
+  });
   root.querySelectorAll('.code-copy').forEach((btn) => {
     btn.onclick = () => {
       const pre = btn.closest('.code-frame')?.querySelector('pre');
@@ -1854,6 +1866,24 @@ function resolveTurnFold(info, turn) {
   return { foldWholeTurn: Boolean(info.foldWholeTurn), foldPromptOnly: Boolean(info.foldPromptOnly) };
 }
 
+function splitTurnTexts(turn, { isStreaming = false } = {}) {
+  const texts = Array.isArray(turn?.texts) ? turn.texts : [];
+  const phases = turn?.textPhases;
+  if (!Array.isArray(phases) || phases.length !== texts.length || !phases.some((p) => p === 'commentary')) {
+    return { commentaries: [], mainTexts: texts };
+  }
+  const commentaries = [];
+  const finals = [];
+  for (let idx = 0; idx < texts.length; idx++) {
+    if (phases[idx] === 'commentary') commentaries.push(texts[idx]);
+    else finals.push(texts[idx]);
+  }
+  if (finals.length > 0) {
+    return { commentaries, mainTexts: finals };
+  }
+  return { commentaries: commentaries.slice(0, -1), mainTexts: commentaries.slice(-1) };
+}
+
 function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTurns = 0) {
   const isReviewer = Boolean(s?.team?.isReviewer);
   const rawInfo = classifyChatPrompt(t.prompt, { isReviewer });
@@ -1897,11 +1927,27 @@ function buildTurnHtml(s, t, i, isLast, isTurnActive, pend, stopNote, omittedTur
       `<div class="tool-row"><span class="tool-name">⚙ ${esc(tl.name)}</span><span class="tool-sum">${esc(tl.summary)}</span></div>`).join('');
     traceParts.push(`<div class="tools-list">${rows}</div>`);
   }
+  const isStreamingTurn = !t.done && isLast && isTurnActive;
+  const { commentaries, mainTexts } = splitTurnTexts(t, { isStreaming: isStreamingTurn });
+  if (commentaries.length > 0) {
+    const comKey = `com:${sysKey}`;
+    const comOpen = state.expandedSysTurns.has(comKey);
+    const lastCom = String(commentaries[commentaries.length - 1] || '').replace(/\s+/g, ' ').trim();
+    const preview = lastCom.length > 96 ? `${lastCom.slice(0, 96)}…` : lastCom;
+    const bodyHtml = commentaries.map((txt) => `<div class="commentary-item">${renderMarkdown(txt, 0, { cwd: s.cwd || '' })}</div>`).join('');
+    traceParts.push(
+      `<details class="commentary-box" data-comkey="${esc(comKey)}"${comOpen ? ' open' : ''}>`
+      + `<summary><span class="commentary-label">▸ 过程播报 · ${commentaries.length} 段</span>`
+      + (preview ? `<span class="commentary-preview">${esc(preview)}</span>` : '')
+      + `</summary>`
+      + `<div class="commentary-body">${bodyHtml}</div>`
+      + `</details>`
+    );
+  }
   if (traceParts.length) chunks.push(`<div class="trace-wrap">${traceParts.join('')}</div>`);
-  if (t.texts?.length) {
-    const fullText = t.texts.join('\n\n');
+  if (mainTexts.length) {
+    const fullText = mainTexts.join('\n\n');
     const turnBadge = t.done ? 'DONE' : (isLast && isTurnActive ? 'STREAMING' : 'STOPPED');
-    const isStreamingTurn = !t.done && isLast && isTurnActive;
     const speakerSvg = '<svg class="v-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 6h3l4-3v10l-4-3H2zM11.6 5.4a3.6 3.6 0 0 1 0 5.2M13.5 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>';
     chunks.push(`<div class="msg-bot-wrap" data-raw="${esc(fullText)}"${isStreamingTurn ? ' data-streaming="1"' : ''}><div class="msg-bot-head"><span>${esc((KIND_LABEL[s.kind] || s.kind).toUpperCase())} // ${esc(s.model || 'RESPONSE')}<span class="hl-status"></span></span><span class="msg-bot-head-right"><button type="button" class="copy-msg-btn" title="复制本条回复 Markdown">COPY</button><button type="button" class="tts-msg-btn" title="朗读此条回复（DeepSeek 官方 TTS）">${speakerSvg}</button><span>${turnBadge}</span></span></div><div class="msg-bot-body">${renderMarkdown(fullText, 0, { cwd: s.cwd || '' })}</div></div>`);
   }
@@ -3787,8 +3833,9 @@ async function executeKillSession(s) {
     state.drafts.delete(s.key);
     state.councilArmedKeys.delete(s.key);
     const sysPrefix = `${s.key}:`;
+    const comPrefix = `com:${sysPrefix}`;
     for (const k of [...state.expandedSysTurns]) {
-      if (k.startsWith(sysPrefix)) state.expandedSysTurns.delete(k);
+      if (k.startsWith(sysPrefix) || k.startsWith(comPrefix)) state.expandedSysTurns.delete(k);
     }
     state.stoppedKeys.delete(s.key);
     state.lastTurnCount.delete(s.key);

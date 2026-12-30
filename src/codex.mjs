@@ -28,7 +28,7 @@ function isPathSegment(seg) {
 function isPercentSegment(seg) {
   const s = String(seg || '').trim();
   return /^\d+(?:\.\d+)?%\s*(?:left|used|remaining|context(?:\s+left)?)?$/i.test(s)
-    || /^(?:context|weekly|5h|daily)\b.*\d+(?:\.\d+)?%$/i.test(s);
+    || /^(?:context|weekly|5h|daily)\b.*\d+(?:\.\d+)?%(?:\s*(?:left|used|remaining|context(?:\s+left)?))?$/i.test(s);
 }
 
 function isSpeedSegment(seg) {
@@ -219,10 +219,13 @@ export function parseCodexStatusBar(screen) {
     if (segments.length < 2) continue;
 
     const head = segments[0];
-    const headMatch = head.match(/^([a-z0-9][a-z0-9._-]{1,48})(?:\s+\(?(minimal|low|medium|high|xhigh|max|ultra|persistent)\)?)?$/i);
+    const headMatch = head.match(/^((?:gpt-\d+(?:\.\d+)*(?:\s+(?!(?:minimal|low|medium|high|xhigh|max|ultra|persistent)\b)[a-z][a-z0-9._-]{0,24})+)|[a-z0-9][a-z0-9._-]{1,48})(?:\s+\(?(minimal|low|medium|high|xhigh|max|ultra|persistent)\)?)?$/i);
     if (!headMatch) continue;
 
-    const family = headMatch[1];
+    const rawFamily = headMatch[1].trim();
+    const family = /\s/.test(rawFamily)
+      ? rawFamily.toLowerCase().replace(/\s+/g, '-')
+      : rawFamily;
     if (!isValidCodexModelSlug(family)) continue;
 
     let effort = headMatch[2] ? headMatch[2].toLowerCase() : '';

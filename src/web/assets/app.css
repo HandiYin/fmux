@@ -740,6 +740,36 @@ section.workspace { display: flex; flex-direction: column; min-width: 0; min-hei
 .thought-box.is-cot-live {
   border-left-color: var(--green, #22c55e);
 }
+.commentary-box {
+  border: 1px solid var(--line); border-left: 2px solid var(--cyan);
+  background: var(--bg-rail); font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+}
+.commentary-box summary {
+  list-style: none;
+  padding: 5px 10px 5px 11px; cursor: pointer; user-select: none; letter-spacing: 0.04em;
+  display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--ink-2); font-weight: 600;
+}
+.commentary-box summary::-webkit-details-marker { display: none; }
+.commentary-box summary:hover { color: var(--cyan); }
+.commentary-label {
+  flex-shrink: 0; font-weight: 700; letter-spacing: 0.06em; color: var(--ink-2);
+}
+.commentary-box summary:hover .commentary-label { color: var(--cyan); }
+.commentary-preview {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--sans, system-ui, sans-serif); font-size: 11.5px; font-weight: 400;
+  letter-spacing: 0; color: var(--muted);
+}
+.commentary-body {
+  padding: 8px 12px; border-top: 1px solid var(--line);
+  font-family: var(--sans, system-ui, sans-serif); font-size: 12.5px; line-height: 1.55; color: var(--ink-2);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.commentary-item + .commentary-item {
+  padding-top: 8px; border-top: 1px dashed var(--line);
+}
+.commentary-item p:first-child { margin-top: 0; }
+.commentary-item p:last-child { margin-bottom: 0; }
 .thought-box summary {
   list-style: none;
   padding: 6px 10px 6px 11px; cursor: pointer; user-select: none; letter-spacing: 0.06em;

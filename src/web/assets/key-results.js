@@ -29,7 +29,17 @@
 
   function getFirstTurnText(turn) {
     if (!turn || typeof turn !== 'object') return '';
-    if (Array.isArray(turn.texts) && turn.texts.length) return String(turn.texts[0] ?? '');
+    if (Array.isArray(turn.texts) && turn.texts.length) {
+      const phases = Array.isArray(turn.textPhases) && turn.textPhases.length === turn.texts.length
+        ? turn.textPhases
+        : null;
+      if (phases) {
+        for (let i = turn.texts.length - 1; i >= 0; i--) {
+          if (phases[i] !== 'commentary') return String(turn.texts[i] ?? '');
+        }
+      }
+      return String(turn.texts[turn.texts.length - 1] ?? '');
+    }
     if (typeof turn.text === 'string') return turn.text;
     return '';
   }
